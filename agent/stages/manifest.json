@@ -1,0 +1,487 @@
+{
+  "surface_kind": "opl_standard_agent_declarative_stage_manifest",
+  "version": "opl-standard-agent-declarative-stage-manifest.v1",
+  "target_domain_id": "general_science_video",
+  "owner": "general_science_video",
+  "animation_style_registry_ref": "contracts/animation_style_registry.json",
+  "progress_first_policy": {
+    "semantic_route_decision_owner": "decisive_codex_attempt",
+    "stage_transition_materialization_owner": "opl_stage_run_controller",
+    "codex_may_advance_skip_repeat_reverse_or_route_back": true,
+    "any_declared_stage_may_start_from_any_prior_stage_result": true,
+    "declared_requires_are_quality_context_not_launch_gates": true,
+    "next_stage_refs_are_recommendations_not_constraints": true,
+    "consumable_artifact_advances_stage": true,
+    "no_output_or_failure_diagnostic_advances_stage": true,
+    "retry_review_and_repair_limits_are_quality_budgets": true,
+    "quality_budget_exhaustion_status": "completed_with_quality_debt",
+    "quality_debt_blocks_stage_transition": false,
+    "quality_debt_blocks_quality_export_or_ready_claims": true,
+    "hard_stop_classes": [
+      "executor_unavailable",
+      "safety_or_compliance",
+      "permission_or_credential_boundary",
+      "explicit_human_decision",
+      "authority_boundary_violation",
+      "irreversible_action_requires_authorization",
+      "identity_or_currentness_mismatch"
+    ]
+  },
+  "authority_boundary": {
+    "domain_truth_owner": "general_science_video",
+    "opl_can_write_domain_truth": false,
+    "opl_can_authorize_quality_or_export": false
+  },
+  "stages": [
+    {
+      "stage_id": "source-plan",
+      "stage_kind": "planning",
+      "title": "Source & Series Plan",
+      "summary": "梳理一手文献、考古或科学事实库，规划单集/多季叙事结构与时长制式。",
+      "goal": "梳理一手文献、考古或科学事实库，规划单集/多季叙事结构与时长制式。",
+      "policy_ref": "agent/stages/source-plan.md",
+      "prompt_ref": "agent/prompts/source-plan.md",
+      "knowledge_refs": [
+        "agent/knowledge/domain_boundary.md",
+        "agent/knowledge/narrative_pacing_and_hooks.md",
+        "docs/workspace-adapter.md",
+        "runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md",
+        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md"
+      ],
+      "quality_gate_refs": [
+        "agent/quality_gates/source-plan.md"
+      ],
+      "allowed_action_refs": [
+        "plan-series"
+      ],
+      "requires": [
+        "workspace_root",
+        "current_request",
+        "skill-ref:agent/professional_skills/general-video-researcher/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-content-planner/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-director/SKILL.md"
+      ],
+      "ensures": [
+        "source-plan_artifacts",
+        "next_stage_recommendation_ref",
+        "quality_debt_refs"
+      ],
+      "next_stage_refs": [
+        "story-directing"
+      ],
+      "route_back_targets": [],
+      "trust_lane": "domain_agent",
+      "display_names": {
+        "zh-CN": "原典考据与系列规划",
+        "en-US": "Source & Series Plan"
+      },
+      "skill_refs": [
+        "agent/professional_skills/general-video-researcher/SKILL.md",
+        "agent/professional_skills/general-video-content-planner/SKILL.md",
+        "agent/professional_skills/general-video-director/SKILL.md"
+      ],
+      "policy_refs": [
+        "agent/policies/production-policy.md"
+      ],
+      "tool_refs": [
+        "runtime/cli/opl_autocast_ctl.py",
+        "runtime/native_helpers/opl_autocast.py",
+        "runtime/native_helpers/workbench_tool.py"
+      ],
+      "role": "producer",
+      "dependency_skill_ids": [
+        "opl-autocast-assets"
+      ]
+    },
+    {
+      "stage_id": "story-directing",
+      "stage_kind": "planning",
+      "title": "Story & Joint Timeline",
+      "summary": "编写自然意群口播稿、整词多音字注音、保护词表与 2.5D 立体剪纸五幕/多幕分镜。",
+      "goal": "编写自然意群口播稿、整词多音字注音、保护词表与 2.5D 立体剪纸五幕/多幕分镜。",
+      "policy_ref": "agent/stages/story-directing.md",
+      "prompt_ref": "agent/prompts/story-directing.md",
+      "knowledge_refs": [
+        "agent/knowledge/domain_boundary.md",
+        "agent/knowledge/narrative_pacing_and_hooks.md",
+        "docs/workspace-adapter.md",
+        "runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md",
+        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md"
+      ],
+      "quality_gate_refs": [
+        "agent/quality_gates/story-directing.md"
+      ],
+      "allowed_action_refs": [
+        "produce-episodes"
+      ],
+      "requires": [
+        "workspace_root",
+        "current_request",
+        "skill-ref:agent/professional_skills/general-video-content-planner/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-director/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-animation-craft/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-asset-curator/SKILL.md"
+      ],
+      "ensures": [
+        "story-directing_artifacts",
+        "next_stage_recommendation_ref",
+        "quality_debt_refs"
+      ],
+      "next_stage_refs": [
+        "media-production"
+      ],
+      "route_back_targets": [
+        "source-plan"
+      ],
+      "trust_lane": "domain_agent",
+      "display_names": {
+        "zh-CN": "自由时长编剧与分镜",
+        "en-US": "Story & Joint Timeline"
+      },
+      "skill_refs": [
+        "agent/professional_skills/general-video-content-planner/SKILL.md",
+        "agent/professional_skills/general-video-director/SKILL.md",
+        "agent/professional_skills/general-video-animation-craft/SKILL.md",
+        "agent/professional_skills/general-video-asset-curator/SKILL.md"
+      ],
+      "policy_refs": [
+        "agent/policies/production-policy.md"
+      ],
+      "tool_refs": [
+        "runtime/cli/opl_autocast_ctl.py",
+        "runtime/native_helpers/opl_autocast.py",
+        "runtime/native_helpers/workbench_tool.py"
+      ],
+      "role": "producer",
+      "dependency_skill_ids": [
+        "opl-autocast-assets"
+      ]
+    },
+    {
+      "stage_id": "media-production",
+      "stage_kind": "creation",
+      "title": "Voice, Score & Papercut Render",
+      "summary": "执行 VoxCPM2 合成、Whisper+Jieba 零断词对齐、循环配乐侧链混音与无头 Chromium 确定性渲染。",
+      "goal": "执行 VoxCPM2 合成、Whisper+Jieba 零断词对齐、循环配乐侧链混音与无头 Chromium 确定性渲染。",
+      "policy_ref": "agent/stages/media-production.md",
+      "prompt_ref": "agent/prompts/media-production.md",
+      "knowledge_refs": [
+        "agent/knowledge/domain_boundary.md",
+        "agent/knowledge/narrative_pacing_and_hooks.md",
+        "docs/workspace-adapter.md",
+        "runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md",
+        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md"
+      ],
+      "quality_gate_refs": [
+        "agent/quality_gates/media-production.md"
+      ],
+      "allowed_action_refs": [
+        "produce-episodes"
+      ],
+      "requires": [
+        "workspace_root",
+        "current_request",
+        "skill-ref:agent/professional_skills/general-video-backends/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-animation-craft/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-director/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-asset-curator/SKILL.md"
+      ],
+      "ensures": [
+        "media-production_artifacts",
+        "next_stage_recommendation_ref",
+        "quality_debt_refs"
+      ],
+      "next_stage_refs": [
+        "visual-review"
+      ],
+      "route_back_targets": [
+        "story-directing"
+      ],
+      "trust_lane": "domain_agent",
+      "display_names": {
+        "zh-CN": "配音混音与代码动画合成",
+        "en-US": "Voice, Score & Papercut Render"
+      },
+      "skill_refs": [
+        "agent/professional_skills/general-video-backends/SKILL.md",
+        "agent/professional_skills/general-video-animation-craft/SKILL.md",
+        "agent/professional_skills/general-video-director/SKILL.md",
+        "agent/professional_skills/general-video-asset-curator/SKILL.md"
+      ],
+      "policy_refs": [
+        "agent/policies/production-policy.md"
+      ],
+      "tool_refs": [
+        "runtime/cli/opl_autocast_ctl.py",
+        "runtime/native_helpers/opl_autocast.py",
+        "runtime/native_helpers/workbench_tool.py"
+      ],
+      "role": "producer",
+      "dependency_skill_ids": [
+        "opl-autocast-assets"
+      ]
+    },
+    {
+      "stage_id": "visual-review",
+      "stage_kind": "review",
+      "title": "50-Point Multimodal Review",
+      "summary": "逐镜复核构图、移动端 360p 可读性、三层专名零断词、响度与原典微注准确性。",
+      "goal": "逐镜复核构图、移动端 360p 可读性、三层专名零断词、响度与原典微注准确性。",
+      "policy_ref": "agent/stages/visual-review.md",
+      "prompt_ref": "agent/prompts/visual-review.md",
+      "knowledge_refs": [
+        "agent/knowledge/domain_boundary.md",
+        "agent/knowledge/narrative_pacing_and_hooks.md",
+        "docs/workspace-adapter.md",
+        "runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md",
+        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md"
+      ],
+      "quality_gate_refs": [
+        "agent/quality_gates/visual-review.md"
+      ],
+      "allowed_action_refs": [
+        "produce-episodes",
+        "review-delivery"
+      ],
+      "requires": [
+        "workspace_root",
+        "current_request",
+        "skill-ref:agent/professional_skills/general-video-visual-qa/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-content-planner/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-animation-craft/SKILL.md"
+      ],
+      "ensures": [
+        "visual-review_artifacts",
+        "next_stage_recommendation_ref",
+        "quality_debt_refs"
+      ],
+      "next_stage_refs": [
+        "meta-review"
+      ],
+      "route_back_targets": [
+        "source-plan",
+        "story-directing",
+        "media-production"
+      ],
+      "trust_lane": "domain_agent",
+      "display_names": {
+        "zh-CN": "50分制多模态视听复核",
+        "en-US": "50-Point Multimodal Review"
+      },
+      "skill_refs": [
+        "agent/professional_skills/general-video-visual-qa/SKILL.md",
+        "agent/professional_skills/general-video-content-planner/SKILL.md",
+        "agent/professional_skills/general-video-animation-craft/SKILL.md"
+      ],
+      "policy_refs": [
+        "agent/policies/production-policy.md"
+      ],
+      "tool_refs": [
+        "runtime/cli/opl_autocast_ctl.py",
+        "runtime/native_helpers/opl_autocast.py",
+        "runtime/native_helpers/workbench_tool.py"
+      ],
+      "role": "reviewer",
+      "dependency_skill_ids": [
+        "opl-autocast-assets"
+      ]
+    },
+    {
+      "stage_id": "meta-review",
+      "stage_kind": "review",
+      "stage_role": "cross_stage_meta_review",
+      "title": "Cross-Stage Meta Review",
+      "summary": "跨阶段核查证据一致性、视听审看记录与质量债，将任何缺陷精确路由回最早责任阶段。",
+      "goal": "跨阶段核查证据一致性、视听审看记录与质量债，将任何缺陷精确路由回最早责任阶段。",
+      "policy_ref": "agent/stages/meta-review.md",
+      "prompt_ref": "agent/prompts/meta-review.md",
+      "knowledge_refs": [
+        "agent/knowledge/domain_boundary.md",
+        "agent/knowledge/narrative_pacing_and_hooks.md",
+        "docs/workspace-adapter.md",
+        "runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md",
+        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md"
+      ],
+      "quality_gate_refs": [
+        "agent/quality_gates/meta-review.md"
+      ],
+      "allowed_action_refs": [
+        "produce-episodes",
+        "review-delivery"
+      ],
+      "requires": [
+        "workspace_root",
+        "current_request",
+        "skill-ref:agent/professional_skills/general-video-visual-qa/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-content-planner/SKILL.md"
+      ],
+      "ensures": [
+        "meta_review_ref",
+        "defect_owner_matrix_ref",
+        "route_analysis_ref",
+        "next_stage_recommendation_ref",
+        "quality_debt_refs"
+      ],
+      "next_stage_refs": [
+        "review-handoff"
+      ],
+      "route_back_targets": [
+        "source-plan",
+        "story-directing",
+        "media-production",
+        "visual-review"
+      ],
+      "trust_lane": "domain_agent",
+      "display_names": {
+        "zh-CN": "跨阶段总审与缺陷归因",
+        "en-US": "Cross-Stage Meta Review"
+      },
+      "skill_refs": [
+        "agent/professional_skills/general-video-visual-qa/SKILL.md",
+        "agent/professional_skills/general-video-content-planner/SKILL.md"
+      ],
+      "policy_refs": [
+        "agent/policies/production-policy.md"
+      ],
+      "tool_refs": [
+        "runtime/cli/opl_autocast_ctl.py",
+        "runtime/native_helpers/opl_autocast.py",
+        "runtime/native_helpers/workbench_tool.py"
+      ],
+      "role": "reviewer",
+      "dependency_skill_ids": [
+        "opl-autocast-assets"
+      ]
+    },
+    {
+      "stage_id": "review-handoff",
+      "stage_kind": "packaging",
+      "title": "Bundle & Review Handoff",
+      "summary": "输出经 SHA-256 校验的 video.mp4、封面、SRT、平台文案与 opl.content_bundle.v1 清单。",
+      "goal": "输出经 SHA-256 校验的 video.mp4、封面、SRT、平台文案与 opl.content_bundle.v1 清单。",
+      "policy_ref": "agent/stages/review-handoff.md",
+      "prompt_ref": "agent/prompts/review-handoff.md",
+      "knowledge_refs": [
+        "agent/knowledge/domain_boundary.md",
+        "agent/knowledge/narrative_pacing_and_hooks.md",
+        "docs/workspace-adapter.md",
+        "runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md",
+        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md"
+      ],
+      "quality_gate_refs": [
+        "agent/quality_gates/review-handoff.md"
+      ],
+      "allowed_action_refs": [
+        "produce-episodes",
+        "review-delivery"
+      ],
+      "requires": [
+        "workspace_root",
+        "current_request",
+        "skill-ref:agent/professional_skills/general-video-release-packager/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-content-planner/SKILL.md"
+      ],
+      "ensures": [
+        "review-handoff_artifacts",
+        "next_stage_recommendation_ref",
+        "quality_debt_refs"
+      ],
+      "next_stage_refs": [
+        "asset-curation"
+      ],
+      "route_back_targets": [
+        "meta-review",
+        "visual-review"
+      ],
+      "trust_lane": "domain_agent",
+      "display_names": {
+        "zh-CN": "标准内容包打包交付",
+        "en-US": "Bundle & Review Handoff"
+      },
+      "handoff_review_boundary": {
+        "artifact_effect": "mechanical_repackaging_of_reviewed_bytes",
+        "freezes_canonical_artifact_bytes": true,
+        "issues_quality_export_publication_or_ready_claim": false,
+        "downstream_owner_retains_acceptance": true
+      },
+      "skill_refs": [
+        "agent/professional_skills/general-video-release-packager/SKILL.md",
+        "agent/professional_skills/general-video-content-planner/SKILL.md"
+      ],
+      "policy_refs": [
+        "agent/policies/production-policy.md"
+      ],
+      "tool_refs": [
+        "runtime/cli/opl_autocast_ctl.py",
+        "runtime/native_helpers/opl_autocast.py",
+        "runtime/native_helpers/workbench_tool.py"
+      ],
+      "role": "producer",
+      "dependency_skill_ids": [
+        "opl-autocast-assets"
+      ]
+    },
+    {
+      "stage_id": "asset-curation",
+      "stage_kind": "domain_specific",
+      "title": "Papercut Asset Curation",
+      "summary": "将可复用的无损透明剪纸器物与三底色质检板归档入 opl-autocast-assets，保持私有形象隔离。",
+      "goal": "将可复用的无损透明剪纸器物与三底色质检板归档入 opl-autocast-assets，保持私有形象隔离。",
+      "policy_ref": "agent/stages/asset-curation.md",
+      "prompt_ref": "agent/prompts/asset-curation.md",
+      "knowledge_refs": [
+        "agent/knowledge/domain_boundary.md",
+        "agent/knowledge/narrative_pacing_and_hooks.md",
+        "docs/workspace-adapter.md",
+        "runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md",
+        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md"
+      ],
+      "quality_gate_refs": [
+        "agent/quality_gates/asset-curation.md"
+      ],
+      "allowed_action_refs": [
+        "produce-episodes",
+        "review-delivery"
+      ],
+      "requires": [
+        "workspace_root",
+        "current_request",
+        "skill-ref:agent/professional_skills/general-video-asset-curator/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-animation-craft/SKILL.md"
+      ],
+      "ensures": [
+        "asset-curation_artifacts",
+        "next_stage_recommendation_ref",
+        "quality_debt_refs"
+      ],
+      "next_stage_refs": [],
+      "route_back_targets": [
+        "source-plan",
+        "story-directing",
+        "media-production",
+        "visual-review"
+      ],
+      "trust_lane": "domain_agent",
+      "display_names": {
+        "zh-CN": "剪纸素材沉淀与策展",
+        "en-US": "Papercut Asset Curation"
+      },
+      "skill_refs": [
+        "agent/professional_skills/general-video-asset-curator/SKILL.md",
+        "agent/professional_skills/general-video-animation-craft/SKILL.md"
+      ],
+      "policy_refs": [
+        "agent/policies/production-policy.md"
+      ],
+      "tool_refs": [
+        "runtime/cli/opl_autocast_ctl.py",
+        "runtime/native_helpers/opl_autocast.py",
+        "runtime/native_helpers/workbench_tool.py"
+      ],
+      "role": "producer",
+      "dependency_skill_ids": [
+        "opl-autocast-assets"
+      ]
+    }
+  ]
+}

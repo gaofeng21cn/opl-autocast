@@ -1,0 +1,48 @@
+{
+  "schema": "medical_animation_assets/v1",
+  "scale_contract": {
+    "schema": "medical_scene_scale_contract/v1",
+    "status": "not_applicable",
+    "enforcement": "required",
+    "pixels_per_cm": null,
+    "human_asset_ids": [],
+    "diagram_asset_ids": [],
+    "same_scene_test_fit": {
+      "status": "not_applicable",
+      "evidence_refs": [],
+      "required_views": ["original_size", "mobile_width", "motion_contact", "neighbor_shot"]
+    },
+    "basis": "新单集默认携带；无真实人物时保持not_applicable，加入真实人物后必须补齐共同场景标尺、姿态标定和同场试装。"
+  },
+  "assets": [
+    {
+      "asset_id": "procedural-paper",
+      "path": "src/main.ts",
+      "source_type": "authored_graphic",
+      "visual_meaning": "原创纸页铰接、收纳、接触动作范例",
+      "must_not_imply": "无医学含义，不是可直接发布的医疗动画",
+      "medical": false,
+      "status": "pending_review"
+    }
+  ],
+  "shots": [
+    {
+      "shot_id": "fold",
+      "asset_ids": [
+        "procedural-paper"
+      ]
+    },
+    {
+      "shot_id": "stow",
+      "asset_ids": [
+        "procedural-paper"
+      ]
+    },
+    {
+      "shot_id": "stamp",
+      "asset_ids": [
+        "procedural-paper"
+      ]
+    }
+  ]
+}

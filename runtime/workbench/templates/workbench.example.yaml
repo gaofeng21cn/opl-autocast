@@ -1,0 +1,42 @@
+schema: medical_video_workbench/v2
+# 复制此模板后，先运行 bash scripts/setup_workbench.sh，再登记作者和系列。
+active_profiles:
+  author: profiles/authors/example_author.yaml
+  media_backends: profiles/backends/example_deployment.yaml
+authorities:
+  media_lifecycle: docs/50_媒体文件生命周期与存储治理规范.md
+  paper_theatre_baseline_standard: docs/38_纸剧场动画新标准总纲.md
+  user_delivery_navigation: docs/30_用户交付目录与导航SOP.md
+  workflow: docs/04_医学科普视频系列SOP.md
+  first_draft_quality: docs/28_初版质量与高效返修流程.md
+  pronunciation: docs/27_中文配音发音控制与听辨SOP.md
+  asset_library_sop: docs/29_医学视频资产库与初稿前置质量SOP.md
+  character_and_scale_contract: docs/44_人物素材与画面尺度契约.md
+  same_scene_human_scale_contract: docs/48_人物同场真实尺度与图解层契约.md
+  visual_scale_classification: docs/49_示意图分类与跨层排景逻辑.md
+  first_draft_motion_craft: docs/51_初稿动态表现与跨镜状态规范.md
+asset_library:
+  mode: catalog_with_on_demand_media
+  auto_install: true
+  auto_fetch: true
+  offline: false
+  cache_limit_bytes: 2147483648
+  default_style: papercut_theatre
+  allowed_styles:
+    - papercut_theatre
+    - shared_audio
+  allow_legacy_collage: false
+  repository: https://github.com/gaofeng21cn/med-autocast-assets.git
+  root: ../med-autocast-assets
+  catalog: ../med-autocast-assets/catalog/assets.jsonl
+  query_tool: ../med-autocast-assets/tools/query_assets.py
+  sync_tool: ../med-autocast-assets/tools/sync_from_workbench.py
+  verify_tool: ../med-autocast-assets/tools/verify_catalog.py
+  note: 默认锁定最新立体剪纸剧场风格并按单件自动抓取运行时素材；旧版拼贴仅作归档保留不默认加载
+delivery_policy:
+  naming: localized_titles
+  layout: latest_only
+  index: 观看与发布.html
+  batch_directories: false
+  archive_keep_latest: 1
+series: {}

@@ -1,0 +1,32 @@
+{
+  "schema": "opl.autocast.duration_profiles.v1",
+  "default_profile": "narrative_chapter",
+  "unconstrained_custom_duration": true,
+  "profiles": {
+    "short_explainer": {
+      "label": "精悍短片制式",
+      "label_en": "Short Explainer",
+      "target_seconds": [40, 75],
+      "recommended_shots": [5, 8],
+      "recommended_shot_span_seconds": [5.5, 11.5],
+      "bgm_loop": true
+    },
+    "narrative_chapter": {
+      "label": "中长篇故事与专题章节（突破1分钟限制）",
+      "label_en": "Narrative Chapter (Multi-Minute)",
+      "target_seconds": [105, 240],
+      "recommended_shots": [10, 22],
+      "recommended_shot_span_seconds": [6.5, 12.8],
+      "act_structure": ["序幕钩子与原典破题", "核心脉络与机制推演", "戏剧冲突与关键转折", "现实回响与系列收束"],
+      "bgm_loop": true
+    },
+    "deep_documentary": {
+      "label": "深度纪录长片制式",
+      "label_en": "Deep Documentary Feature",
+      "target_seconds": [240, 900],
+      "recommended_shots": [22, 75],
+      "recommended_shot_span_seconds": [7.0, 12.8],
+      "bgm_loop": true
+    }
+  }
+}

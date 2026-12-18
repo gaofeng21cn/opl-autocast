@@ -1,0 +1,29 @@
+name: Verify OPL AutoCast agent and runtime
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Python dependencies
+        run: python3 -m pip install PyYAML
+      - name: Install and verify media-review MCP App
+        run: |
+          npm --prefix media-review ci --ignore-scripts --no-audit --no-fund
+          npm --prefix media-review test
+      - name: Install and verify paper_theatre TypeScript stage kit
+        run: |
+          npm --prefix runtime/workbench/templates/animation/paper_theatre ci --ignore-scripts --no-audit --no-fund
+          npm --prefix runtime/workbench/templates/animation/paper_theatre test
+      - name: Verify OPL v2 contracts and unit tests
+        run: bash scripts/verify.sh fast

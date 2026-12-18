@@ -1,0 +1,30 @@
+#!/usr/bin/env sh
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.bun/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"
+
+BUNDLE="${REPO_ROOT}/media-review/server.bundle.mjs"
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    *server.bundle.mjs)
+      BUNDLE="$1"
+      shift
+      ;;
+  esac
+fi
+
+for nd in \
+  "${OPL_NODE_BIN:-}" \
+  "/opt/homebrew/bin/node" \
+  "/usr/local/bin/node" \
+  "$(command -v node 2>/dev/null || true)" \
+  "${HOME}/.bun/bin/bun"; do
+  if [ -n "${nd}" ] && [ -x "${nd}" ]; then
+    exec "${nd}" "${BUNDLE}" "$@"
+  fi
+done
+
+echo "opl-autocast media-review MCP error: node runtime not found" >&2
+exit 1

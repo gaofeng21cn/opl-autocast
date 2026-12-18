@@ -1,0 +1,253 @@
+import type { Stage } from "./stage";
+import type { Brand, Score } from "./types";
+export function brandMark(s: Stage, brand: Brand) {
+  s.group({ x: 69, y: 44, rotation: -0.035 }, () => {
+    s.paper({
+      x: 0,
+      y: 0,
+      w: 97,
+      h: 40,
+      color: brand.paper,
+      seed: 99,
+      name: "brand",
+    });
+    s.text(brand.text, 0, -1, 21, brand.ink);
+    const g = s.g;
+    g.strokeStyle = brand.accent;
+    g.lineWidth = 2;
+    g.beginPath();
+    g.moveTo(-29, 13);
+    g.lineTo(25, 12);
+    g.stroke();
+  });
+}
+export function imprint(s: Stage, brand: Brand, x: number, y: number) {
+  s.group({ x, y, rotation: -0.1 }, () => {
+    const g = s.g;
+    g.strokeStyle = brand.paper;
+    g.lineWidth = 2.2;
+    g.beginPath();
+    g.ellipse(0, 0, 47, 26, 0, 0, Math.PI * 2);
+    g.stroke();
+    s.text(brand.text, 0, -1, 20, brand.paper);
+  });
+}
+const HANGING_END = new Set(["的", "了", "和", "与", "或", "在", "把", "让", "是", "并", "仍", "才", "不", "很", "更", "就", "得", "地", "被", "给"]);
+const HANGING_START = new Set(["的", "了", "着", "过", "吗", "呢", "啊", "呀", "而"]);
+export const PROTECTED_ZH_TERMS: string[] = [
+  "骨盆韧带", "耻骨联合", "盆底肌", "骨盆", "盆底", "耻骨", "维生素D", "维生素",
+  "免疫球蛋白", "抗组胺药", "肾上腺素", "处方药",
+  "克诺索斯", "普罗米修斯", "吉尔伽美什", "奥林匹斯", "圣托里尼", "波托西", "马尼拉",
+  "茶马古道", "大西洋", "地中海", "两河流域", "美索不达米亚", "尼罗河", "米曲霉",
+  "《神谱》", "《工作与时日》", "《库马比之歌》", "《埃努玛·埃利什》", "《盐铁论》",
+  "才是", "不是", "还是", "也是", "就是", "以及", "或者", "因为", "所以",
+];
+
+export function registerProtectedTerms(terms: readonly string[]): void {
+  for (const t of terms) {
+    if (t && !PROTECTED_ZH_TERMS.includes(t)) PROTECTED_ZH_TERMS.push(t);
+  }
+}
+
+export function wordBoundaries(raw: string): Set<number> {
+  const bounds = new Set<number>();
+  const Seg = typeof Intl !== "undefined" ? (Intl as any).Segmenter : undefined;
+  if (typeof Seg === "function") {
+    const seg = new Seg("zh-CN", { granularity: "word" });
+    for (const part of seg.segment(raw)) {
+      if (part.index > 0) bounds.add(part.index);
+    }
+  } else {
+    for (let i = 1; i < raw.length; i++) bounds.add(i);
+  }
+  // Keep ASCII/numeric tokens and critical medical terms intact even across segmenter boundaries
+  for (const m of raw.matchAll(/[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*/g)) {
+    const st = m.index ?? 0;
+    const en = st + m[0].length;
+    for (let pos = st + 1; pos < en; pos++) bounds.delete(pos);
+  }
+  for (const term of PROTECTED_ZH_TERMS) {
+    let idx = raw.indexOf(term);
+    while (idx >= 0) {
+      for (let pos = idx + 1; pos < idx + term.length; pos++) bounds.delete(pos);
+      idx = raw.indexOf(term, idx + 1);
+    }
+  }
+  return bounds;
+}
+
+export function splitBalancedLines(
+  raw: string,
+  measureWidth: (text: string) => number,
+  targetW: number,
+  hardMaxW: number,
+): string[] {
+  if (!raw || measureWidth(raw) <= targetW) return [raw];
+  const chars = Array.from(raw);
+  const punct = /^[。？！；，、：,.!?;:]$/;
+  const bounds = wordBoundaries(raw);
+
+  const pickSplit = (maxW: number, mode: "punct" | "word" | "any"): [string, string] | null => {
+    let bestIdx = -1;
+    let bestScore = -Infinity;
+    let utfOffset = 0;
+    for (let i = 1; i < chars.length; i++) {
+      utfOffset += chars[i - 1].length;
+      const prev = chars[i - 1];
+      const next = chars[i];
+      if (mode === "punct" && !punct.test(prev)) continue;
+      if (mode === "word" && !punct.test(prev) && !bounds.has(utfOffset)) continue;
+      if (punct.test(next)) continue;
+      const left = chars.slice(0, i).join("");
+      const right = chars.slice(i).join("");
+      if (!right) continue;
+      const lw = measureWidth(left);
+      const rw = measureWidth(right);
+      if (lw > maxW || rw > maxW) continue;
+      let score = -Math.abs(lw - rw);
+      if (HANGING_END.has(prev)) score -= 180;
+      if (HANGING_START.has(next)) score -= 180;
+      if (punct.test(prev)) score += 120;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    return bestIdx > 0 ? [chars.slice(0, bestIdx).join(""), chars.slice(bestIdx).join("")] : null;
+  };
+
+  return (
+    pickSplit(targetW, "punct") ||
+    pickSplit(hardMaxW, "punct") ||
+    pickSplit(targetW, "word") ||
+    pickSplit(hardMaxW, "word") ||
+    pickSplit(hardMaxW, "any") ||
+    (() => {
+      const out: string[] = [];
+      let cur = "";
+      for (const ch of chars) {
+        const cand = cur + ch;
+        if (cur && measureWidth(cand) > hardMaxW && !punct.test(ch)) {
+          out.push(cur);
+          cur = ch;
+        } else {
+          cur = cand;
+        }
+      }
+      if (cur) out.push(cur);
+      return out;
+    })()
+  );
+}
+
+function wrapCaptionLine(
+  g: CanvasRenderingContext2D,
+  raw: string,
+  targetW: number,
+  hardMaxW: number,
+): string[] {
+  return splitBalancedLines(raw, (t) => g.measureText(t).width, targetW, hardMaxW);
+}
+
+export function caption(s: Stage, score: Score, t: number) {
+  const c = score.cues.find((c) => t >= c.start && t < c.end);
+  if (!c) return;
+  const g = s.g;
+  g.save();
+  g.font = '700 38px "PingFang SC",sans-serif';
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  const hardMaxW = Math.max(480, s.width - 120);
+  const targetW = Math.min(hardMaxW, 820);
+  const lines = c.text
+    .split(/\r\n|\r|\n/)
+    .flatMap((raw) => wrapCaptionLine(g, raw, targetW, hardMaxW));
+  const lineHeight = 52;
+  // Keep the last line on the authored caption baseline; extra lines grow
+  // upwards cleanly within the safe bottom band without intruding on FLOOR=562.
+  const firstY = s.height - 58 - (lines.length - 1) * lineHeight;
+  // A textured dark paper floor needs a light caption. Sample its current
+  // rendered pixels deterministically instead of adding an opaque color band.
+  let luminance = 200;
+  try {
+    const samples = lines.flatMap((_, i) =>
+      [0.25, 0.375, 0.5, 0.625, 0.75].map(x => {
+        const d = g.getImageData(Math.round(s.width*x), firstY+i*lineHeight, 1, 1).data;
+        return d[0]*.2126 + d[1]*.7152 + d[2]*.0722;
+      }));
+    luminance = samples.reduce((a,b) => a+b,0)/samples.length;
+  } catch { /* Local rendering normally permits pixel reads. */ }
+  const dark = luminance < 152;
+  g.lineJoin = "round";
+  g.lineWidth = 5.8;
+  g.strokeStyle = dark ? "rgba(10,20,18,.98)" : "rgba(255,253,247,.98)";
+  g.fillStyle = dark ? "#fffdf5" : "#081715";
+  g.shadowColor = dark ? "rgba(0,0,0,.42)" : "rgba(255,253,247,.90)";
+  g.shadowBlur = 2;
+  lines.forEach((line, i) => {
+    const y = firstY + i * lineHeight;
+    g.strokeText(line, s.width / 2, y);
+    g.fillText(line, s.width / 2, y);
+  });
+  g.shadowColor = "transparent";
+  g.shadowBlur = 0;
+  const metrics = lines.map(line => g.measureText(line));
+  const blurPad = 4;
+  const pad = g.lineWidth / 2 + blurPad;
+  const left = Math.max(...metrics.map(m => Math.max(m.width/2, m.actualBoundingBoxLeft))) + pad;
+  const right = Math.max(...metrics.map(m => Math.max(m.width/2, m.actualBoundingBoxRight))) + pad;
+  const top = Math.min(firstY-20, ...metrics.map((m, i) => firstY+i*lineHeight-m.actualBoundingBoxAscent-pad));
+  const bottom = Math.max(s.height-42, ...metrics.map((m, i) => firstY+i*lineHeight+m.actualBoundingBoxDescent+pad));
+  const rect = { x: s.width/2-left, y: top,
+    w: left+right, h: bottom-top, name: c.text };
+  g.restore();
+  return rect;
+}
+
+export interface ScholarlyNoteOptions {
+  rightX?: number;
+  y?: number;
+  maxChars?: number;
+}
+
+/**
+ * Render an unobtrusive upper-right scholarly primary-source micro-caption pill (16px, <= 28 chars).
+ * Automatically hidden on clean export passes or when text is empty.
+ */
+export function drawTopScholarlyNote(
+  s: Stage,
+  note: string,
+  opts: ScholarlyNoteOptions = {},
+): void {
+  if (!note || (s as any).clean === true) return;
+  const maxChars = opts.maxChars ?? 28;
+  const trimmed = Array.from(note.trim()).slice(0, maxChars).join("");
+  if (!trimmed) return;
+  const rightX = opts.rightX ?? 1236;
+  const y = opts.y ?? 38;
+  const g = s.g;
+  g.save();
+  g.font = '600 16px "Noto Sans SC", "PingFang SC", sans-serif';
+  const textW = Math.ceil(g.measureText(trimmed).width);
+  const padX = 12;
+  const pillH = 26;
+  const pillW = textW + padX * 2;
+  const x0 = rightX - pillW;
+  const y0 = y - pillH / 2;
+  g.fillStyle = "rgba(28, 36, 43, 0.72)";
+  g.strokeStyle = "rgba(255, 243, 216, 0.38)";
+  g.lineWidth = 1;
+  g.beginPath();
+  if (typeof g.roundRect === "function") {
+    g.roundRect(x0, y0, pillW, pillH, 13);
+  } else {
+    g.rect(x0, y0, pillW, pillH);
+  }
+  g.fill();
+  g.stroke();
+  g.fillStyle = "#fff3d8";
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.fillText(trimmed, x0 + pillW / 2, y + 0.5);
+  g.restore();
+}

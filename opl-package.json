@@ -1,0 +1,173 @@
+{
+  "schema_version": "opl.package.v2",
+  "identity": {
+    "id": "opl-autocast",
+    "version": "0.2.0",
+    "intent": "agent",
+    "name": {
+      "zh-CN": "OPL AutoCast",
+      "en-US": "OPL AutoCast"
+    },
+    "summary": {
+      "zh-CN": "通用跨学科科普与人文叙事动画智能体：支持自由时长、2.5D 立体剪纸剧场、三层专名不断词与多模态审校。",
+      "en-US": "Universal general-science & humanities animation agent with unconstrained episode duration, 2.5D papercut theatre, 3-layer zero-split subtitles, and multimodal review."
+    },
+    "description": {
+      "zh-CN": "突破短视频 60 秒时长上限，面向神话文明、世界历史、工程机械、自然科学与通识博物的端到端代码动画智能体。内置完整独立的 2.5D 立体剪纸剧场（papercut_theatre）TypeScript 舞台组件库、VoxCPM2 神经语音合成与三层专名不断词对齐、自动循环侧链闪避配乐混音、50 分制多模态审片及 MCP 审看小应用。",
+      "en-US": "Standalone end-to-end programmatic storytelling animation agent for mythology, history, engineering, and general science without fixed 60-second duration caps. Bundles a 2.5D layered cardstock papercut theatre TypeScript Canvas2D stage kit, VoxCPM2 narration, 3-layer proper-noun zero-split alignment, looped sidechain-ducked BGM mastering, 50-point multimodal QA, and an interactive media-review MCP App."
+    },
+    "publisher": "one-person-lab",
+    "license": "Apache-2.0",
+    "icon": "assets/branding/opl-autocast-logo.png",
+    "maturity": "stable",
+    "routing_summary": {
+      "zh-CN": "将任意通识、历史、神话或科学主题策划并制作为自由时长的立体剪纸剧场叙事动画。",
+      "en-US": "Plan, script, narrate, animate, and review flexible-length 2.5D papercut explainer & narrative films."
+    },
+    "home_shortcuts": [
+      {
+        "id": "open_general_video_workflow",
+        "label": {
+          "zh-CN": "开展通识科普与人文动画工作",
+          "en-US": "Open OPL AutoCast workflow"
+        },
+        "default_visible": true,
+        "target": {
+          "kind": "agent",
+          "ref": "opl-autocast"
+        }
+      }
+    ],
+    "repository": "https://github.com/gaofeng21cn/opl-autocast"
+  },
+  "dependencies": {
+    "opl_base": "^2.0.0",
+    "packages": [
+      {
+        "id": "opl-autocast-assets",
+        "presence": "required",
+        "required_capabilities": [
+          "opl-autocast-assets"
+        ],
+        "required_module_ids": [
+          "opl-autocast-assets.discovery",
+          "opl-autocast-assets.media"
+        ]
+      }
+    ]
+  },
+  "provides": {
+    "agent": {
+      "stages_ref": "./agent/stages/manifest.json"
+    },
+    "skills": [
+      {
+        "id": "opl-autocast",
+        "path": "./agent/primary_skill",
+        "exposure": "default"
+      }
+    ],
+    "mcp_servers": [
+      {
+        "id": "media-review",
+        "transport": "stdio",
+        "command": "./bin/opl-autocast-media-review-mcp",
+        "args": [
+          "./media-review/server.bundle.mjs"
+        ]
+      }
+    ],
+    "contribution_handler": {
+      "kind": "cli",
+      "argv": [
+        "python3",
+        "./runtime/native_helpers/app_contribution.py"
+      ],
+      "transport": "stdin_json_stdout_json"
+    }
+  },
+  "ui": {
+    "declarative": {
+      "views": [
+        {
+          "id": "opl-autocast.workspace.status",
+          "view_type": "list_detail",
+          "slot": "runtime.detail",
+          "title": {
+            "zh-CN": "动画制作进度",
+            "en-US": "Animation production progress"
+          },
+          "data_ref": "opl-autocast.workspace.v1#status",
+          "empty_state": {
+            "zh-CN": "选择制作工作区，读取已登记剧集",
+            "en-US": "Select a workspace to inspect registered episodes"
+          },
+          "sort_order": 525,
+          "actions": [
+            {
+              "id": "opl-autocast.review.note",
+              "label": {
+                "zh-CN": "记录审看意见",
+                "en-US": "Record review note"
+              },
+              "action_ref": "opl-autocast.workspace.v1#review.note",
+              "confirm": true
+            }
+          ]
+        },
+        {
+          "id": "opl-autocast.workspace.media",
+          "view_type": "list_detail",
+          "slot": "runtime.detail",
+          "title": {
+            "zh-CN": "成片与镜头审看",
+            "en-US": "Film and shot review"
+          },
+          "data_ref": "opl-autocast.workspace.v1#media",
+          "empty_state": {
+            "zh-CN": "选择制作工作区，读取已登记剧集",
+            "en-US": "Select a workspace to inspect registered episodes"
+          },
+          "sort_order": 526,
+          "actions": [
+            {
+              "id": "opl-autocast.review.note",
+              "label": {
+                "zh-CN": "记录审看意见",
+                "en-US": "Record review note"
+              },
+              "action_ref": "opl-autocast.workspace.v1#review.note",
+              "confirm": true
+            }
+          ]
+        }
+      ]
+    },
+    "mcp_apps": [
+      {
+        "id": "media-review",
+        "title": {
+          "zh-CN": "成片与镜头审看",
+          "en-US": "Film and shot review"
+        },
+        "mcp_server_id": "media-review",
+        "resource_uri": "ui://opl-autocast/media-review.html"
+      }
+    ]
+  },
+  "distribution": {
+    "oci": "ghcr.io/gaofeng21cn/one-person-lab-packages/opl-autocast",
+    "visibility": "public"
+  },
+  "host_hints": {
+    "codex": {
+      "sync_enabled": true,
+      "plugin_name": "opl-autocast",
+      "category": "Productivity",
+      "capabilities": [
+        "Interactive",
+        "Write"
+      ]
+    }
+  }
+}

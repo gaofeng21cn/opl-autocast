@@ -1,0 +1,26 @@
+{
+  "style_id": "papercut_theatre",
+  "intent": "明快亲切、卡纸落桌质感与自然稳态声线并重",
+  "preferred_voice_profile": "persona_example_voice_v4_1_papercut_natural",
+  "voice_recipe": {
+    "definition": "voxcpm_2",
+    "clone_mode": "ref_continuation_ultimate_cloning",
+    "reference_audio": "assets/authors/persona_example/voice_reference_clean_10s.wav",
+    "cfg_value": 1.9,
+    "pitch_shift_ratio": 1.0,
+    "f0_guard": true,
+    "per_beat_loudness_leveled": true,
+    "gap_seconds": 0.28,
+    "loudness_lufs": -16.0
+  },
+  "preferred_recorded_sources": [
+    "cardstock_tap",
+    "thin_paper_rustle",
+    "wood_desk_settle"
+  ],
+  "procedural_study_kinds": "paper / tap / fold",
+  "timing_owner": "score.json named events",
+  "music": "gentle_patient_explainer_v1 or episode-matched soft bedside theme (gain ~0.085, ducked)",
+  "silence_is_valid": true,
+  "full_listening_required_for_quality_claim": true
+}

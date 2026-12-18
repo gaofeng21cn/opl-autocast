@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""Single-episode narration, exact segment selection, one registered voice baseline."""
+
+import argparse, hashlib, json, os, re, subprocess, sys, tempfile, wave
+from _opl_file_hash import sha256_file
+from pathlib import Path
+from workbench_config import (
+    load_author_profile,
+    load_backend_profile,
+    select_audio_backend,
+)
+from media_backend import expand
+from audio_baseline import is_audio_container, level_beat, normalize
+from narration_splice import join
+from narration_text_guard import validate_narration_beats
+
+
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def save(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+ANNOTATION = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
+VOXCPM_PINYIN = re.compile(r"^[a-zA-ZüÜvV]+[1-5]$")
+# Standard Mandarin syllables, independent of the retired model's vocabulary.
+PINYIN_SYLLABLES = set("""
+a ai an ang ao ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu
+ca cai can cang cao ce cen ceng cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo
+da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan dui dun duo
+e ei en eng er fa fan fang fei fen feng fo fou fu
+ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo
+ha hai han hang hao he hei hen heng hm hng hong hou hu hua huai huan huang hui hun huo
+ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun
+ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo
+la lai lan lang lao le lei leng li lia lian liang liao lie lin ling liu lo long lou lu luan lun luo lv lve
+m ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu
+n na nai nan nang nao ne nei nen neng ng ni nian niang niao nie nin ning niu nong nou nu nuan nuo nv nve
+o ou pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu
+qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun
+ran rang rao re ren reng ri rong rou ru ruan rui run ruo
+sa sai san sang sao se sen seng sha shai shan shang shao she shei shen sheng shi shou shu shua shuai shuan shuang shui shun shuo si song sou su suan sui sun suo
+ta tai tan tang tao te teng ti tian tiao tie ting tong tou tu tuan tui tun tuo
+wa wai wan wang wei wen weng wo wu xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun
+ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun za zai zan zang zao ze zei zen zeng zha zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo
+""".split())
+CMU_VOWELS = set("AA AE AH AO AW AY EH ER EY IH IY OW OY UH UW".split())
+CMU_CONSONANTS = set("B CH D DH F G HH JH K L M N NG P R S SH T TH V W Y Z ZH".split())
+
+
+def validate_annotations(value):
+    # Empty or unfinished editorial controls must never become literal speech.
+    remainder = ANNOTATION.sub("", value)
+    if re.search(r"<[^<>]*\||\|[^<>]*>", remainder):
+        raise ValueError("配音注音标记缺失文字、读音或闭合符号")
+
+
+def tts_text(beat):
+    """Keep editorial text separate from backend-specific pronunciation input."""
+    value = beat.get("tts_text", beat["text"])
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"声段 {beat['id']} 的配音专用文本为空")
+    validate_annotations(value)
+    if ANNOTATION.sub(lambda m: m[1], value) != beat["text"]:
+        raise ValueError(f"声段 {beat['id']} 的注音还原后与正文不同；请保留同一正文")
+    return value
+
+
+def narration_signature(beats):
+    return [(b["id"], b["text"], tts_text(b)) for b in beats]
+
+
+def audio_rejected(meta):
+    # Pending review is consumable; an explicit rejection is not a valid take.
+    for field in ("pronunciation_review", "full_listening", "tone_consistency"):
+        review = meta.get(field)
+        status = review.get("status") if isinstance(review, dict) else review
+        if status in ("rejected", "failed"):
+            return True
+    return False
+
+
+def pronunciation_controls(value):
+    """Return explicit pronunciation intent without allowing a backend to read markup."""
+    return [
+        {"text": match.group(1), "pronunciation": match.group(2)}
+        for match in ANNOTATION.finditer(value)
+    ]
+
+
+def _voxcpm_pinyin_token(token, word):
+    """Normalize one annotated syllable to VoxCPM's native brace syntax.
+
+    VoxCPM's public demo documents lowercase numbered pinyin inside braces,
+    for example ``{ni3}{hao3}``. The backend expects standard ``u`` after
+    ``j/q/x`` (``xue4``), while ``v`` remains the ASCII spelling of ``ü`` in
+    ``lü4``/``nü3``.
+    """
+    value = token.strip().replace("Ü", "ü").replace("V", "v")
+    if not VOXCPM_PINYIN.fullmatch(value):
+        raise ValueError(
+            f"VoxCPM 原生拼音控制格式无效 {token!r}（{word}）；"
+            "请使用带 1-5 声调的拼音，例如 HAI2"
+        )
+    value = value.lower().replace("ü", "v")
+    if value[:-1] not in PINYIN_SYLLABLES:
+        raise ValueError(f"VoxCPM 原生拼音音节无效 {token!r}（{word}）")
+    return value
+
+
+def voxcpm_text(value):
+    """Convert editorial ``<词|拼音>`` annotations to native VoxCPM input.
+
+    The Chinese word is intentionally replaced by one brace-wrapped syllable
+    per requested phone.  This is the syntax used by the upstream VoxCPM
+    demo; the editorial annotation and the generated model input are kept
+    separate in the receipt so subtitles remain the approved Chinese text.
+    """
+    def replace(match):
+        word, phones = match.groups()
+        tokens = phones.split()
+        if not tokens:
+            raise ValueError(f"VoxCPM 原生拼音控制缺少读音（{word}）")
+        # Numbers and units may also carry an explicit Mandarin reading, while
+        # the editorial text retains the original digits (e.g. <5mg|WU3 HAO2 KE4>).
+        numbered = all(VOXCPM_PINYIN.fullmatch(token) for token in tokens)
+        if re.search(r"[\u3400-\u9fff]", word) or numbered and all(
+            token.lower().replace("ü", "v")[:-1] in PINYIN_SYLLABLES
+            for token in tokens
+        ):
+            return "".join(f"{{{_voxcpm_pinyin_token(token, word)}}}" for token in tokens)
+        tokens = [token.upper() for token in tokens]
+        for token in tokens:
+            if token not in CMU_CONSONANTS and not (
+                token[-1:] in ("0", "1", "2") and token[:-1] in CMU_VOWELS
+            ):
+                raise ValueError(f"VoxCPM 英文 CMU 音素无效 {token!r}（{word}）")
+        return "{" + " ".join(tokens) + "}"
+
+    validate_annotations(value)
+    return ANNOTATION.sub(replace, value)
+
+
+def prepare_model_text(value, definition, model_root=None):
+    """Resolve model input while keeping the original annotated text in the receipt.
+
+    VoxCPM2's upstream demo documents native phoneme input as numbered pinyin
+    inside braces (``{ni3}{hao3}``).  Editorial annotations stay in ``tts_text``;
+    only the backend-specific ``model_text`` is converted to that syntax.
+    """
+    if definition == "voxcpm_2":
+        return voxcpm_text(value)
+    validate_annotations(value)
+    if ANNOTATION.search(value):
+        raise ValueError("当前后端不支持此原生发音控制；请使用 VoxCPM2，不会静默去掉注音")
+    return value
+
+
+def resolve_voice_style_profile(author, style_id=None):
+    """Resolve optional style-specific voice overrides without altering legacy callers."""
+    if not style_id:
+        return None
+    voice = author.get("voice", {}) if isinstance(author, dict) else {}
+    profiles = voice.get("style_profiles", {})
+    if isinstance(profiles, dict) and isinstance(profiles.get(style_id), dict):
+        return profiles[style_id]
+    return None
+
+
+def synthesize(
+    root,
+    narration,
+    output,
+    series=None,
+    selected=None,
+    force=False,
+    direction_override=None,
+    reference_override=None,
+    language_override=None,
+    author_profile_override=None,
+    gap_seconds=None,
+    prompt_text_override=None,
+    prompt_wav_override=None,
+    skip_text_guard=False,
+    style_id=None,
+):
+    root = Path(root).resolve()
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    rows = json.loads(Path(narration).read_text())["beats"]
+    ids = [b["id"] for b in rows]
+    if (
+        not rows
+        or len(ids) != len(set(ids))
+        or any(not str(b.get("text", "")).strip() for b in rows)
+    ):
+        raise ValueError("旁白声段缺失、重复或为空")
+    if selected and set(selected) - set(ids):
+        raise ValueError("指定声段不存在")
+    profile, author = load_author_profile(
+        root=root,
+        series_id=series,
+        profile_path=author_profile_override,
+    )
+    _, backends = load_backend_profile(root=root)
+    backend = select_audio_backend(author, backends)
+    spec = expand(backends["audio"][backend])
+    voice = author.get("voice", {})
+    style_profile = resolve_voice_style_profile(author, style_id)
+    effective_gap = (
+        float(gap_seconds)
+        if gap_seconds is not None
+        else float(style_profile["gap_seconds"])
+        if style_profile and "gap_seconds" in style_profile
+        else 0.26
+    )
+
+    def locate(v):
+        return str((root / Path(v).expanduser()).resolve())
+
+    settings = {
+        "backend": backend,
+        "definition": spec["definition"],
+        "direction": (
+            direction_override
+            or (style_profile.get("direction") if style_profile else None)
+            or voice.get("direction", "平静、自然、清晰")
+        ),
+        "language": language_override or voice.get("language", "zh"),
+        "seed": 1601,
+    }
+    if style_profile and style_profile.get("baseline_id"):
+        settings["baseline_id"] = style_profile["baseline_id"]
+    if spec["definition"] == "voxcpm_2":
+        runtime = Path(locate(spec["root"]))
+        model = Path(locate(spec["model_root"]))
+        rt_profile = dict(spec.get("runtime_profile", {}))
+        if style_profile:
+            for key in (
+                "cfg_value",
+                "inference_timesteps",
+                "f0_guard",
+                "f0_max_median_hz",
+                "f0_min_median_hz",
+                "f0_max_p98_hz",
+                "f0_max_beat_jump_semitones",
+                "f0_max_retries",
+            ):
+                if key in style_profile:
+                    rt_profile[key] = style_profile[key]
+        if "cfg_value" in rt_profile:
+            rt_profile["cfg_value"] = float(rt_profile["cfg_value"])
+        pitch_shift_ratio = (
+            float(style_profile.get("pitch_shift_ratio", 1.0))
+            if style_profile
+            else 1.0
+        )
+        if abs(pitch_shift_ratio - 1.0) > 1e-4:
+            if not 0.5 <= pitch_shift_ratio <= 2.0:
+                raise ValueError(f"pitch_shift_ratio 超出安全范围 [0.5, 2.0]: {pitch_shift_ratio}")
+            settings["pitch_shift_ratio"] = pitch_shift_ratio
+        prompt_text_val = (
+            prompt_text_override
+            if prompt_text_override is not None
+            else (
+                style_profile.get("prompt_text")
+                if style_profile and "prompt_text" in style_profile
+                else voice.get("prompt_text")
+            )
+        )
+        prompt_wav_val = (
+            prompt_wav_override
+            or (style_profile.get("prompt_wav_path") if style_profile else None)
+            or voice.get("prompt_wav_path")
+        )
+        ref_val = (
+            reference_override
+            or (style_profile.get("reference_audio") if style_profile else None)
+            or voice["reference_audio"]
+        )
+        settings.update(
+            reference=locate(ref_val),
+            model_root=str(model),
+            runtime_root=str(runtime),
+            device=spec.get("device", "mps" if sys.platform == "darwin" else "cpu"),
+            runtime_profile=rt_profile,
+            pronunciation_control="voxcpm_native_pinyin_braces_with_required_listening",
+        )
+        if prompt_text_val:
+            p_wav = locate(prompt_wav_val) if prompt_wav_val else settings["reference"]
+            settings["prompt_text"] = str(prompt_text_val).strip()
+            settings["prompt_wav_path"] = p_wav
+            settings["prompt_wav_sha256"] = sha256_file(Path(p_wav))
+        settings["reference_sha256"] = sha256_file(Path(settings["reference"]))
+        settings["model_config_sha256"] = sha256_file(model / "config.json")
+        settings["worker_sha256"] = sha256_file(Path(__file__).with_name("voxcpm_worker.py"))
+        settings["model_files"] = {
+            name: {"size": (model / name).stat().st_size, "mtime_ns": (model / name).stat().st_mtime_ns}
+            for name in ("model.safetensors", "audiovae.pth") if (model / name).is_file()
+        }
+        settings["runtime_metadata"] = {
+            str(p.relative_to(runtime)): sha256_file(p)
+            for p in sorted(runtime.glob(".venv/lib/python*/site-packages/voxcpm-*.dist-info/METADATA"))
+        }
+        if settings["runtime_profile"].get("normalize", False):
+            raise ValueError("VoxCPM2 使用审定配音输入，必须 normalize=false，避免破坏原生音素")
+        python = os.path.abspath(os.path.expanduser(spec.get("python", str(runtime / ".venv/bin/python"))))
+    elif spec["definition"] == "edge_tts":
+        settings.update(
+            voice=spec.get("voice", "zh-CN-XiaoyiNeural"),
+            rate=voice.get("rate", "-8%"),
+            pitch=voice.get("pitch", "+0Hz"),
+        )
+        python = sys.executable
+    else:
+        raise ValueError("当前统一旁白入口仅支持已登记的 VoxCPM2 或 Edge；不会静默回退")
+    norm_enabled = bool((settings.get("runtime_profile") or {}).get("normalize", False))
+    text_guard = validate_narration_beats(rows, normalize=norm_enabled)
+    if text_guard["errors"] and not skip_text_guard:
+        details = "; ".join(f"{e.get('beat')}: [{e['code']}] {e['message']}" for e in text_guard["errors"][:5])
+        raise ValueError(f"旁白配音前置断句/文本门禁未通过（可用 narration_text_guard.py 检查）: {details}")
+    jobs = []
+    records = []
+    for b in rows:
+        spoken = tts_text(b)
+        actual = prepare_model_text(spoken, spec["definition"], locals().get("model"))
+        controls = pronunciation_controls(spoken)
+        cache_input = {"text": b["text"], "settings": settings}
+        if spoken != b["text"]:
+            cache_input["tts_text"] = spoken
+        if actual != spoken:
+            cache_input["model_text"] = actual
+        if controls:
+            cache_input["pronunciation_controls"] = controls
+        key = digest(cache_input)
+        target = output / "segments" / f"{key}.wav"
+        receipt = target.with_suffix(".json")
+        valid = target.is_file() and receipt.is_file()
+        if valid:
+            meta = json.loads(receipt.read_text())
+            valid = (
+                meta.get("sha256") == sha256_file(target)
+                and meta.get("tts_text", meta.get("text")) == spoken
+                and meta.get("model_text", meta.get("tts_text", meta.get("text"))) == actual
+                and not audio_rejected(meta)
+            )
+        if selected and b["id"] not in selected and not valid:
+            raise ValueError(
+                f"未选择的声段 {b['id']} 没有与当前文本和声线匹配的缓存；请先完整配音"
+            )
+        if not valid or (force and (not selected or b["id"] in selected)):
+            target.parent.mkdir(exist_ok=True)
+            jobs.append({**b, "model_text": actual, "output": str(target), "key": key})
+        records.append({
+            **b,
+            "model_text": actual,
+            "audio": str(target),
+            "cache_key": key,
+            "pronunciation_controls": controls,
+            "control_status": "manual_review_required" if controls else "none",
+        })
+    # Multiple episodes in one series may intentionally share a short spoken
+    # line.  Their cache key is therefore identical; generate that waveform
+    # once and let every record reference the same verified take.  Without this
+    # dedupe, two staging entries tried to move the same temporary file and the
+    # second move failed after the first one had already succeeded.
+    jobs = list({b["key"]: b for b in jobs}.values())
+    if jobs:
+        # Synthesize into a private staging directory; failed retries preserve successful takes.
+        staging = tempfile.TemporaryDirectory(prefix="mac-takes-", dir=output)
+        try:
+            originals = {b["key"]: Path(b["output"]) for b in jobs}
+            for b in jobs:
+                b["output"] = str(Path(staging.name) / (b["key"] + ".wav"))
+            if spec["definition"] == "voxcpm_2":
+                with tempfile.TemporaryDirectory(prefix="mac-narration-") as tmp:
+                    job = Path(tmp) / "job.json"
+                    save(job, {**settings, "beats": jobs})
+                    subprocess.run(
+                        [python, str(Path(__file__).with_name("voxcpm_worker.py")), "--job", str(job)],
+                        cwd=settings["runtime_root"],
+                        check=True,
+                    )
+            else:
+                import asyncio
+                from render_edge_tts import synthesize as edge
+
+                for b in jobs:
+                    raw = Path(b["output"]).with_suffix(".mp3")
+                    asyncio.run(
+                        edge(
+                            b["text"],
+                            settings["voice"],
+                            raw,
+                            settings["rate"],
+                            settings["pitch"],
+                            "+0%",
+                        )
+                    )
+                    subprocess.run(
+                        [
+                            "ffmpeg",
+                            "-y",
+                            "-v",
+                            "error",
+                            "-i",
+                            str(raw),
+                            "-ar",
+                            "24000",
+                            "-ac",
+                            "1",
+                            b["output"],
+                        ],
+                        check=True,
+                    )
+            for b in jobs:
+                subprocess.run(
+                    ["ffmpeg", "-v", "error", "-i", b["output"], "-f", "null", "-"],
+                    check=True,
+                )
+            for b in jobs:
+                candidate = Path(b["output"])
+                target = originals[b["key"]]
+                if target.exists():
+                    history = (
+                        output
+                        / "takes"
+                        / sha256_file(target)
+                    )
+                    history.mkdir(parents=True, exist_ok=True)
+                    import shutil
+
+                    shutil.copy2(target, history / "audio.wav")
+                    if target.with_suffix(".json").exists():
+                        shutil.copy2(
+                            target.with_suffix(".json"), history / "receipt.json"
+                        )
+                candidate.replace(target)
+                save(
+                    target.with_suffix(".json"),
+                    {
+                        "cache_key": b["key"],
+                        "sha256": sha256_file(target),
+                        "text": b["text"],
+                        "tts_text": tts_text(b),
+                        "model_text": b["model_text"],
+                        "pronunciation_review": {
+                            "status": "pending",
+                            "required": bool(pronunciation_controls(tts_text(b))),
+                            "controls": pronunciation_controls(tts_text(b)),
+                            "method": "manual_full_listening",
+                        },
+                        "pronunciation_controls": pronunciation_controls(tts_text(b)),
+                        "control_status": (
+                            "manual_review_required" if pronunciation_controls(tts_text(b))
+                            else "none"
+                        ),
+                        "baseline": settings,
+                        "full_listening": "pending",
+                    },
+                )
+        finally:
+            staging.cleanup()
+    # Keep the tested splice implementation as the single source of truth.
+    # A second inline implementation had drifted from narration_splice.join;
+    # fixes made there therefore did not necessarily reach fresh synthesis.
+    rate = 24000
+    if not 0 <= effective_gap <= 3:
+        raise ValueError("声段停顿须在 0 到 3 秒之间")
+    source_paths = [Path(b["audio"]) for b in records]
+    for b, path in zip(records, source_paths):
+        if not path.is_file():
+            raise ValueError(f"声段 {b['id']} 音频不存在，未替换当前整轨: {path}")
+    with tempfile.TemporaryDirectory(prefix="mac-track-", dir=output) as tmp:
+        tmp_dir = Path(tmp)
+        join_paths = []
+        level_infos = []
+        for idx, path in enumerate(source_paths):
+            if is_audio_container(path):
+                leveled_wav = tmp_dir / f"leveled_{idx:03d}.wav"
+                info = level_beat(path, leveled_wav)
+                join_paths.append(leveled_wav if info.get("leveled") else path)
+                level_infos.append(info)
+            else:
+                join_paths.append(path)
+                level_infos.append({"leveled": False, "reason": "non_audio_header", "gain_db": 0.0})
+        raw = tmp_dir / "narration.wav"
+        splice_report = join(join_paths, raw, rate=rate,
+                             gap_ms=round(effective_gap * 1000),
+                             lead_ms=320, tail_ms=700)
+        for b, row, orig_path, lvl in zip(records, splice_report, source_paths, level_infos):
+            b["start"] = row["placed_at"]
+            b["end"] = row["placed_end"]
+            b["trimmed_head_seconds"] = row["trim_start"]
+            b["trimmed_tail_seconds"] = round(row["duration"] - row["trim_end"], 3)
+            b["source_sample_rate"] = row["source_sample_rate"]
+            b["source_sha256"] = sha256_file(orig_path)
+            row["id"] = b["id"]
+            row["file"] = orig_path.name
+            row["source_sha256"] = b["source_sha256"]
+            row["loudness_gain_db"] = lvl.get("gain_db", 0.0)
+            row["decoded_sample_rate"] = rate
+            row["preserved_frames"] = row["placed_end_frame"] - row["placed_start_frame"]
+        with wave.open(str(raw), "rb") as w:
+            if w.getnchannels() != 1 or w.getframerate() != rate:
+                raise ValueError("旁白拼接输出不是 24 kHz 单声道 PCM")
+            raw_duration = w.getnframes() / w.getframerate()
+        normalized = tmp_dir / "narration-normalized.wav"
+        normalize(raw, normalized)
+        with wave.open(str(normalized), "rb") as w:
+            actual_duration = w.getnframes() / w.getframerate()
+        if abs(actual_duration - raw_duration) > 1 / rate:
+            raise ValueError("归一化改变音轨时长，未替换当前整轨")
+        raw.replace(output / "narration.wav")
+        normalized.replace(output / "narration-normalized.wav")
+    normalized = output / "narration-normalized.wav"
+    result = {
+        "source": str(Path(narration).resolve()),
+        "author_profile": str(profile),
+        "backend": backend,
+        "baseline": settings,
+        "duration": round(actual_duration, 6),
+        "audio": str(normalized),
+        "beats": records,
+        "generated": [b["id"] for b in jobs],
+        "reused": [b["id"] for b in records if b["id"] not in [j["id"] for j in jobs]],
+        "text_guard": text_guard,
+        "full_listening": "pending",
+        "tone_consistency": "pending",
+    }
+    result["splice"] = {
+        "schema": "narration_splice/v2",
+        "policy": "resample_correctly_preserve_all_source_samples",
+        "per_beat_loudness_leveled": any(i.get("leveled") for i in level_infos),
+        "gap_seconds": round(effective_gap, 6),
+        "lead_seconds": 0.32,
+        "tail_seconds": 0.7,
+        "takes": splice_report,
+        "raw_sha256": sha256_file(output / "narration.wav"),
+        "normalized_sha256": sha256_file(normalized),
+        "review": "拼接处应可听到完整首字；实际听辨仍待审",
+    }
+    save(output / "narration_beats.json", result)
+    save(output / "pronunciation-review.json", {
+        "schema": "narration_pronunciation_review/v1",
+        "source": result["source"],
+        "voice": str(normalized),
+        "voice_sha256": sha256_file(normalized),
+        "status": "pending",
+        "method": "先审听各声段原音，再复核最终混音；注音输入与ASR同字转写均不证明实际读音",
+        "beats": [{
+            "id": b["id"], "text": b["text"], "tts_text": tts_text(b),
+            "model_text": b["model_text"],
+            "audio": b["audio"],
+            "sha256": sha256_file(Path(b["audio"])),
+            "start": b["start"], "end": b["end"],
+            "requested_pronunciations": pronunciation_controls(tts_text(b)),
+            "control_status": "manual_review_required" if pronunciation_controls(tts_text(b)) else "none",
+            "review": json.loads(Path(b["audio"]).with_suffix(".json").read_text()).get(
+                "pronunciation_review", {"status": "pending"}
+            ),
+        } for b in records],
+    })
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--workspace",
+        type=Path,
+        default=Path(os.environ.get("MED_AUTOCAST_WORKSPACE_ROOT", ".")),
+    )
+    p.add_argument("--narration", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--series")
+    p.add_argument("--beat", action="append")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--skip-text-guard", action="store_true")
+    p.add_argument("--style-id")
+    a = p.parse_args()
+    r = synthesize(
+        a.workspace,
+        a.narration,
+        a.output,
+        a.series,
+        a.beat,
+        a.force,
+        skip_text_guard=a.skip_text_guard,
+        style_id=a.style_id,
+    )
+    print(
+        json.dumps(
+            {k: r[k] for k in ["backend", "duration", "generated", "reused", "audio"]},
+            ensure_ascii=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
