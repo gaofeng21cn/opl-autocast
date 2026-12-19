@@ -24,6 +24,14 @@ CLAUSE_SOFT_CONT_RE = re.compile(r"^(一旦|千万别|要防|说明|提示|再|�
 MIXED_ORDINAL_RE = re.compile(r"；\s*第[二三四五六七八九十]")
 UNANNOTATED_ASCII_RE = re.compile(r"[A-Za-z]+")
 UNANNOTATED_DIGIT_RE = re.compile(r"\d+")
+EXTERNAL_RECORDING_CLICHE_RE = re.compile(
+    r"(请听[^，。！？；：]{0,16}"
+    r"|(?:外语|母语|双语|三语|四语|多语|法语|德语|俄语|西语|西班牙语|意语|意大利语|日语|韩语|葡语|葡萄牙语|英语|英文|拉丁语|文献|档案|史料|纪录片|宣言|报告)[^，。！？；：]{0,6}原声"
+    r"|(?:同听|聆听|再听|先听|听)[^，。！？；：]{0,14}原声"
+    r"|(?:先听听|先听|再听听|再听)[^，。！？；：]{0,14}(?:语|文|如何读|怎么读|词源)"
+    r"|听这句[^，。！？；：]{0,12}(?:语|文|绕口令)"
+    r"|听当地[^，。！？；：]{0,12}(?:语|文))"
+)
 
 
 WRONG_PINYIN_RULES: list[tuple[str, str, str]] = [
@@ -245,6 +253,20 @@ def validate_narration_beats(
 
     for idx, beat in enumerate(beats):
         bid = str(beat.get("id") or f"B{idx + 1:02d}")
+        for b_sub in [
+            str(beat.get("caption_text") or ""),
+            *(str(x) for x in (beat.get("cues") or [])),
+            *(str(x.get("text") or "") for x in (beat.get("bilingual_cues") or []) if isinstance(x, dict)),
+        ]:
+            m_cliche = EXTERNAL_RECORDING_CLICHE_RE.search(b_sub)
+            if m_cliche:
+                errors.append({
+                    "beat": bid,
+                    "code": "external_recording_framing",
+                    "snippet": m_cliche.group(0),
+                    "message": f"{bid} 字幕含第三方录音报幕措辞 {m_cliche.group(0)!r}，违背第一人称多语主讲人人设，请改为自然第一人称语码切换",
+                })
+                break
         segs = beat.get("segments")
         if isinstance(segs, list) and segs:
             seg_zh_total = 0
@@ -253,6 +275,20 @@ def validate_narration_beats(
                 s_lang = str(seg.get("lang") or beat.get("lang") or default_lang).strip().lower()
                 s_raw = str(seg.get("text") or "").strip()
                 s_tts = str(seg.get("tts_text", s_raw)).strip()
+                for s_sub in [
+                    str(seg.get("caption_text") or ""),
+                    *(str(x) for x in (seg.get("cues") or [])),
+                    *(str(x.get("text") or "") for x in (seg.get("bilingual_cues") or []) if isinstance(x, dict)),
+                ]:
+                    m_sub_c = EXTERNAL_RECORDING_CLICHE_RE.search(s_sub)
+                    if m_sub_c:
+                        errors.append({
+                            "beat": s_id,
+                            "code": "external_recording_framing",
+                            "snippet": m_sub_c.group(0),
+                            "message": f"{s_id} 字幕含第三方录音报幕措辞 {m_sub_c.group(0)!r}，违背第一人称多语主讲人人设，请改为自然第一人称语码切换",
+                        })
+                        break
                 if not s_lang.startswith("zh"):
                     _validate_foreign_unit(
                         s_id, s_raw, s_tts, normalize=normalize, errors=errors, warnings=warnings
@@ -278,6 +314,15 @@ def validate_narration_beats(
         if not raw_text:
             errors.append({"beat": bid, "code": "empty_text", "message": f"{bid} 旁白正文为空"})
             continue
+
+        m_raw_cliche = EXTERNAL_RECORDING_CLICHE_RE.search(raw_text)
+        if m_raw_cliche:
+            errors.append({
+                "beat": bid,
+                "code": "external_recording_framing",
+                "snippet": m_raw_cliche.group(0),
+                "message": f"{bid} 旁白含第三方录音报幕措辞 {m_raw_cliche.group(0)!r}，违背第一人称多语主讲人人设，请改为自然第一人称语码切换",
+            })
 
         if not beat_lang.startswith("zh") and zh_len(raw_text) == 0:
             _validate_foreign_unit(

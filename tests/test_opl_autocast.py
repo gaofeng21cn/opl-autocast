@@ -155,6 +155,53 @@ class TestOplAutocast(unittest.TestCase):
         rep = zsg.audit_srt_zero_split(bilingual_srt, protected_terms=["丝绸之路", "意大利餐厅"])
         self.assertTrue(rep["ok"], f"Expected bilingual + selective single-line SRT to pass: {rep}")
 
+    def test_first_person_polyglot_host_guard_blocks_external_recording_cliches(self) -> None:
+        sys.path.insert(0, str(ROOT / "runtime/workbench/scripts"))
+        import narration_text_guard as ntg
+
+        bad_beats = [
+            {
+                "id": "B01",
+                "segments": [
+                    {
+                        "id": "s1",
+                        "lang": "zh",
+                        "text": "这套设计极其精妙，先听现代韩语如何道出这一原理：",
+                        "cues": ["听现代韩语原声如何读出这套仿生原理："],
+                    },
+                    {
+                        "id": "s2",
+                        "lang": "ko",
+                        "text": "훈민정음은 발음 기관의 모양을 본떠 만든 과학적인 문자입니다.",
+                    },
+                ],
+            }
+        ]
+        bad_rep = ntg.validate_narration_beats(bad_beats, language="zh-ko")
+        codes = [e["code"] for e in bad_rep["errors"]]
+        self.assertIn("external_recording_framing", codes)
+
+        good_beats = [
+            {
+                "id": "B01",
+                "segments": [
+                    {
+                        "id": "s1",
+                        "lang": "zh",
+                        "text": "这套设计极其精妙，用现代韩语读出来，一句话就道破了玄机：",
+                        "cues": ["用现代韩语直接读出，一句话就道破了玄机："],
+                    },
+                    {
+                        "id": "s2",
+                        "lang": "ko",
+                        "text": "훈민정음은 발음 기관의 모양을 본떠 만든 과학적인 문자입니다.",
+                    },
+                ],
+            }
+        ]
+        good_rep = ntg.validate_narration_beats(good_beats, language="zh-ko")
+        self.assertEqual(good_rep["errors"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
