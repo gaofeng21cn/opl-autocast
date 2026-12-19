@@ -33,6 +33,136 @@ EXTERNAL_RECORDING_CLICHE_RE = re.compile(
     r"|听当地[^，。！？；：]{0,12}(?:语|文))"
 )
 
+# Platform moderation & video-OCR compliance rules (Xiaohongshu Rule 195 / 违禁医疗医美-agent)
+XHS_INHALANT_SLANG_RE = re.compile(r"笑气")
+XHS_CONTROLLED_SUBSTANCE_RE = re.compile(
+    r"一氧化二氮|氧化亚氮|乙醚|氯仿|吗啡|鸦片|阿片|古柯碱|可卡因|海洛因|冰毒|大麻|"
+    r"致幻剂|迷幻蘑菇|死藤水|佩奥特|麦角酸|麻沸散|通仙散|蒙汗药|曼陀罗"
+)
+XHS_RECREATIONAL_ABUSE_RE = re.compile(
+    r"杂耍派对|杂耍秀|狂欢夜|街头派对|致幻派对|娱乐玩具|吸一袋|吸一口|"
+    r"吸完[^，。！？；：\n]{0,12}(?:狂笑|大笑|撞破)|嗨翻"
+)
+XHS_MED_SUPERLATIVE_RE = re.compile(
+    r"救命神药|包治百病|药到病除|根治百病|一针见效|永不复发|神效奇方|祖传秘方|灵丹妙药|百分之百治愈|100%治愈"
+)
+XHS_DEBUNK_PREFIX_RE = re.compile(
+    r"(?:不是|并非|绝非|没有|不存在|别信|勿信|切勿|不要信|不信|别冲着|别被|别买|"
+    r"警惕|远离|拒绝|所谓|号称|宣称|吹嘘|鼓吹|夸大宣传|虚假宣传|三无|迷信|骗局|不能|无法|难保|哪有|世上无|从无)"
+    r"[^。！？；：\n]{0,16}$"
+)
+XHS_DEBUNK_SUFFIX_RE = re.compile(
+    r"^[^，。！？；：\n]{0,8}(?:虚假宣传|夸大宣传|骗局|迷信|幌子|噱头|谣言|陷阱)"
+)
+XHS_GRAPHIC_GORE_RE = re.compile(
+    r"清醒锯腿|活生生锯断|活生生锯开|嘴咬血刀|血流如注|血肉横飞|开膛破肚|像屠宰场|如同屠宰场"
+)
+
+
+def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[dict[str, Any]]:
+    """Scan copy, narration, subtitles, or stage TypeScript/JSON OCR strings for platform moderation triggers."""
+    if not text:
+        return []
+    cleaned = ANNOTATION_RE.sub(lambda m: m.group(1), text)
+    violations: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _record(code: str, snippet: str, message: str) -> None:
+        key = (code, snippet)
+        if key not in seen:
+            seen.add(key)
+            violations.append({
+                "surface": surface,
+                "code": code,
+                "snippet": snippet,
+                "message": message,
+            })
+
+    for m_inh in XHS_INHALANT_SLANG_RE.finditer(cleaned):
+        ctx = cleaned[max(0, m_inh.start() - 10) : min(len(cleaned), m_inh.end() + 12)].replace("\n", " ").strip()
+        _record(
+            "xhs_recreational_inhalant_term",
+            ctx,
+            f"[{surface}] 含高危管制吸入剂俗称“笑气”（{ctx!r}），易触发平台医疗医美/违禁品风控下架；请改用严谨学术表述如“氧化亚氮”或“医用挥发气体”",
+        )
+
+    for clause in re.split(r"[。！？\n]+", cleaned):
+        m_chem = XHS_CONTROLLED_SUBSTANCE_RE.search(clause)
+        m_party = XHS_RECREATIONAL_ABUSE_RE.search(clause)
+        if m_chem and m_party:
+            snip = clause.strip()[:60]
+            _record(
+                "xhs_controlled_substance_recreational_framing",
+                snip,
+                f"[{surface}] 将管制麻醉/精神活性物质（{m_chem.group(0)}）与娱乐滥用语境（{m_party.group(0)}）并列（{snip!r}），会触发平台正文与视频 OCR 双重违禁下架；请改为严谨科学实验/医学史表述",
+            )
+
+    for m_sup in XHS_MED_SUPERLATIVE_RE.finditer(cleaned):
+        prefix = cleaned[max(0, m_sup.start() - 22) : m_sup.start()]
+        suffix = cleaned[m_sup.end() : min(len(cleaned), m_sup.end() + 14)]
+        if not XHS_DEBUNK_PREFIX_RE.search(prefix) and not XHS_DEBUNK_SUFFIX_RE.search(suffix):
+            ctx = cleaned[max(0, m_sup.start() - 10) : min(len(cleaned), m_sup.end() + 10)].replace("\n", " ").strip()
+            _record(
+                "xhs_medical_superlative_claim",
+                ctx,
+                f"[{surface}] 含医疗功效绝对化夸大词“{m_sup.group(0)}”（{ctx!r}），在正文或画面卡片 OCR 中会触发医疗医美违规；请改为客观历史/临床描述（辟谣语境需明确前置“别信/并非/所谓”等否定词）",
+            )
+
+    for m_gore in XHS_GRAPHIC_GORE_RE.finditer(cleaned):
+        ctx = cleaned[max(0, m_gore.start() - 8) : min(len(cleaned), m_gore.end() + 8)].replace("\n", " ").strip()
+        _record(
+            "xhs_graphic_gore_phrasing",
+            m_gore.group(0),
+            f"[{surface}] 含高刺激血腥外科措辞“{m_gore.group(0)}”（{ctx!r}）；请改为克制专业的医学史/临床术语",
+        )
+
+    return violations
+
+
+def audit_delivery_compliance(
+    publish_dir: Path | None = None,
+    project_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Audit all delivery copy, SRT subtitles, and stage OCR source files before vault emission."""
+    violations: list[dict[str, Any]] = []
+    surfaces_checked: list[str] = []
+
+    if publish_dir and publish_dir.is_dir():
+        for fn in ("小红书文案.txt", "微信视频号文案.txt", "subtitles.srt", "字幕.srt", "发布交付包.md"):
+            fp = publish_dir / fn
+            if fp.is_file():
+                surfaces_checked.append(f"publish/{fn}")
+                violations.extend(
+                    audit_platform_compliance_text(fp.read_text(encoding="utf-8", errors="ignore"), surface=f"publish/{fn}")
+                )
+
+    if project_dir and project_dir.is_dir():
+        src_root = project_dir / "src"
+        if src_root.is_dir():
+            for ts_p in sorted(src_root.rglob("*")):
+                if ts_p.is_file() and ts_p.suffix in {".ts", ".tsx"}:
+                    rel = f"project/{ts_p.relative_to(project_dir).as_posix()}"
+                    surfaces_checked.append(rel)
+                    violations.extend(
+                        audit_platform_compliance_text(ts_p.read_text(encoding="utf-8", errors="ignore"), surface=rel)
+                    )
+        for jn in ("score.json", "captions.json", "narration.json", "preproduction/narration.json"):
+            jp = project_dir / jn
+            if jp.is_file():
+                rel = f"project/{jn}"
+                surfaces_checked.append(rel)
+                violations.extend(
+                    audit_platform_compliance_text(jp.read_text(encoding="utf-8", errors="ignore"), surface=rel)
+                )
+
+    return {
+        "schema": "platform_compliance_audit/v1",
+        "ok": len(violations) == 0,
+        "surfaces_checked": surfaces_checked,
+        "violation_count": len(violations),
+        "violations": violations,
+    }
+
 
 WRONG_PINYIN_RULES: list[tuple[str, str, str]] = [
     ("血", "XUE3", "「血」医学复合词应标 XUE4（如抽血 CHOU1 XUE4、出血 CHU1 XUE4），XUE3（雪）为错调"),
@@ -253,11 +383,17 @@ def validate_narration_beats(
 
     for idx, beat in enumerate(beats):
         bid = str(beat.get("id") or f"B{idx + 1:02d}")
-        for b_sub in [
+        beat_meta_texts = [
+            str(beat.get("title") or ""),
+            str(beat.get("goal") or ""),
             str(beat.get("caption_text") or ""),
             *(str(x) for x in (beat.get("cues") or [])),
             *(str(x.get("text") or "") for x in (beat.get("bilingual_cues") or []) if isinstance(x, dict)),
-        ]:
+        ]
+        for b_meta in beat_meta_texts:
+            for comp_err in audit_platform_compliance_text(b_meta, surface=f"{bid}.meta"):
+                errors.append({"beat": bid, **comp_err})
+        for b_sub in beat_meta_texts[2:]:
             m_cliche = EXTERNAL_RECORDING_CLICHE_RE.search(b_sub)
             if m_cliche:
                 errors.append({
@@ -275,11 +411,15 @@ def validate_narration_beats(
                 s_lang = str(seg.get("lang") or beat.get("lang") or default_lang).strip().lower()
                 s_raw = str(seg.get("text") or "").strip()
                 s_tts = str(seg.get("tts_text", s_raw)).strip()
-                for s_sub in [
+                seg_subs = [
                     str(seg.get("caption_text") or ""),
                     *(str(x) for x in (seg.get("cues") or [])),
                     *(str(x.get("text") or "") for x in (seg.get("bilingual_cues") or []) if isinstance(x, dict)),
-                ]:
+                ]
+                for s_sub in seg_subs:
+                    for comp_err in audit_platform_compliance_text(s_sub, surface=f"{s_id}.sub"):
+                        errors.append({"beat": s_id, **comp_err})
+                for s_sub in seg_subs:
                     m_sub_c = EXTERNAL_RECORDING_CLICHE_RE.search(s_sub)
                     if m_sub_c:
                         errors.append({
@@ -290,6 +430,8 @@ def validate_narration_beats(
                         })
                         break
                 if not s_lang.startswith("zh"):
+                    for comp_err in audit_platform_compliance_text(s_raw, surface=s_id):
+                        errors.append({"beat": s_id, **comp_err})
                     _validate_foreign_unit(
                         s_id, s_raw, s_tts, normalize=normalize, errors=errors, warnings=warnings
                     )
@@ -314,6 +456,9 @@ def validate_narration_beats(
         if not raw_text:
             errors.append({"beat": bid, "code": "empty_text", "message": f"{bid} 旁白正文为空"})
             continue
+
+        for comp_err in audit_platform_compliance_text(raw_text, surface=bid):
+            errors.append({"beat": bid, **comp_err})
 
         m_raw_cliche = EXTERNAL_RECORDING_CLICHE_RE.search(raw_text)
         if m_raw_cliche:
@@ -729,6 +874,9 @@ def main() -> None:
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--narration", type=Path, help="Pre-synthesis JSON (narration.json) to validate")
     mode.add_argument("--audit-project", type=Path, help="Synthesized episode directory for acoustic audit")
+    mode.add_argument("--audit-compliance", action="store_true", help="Audit publish copy, SRT subtitles, and stage OCR source files")
+    ap.add_argument("--publish-dir", type=Path, default=None, help="Delivery publish directory for --audit-compliance")
+    ap.add_argument("--project-dir", type=Path, default=None, help="Episode project directory for --audit-compliance")
     ap.add_argument("--normalize", action="store_true", help="Indicate TTS text normalization is enabled")
     ap.add_argument("--language", help="Optional narration language override (e.g. zh, en, zh-it)")
     ap.add_argument("--strict-warnings", action="store_true")
@@ -741,6 +889,21 @@ def main() -> None:
         lang = args.language or doc.get("language", "zh")
         report = validate_narration_beats(beats, normalize=args.normalize, language=lang)
         failed = bool(report["errors"]) or (args.strict_warnings and bool(report["warnings"]))
+        ep_title = str(doc.get("title") or "")
+        if ep_title:
+            title_errs = audit_platform_compliance_text(ep_title, surface="episode.title")
+            if title_errs:
+                report["errors"].extend({"beat": "episode", **e} for e in title_errs)
+                report["stats"]["error_count"] = len(report["errors"])
+                failed = True
+    elif args.audit_compliance:
+        if not args.publish_dir and not args.project_dir:
+            ap.error("--audit-compliance requires --publish-dir and/or --project-dir")
+        report = audit_delivery_compliance(
+            publish_dir=args.publish_dir.resolve() if args.publish_dir else None,
+            project_dir=args.project_dir.resolve() if args.project_dir else None,
+        )
+        failed = not report["ok"]
     else:
         proj = args.audit_project.resolve()
         rec_p = proj / "audio/narration_beats.json"

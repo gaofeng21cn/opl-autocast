@@ -202,6 +202,91 @@ class TestOplAutocast(unittest.TestCase):
         good_rep = ntg.validate_narration_beats(good_beats, language="zh-ko")
         self.assertEqual(good_rep["errors"], [])
 
+    def test_platform_moderation_and_video_ocr_compliance_gate(self) -> None:
+        sys.path.insert(0, str(ROOT / "runtime/workbench/scripts"))
+        import narration_text_guard as ntg
+
+        # 1. Exact historical triggers from Medical Anthropology S01E06 v1 (recreational inhalants + superlative + gore)
+        bad_beats = [
+            {
+                "id": "B01",
+                "title": "终结清醒锯腿的救命神药",
+                "text": "早在十九世纪初，一氧化二氮与乙醚在街头杂耍派对沦为娱乐玩具，吸一袋笑气就能忘却牙痛。",
+                "tts_text": "早在十九世纪初，一氧化二氮与乙醚在街头杂耍派对沦为娱乐玩具，吸一袋笑气就能忘却牙痛。",
+            }
+        ]
+        bad_rep = ntg.validate_narration_beats(bad_beats, language="zh")
+        codes = {e["code"] for e in bad_rep["errors"]}
+        self.assertIn("xhs_recreational_inhalant_term", codes)
+        self.assertIn("xhs_controlled_substance_recreational_framing", codes)
+        self.assertIn("xhs_medical_superlative_claim", codes)
+        self.assertIn("xhs_graphic_gore_phrasing", codes)
+
+        # 2. Compliant academic framing + legitimate clinical debunking pass with 0 errors
+        compliant_beats = [
+            {
+                "id": "B01",
+                "title": "一八四六年圆顶讲堂演示",
+                "text": "早在十八世纪末，化学家戴维在皇家研究院发现，特定挥发气体可暂缓牙痛，也提醒患者切勿轻信所谓祖传秘方，或是包治百病的虚假宣传。",
+                "tts_text": "早在十八世纪末，化学家戴维在皇家研究院发现，特定挥发气体可暂缓牙痛，也提醒患者切勿轻信所谓祖传秘方，或是包治百病的虚假宣传。",
+            }
+        ]
+        ok_rep = ntg.validate_narration_beats(compliant_beats, language="zh")
+        self.assertEqual(ok_rep["errors"], [], f"Expected compliant academic + debunking beats to pass: {ok_rep}")
+
+        # 3. emit-vault-bundle fails closed when stage TypeScript OCR card contains banned phrasing
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pub = tmp / "pub"
+            proj = tmp / "proj"
+            vault = tmp / "vault"
+            pub.mkdir()
+            (proj / "src").mkdir(parents=True)
+            (pub / "video.mp4").write_bytes(b"fake-mp4")
+            (pub / "封面.jpg").write_bytes(b"fake-jpg")
+            (pub / "subtitles.srt").write_text("1\n00:00:00,000 --> 00:00:04,000\n波士顿麻省总医院圆顶讲堂\n", encoding="utf-8")
+            (pub / "小红书文案.txt").write_text("医学史06：告别手术剧痛的破晓时刻\n严谨医学史科普\n", encoding="utf-8")
+            (pub / "微信视频号文案.txt").write_text("视频号科普文案\n", encoding="utf-8")
+            (pub / "发布交付包.md").write_text("# 发布交付包\n", encoding="utf-8")
+            (proj / "src/episodeshots.ts").write_text(
+                'export const S07 = { title: "沉睡四十年的救命神药：乡村乙醚狂欢夜", detail: "青年撞破小腿血流如注" };\n',
+                encoding="utf-8",
+            )
+
+            blocked_cp = subprocess.run(
+                [
+                    sys.executable,
+                    str(CTL),
+                    "emit-vault-bundle",
+                    "--publish-dir",
+                    str(pub),
+                    "--project",
+                    str(proj),
+                    "--vault-root",
+                    str(vault),
+                    "--account",
+                    "demo-science-channel",
+                    "--series-id",
+                    "medical_history_s01",
+                    "--series-display-name",
+                    "医学史剧场",
+                    "--topic-id",
+                    "medical_history",
+                    "--item-id",
+                    "06_ether_dome",
+                    "--number",
+                    "6",
+                    "--item-folder",
+                    "06_波士顿圆顶讲堂",
+                    "--title",
+                    "从28秒极速手术到1846年波士顿圆顶讲堂",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(blocked_cp.returncode, 0)
+            self.assertIn("Platform moderation & video-OCR compliance gate blocked", blocked_cp.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

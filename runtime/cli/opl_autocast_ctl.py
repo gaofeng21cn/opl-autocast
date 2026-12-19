@@ -210,6 +210,17 @@ def cmd_audit_zero_split(args: argparse.Namespace) -> int:
     return cp.returncode
 
 
+def cmd_audit_compliance(args: argparse.Namespace) -> int:
+    guard = WORKBENCH_ROOT / "scripts/narration_text_guard.py"
+    cmd = [sys.executable, str(guard), "--audit-compliance"]
+    if args.publish_dir:
+        cmd.extend(["--publish-dir", str(args.publish_dir.resolve())])
+    if args.project:
+        cmd.extend(["--project-dir", str(args.project.resolve())])
+    cp = subprocess.run(cmd, text=True)
+    return cp.returncode
+
+
 def cmd_mix_looped_bgm(args: argparse.Namespace) -> int:
     mixer = WORKBENCH_ROOT / "scripts/mix_looped_bgm.py"
     bgm_p = args.bgm.resolve() if args.bgm else None
@@ -238,6 +249,31 @@ def cmd_mix_looped_bgm(args: argparse.Namespace) -> int:
 
 def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
     src_dir = args.publish_dir.resolve()
+    proj_dir = args.project.resolve() if args.project else None
+    compliance_summary: dict[str, Any] | None = None
+    if not getattr(args, "skip_compliance_gate", False):
+        sys.path.insert(0, str(WORKBENCH_ROOT / "scripts"))
+        import narration_text_guard as _ntg
+
+        comp_rep = _ntg.audit_delivery_compliance(publish_dir=src_dir, project_dir=proj_dir)
+        for extra_field, extra_val in (("item.title", args.title), ("xiaohongshu.title", args.xhs_title)):
+            if extra_val:
+                comp_rep["violations"].extend(
+                    _ntg.audit_platform_compliance_text(extra_val, surface=extra_field)
+                )
+        comp_rep["violation_count"] = len(comp_rep["violations"])
+        comp_rep["ok"] = comp_rep["violation_count"] == 0
+        if not comp_rep["ok"]:
+            raise ValueError(
+                "Platform moderation & video-OCR compliance gate blocked emit-vault-bundle "
+                f"({comp_rep['violation_count']} violations): "
+                + json.dumps(comp_rep["violations"][:5], ensure_ascii=False)
+            )
+        compliance_summary = {
+            "status": "passed",
+            "surfaces_checked": len(comp_rep["surfaces_checked"]),
+        }
+
     vault_root = args.vault_root.resolve()
     vault_rel = f"accounts/{args.account}/{args.channel}/{args.series_display_name}/{args.item_folder}"
     dst_dir = vault_root / vault_rel
@@ -310,6 +346,7 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
                 "title": xhs_title,
                 "title_len": len(xhs_title),
                 "body_len": len(xhs_body),
+                **({"compliance": compliance_summary} if compliance_summary else {}),
             }
         },
         "files": files_meta,
@@ -355,6 +392,11 @@ def main() -> int:
     p_zs.add_argument("--max-line-units", type=float, default=21.5)
     p_zs.set_defaults(func=cmd_audit_zero_split)
 
+    p_cmp = sub.add_parser("audit-compliance")
+    p_cmp.add_argument("--publish-dir", type=Path, default=None)
+    p_cmp.add_argument("--project", type=Path, default=None)
+    p_cmp.set_defaults(func=cmd_audit_compliance)
+
     p_mix = sub.add_parser("mix-looped-bgm")
     p_mix.add_argument("--voice", type=Path, required=True)
     p_mix.add_argument("--bgm", type=Path, default=None)
@@ -382,6 +424,7 @@ def main() -> int:
     p_em.add_argument("--duration-profile", default="narrative_chapter")
     p_em.add_argument("--style-id", default="papercut_theatre")
     p_em.add_argument("--tier", default="papercut_longform")
+    p_em.add_argument("--skip-compliance-gate", action="store_true", help="Bypass platform moderation & OCR compliance gate")
     p_em.set_defaults(func=cmd_emit_vault_bundle)
 
     args = ap.parse_args()
