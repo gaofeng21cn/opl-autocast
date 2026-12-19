@@ -17,9 +17,9 @@ HANGING_OPEN_AT_EOL = re.compile(r"[《“（(\[][ \t]*\n")
 HANGING_CLOSE_AT_SOL = re.compile(r"\n[ \t]*[》”）,。！？、：；,.!?;:\])]")
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
-# Automatically protect Chinese numeral + quantifier compounds (e.g. 一万两千只, 两千五百年, 三百八十公里, 近两百个)
+# Automatically protect Chinese numeral + quantifier compounds (e.g. 一万两千只, 两千五百年, 三百八十公里, 近两百个, 三点五倍)
 NUMERAL_QUANTIFIER_RE = re.compile(
-    r"[上下近数几整约超多半]?[零一二三四五六七八九十百千万亿两半点]+(?:多|余|来|几)?"
+    r"[上下近数几整约超多半]?[零一二三四五六七八九十百千万亿两半]+(?:点[零一二三四五六七八九]+)?(?:多|余|来|几)?"
     r"(?:个|只|件|条|座|块|粒|滴|克|斤|两|吨|米|尺|寸|里|公里|海里|年|万年|千年|百年|天|日|夜|月|岁|代|世|纪|世纪|"
     r"倍|成|次|场|回|番|种|类|层|重|道|把|口|杯|碗|盘|罐|桶|船|艘|辆|匹|头|枚|张|片|卷|册|部|篇|首|句|字|人|名|位|户|家|国|城|邦|州|省|"
     r"秒|分钟|小时|周|毫克|毫升)"
