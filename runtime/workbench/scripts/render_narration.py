@@ -185,6 +185,20 @@ def resolve_voice_style_profile(author, style_id=None):
     return None
 
 
+def prompt_matches_language(prompt_text_val, target_lang, profile_lang="zh"):
+    """Return True when `prompt_text_val` script/language matches `target_lang` (preventing cross-lingual prosody bleed while preserving target-language anchors such as `voice_anchor_en_v1.wav`)."""
+    pt = str(prompt_text_val or "").strip()
+    if not pt:
+        return False
+    t_prim = str(target_lang or "zh").strip().lower().split("-")[0]
+    if re.search(r"[\u3400-\u9fff]", pt):
+        return t_prim in ("zh", "cmn", "yue")
+    p_prim = str(profile_lang or "en").strip().lower().split("-")[0]
+    if p_prim in ("zh", "cmn", "yue"):
+        p_prim = "en"
+    return t_prim == p_prim
+
+
 def synthesize(
     root,
     narration,
@@ -278,6 +292,10 @@ def synthesize(
                 "f0_min_median_hz",
                 "f0_max_p98_hz",
                 "f0_max_beat_jump_semitones",
+                "f0_max_adj_jump_semitones",
+                "max_tilt_jump_db",
+                "max_timbre_dist",
+                "auto_lang_continuation",
                 "f0_max_retries",
             ):
                 if key in style_profile:
@@ -307,18 +325,15 @@ def synthesize(
                 else voice.get("prompt_text")
             )
         )
-        primary_lang = str(settings.get("language", "zh")).strip().lower().split("-")[0]
-        is_chinese_primary = primary_lang in ("zh", "cmn", "yue")
+        style_lang = (style_profile.get("language") if style_profile else None) or voice.get("language", "zh")
         if (
             not explicit_prompt_text
-            and not is_chinese_primary
             and prompt_text_val
-            and re.search(r"[\u3400-\u9fff]", str(prompt_text_val))
+            and not prompt_matches_language(prompt_text_val, settings.get("language", "zh"), style_lang)
         ):
-            # Cross-lingual continuation guard: Mandarin prompt_text forces continuation
-            # mode and suppresses parenthesized (direction). Clear CJK prompt_text on
-            # foreign-language tracks so VoxCPM2 uses pure <ref_start>..<ref_end> timbre
-            # cloning plus the target-language style direction.
+            # Cross-lingual continuation guard: clear mismatched prompt_text (e.g. Mandarin prompt
+            # on an English track without an English anchor), while preserving matching target-language
+            # prompt anchors (e.g. English voice_anchor_en_v1.wav on `papercut_theatre_en`).
             prompt_text_val = ""
         prompt_wav_val = (
             prompt_wav_override
@@ -394,14 +409,14 @@ def synthesize(
                 all_controls.extend(s_controls)
                 s_dir = str(seg.get("direction") or b.get("direction") or settings["direction"]).strip()
                 s_lang = str(seg.get("lang") or b.get("lang") or settings["language"]).strip()
-                s_primary = s_lang.lower().split("-")[0]
-                s_clear_cjk_prompt = (
-                    s_primary not in ("zh", "cmn", "yue")
-                    and bool(settings.get("prompt_text"))
-                    and bool(re.search(r"[\u3400-\u9fff]", str(settings.get("prompt_text", ""))))
+                s_clear_mismatched_prompt = (
+                    bool(settings.get("prompt_text"))
+                    and not prompt_matches_language(
+                        settings.get("prompt_text"), s_lang, settings.get("language", "zh")
+                    )
                 )
                 s_eff_settings = {**settings, "direction": s_dir, "language": s_lang}
-                if s_clear_cjk_prompt:
+                if s_clear_mismatched_prompt:
                     s_eff_settings = {
                         k: v
                         for k, v in s_eff_settings.items()
@@ -436,7 +451,7 @@ def synthesize(
                         "output": str(s_target),
                         "key": s_key,
                     }
-                    if s_clear_cjk_prompt:
+                    if s_clear_mismatched_prompt:
                         job_row["prompt_text"] = ""
                     jobs.append(job_row)
                 sub_entries.append({

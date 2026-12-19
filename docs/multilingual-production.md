@@ -13,18 +13,21 @@
    - **句内分语种独立合成拼接（`segments` + `intra_gap_seconds: 0.14`）**：在 `narration.json` 的同一声段内通过 `segments` 数组拆分中文引语与外语示范句，分别指定各自语种的 `lang` 与 `direction`，由 `render_narration.py` 独立合成并按逐子段响度均衡与 `140ms` 自然气口无损拼接，输出精确 `segment_timings` 驱动单/双语字幕帧级切换。
    - **第一人称多语主讲人人设铁律（严禁“请听原声 / 先听某语”第三方报幕腔）**：由于 `VoxCPM2` 全程以 UP 主同一声纹跨语种发声，所有外语示范句在听感上均为主讲人本人信手拈来的多语表达。旁白正文（`text` / `tts_text`）、烧录字幕（`cues` / `caption_text` / `bilingual_cues`）及平台发布文案（`06_release_catalog.yaml`）**严禁使用“请听原声 / X语原声 / 母语原声 / 纪录片原声 / 先听X语怎么说”等暗示播放外部无来源录音的播音报幕措辞**（由 `narration_text_guard.py` 静态拦截），统一采用自然第一人称语码切换（如“在西班牙语里，至今保留着响亮的词首鼻音：……”、“用韩语直接读出这句话，就能体会它的仿生设计：……”，文案统一表述为“全英文主讲 + 中英双语字幕”或“中文结合X语多语主讲”）。
 
-## 二、`VoxCPM2` 跨语种声纹克隆与音素控制四条硬规律
+## 二、`VoxCPM2` 跨语种声纹克隆、同语种声学锚定与音素控制硬规律
 
-1. **跨语种自动清空中文 `prompt_text`（纯参考声纹克隆 + 外语 `direction`）**：
-   - 在 `voxcpm_worker.py` 中，非空 `prompt_text` 会激活“文本续写模式（continuation mode）”并自动屏蔽括号风格指令 `(direction)`。若用中文 `prompt_text` 续写英文或意大利语，会导致中式韵律串扰并丢失外语语流控制。
-   - `render_narration.py` 与 `voxcpm_worker.py` 已内置跨语种护栏：当整集 `language` 为非中文（如 `"en"`）或句内 `segments` 子声段 `lang` 为非中文时，自动清空继承自作者档案的中文 `prompt_text`，切换为纯 `<ref_start>..<ref_end>` 参考声纹克隆（`100%` 保留主讲人真实音色）并激活目标外语 `(direction)`。作者档案亦可通过 `style_profiles.papercut_theatre_en` 显式固化英文声线参数。
+1. **跨语种隔离中文 `prompt_text` + 同语种 `ref_continuation` 声学锚定锁死**：
+   - 在 `voxcpm_worker.py` 中，非空 `prompt_text` 会激活“参考声纹 + 声学前缀续写模式（`ref_continuation`）”。若用中文 `prompt_text` 续写英文或意大利语，会导致中式韵律串扰；但若完全置空目标语 `prompt_text`，退化为孤立 `reference` 模式逐句重采样，又会导致相邻英文句子在声道共鸣、基频高度与语速上出现跨句突变。
+   - **双层锁死机制**：
+     1. `render_narration.py` 通过 `prompt_matches_language` 精准隔离跨语种串扰（英文轨自动清空中文 `prompt_text`，但**完整保留** `papercut_theatre_en` 注册的英文同声纹锚点音频 `voice_anchor_en_v1.wav` 及其英文 `prompt_text`）；同时 `voxcpm_worker.py` 自动为拉丁/外语 `prompt_text` 补齐尾部词界空格 `" "`，防止 `prompt_text + target_text` 拼接粘连词首。
+     2. 对于未显式配置目标语锚点音频的多语混用子声段（如法语、西语、韩语、德语等），`voxcpm_worker.py` 自动启用 `auto_lang_continuation`：将该语种首个通过声学护栏的自然句通过 `merge_prompt_cache` 升级为同语种动态 `ref_continuation` 锚点，使后续同语种句段全程锁定同一共鸣腔体与语速。
+     3. 远端多卡/双进程并发合成（如 RTX 4090 双分片）必须按**整集连续分片**派发，严禁将同一集或同一幕的 `s1/s2` 奇偶交错拆分至不同 worker 进程。
 2. **彻底下线英文 CMU 音素花括号（`{...}` 仅限中文带调拼音）**：
-   - 实测听辨证实：`VoxCPM2` 原生 `{...}` 音素标记**仅支持小写带调汉语拼音**（如 `<还|HAI2>` → `{hai2}`、`<5mg|WU3 HAO2 KE4>` → `{wu3}{hao2}{ke4}`），传入英文 CMU ARPAbet（如 `{HH AH0 L OW1}`）会导致严重乱码吞音。`render_narration.py` 已在合成前静态拦截任何非拼音花括号注音。
-3. **规避单裸词英语化与句首软辅音截切**：
-   - 夹在中文句子里的孤立单个拉丁裸词会被前端默认按英语拼读；需地道发声的非英语外语词汇（如意大利语、法语）应携带原语种冠词或完整短语形态（如 `Il ristorante, la trattoria, e l'osteria`）放入独立外语 `segment` 合成，且避免把孤立双字母缩写留在句尾。
-   - `trim_waveform_breath_edges` 统一保留 `pre_cushion_ms = 105`、`post_cushion_ms = 145` 与 `20ms` 余弦淡出，完整保护外语清擦音、塞擦音与边音起首；外语 `narration.json` 在 `normalize=false` 下须将阿拉伯数字展开为目标语种词形（由 `narration_text_guard.py` 前置拦截）。
-4. **男女声自适应基频护栏（`resolve_f0_guard_limits`）**：
-   - 依据参考音频实测基频中位数 `anchor` 动态设定上下限（`min_median_hz = max(82.0, anchor * 0.78)`、`max_median_hz = min(285.0, max(232.0, anchor * 1.26))`、`max_p98_hz = min(365.0, max(290.0, anchor * 1.62))`、`max_jump_semitones = 3.2`），同时兼容浑厚男中音（`~115–122 Hz`）与温和女医生声线（`~180–225 Hz`）跨语种合成零破音、零尖刺。
+   - 实测听辨证实：`VoxCPM2` 原生 `{...}` 音素标记**仅支持小写带调汉语拼音**（如 `<还|HAI2>` → `{hai2}`、`<拓片|TA4 PIAN4>` → `{ta4}{pian4}`），传入英文 CMU ARPAbet（如 `{HH AH0 L OW1}`）会导致严重乱码吞音。`render_narration.py` 已在合成前静态拦截任何非拼音花括号注音。
+3. **规避单裸词英语化、句首软辅音截切与短句响度跳变**：
+   - 夹在中文句子里的孤立单个拉丁裸词会被前端默认按英语拼读；需地道发声的非英语外语词汇应携带原语种冠词或完整短语形态放入独立外语 `segment` 合成。
+   - `trim_waveform_breath_edges` 统一保留 `pre_cushion_ms = 105`、`post_cushion_ms = 145` 与 `20ms` 余弦淡出；`audio_baseline.py` `level_beat()` 对 `< 4.2s` 短子句自动切换有效语音段 RMS 均衡（`-19.5 dBFS` 对应 `-16 LUFS`），消除 `ebur128` 短窗门限失稳导致的跨句音量突变。
+4. **四维相邻句声纹连续性护栏（`measure_waveform_acoustics` + `score_f0_guard`）**：
+   - 在全局男女声自适应基频区间基础上，同步考核全局中位数偏移（`<= 2.4st`）、**相邻句基频跳变（`f0_max_adj_jump_semitones <= 1.9st`）**、**高频/低频频谱倾斜跳变（`max_tilt_jump_db <= 3.8 dB`）**与 **16 频带声道音色包络距离（`max_timbre_dist <= 0.32`）**，超限自动多随机种子重采样择优。
 
 ## 三、舞台卡片、拉丁徽标与双层字幕零溢出几何防线
 

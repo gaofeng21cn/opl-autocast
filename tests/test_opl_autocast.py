@@ -287,6 +287,55 @@ class TestOplAutocast(unittest.TestCase):
             self.assertNotEqual(blocked_cp.returncode, 0)
             self.assertIn("Platform moderation & video-OCR compliance gate blocked", blocked_cp.stderr)
 
+    def test_polish_narration_cli_and_lexical_zero_split_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            nar_p = tmp / "narration.json"
+            nar_p.write_text(
+                json.dumps(
+                    {
+                        "language": "zh",
+                        "beats": [
+                            {
+                                "id": "B01",
+                                "text": "工匠修建自，己的石屋，并在龟兹石窟留下拓片与契约。",
+                                "cues": ["工匠修建自己的石屋", "并在龟兹石窟留下拓", "片与契约"],
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            # Before polish: strict audit fails closed on mid-word comma, cue word split, and unannotated polyphones
+            pre_aud = subprocess.run(
+                [sys.executable, str(CTL), "audit-narration", "--narration", str(nar_p), "--strict-warnings"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(pre_aud.returncode, 0)
+
+            # Run polish-narration --in-place
+            pol_cp = subprocess.run(
+                [sys.executable, str(CTL), "polish-narration", "--narration", str(nar_p), "--in-place"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue(json.loads(pol_cp.stdout)["ok"])
+
+            # After polish: strict audit passes with 0 errors and 0 warnings
+            post_aud = subprocess.run(
+                [sys.executable, str(CTL), "audit-narration", "--narration", str(nar_p), "--strict-warnings"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            post_rep = json.loads(post_aud.stdout)
+            self.assertEqual(post_rep["errors"], [])
+            self.assertEqual(post_rep["warnings"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

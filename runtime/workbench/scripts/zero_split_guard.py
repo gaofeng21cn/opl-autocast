@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""3-Layer Proper-Noun, Numeral-Quantifier Compound, Guillemet & Mode-Aware Line-Length Zero-Split Guard."""
+"""4-Layer Lexical Word-Boundary, Proper-Noun, Numeral-Quantifier, Guillemet & Bilingual Line-Length Zero-Split Guard."""
 from __future__ import annotations
 
 import argparse
@@ -13,17 +13,14 @@ try:
 except ModuleNotFoundError:
     yaml = None  # type: ignore
 
+from chinese_prosody_lexicon import (
+    NUMERAL_QUANTIFIER_RE,
+    detect_cross_cue_word_splits,
+)
+
 HANGING_OPEN_AT_EOL = re.compile(r"[《“（(\[][ \t]*\n")
 HANGING_CLOSE_AT_SOL = re.compile(r"\n[ \t]*[》”）,。！？、：；,.!?;:\])]")
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
-
-# Automatically protect Chinese numeral + quantifier compounds (e.g. 一万两千只, 两千五百年, 三百八十公里, 近两百个, 三点五倍)
-NUMERAL_QUANTIFIER_RE = re.compile(
-    r"[上下近数几整约超多半]?[零一二三四五六七八九十百千万亿两半]+(?:点[零一二三四五六七八九]+)?(?:多|余|来|几)?"
-    r"(?:个|只|件|条|座|块|粒|滴|克|斤|两|吨|米|尺|寸|里|公里|海里|年|万年|千年|百年|天|日|夜|月|岁|代|世|纪|世纪|"
-    r"倍|成|次|场|回|番|种|类|层|重|道|把|口|杯|碗|盘|罐|桶|船|艘|辆|匹|头|枚|张|片|卷|册|部|篇|首|句|字|人|名|位|户|家|国|城|邦|州|省|"
-    r"秒|分钟|小时|周|毫克|毫升)"
-)
 
 
 def display_char_units(line: str) -> float:
@@ -64,18 +61,22 @@ def audit_srt_zero_split(
     *,
     bilingual_primary_max_units: float = 36.0,
     bilingual_secondary_max_units: float = 54.0,
+    check_lexical_words: bool = True,
+    source_text: str | None = None,
 ) -> dict[str, Any]:
     blocks = parse_srt_blocks(srt_text)
-    full_flat = "".join(b["text"].replace("\n", " ") for b in blocks)
+    full_flat = "\n".join(b["text"].replace("\n", " ") for b in blocks)
     auto_quantifier_terms = sorted(
         set(m.group(0) for m in NUMERAL_QUANTIFIER_RE.finditer(full_flat) if len(m.group(0)) >= 2)
     )
-    effective_terms = list(dict.fromkeys([*protected_terms, *auto_quantifier_terms]))
+    explicit_terms = list(dict.fromkeys([t for t in protected_terms if t]))
+    effective_terms = list(dict.fromkeys([*explicit_terms, *auto_quantifier_terms]))
 
     split_violations: list[dict[str, Any]] = []
     hanging_violations: list[dict[str, Any]] = []
     line_length_violations: list[dict[str, Any]] = []
     bilingual_cue_count = 0
+    seen_split_keys: set[tuple[str, str, str]] = set()
 
     for b in blocks:
         txt = b["text"]
@@ -101,26 +102,73 @@ def audit_srt_zero_split(
                 })
         if "\n" in txt and not bilingual_pair:
             flat_cue = txt.replace("\n", "")
-            for term in effective_terms:
+            check_intra = explicit_terms if check_lexical_words else effective_terms
+            for term in check_intra:
                 if term and term in flat_cue and term not in txt:
-                    split_violations.append({
-                        "kind": "intra_cue_line_wrap_split",
-                        "cue": b["index"],
-                        "term": term,
-                        "text": txt,
-                    })
+                    v_key = ("intra", str(b["index"]), term)
+                    if v_key not in seen_split_keys:
+                        seen_split_keys.add(v_key)
+                        split_violations.append({
+                            "kind": "intra_cue_line_wrap_split",
+                            "cue": b["index"],
+                            "term": term,
+                            "text": txt,
+                        })
 
-    # Detect protected terms broken across adjacent primary lines
-    primary_lines = [b["text"].splitlines()[0] if is_bilingual_two_tier_block(b["text"].splitlines()) else b["text"].replace("\n", "") for b in blocks]
+    # Detect explicit protected terms broken across adjacent primary lines
+    primary_lines = [
+        b["text"].splitlines()[0]
+        if is_bilingual_two_tier_block(b["text"].splitlines())
+        else b["text"].replace("\n", "")
+        for b in blocks
+    ]
+    check_cross = explicit_terms if check_lexical_words else effective_terms
     for idx in range(len(primary_lines) - 1):
         joined = primary_lines[idx] + primary_lines[idx + 1]
-        for term in effective_terms:
+        for term in check_cross:
             if term and term in joined and term not in primary_lines[idx] and term not in primary_lines[idx + 1]:
-                split_violations.append({
-                    "kind": "cross_cue_boundary_split",
-                    "cues": [blocks[idx]["index"], blocks[idx + 1]["index"]],
-                    "term": term,
-                })
+                pair_id = f"{blocks[idx]['index']}->{blocks[idx + 1]['index']}"
+                v_key = ("cross", pair_id, term)
+                if v_key not in seen_split_keys:
+                    seen_split_keys.add(v_key)
+                    split_violations.append({
+                        "kind": "cross_cue_boundary_split",
+                        "cues": [blocks[idx]["index"], blocks[idx + 1]["index"]],
+                        "term": term,
+                    })
+
+    # Layer 4: General Chinese lexical + numeral-quantifier word-boundary guard (catches `发/明`, `古罗/马`, `三分之/一`)
+    if check_lexical_words and blocks:
+        lex_hits = detect_cross_cue_word_splits(
+            [b["text"] for b in blocks],
+            explicit_terms,
+            source_text=source_text,
+        )
+        for hit in lex_hits:
+            if hit["kind"] == "intra_cue_word_split":
+                c_i = int(hit["cue_index"])
+                cue_id = str(blocks[c_i]["index"])
+                v_key = ("intra", cue_id, hit["word"])
+                if v_key not in seen_split_keys:
+                    seen_split_keys.add(v_key)
+                    split_violations.append({
+                        "kind": "intra_cue_lexicon_word_split",
+                        "cue": cue_id,
+                        "term": hit["word"],
+                        "snippet": hit["snippet"],
+                    })
+            else:
+                i_a, i_b = hit["cue_pair"]
+                pair_id = f"{blocks[i_a]['index']}->{blocks[i_b]['index']}"
+                v_key = ("cross", pair_id, hit["word"])
+                if v_key not in seen_split_keys:
+                    seen_split_keys.add(v_key)
+                    split_violations.append({
+                        "kind": "cross_cue_lexicon_word_split",
+                        "cues": [blocks[i_a]["index"], blocks[i_b]["index"]],
+                        "term": hit["word"],
+                        "snippet": hit["snippet"],
+                    })
 
     ok = not split_violations and not hanging_violations and not line_length_violations
     return {
@@ -129,6 +177,7 @@ def audit_srt_zero_split(
         "bilingual_cue_count": bilingual_cue_count,
         "protected_terms_checked": len(effective_terms),
         "auto_numeral_quantifiers_checked": len(auto_quantifier_terms),
+        "lexical_word_guard_enabled": check_lexical_words,
         "present_protected_terms": sum(1 for t in effective_terms if t and t in full_flat),
         "split_violations": split_violations,
         "hanging_punctuation_violations": hanging_violations,
@@ -160,6 +209,7 @@ def main() -> int:
     ap.add_argument("--max-line-units", type=float, default=21.5)
     ap.add_argument("--bilingual-primary-max-units", type=float, default=36.0)
     ap.add_argument("--bilingual-secondary-max-units", type=float, default=54.0)
+    ap.add_argument("--no-lexical-guard", action="store_true")
     args = ap.parse_args()
 
     terms = list(dict.fromkeys([*load_terms(args.terms), *args.term]))
@@ -169,6 +219,7 @@ def main() -> int:
         max_line_units=args.max_line_units,
         bilingual_primary_max_units=args.bilingual_primary_max_units,
         bilingual_secondary_max_units=args.bilingual_secondary_max_units,
+        check_lexical_words=not args.no_lexical_guard,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["ok"] else 1

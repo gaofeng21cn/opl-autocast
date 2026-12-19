@@ -12,6 +12,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from chinese_prosody_lexicon import (
+    POLYPHONE_LEXICON,
+    detect_cross_cue_word_splits,
+    detect_mid_word_punctuation_splits,
+    find_unannotated_high_risk_polyphones,
+)
+
 ANNOTATION_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 DOUBLE_PUNCT_RE = re.compile(r"([。！？；：，])\s*[。！？；：，]|、、")
@@ -360,6 +367,7 @@ def validate_narration_beats(
     *,
     normalize: bool = False,
     language: str = "zh",
+    protected_terms: list[str] | None = None,
 ) -> dict[str, Any]:
     """Validate narration beats for broken splits, typo punctuation, and unnormalized tokens.
 
@@ -436,10 +444,14 @@ def validate_narration_beats(
                         s_id, s_raw, s_tts, normalize=normalize, errors=errors, warnings=warnings
                     )
                 else:
+                    sub_unit: dict[str, Any] = {"id": s_id, "text": s_raw, "tts_text": s_tts}
+                    if isinstance(seg.get("cues"), list):
+                        sub_unit["cues"] = seg["cues"]
                     sub_rep = validate_narration_beats(
-                        [{"id": s_id, "text": s_raw, "tts_text": s_tts}],
+                        [sub_unit],
                         normalize=normalize,
                         language="zh",
+                        protected_terms=protected_terms,
                     )
                     errors.extend(sub_rep["errors"])
                     warnings.extend(
@@ -520,10 +532,34 @@ def validate_narration_beats(
                 })
                 break
 
-        # 2d. Block known wrong-tone medical pinyin annotations (e.g. `<血|XUE3>` -> "抽雪")
+        # 2c-2. Block mid-word commas (`修建自，己`, `天，文学`, `中，国`) via lexical word-boundary tokenization
+        for mws in detect_mid_word_punctuation_splits(raw_text, protected_terms)[:3]:
+            errors.append({
+                "beat": bid,
+                "code": "mid_word_comma_split",
+                "word": mws["word"],
+                "snippet": mws["snippet"],
+                "message": f"{bid} 词内误插逗号劈裂完整词汇“{mws['word']}”（{mws['snippet']!r}），会导致配音半词断气；请移除词内逗号或在完整词语边界断句",
+            })
+
+        # 2c-3. Block cross-cue word splits inside beat/segment `cues` before SRT generation
+        if isinstance(beat.get("cues"), list) and beat["cues"]:
+            for cs in detect_cross_cue_word_splits(
+                [str(c) for c in beat["cues"]], protected_terms, source_text=raw_text
+            )[:3]:
+                errors.append({
+                    "beat": bid,
+                    "code": "cross_cue_word_split",
+                    "word": cs["word"],
+                    "snippet": cs["snippet"],
+                    "message": f"{bid} 字幕跨行劈裂词汇“{cs['word']}”（{cs['snippet']!r}）；请按完整词界切分字幕",
+                })
+
+        # 2d. Block known wrong-tone pinyin annotations across clinical & humanities polyphone lexicon
         for m_ann in ANNOTATION_RE.finditer(tts):
             word, phones = m_ann.group(1), m_ann.group(2).upper().split()
             local_ctx = strip_annotations(tts[max(0, m_ann.start() - 3) : min(len(tts), m_ann.end() + 5)])
+            matched_wrong = False
             for char, bad_py, hint in WRONG_PINYIN_RULES:
                 if char in word and bad_py in phones:
                     if bad_py == "GU1" and any(ok in word or ok in local_ctx for ok in ("骨朵", "骨碌")):
@@ -541,7 +577,7 @@ def validate_narration_beats(
                             continue
                     if bad_py == "NIAN2" and "粘连" not in word and "粘连" not in local_ctx:
                         continue
-                    if bad_py == "CHUANG4" and any(ok in word or ok in local_ctx for ok in ("创世", "创造", "创立", "创作", "创新", "创业", "首创", "开创", "原创", "独创", "重创")):
+                    if bad_py == "CHUANG4" and any(ok in word or ok in local_ctx for ok in ("创世", "创造", "创立", "创作", "创新", "创业", "首创", "开创", "原创", "独创")):
                         continue
                     errors.append({
                         "beat": bid,
@@ -549,7 +585,33 @@ def validate_narration_beats(
                         "snippet": m_ann.group(0),
                         "message": f"{bid} 注音声调错误 {m_ann.group(0)}：{hint}",
                     })
+                    matched_wrong = True
                     break
+            if not matched_wrong and word in POLYPHONE_LEXICON:
+                exp_py, _tchar, _auto_f, lex_note = POLYPHONE_LEXICON[word]
+                exp_tokens = exp_py.upper().split()
+                if len(phones) == len(exp_tokens) and phones != exp_tokens:
+                    errors.append({
+                        "beat": bid,
+                        "code": "wrong_pinyin_tone",
+                        "snippet": m_ann.group(0),
+                        "message": f"{bid} 多音字注音 {m_ann.group(0)} 与标准审音 <{word}|{exp_py}> 冲突：{lex_note}",
+                    })
+
+        # 2e. Warn on unannotated Tier-1 high-risk polyphones (hard-blocking under `--strict-warnings`)
+        for poly_hit in find_unannotated_high_risk_polyphones(tts):
+            warnings.append({
+                "beat": bid,
+                "code": "unannotated_high_risk_polyphone",
+                "phrase": poly_hit["phrase"],
+                "expected_pinyin": poly_hit["expected_pinyin"],
+                "suggestion": poly_hit["suggestion"],
+                "snippet": poly_hit["phrase"],
+                "message": (
+                    f"{bid} 含高危多音字词“{poly_hit['phrase']}”未在 tts_text 标注拼音，"
+                    f"建议标注 {poly_hit['suggestion']}（{poly_hit['note']}）"
+                ),
+            })
 
         # 3. Unannotated digits/ASCII inside Chinese text when normalize=False
         if not normalize and zlen > 0:
@@ -678,6 +740,45 @@ def _read_pcm_ffmpeg(path: Path, rate: int = 24000) -> array.array:
     return samples
 
 
+def _measure_pcm_spectral_tilt_db(samples: array.array, rate: int) -> float | None:
+    """Measure active-speech high/low spectral tilt (2.0-6.0 kHz minus 0.12-1.0 kHz in dB) when broadband energy exists."""
+    try:
+        import numpy as np  # type: ignore
+    except ImportError:
+        return None
+    if len(samples) < int(rate * 0.15):
+        return None
+    x = np.asarray(samples, dtype=np.float64) / 32768.0
+    win = max(256, int(round(0.025 * rate)))
+    hop = max(128, int(round(0.010 * rate)))
+    if len(x) < win * 2:
+        return None
+    n_frames = (len(x) - win) // hop + 1
+    frames = np.lib.stride_tricks.as_strided(
+        x, shape=(n_frames, win), strides=(x.strides[0] * hop, x.strides[0])
+    )
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    if rms.size == 0 or float(np.max(rms)) < 1e-4:
+        return None
+    thr = max(0.010, float(np.percentile(rms, 85)) * 0.25)
+    voiced = frames[rms >= thr]
+    if len(voiced) < 4:
+        return None
+    window = np.hanning(win)
+    spec = np.abs(np.fft.rfft(voiced * window, axis=1)) ** 2
+    mean_psd = np.mean(spec, axis=0)
+    freqs = np.fft.rfftfreq(win, d=1.0 / float(rate))
+    lo_mask = (freqs >= 120.0) & (freqs <= 1000.0)
+    hi_mask = (freqs >= 2000.0) & (freqs <= 6000.0)
+    if not np.any(lo_mask) or not np.any(hi_mask):
+        return None
+    e_lo = float(np.mean(mean_psd[lo_mask]))
+    e_hi = float(np.mean(mean_psd[hi_mask]))
+    if e_lo <= 1e-12 or e_hi <= e_lo * 1e-7:
+        return None
+    return round(10.0 * math.log10(e_hi / e_lo), 2)
+
+
 def audit_narration_acoustics(
     receipt_path: Path,
     alignment_path: Path | None = None,
@@ -775,6 +876,7 @@ def audit_narration_acoustics(
                     "f0_med_hz": f0_med,
                     "f0_p98_hz": f0_p98,
                 })
+            tilt_db = _measure_pcm_spectral_tilt_db(seg, rate)
             beat_metrics.append({
                 "id": b["id"],
                 "zh": zlen,
@@ -785,6 +887,7 @@ def audit_narration_acoustics(
                 "rms_db": rms_db,
                 "f0_med_hz": f0_med,
                 "f0_p98_hz": f0_p98,
+                "spectral_tilt_db": tilt_db,
             })
             if prev_tail_s is not None and prev_end_s is not None:
                 inserted = max(0.0, float(b["start"]) - prev_end_s)
@@ -798,6 +901,82 @@ def audit_narration_acoustics(
                     })
             prev_tail_s = tail_s
             prev_end_s = float(b["end"])
+
+        # Adjacent sentence/segment voice-continuity audit (catches consecutive-sentence voice shifts on EN & ZH)
+        spoken_units: list[dict[str, Any]] = []
+        default_rec_lang = str((receipt.get("baseline") or {}).get("language") or "zh").split("-")[0].lower()
+        for b in beats:
+            seg_timings = b.get("segment_timings")
+            if isinstance(seg_timings, list) and len(seg_timings) >= 2:
+                for st_row in seg_timings:
+                    u_st = max(0, int(round(float(st_row["start"]) * rate)))
+                    u_en = min(len(samples), int(round(float(st_row["end"]) * rate)))
+                    u_seg = samples[u_st:u_en]
+                    if len(u_seg) < win * 8:
+                        continue
+                    u_env = [
+                        math.sqrt(sum(x * x for x in u_seg[i : i + win]) / win)
+                        for i in range(0, len(u_seg) - win + 1, win)
+                    ]
+                    u_pk = max(u_env) if u_env else 0.0
+                    u_thr = max(30.0, u_pk * 0.035)
+                    u_act = [v for v in u_env if v > u_thr]
+                    u_rms = round(20.0 * math.log10(max(1.0, sum(u_act) / max(1, len(u_act))) / 32768.0), 2)
+                    u_f0 = _measure_pcm_f0(u_seg, rate)["f0_med_hz"]
+                    u_tilt = _measure_pcm_spectral_tilt_db(u_seg, rate)
+                    spoken_units.append({
+                        "id": str(st_row.get("sub_id") or b["id"]),
+                        "lang": str(st_row.get("lang") or default_rec_lang).split("-")[0].lower(),
+                        "f0_med_hz": u_f0,
+                        "rms_db": u_rms,
+                        "spectral_tilt_db": u_tilt,
+                    })
+            else:
+                bm = next((m for m in beat_metrics if m["id"] == b["id"]), None)
+                if bm is not None:
+                    spoken_units.append({
+                        "id": str(b["id"]),
+                        "lang": str(b.get("lang") or default_rec_lang).split("-")[0].lower(),
+                        "f0_med_hz": bm["f0_med_hz"],
+                        "rms_db": bm["rms_db"],
+                        "spectral_tilt_db": bm.get("spectral_tilt_db"),
+                    })
+
+        for ui in range(1, len(spoken_units)):
+            ua, ub = spoken_units[ui - 1], spoken_units[ui]
+            pair_label = f"{ua['id']}->{ub['id']}"
+            same_lang = ua["lang"] == ub["lang"]
+            if same_lang and ua["f0_med_hz"] and ub["f0_med_hz"]:
+                fa, fb = float(ua["f0_med_hz"]), float(ub["f0_med_hz"])
+                adj_st = round(abs(12.0 * math.log2(fb / fa)), 2)
+                if adj_st > 2.8 and abs(fb - fa) >= 18.0:
+                    flags.append({
+                        "beat": pair_label,
+                        "code": "adjacent_beat_pitch_jump",
+                        "f0_prev_hz": fa,
+                        "f0_curr_hz": fb,
+                        "jump_semitones": adj_st,
+                    })
+            if same_lang and ua["spectral_tilt_db"] is not None and ub["spectral_tilt_db"] is not None:
+                ta, tb = float(ua["spectral_tilt_db"]), float(ub["spectral_tilt_db"])
+                d_tilt = round(abs(tb - ta), 2)
+                if d_tilt > 4.5:
+                    flags.append({
+                        "beat": pair_label,
+                        "code": "adjacent_beat_timbre_jump",
+                        "tilt_prev_db": ta,
+                        "tilt_curr_db": tb,
+                        "delta_tilt_db": d_tilt,
+                    })
+            d_rms = round(abs(float(ub["rms_db"]) - float(ua["rms_db"])), 2)
+            if d_rms > 2.6:
+                flags.append({
+                    "beat": pair_label,
+                    "code": "adjacent_beat_loudness_jump",
+                    "rms_prev_db": ua["rms_db"],
+                    "rms_curr_db": ub["rms_db"],
+                    "delta_rms_db": d_rms,
+                })
 
         if len(beat_metrics) >= 3:
             rates = [m["speech_rate_zh_per_s"] for m in beat_metrics if m["zh"] >= 8]

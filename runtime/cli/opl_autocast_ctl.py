@@ -199,6 +199,23 @@ def cmd_audit_narration(args: argparse.Namespace) -> int:
     return cp.returncode
 
 
+def cmd_polish_narration(args: argparse.Namespace) -> int:
+    polisher = WORKBENCH_ROOT / "scripts/chinese_prosody_lexicon.py"
+    cmd = [sys.executable, str(polisher), "--narration", str(args.narration.resolve())]
+    if args.terms:
+        cmd.extend(["--terms", str(args.terms.resolve())])
+    for t in args.term:
+        cmd.extend(["--term", t])
+    if args.in_place:
+        cmd.append("--in-place")
+    if args.output:
+        cmd.extend(["--output", str(args.output.resolve())])
+    if args.no_auto_polyphones:
+        cmd.append("--no-auto-polyphones")
+    cp = subprocess.run(cmd, text=True)
+    return cp.returncode
+
+
 def cmd_audit_zero_split(args: argparse.Namespace) -> int:
     guard = WORKBENCH_ROOT / "scripts/zero_split_guard.py"
     cmd = [sys.executable, str(guard), "--srt", str(args.srt.resolve()), "--max-line-units", str(args.max_line_units)]
@@ -384,6 +401,15 @@ def main() -> int:
     p_nar.add_argument("--language", default="")
     p_nar.add_argument("--strict-warnings", action="store_true")
     p_nar.set_defaults(func=cmd_audit_narration)
+
+    p_pol = sub.add_parser("polish-narration")
+    p_pol.add_argument("--narration", type=Path, required=True)
+    p_pol.add_argument("--terms", type=Path, default=None)
+    p_pol.add_argument("--term", action="append", default=[])
+    p_pol.add_argument("--in-place", action="store_true")
+    p_pol.add_argument("--output", type=Path, default=None)
+    p_pol.add_argument("--no-auto-polyphones", action="store_true")
+    p_pol.set_defaults(func=cmd_polish_narration)
 
     p_zs = sub.add_parser("audit-zero-split")
     p_zs.add_argument("--srt", type=Path, required=True)

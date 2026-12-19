@@ -365,6 +365,107 @@ class NarrationTextGuardTests(unittest.TestCase):
             self.assertIn(phrase, audit_pronunciation.RISK_PATTERNS)
             self.assertIn(phrase, audit_pronunciation.TARGET_CHAR)
 
+    def test_chinese_prosody_lexicon_blocks_and_heals_word_splits_and_polyphones(self):
+        import chinese_prosody_lexicon as cpl
+        import zero_split_guard as zsg
+
+        # 1. Zero false positives on cross-clause bigrams (`铜唱片，刻满`, `惊动山灵/动土之前`)
+        self.assertEqual(cpl.detect_mid_word_punctuation_splits("那张镀金铜唱片，刻满了地球生命的声音。"), [])
+        self.assertEqual(cpl.detect_cross_cue_word_splits(["惊动山灵", "动土之前先献祭"]), [])
+
+        # 2. Hard-blocks mid-word commas, cross-cue word splits, and wrong humanities polyphone tones
+        bad_doc = {
+            "language": "zh",
+            "beats": [
+                {
+                    "id": "B01",
+                    "text": "工匠修建自，己的石屋，并在龟兹石窟留下拓片与契约。",
+                    "tts_text": "工匠修建自，己的石屋，并在龟兹石窟留下<拓片|TUO4 PIAN4>与契约。",
+                    "cues": ["十九世纪欧洲精英发", "明出冲水公", "厕并普及全城"],
+                }
+            ],
+        }
+        bad_res = validate_narration_beats(bad_doc["beats"], normalize=False)
+        err_codes = {e["code"] for e in bad_res["errors"]}
+        warn_codes = {w["code"] for w in bad_res["warnings"]}
+        self.assertIn("mid_word_comma_split", err_codes)
+        self.assertIn("cross_cue_word_split", err_codes)
+        self.assertIn("wrong_pinyin_tone", err_codes)
+        self.assertIn("unannotated_high_risk_polyphone", warn_codes)
+
+        # 3. `polish_narration_doc` heals mid-word commas, repairs cue splits, and injects Tier-1 `<词|PINYIN>`
+        raw_draft = {
+            "language": "zh",
+            "beats": [
+                {
+                    "id": "B01",
+                    "text": "工匠修建自，己的石屋，并在龟兹石窟留下拓片与契约。",
+                    "cues": ["工匠修建自己的石屋", "并在龟兹石窟留下拓", "片与契约"],
+                }
+            ],
+        }
+        polished, stats = cpl.polish_narration_doc(raw_draft)
+        self.assertGreaterEqual(stats["healed_text_units"], 1)
+        self.assertGreaterEqual(stats["healed_cue_lists"], 1)
+        self.assertEqual(stats["polyphones_injected"], 3)
+        b01 = polished["beats"][0]
+        self.assertNotIn("自，己", b01["text"])
+        self.assertIn("<龟兹|QIU1 CI2>", b01["tts_text"])
+        self.assertIn("<拓片|TA4 PIAN4>", b01["tts_text"])
+        self.assertIn("<契约|QI4 YUE1>", b01["tts_text"])
+        clean_res = validate_narration_beats(polished["beats"], normalize=False)
+        self.assertEqual(clean_res["errors"], [])
+        self.assertEqual(
+            [w for w in clean_res["warnings"] if w["code"] == "unannotated_high_risk_polyphone"], []
+        )
+
+        # 4. `zero_split_guard` Layer-4 lexical guard blocks general Chinese word splits in SRT without manual terms
+        split_srt = (
+            "1\n00:00:00,000 --> 00:00:03,000\n十九世纪欧洲精英发\n\n"
+            "2\n00:00:03,000 --> 00:00:06,000\n明出冲水公厕\n"
+        )
+        zs_bad = zsg.audit_srt_zero_split(split_srt, protected_terms=[])
+        self.assertFalse(zs_bad["ok"])
+        self.assertTrue(any(v["term"] == "发明" for v in zs_bad["split_violations"]))
+
+    def test_4d_acoustic_continuity_guard_and_target_language_anchor_preservation(self):
+        import voxcpm_worker as vw
+        import render_narration as rn
+
+        # 1. Trailing-space guard prevents word concatenation across prompt_text + target_text boundary
+        self.assertEqual(
+            vw.normalize_continuation_prompt_text("Across human history, words travel."),
+            "Across human history, words travel. ",
+        )
+        self.assertEqual(
+            vw.normalize_continuation_prompt_text("我们真正需要关注的是检查报告。"),
+            "我们真正需要关注的是检查报告。",
+        )
+
+        # 2. Smart language matching preserves English anchor on `en` while clearing CJK prompt on `en`
+        self.assertTrue(
+            rn.prompt_matches_language("Across human history, words travel.", "en", "en")
+        )
+        self.assertFalse(
+            rn.prompt_matches_language("我们真正需要关注的是检查报告。", "en", "zh")
+        )
+        self.assertFalse(
+            rn.prompt_matches_language("Across human history, words travel.", "fr", "en")
+        )
+
+        # 3. Adjacent pitch & spectral-tilt continuity guard rejects consecutive sentence swings
+        limits = vw.resolve_f0_guard_limits(115.0, {"f0_min_median_hz": 85.0, "f0_max_median_hz": 158.0})
+        prev_s = {"f0_med": 103.0, "f0_p98": 135.0, "spectral_tilt_db": -15.0, "timbre_vec": [0.25] * 16}
+        jump_s = {"f0_med": 127.0, "f0_p98": 162.0, "spectral_tilt_db": -21.5, "timbre_vec": [0.25] * 16}
+        # Both 103 Hz (-1.91st) and 127 Hz (+1.72st) sit within ±2.4st of 115 Hz global anchor,
+        # yet jump 3.63st and 6.5dB tilt across consecutive sentences!
+        pen_no_prev, _ = vw.score_f0_guard(jump_s, 115.0, limits)
+        self.assertEqual(pen_no_prev, 0.0)
+        pen_adj, reasons_adj = vw.score_f0_guard(jump_s, 115.0, limits, prev_stats=prev_s)
+        self.assertGreater(pen_adj, 40.0)
+        self.assertTrue(any("adj_jump=" in r for r in reasons_adj))
+        self.assertTrue(any("adj_tilt=" in r for r in reasons_adj))
+
 
 if __name__ == "__main__":
     unittest.main()

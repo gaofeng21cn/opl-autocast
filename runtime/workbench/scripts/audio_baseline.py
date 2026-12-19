@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import array
 import json
 import math
 import shutil
 import statistics
 import subprocess
+import wave
 from pathlib import Path
 
 
@@ -33,6 +35,65 @@ def measure(path: Path, start=None, end=None) -> dict:
     return {key: float(data[key]) for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")}
 
 
+def _measure_active_speech_rms_and_peak(path: Path) -> dict[str, float] | None:
+    """Measure clip duration, sample peak (dBFS), and active-speech RMS (dBFS) for short-clip leveling."""
+    samples = array.array("h")
+    rate = 24000
+    try:
+        with wave.open(str(path), "rb") as wf:
+            if wf.getsampwidth() == 2 and wf.getnchannels() in (1, 2) and wf.getnframes() > 0:
+                rate = wf.getframerate()
+                ch = wf.getnchannels()
+                raw = array.array("h")
+                raw.frombytes(wf.readframes(wf.getnframes()))
+                if ch == 2:
+                    samples = array.array("h", [int((raw[i] + raw[i + 1]) // 2) for i in range(0, len(raw) - 1, 2)])
+                else:
+                    samples = raw
+    except (wave.Error, OSError, EOFError):
+        samples = array.array("h")
+
+    if not samples:
+        try:
+            payload = subprocess.check_output(
+                ["ffmpeg", "-v", "error", "-i", str(path), "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", "-"],
+                stderr=subprocess.PIPE,
+            )
+            samples.frombytes(payload)
+            rate = 24000
+        except (subprocess.SubprocessError, OSError):
+            return None
+
+    if len(samples) < max(64, int(rate * 0.05)):
+        return None
+    dur_s = len(samples) / float(rate)
+    max_abs = max(abs(int(x)) for x in samples)
+    if max_abs <= 1:
+        return None
+    peak_dbfs = 20.0 * math.log10(max_abs / 32768.0)
+
+    win = max(32, int(round(rate * 0.010)))
+    env = [
+        math.sqrt(sum(int(x) * int(x) for x in samples[i : i + win]) / win)
+        for i in range(0, len(samples) - win + 1, win)
+    ]
+    if not env:
+        return None
+    sorted_env = sorted(env)
+    p85 = sorted_env[int(0.85 * (len(sorted_env) - 1))]
+    thr = max(32.0, p85 * 0.22)
+    active = [v for v in env if v >= thr]
+    if not active:
+        return None
+    mean_rms = sum(active) / len(active)
+    active_rms_db = 20.0 * math.log10(max(1.0, mean_rms) / 32768.0)
+    return {
+        "duration_s": round(dur_s, 3),
+        "active_rms_db": round(active_rms_db, 3),
+        "peak_dbfs": round(peak_dbfs, 3),
+    }
+
+
 def level_beat(
     source: Path,
     output: Path,
@@ -42,19 +103,38 @@ def level_beat(
     max_tp: float = -1.2,
     tolerance_db: float = 0.35,
 ) -> dict:
-    """Apply pure linear gain leveling so beats share uniform loudness without altering timing or compression."""
+    """Apply pure linear gain leveling so beats & short `<4.2s` sub-segments share uniform loudness."""
     output.parent.mkdir(parents=True, exist_ok=True)
     if not is_audio_container(source):
         if source.resolve() != output.resolve():
             shutil.copy2(source, output)
         return {"leveled": False, "reason": "non_audio_header", "gain_db": 0.0}
+
+    rms_info = _measure_active_speech_rms_and_peak(source)
     values = measure(source)
-    if not (math.isfinite(values["input_i"]) and math.isfinite(values["input_tp"])):
+    ebur_finite = math.isfinite(values["input_i"]) and math.isfinite(values["input_tp"]) and values["input_i"] > -65.0
+    short_clip = rms_info is not None and rms_info["duration_s"] < 4.2
+
+    # ITU-R BS.1770 short-term gating uses 3.0s blocks and skews or returns -inf on <4.2s sub-segments.
+    # Fall back to voiced active-speech RMS (`target_lufs - 3.5 dB`, i.e. -19.5 dBFS for -16 LUFS) on short clips.
+    if (not ebur_finite or short_clip) and rms_info is not None:
+        target_rms_db = target_lufs - 3.5
+        measured_level = rms_info["active_rms_db"]
+        measured_tp = max(rms_info["peak_dbfs"], values["input_tp"] if math.isfinite(values["input_tp"]) else rms_info["peak_dbfs"])
+        raw_delta = target_rms_db - measured_level
+        level_method = "active_rms_short_clip"
+    elif ebur_finite:
+        measured_level = values["input_i"]
+        measured_tp = values["input_tp"]
+        raw_delta = target_lufs - measured_level
+        level_method = "ebur128_integrated"
+    else:
         if source.resolve() != output.resolve():
             shutil.copy2(source, output)
         return {"leveled": False, "reason": "unmeasurable", "gain_db": 0.0}
-    gain_db = max(-max_gain_db, min(max_gain_db, target_lufs - values["input_i"]))
-    headroom = max_tp - values["input_tp"]
+
+    gain_db = max(-max_gain_db, min(max_gain_db, raw_delta))
+    headroom = max_tp - measured_tp
     if gain_db > headroom:
         gain_db = headroom
     if abs(gain_db) < tolerance_db:
@@ -63,7 +143,8 @@ def level_beat(
         return {
             "leveled": False,
             "reason": "within_tolerance",
-            "input_i": values["input_i"],
+            "method": level_method,
+            "input_i": measured_level,
             "gain_db": 0.0,
         }
     subprocess.run(
@@ -84,8 +165,9 @@ def level_beat(
     )
     return {
         "leveled": True,
-        "input_i": values["input_i"],
-        "input_tp": values["input_tp"],
+        "method": level_method,
+        "input_i": measured_level,
+        "input_tp": measured_tp,
         "gain_db": round(gain_db, 3),
     }
 
