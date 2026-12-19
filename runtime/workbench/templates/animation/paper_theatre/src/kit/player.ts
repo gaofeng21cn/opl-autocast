@@ -68,15 +68,12 @@ export function mount(config: {
       t: current - beat.start,
       globalTime: current,
       beat,
+      score,
       performanceStates: [],
       actingProfiles: Object.fromEntries((config.actingProfiles || []).map(profile => [profile.asset_id, profile])),
       clean,
     };
-    const camera = shot.camera?.(ctx) || {
-      x: s.width / 2,
-      y: s.height * 0.42,
-      zoom: 1,
-    };
+    const camera = shot.camera?.(ctx) || s.defaultCamera();
     s.camera(camera, () => shot.render(ctx));
     // The foreground plane lives outside the shot camera so it can run at a
     // different rate. Without it a collage reads as one flat slide.
@@ -93,11 +90,12 @@ export function mount(config: {
       paperWorld(s, current, depth === "theatre" || depth === undefined ? 1 : Number(depth));
     }
     s.tracking = false;
-    if (config.brand) brandMark(s, config.brand);
+    const brandRect = config.brand ? brandMark(s, config.brand) : undefined;
     const subtitle = !clean ? caption(s, score, current) : undefined;
     s.tracking = true;
     window.__layout = {
       ...s.layout(),
+      ...(brandRect ? { brand: brandRect } : {}),
       subtitle,
     };
     window.__state = {

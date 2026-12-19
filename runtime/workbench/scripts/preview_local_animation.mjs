@@ -106,11 +106,12 @@ try {
   for (const [index, point] of points.entries()) {
     const state = await page.evaluate(({time, samplePoster}) => { window.__seek(time);
       let canvasRgbRange = null;
-      if (samplePoster) {
-        try {
-          const canvas = document.querySelector('#film') || document.querySelector('canvas');
-          const ctx = canvas?.getContext?.('2d');
-          if (canvas && ctx && canvas.width > 0 && canvas.height > 0) {
+      let bottomBlankStrip = null;
+      try {
+        const canvas = document.querySelector('#film') || document.querySelector('canvas');
+        const ctx = canvas?.getContext?.('2d');
+        if (canvas && ctx && canvas.width > 0 && canvas.height > 0) {
+          if (samplePoster) {
             let minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0;
             for (let gy = 0; gy < 6; gy++) {
               const py = Math.min(canvas.height - 1, Math.floor(((gy + 0.5) * canvas.height) / 6));
@@ -124,16 +125,40 @@ try {
             }
             canvasRgbRange = Math.max(maxR - minR, maxG - minG, maxB - minB);
           }
-        } catch { canvasRgbRange = null; }
-      }
+          // Detect exposed #e9e4d8 canvas margin strip underneath shifted dark walnut apron
+          const cw = canvas.width, ch = canvas.height;
+          const xFracs = [0.03, 0.07, 0.11, 0.89, 0.93, 0.97];
+          const rowLum = (yFrac) => {
+            const py = Math.min(ch - 1, Math.max(0, Math.round(ch * yFrac)));
+            let sum = 0;
+            for (const xf of xFracs) {
+              const px = Math.min(cw - 1, Math.max(0, Math.round(cw * xf)));
+              const d = ctx.getImageData(px, py, 1, 1).data;
+              sum += 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+            }
+            return sum / xFracs.length;
+          };
+          const apronLum = Math.min(rowLum(0.84), rowLum(0.88), rowLum(0.91));
+          const botLum = (rowLum(0.985) + rowLum(0.995)) / 2;
+          if (botLum > 165 && (botLum - apronLum) > 75) {
+            bottomBlankStrip = {
+              apron_luminance: Number(apronLum.toFixed(1)),
+              bottom_luminance: Number(botLum.toFixed(1)),
+            };
+          }
+        }
+      } catch { canvasRgbRange = null; bottomBlankStrip = null; }
       return {
       state:window.__state || null, layout:window.__layout || null,
       renderer_id:window.__rendererId || null, style_id:window.__styleId || null,
       canvas_rgb_range: canvasRgbRange,
+      bottom_blank_strip: bottomBlankStrip,
       declared_texts:(()=>{ try { return typeof window.TEXTS==='function' ? window.TEXTS(time) : null; } catch(error) { return {status:'unavailable',error:String(error)}; } })(),
     }; }, {time: point.time, samplePoster: index === 0 && rangeStart === 0});
     if (index === 0 && rangeStart === 0) posterCanvasRgbRange = state.canvas_rgb_range;
+    const bottomBlankStrip = state.bottom_blank_strip;
     delete state.canvas_rgb_range;
+    delete state.bottom_blank_strip;
     const stem = `${String(index).padStart(3,'0')}-s${point.scene}-${point.time.toFixed(2)}`;
     const filename = `${stem}.webp`;
     const scratchPng = path.join(temporaryMotionFrames, `${stem}.png`);
@@ -147,6 +172,19 @@ try {
       for (const b of layout.subjects) if (a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y) overlaps.push(b.name || 'subject');
     }
     const layoutFindings = observeLayout(layout, width, height);
+    if (bottomBlankStrip) {
+      layoutFindings.push({
+        kind: 'backdrop_bottom_blank_strip',
+        element: 'backdrop_apron',
+        other: 'canvas_bottom_edge',
+        blocks_stage_progress: false,
+        blocks_quality_export: true,
+        semantic_review_required: true,
+        ...bottomBlankStrip,
+        detail: `第 ${point.scene} 镜 (${point.time.toFixed(2)}s) 底边出现异常浅色留白断层 (apron=${bottomBlankStrip.apron_luminance}, bottom=${bottomBlankStrip.bottom_luminance})`,
+      });
+      errors.push(`背景错位与底边留白: 第 ${point.scene} 镜 (${point.time.toFixed(2)}s) apron=${bottomBlankStrip.apron_luminance} -> bottom=${bottomBlankStrip.bottom_luminance}`);
+    }
     const retainFrame = !config.compact_numbered_frames || overlaps.length > 0 || layoutFindings.length > 0;
     if (retainFrame) {
       execFileSync('cwebp', ['-quiet', '-lossless', '-z', '4', '-mt', scratchPng, '-o', path.join(output, filename)]);

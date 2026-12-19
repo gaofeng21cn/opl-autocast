@@ -1,9 +1,9 @@
 import type { Stage } from './stage';
 import type { Rect } from './types';
 
-const FONT_STACK = '"Kaiti SC","STKaiti",serif';
+const FONT_STACK = '"PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",sans-serif';
 export interface CardTitleOptions {
-  size?: number; color?: string; weight?: number;
+  size?: number; color?: string; weight?: number; font?: string;
   align?: 'left' | 'center' | 'right'; y?: number; inset?: number;
   minSize?: number; maxLines?: number; owner?: string;
   placement?: 'on-paper' | 'annotation';
@@ -15,8 +15,8 @@ type RegionRecord = {
   lines: string[]; overflow: { left: number; right: number; top: number; bottom: number };
 };
 
-function metrics(g: CanvasRenderingContext2D, text: string, size: number, weight: number) {
-  g.font = `${weight} ${size}px ${FONT_STACK}`;
+function metrics(g: CanvasRenderingContext2D, text: string, size: number, weight: number, font = FONT_STACK) {
+  g.font = `${weight} ${size}px ${font}`;
   g.textAlign = 'left'; g.textBaseline = 'middle';
   const m = g.measureText(text);
   return {
@@ -27,12 +27,12 @@ function metrics(g: CanvasRenderingContext2D, text: string, size: number, weight
     advance: m.width,
   };
 }
-function wrap(g: CanvasRenderingContext2D, text: string, width: number, size: number, weight: number) {
+function wrap(g: CanvasRenderingContext2D, text: string, width: number, size: number, weight: number, font = FONT_STACK) {
   const lines: string[] = [];
   for (const paragraph of text.split(/\r\n|\r|\n/)) {
     let line = '';
     for (const character of Array.from(paragraph)) {
-      const candidate = line + character, m = metrics(g, candidate, size, weight);
+      const candidate = line + character, m = metrics(g, candidate, size, weight, font);
       if (line && Math.max(m.advance, m.left + m.right) > width) {
         lines.push(line); line = character;
       } else line = candidate;
@@ -46,7 +46,7 @@ function wrap(g: CanvasRenderingContext2D, text: string, width: number, size: nu
  * Unfittable text remains visible and is recorded for the director to re-layout.
  */
 export function textBox(s: Stage, box: Rect, text: string, opts: CardTitleOptions = {}) {
-  const g = s.g, requested = opts.size ?? 24, weight = opts.weight ?? 600;
+  const g = s.g, requested = opts.size ?? 24, weight = opts.weight ?? 600, font = opts.font ?? FONT_STACK;
   const minimum = Math.min(requested, opts.minSize ?? Math.max(14, requested * .75));
   const maxLines = opts.maxLines ?? 2, padding = opts.inset ?? 0;
   const region = { ...box, x: box.x + padding, y: box.y + padding,
@@ -59,8 +59,8 @@ export function textBox(s: Stage, box: Rect, text: string, opts: CardTitleOption
     // explicit region. The readable minimum is real, never an overflow promise.
     for (const lineLimit of [1, maxLines]) {
       for (let size = requested; ; size = Math.max(minimum, size - 1)) {
-        const lines = lineLimit === 1 ? text.split(/\r\n|\r|\n/) : wrap(g, text, region.w, size, weight);
-        const measures = lines.map(line => metrics(g, line, size, weight));
+        const lines = lineLimit === 1 ? text.split(/\r\n|\r|\n/) : wrap(g, text, region.w, size, weight, font);
+        const measures = lines.map(line => metrics(g, line, size, weight, font));
         const height = (lines.length - 1) * size * 1.25 + measures[0].ascent + measures.at(-1)!.descent;
         const fits = lines.length <= lineLimit && height <= region.h &&
           measures.every(m => Math.max(m.advance, m.left + m.right) <= region.w);
@@ -70,8 +70,8 @@ export function textBox(s: Stage, box: Rect, text: string, opts: CardTitleOption
       if (chosen) break;
     }
     if (!chosen) {
-      const lines = wrap(g, text, Math.max(1, region.w), minimum, weight);
-      const measures = lines.map(line => metrics(g, line, minimum, weight));
+      const lines = wrap(g, text, Math.max(1, region.w), minimum, weight, font);
+      const measures = lines.map(line => metrics(g, line, minimum, weight, font));
       chosen = {size: minimum, lines, measures,
         height: (lines.length - 1) * minimum * 1.25 + measures[0].ascent + measures.at(-1)!.descent};
     }
@@ -83,7 +83,7 @@ export function textBox(s: Stage, box: Rect, text: string, opts: CardTitleOption
       const left = align === 'left' ? region.x : align === 'right'
         ? region.x + region.w - inkWidth : region.x + (region.w - inkWidth) / 2;
       const baseline = firstBaseline + i * size * 1.25;
-      s.text(lines[i], left + m.left, baseline, size, opts.color ?? '#254a48', {align: 'left', weight});
+      s.text(lines[i], left + m.left, baseline, size, opts.color ?? '#254a48', {align: 'left', weight, font});
       inkRects.push({x: left, y: baseline - m.ascent, w: inkWidth, h: m.ascent + m.descent});
     }
     const left = Math.min(...inkRects.map(r => r.x)), top = Math.min(...inkRects.map(r => r.y));
@@ -133,4 +133,24 @@ export function tagLabel(s: Stage, w: number, h: number, text: string, opts: Car
   return cardTitle(s, w, h, text, {...opts, size: opts.size ?? 20, color: opts.color ?? '#33504c',
     align: 'center', y: opts.y ?? (h >= 70 ? h * .24 : 0),
     ...(opts.inset === undefined ? {} : {inset:opts.inset})});
+}
+
+/** Place a title on an offset sub-paper/panel/screen centered at (cx, cy).
+ * Wraps in s.group so cardTitle's safeTop/safeBottom stays bound to the sub-paper
+ * instead of clamping toward the parent origin.
+ */
+export function cardTitleAt(
+  s: Stage,
+  cx: number,
+  cy: number,
+  w: number,
+  h: number,
+  text: string,
+  opts: CardTitleOptions = {},
+) {
+  let out!: ReturnType<typeof cardTitle>;
+  s.group({ x: cx, y: cy }, () => {
+    out = cardTitle(s, w, h, text, opts);
+  });
+  return out;
 }

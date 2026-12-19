@@ -17,6 +17,7 @@ export function observeLayout(layout, width, height) {
   }
   for(const a of text) {
     if(a.x<0||a.y<0||a.x+a.w>width||a.y+a.h>height) debt('text_outside_canvas',a);
+    if(layout.brand&&intersects(a,layout.brand)) debt('text_brand_intersection',a,layout.brand,{blocks_quality_export:true});
     if(layout.subtitle&&intersects(a,layout.subtitle)) debt('text_subtitle_intersection',a,layout.subtitle);
     for(const b of subjects) if(intersects(a,b)) {
       debt('text_subject_intersection',a,b);

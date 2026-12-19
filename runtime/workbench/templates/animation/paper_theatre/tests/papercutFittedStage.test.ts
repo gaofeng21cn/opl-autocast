@@ -198,3 +198,93 @@ test('drawFittedChecklistCard and drawFittedPillTag wrap long English cards into
   assert.ok(pillRect.w <= 396, `3-column right pill width ${pillRect.w} at x>=970 must cap <=396`);
   assert.ok(pillRect.x + pillRect.w / 2 <= 1198.5, 'right pill must never overflow inner mat border');
 });
+
+import { Stage, CAMERA_ANCHOR_Y_RATIO } from '../src/kit/stage.ts';
+import { tiltDrift } from '../src/kit/motion.ts';
+import { observeLayout } from '../../../../scripts/layout_observations.mjs';
+
+test('Stage.clampCamera prevents y=360 or zoom<1 or rotated cameras from ever exposing bottom/side blank margins', () => {
+  const g = {
+    save() {},
+    restore() {},
+    translate() {},
+    rotate() {},
+    scale() {},
+    setTransform() {},
+  } as unknown as CanvasRenderingContext2D;
+  const stage = new Stage(g, 1280, 720);
+  assert.deepEqual(stage.defaultCamera(), { x: 640, y: 720 * CAMERA_ANCHOR_Y_RATIO, zoom: 1 });
+
+  const candidates = [
+    { x: 640, y: 360, zoom: 1.0 },
+    { x: 640, y: 360, zoom: 1.025 },
+    { x: 920, y: 420, zoom: 0.88 },
+    { x: 120, y: 90, zoom: 1.04 },
+    tiltDrift(1.2, 0, 2.4, 3.0),
+  ];
+
+  const ax = 640;
+  const ay = 720 * CAMERA_ANCHOR_Y_RATIO;
+  const screenCorners: [number, number][] = [
+    [0, 0],
+    [1280, 0],
+    [0, 720],
+    [1280, 720],
+  ];
+
+  for (const raw of candidates) {
+    const safe = stage.clampCamera(raw);
+    assert.ok(safe.zoom >= 1, `zoom must be >= 1, got ${safe.zoom}`);
+    const rot = safe.rotation ?? 0;
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    for (const [sx, sy] of screenCorners) {
+      const dx = sx - ax;
+      const dy = sy - ay;
+      const wx = safe.x + (dx * cos + dy * sin) / safe.zoom;
+      const wy = safe.y + (-dx * sin + dy * cos) / safe.zoom;
+      assert.ok(wx >= -1e-6 && wx <= 1280 + 1e-6, `screen corner (${sx},${sy}) mapped outside X: wx=${wx}`);
+      assert.ok(wy >= -1e-6 && wy <= 720 + 1e-6, `screen corner (${sx},${sy}) mapped outside Y: wy=${wy}`);
+    }
+  }
+
+  // Specifically verify the historical bug camera { x: 640, y: 360, zoom: 1.025 }:
+  const fixedSubshot = stage.clampCamera({ x: 640, y: 360, zoom: 1.025 });
+  const bottomScreenY = ay + fixedSubshot.zoom * (720 - fixedSubshot.y);
+  assert.ok(Math.abs(bottomScreenY - 720) < 1e-6, `world bottom y=720 must reach screen y=720, got ${bottomScreenY}`);
+});
+
+test('drawFittedStageHeading pins to screen space via stage.screen() and observeLayout flags brand collisions', () => {
+  let screenCalls = 0;
+  const base = createMockContext();
+  (base.ctx.stage as unknown as { screen: (fn: () => void) => void }).screen = (fn: () => void) => {
+    screenCalls += 1;
+    fn();
+  };
+  drawFittedStageHeading(base.ctx, 'Screen-Pinned Proscenium Heading Test', { dark: true });
+  assert.equal(screenCalls, 1, 'heading must execute inside stage.screen() escape hatch');
+
+  const cleanLayout = observeLayout(
+    {
+      subjects: [],
+      text: [{ x: 210, y: 66, w: 860, h: 40, name: 'heading' }],
+      brand: { x: 14, y: 22, w: 148, h: 40, name: 'brand' },
+    },
+    1280,
+    720,
+  );
+  assert.equal(cleanLayout.some((f: { kind: string }) => f.kind === 'text_brand_intersection'), false);
+
+  const collidedLayout = observeLayout(
+    {
+      subjects: [],
+      text: [{ x: 120, y: 18, w: 940, h: 40, name: 'shifted_heading' }],
+      brand: { x: 14, y: 22, w: 148, h: 40, name: 'brand' },
+    },
+    1280,
+    720,
+  );
+  const brandHit = collidedLayout.find((f: { kind: string }) => f.kind === 'text_brand_intersection');
+  assert.ok(brandHit, 'must flag shifted heading colliding with top-left brand badge');
+  assert.equal(brandHit.blocks_quality_export, true);
+});

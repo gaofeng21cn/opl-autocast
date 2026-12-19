@@ -1,6 +1,6 @@
 import type { Stage } from "./stage";
-import type { Brand, Score } from "./types";
-export function brandMark(s: Stage, brand: Brand) {
+import type { Brand, Rect, Score } from "./types";
+export function brandMark(s: Stage, brand: Brand): Rect {
   const g = s.g;
   const isLatin = /[A-Za-z]/.test(brand.text) && !/[\u4e00-\u9fff]/.test(brand.text);
   const maxBadgeW = isLatin ? 212 : 156;
@@ -40,6 +40,7 @@ export function brandMark(s: Stage, brand: Brand) {
     sg.lineTo(w * 0.36, 10.5);
     sg.stroke();
   });
+  return { x: cx - w / 2, y: cy - h / 2, w, h, name: "brand" };
 }
 export function imprint(s: Stage, brand: Brand, x: number, y: number) {
   const rx = Math.max(47, Math.min(76, Math.ceil(brand.text.length * 8.5 + 14)));
@@ -339,29 +340,37 @@ export function drawTopScholarlyNote(
   if (!trimmed) return;
   const rightX = opts.rightX ?? 1236;
   const y = opts.y ?? 38;
-  const g = s.g;
-  g.save();
-  g.font = '600 16px "Noto Sans SC", "PingFang SC", sans-serif';
-  const textW = Math.ceil(g.measureText(trimmed).width);
-  const padX = 12;
-  const pillH = 26;
-  const pillW = textW + padX * 2;
-  const x0 = rightX - pillW;
-  const y0 = y - pillH / 2;
-  g.fillStyle = "rgba(28, 36, 43, 0.72)";
-  g.strokeStyle = "rgba(255, 243, 216, 0.38)";
-  g.lineWidth = 1;
-  g.beginPath();
-  if (typeof g.roundRect === "function") {
-    g.roundRect(x0, y0, pillW, pillH, 13);
+  const drawPill = () => {
+    const g = s.g;
+    g.save();
+    if (typeof g.setTransform === "function") g.setTransform(1, 0, 0, 1, 0, 0);
+    g.font = '600 16px "Noto Sans SC", "PingFang SC", sans-serif';
+    const textW = Math.ceil(g.measureText(trimmed).width);
+    const padX = 12;
+    const pillH = 26;
+    const pillW = textW + padX * 2;
+    const x0 = rightX - pillW;
+    const y0 = y - pillH / 2;
+    g.fillStyle = "rgba(28, 36, 43, 0.72)";
+    g.strokeStyle = "rgba(255, 243, 216, 0.38)";
+    g.lineWidth = 1;
+    g.beginPath();
+    if (typeof g.roundRect === "function") {
+      g.roundRect(x0, y0, pillW, pillH, 13);
+    } else {
+      g.rect(x0, y0, pillW, pillH);
+    }
+    g.fill();
+    g.stroke();
+    g.fillStyle = "#fff3d8";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText(trimmed, x0 + pillW / 2, y + 0.5);
+    g.restore();
+  };
+  if (typeof (s as any).screen === "function") {
+    (s as any).screen(drawPill);
   } else {
-    g.rect(x0, y0, pillW, pillH);
+    drawPill();
   }
-  g.fill();
-  g.stroke();
-  g.fillStyle = "#fff3d8";
-  g.textAlign = "center";
-  g.textBaseline = "middle";
-  g.fillText(trimmed, x0 + pillW / 2, y + 0.5);
-  g.restore();
 }

@@ -207,51 +207,78 @@ export function drawWashiTape(
 }
 
 /**
- * Shared top heading bar rendered outside camera(), clamped at x = 158 >= 146
+ * Execute a proscenium / HUD drawing block in un-zoomed screen coordinates (1280x720)
+ * even when invoked from inside `s.camera(...) -> shot.render(c)`.
+ */
+export function withScreenSpace<T>(c: ShotContext, draw: () => T): T {
+  const stageAny = c.stage as unknown as { screen?: (fn: () => void) => void; g: CanvasRenderingContext2D };
+  if (typeof stageAny.screen === 'function') {
+    let out!: T;
+    stageAny.screen(() => {
+      out = draw();
+    });
+    return out;
+  }
+  const g = c.stage.g;
+  g.save();
+  try {
+    if (typeof g.setTransform === 'function') {
+      g.setTransform(1, 0, 0, 1, 0, 0);
+    }
+    return draw();
+  } finally {
+    g.restore();
+  }
+}
+
+/**
+ * Shared top heading bar rendered in screen space, clamped at x = 158 >= 146
  * so it never collides with the top-left 示例主讲 badge (G11).
  */
 export function drawPapercutHeading(c: ShotContext, title: string, owner = 'papercut_heading') {
-  const g = c.stage.g;
-  const prev = c.stage.tracking;
-  c.stage.tracking = false;
-  g.save();
-  g.font = '700 24px "PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",sans-serif';
-  const tw = g.measureText(title).width;
-  const bx = 158;
-  const by = 20;
-  const bw = Math.ceil(tw) + 70;
-  const bh = 48;
-  // Offset warm ochre cardstock backing tab
-  g.shadowColor = 'rgba(36,26,16,0.22)';
-  g.shadowBlur = 10;
-  g.shadowOffsetX = 2;
-  g.shadowOffsetY = 4;
-  roundRectPath(g, bx + 6, by + 5, bw, bh, 12);
-  g.fillStyle = '#d8b87a';
-  g.fill();
-  // Foreground teal-pine cardstock ribbon
-  roundRectPath(g, bx, by, bw, bh, 12);
-  g.fillStyle = '#185549';
-  g.fill();
-  g.shadowColor = 'transparent';
-  g.strokeStyle = '#f5ebd4';
-  g.lineWidth = 1.8;
-  g.stroke();
-  // Small gold paper brad pin
-  g.beginPath();
-  g.arc(bx + 24, by + bh / 2, 5.5, 0, Math.PI * 2);
-  g.fillStyle = '#ebc270';
-  g.fill();
-  g.strokeStyle = '#fff8e6';
-  g.lineWidth = 1.2;
-  g.stroke();
-  g.restore();
-  c.stage.tracking = prev;
-  c.stage.text(title, bx + 42, by + bh / 2 + 0.5, 24, '#fbf7ec', {
-    align: 'left',
-    weight: 700,
-    placement: 'screen',
-    owner,
+  withScreenSpace(c, () => {
+    const g = c.stage.g;
+    const prev = c.stage.tracking;
+    c.stage.tracking = false;
+    g.save();
+    g.font = '700 24px "PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",sans-serif';
+    const tw = g.measureText(title).width;
+    const bx = 158;
+    const by = 20;
+    const bw = Math.ceil(tw) + 70;
+    const bh = 48;
+    // Offset warm ochre cardstock backing tab
+    g.shadowColor = 'rgba(36,26,16,0.22)';
+    g.shadowBlur = 10;
+    g.shadowOffsetX = 2;
+    g.shadowOffsetY = 4;
+    roundRectPath(g, bx + 6, by + 5, bw, bh, 12);
+    g.fillStyle = '#d8b87a';
+    g.fill();
+    // Foreground teal-pine cardstock ribbon
+    roundRectPath(g, bx, by, bw, bh, 12);
+    g.fillStyle = '#185549';
+    g.fill();
+    g.shadowColor = 'transparent';
+    g.strokeStyle = '#f5ebd4';
+    g.lineWidth = 1.8;
+    g.stroke();
+    // Small gold paper brad pin
+    g.beginPath();
+    g.arc(bx + 24, by + bh / 2, 5.5, 0, Math.PI * 2);
+    g.fillStyle = '#ebc270';
+    g.fill();
+    g.strokeStyle = '#fff8e6';
+    g.lineWidth = 1.2;
+    g.stroke();
+    g.restore();
+    c.stage.tracking = prev;
+    c.stage.text(title, bx + 42, by + bh / 2 + 0.5, 24, '#fbf7ec', {
+      align: 'left',
+      weight: 700,
+      placement: 'screen',
+      owner,
+    });
   });
 }
 
@@ -461,8 +488,8 @@ export function drawPapercutTableStage(
     bgGrad.addColorStop(1, '#ddd0b7');
   }
   g.fillStyle = bgGrad;
-  g.fillRect(-100, -60, 1480, 700);
-  fillPaperGrain(g, -60, -40, 1400, 620, 130 + variant.length * 17, 460, 0.06);
+  g.fillRect(-240, -180, 1760, 920);
+  fillPaperGrain(g, -120, -80, 1520, 680, 130 + variant.length * 17, 460, 0.06);
 
   // Layered cutting mat / workbench board anchored above the walnut lip
   g.save();
@@ -518,41 +545,90 @@ export function drawPapercutTableStage(
     g.fill();
   }
   g.restore();
-
-  // Bottom dark walnut cardstock desk apron (y=564..720) guaranteeing crisp white captions
-  g.save();
-  g.shadowColor = 'rgba(26,16,8,0.28)';
-  g.shadowBlur = 10;
-  g.shadowOffsetY = -3;
-  g.fillStyle = '#b48659';
-  g.fillRect(-120, 558, 1520, 14);
   g.restore();
-  g.fillStyle = '#f7e5c5';
-  g.fillRect(-120, 558, 1520, 2);
 
-  const apronGrad = g.createLinearGradient(0, 572, 0, 740);
-  apronGrad.addColorStop(0, '#63432b');
-  apronGrad.addColorStop(1, '#4c321e');
-  g.fillStyle = apronGrad;
-  g.fillRect(-120, 572, 1520, 180);
-  g.fillStyle = 'rgba(22,12,6,0.34)';
-  g.fillRect(-120, 572, 1520, 4);
-  fillPaperGrain(g, -60, 576, 1400, 150, 389, 220, 0.04);
+  // Screen-pinned bottom dark walnut cardstock desk apron (y=558..720+) guaranteeing
+  // crisp white captions and zero bottom blank strip under any shot camera.
+  withScreenSpace(c, () => {
+    g.save();
+    g.save();
+    g.shadowColor = 'rgba(26,16,8,0.28)';
+    g.shadowBlur = 10;
+    g.shadowOffsetY = -3;
+    g.fillStyle = '#b48659';
+    g.fillRect(-160, 558, 1600, 14);
+    g.restore();
+    g.fillStyle = '#f7e5c5';
+    g.fillRect(-160, 558, 1600, 2);
 
-  // Subtle vignette
-  const vig = g.createRadialGradient(640, 320, 320, 640, 340, 840);
-  vig.addColorStop(0, 'rgba(62,48,28,0)');
-  vig.addColorStop(1, 'rgba(62,48,28,0.10)');
-  g.fillStyle = vig;
-  g.fillRect(-100, -60, 1480, 820);
+    const apronGrad = g.createLinearGradient(0, 572, 0, 740);
+    apronGrad.addColorStop(0, '#63432b');
+    apronGrad.addColorStop(1, '#4c321e');
+    g.fillStyle = apronGrad;
+    g.fillRect(-160, 572, 1600, 220);
+    g.fillStyle = 'rgba(22,12,6,0.34)';
+    g.fillRect(-160, 572, 1600, 4);
+    fillPaperGrain(g, -60, 576, 1400, 150, 389, 220, 0.04);
 
-  g.restore();
+    const vig = g.createRadialGradient(640, 320, 320, 640, 340, 840);
+    vig.addColorStop(0, 'rgba(62,48,28,0)');
+    vig.addColorStop(1, 'rgba(62,48,28,0.10)');
+    g.fillStyle = vig;
+    g.fillRect(-120, -80, 1520, 880);
+    g.restore();
+  });
+
   c.stage.tracking = prev;
 }
 
 /**
  * S04 close-up papercut clinic backdrop (retained from validated Pilot C).
  */
+/**
+ * Full-bleed radial cardstock theatre backdrop with screen-locked bottom dark walnut apron
+ * (y=562..720) so single-line or bilingual captions always stay grounded with zero bottom gap.
+ */
+export function drawPapercutRadialBackdrop(
+  c: ShotContext,
+  edgeColor: string,
+  centerColor: string,
+  cx = 640,
+  cy = 295,
+) {
+  const g = c.stage.g;
+  const prev = c.stage.tracking;
+  c.stage.tracking = false;
+  g.save();
+  const wash = g.createRadialGradient(cx, cy, 70, cx, cy, 860);
+  wash.addColorStop(0, centerColor);
+  wash.addColorStop(1, edgeColor);
+  g.fillStyle = wash;
+  g.fillRect(-240, -180, 1760, 1080);
+  fillPaperGrain(g, -60, -40, 1400, 620, 37, 520, 0.09);
+  g.restore();
+
+  withScreenSpace(c, () => {
+    g.save();
+    g.strokeStyle = 'rgba(255,243,216,0.16)';
+    g.lineWidth = 2;
+    g.strokeRect(44, 108, 1192, 434);
+
+    g.fillStyle = '#b88b5a';
+    g.fillRect(-160, 562, 1600, 8);
+    g.fillStyle = 'rgba(255,244,218,0.45)';
+    g.fillRect(-160, 562, 1600, 2);
+    const apron = g.createLinearGradient(0, 570, 0, 720);
+    apron.addColorStop(0, '#462f1f');
+    apron.addColorStop(1, '#2f1e13');
+    g.fillStyle = apron;
+    g.fillRect(-160, 570, 1600, 220);
+    fillPaperGrain(g, 0, 572, 1280, 146, 91, 180, 0.045);
+    g.restore();
+  });
+
+  c.stage.tracking = prev;
+}
+
 export function drawPapercutClinicBackdrop(c: ShotContext) {
   const g = c.stage.g;
   const prev = c.stage.tracking;
@@ -563,7 +639,7 @@ export function drawPapercutClinicBackdrop(c: ShotContext) {
   wallGrad.addColorStop(0.55, '#f1e7d2');
   wallGrad.addColorStop(1, '#e7dac1');
   g.fillStyle = wallGrad;
-  g.fillRect(-100, -60, 1480, 820);
+  g.fillRect(-240, -180, 1760, 1080);
   fillPaperGrain(g, -60, -40, 1400, 560, 101, 420, 0.06);
 
   // Soft sage wainscoting paper sheet
@@ -572,7 +648,7 @@ export function drawPapercutClinicBackdrop(c: ShotContext) {
   g.shadowBlur = 8;
   g.shadowOffsetY = -2;
   g.fillStyle = '#d8e4dc';
-  g.fillRect(-100, 342, 1480, 210);
+  g.fillRect(-160, 342, 1600, 224);
   g.restore();
   g.save();
   g.strokeStyle = 'rgba(88,114,98,0.12)';
@@ -580,11 +656,11 @@ export function drawPapercutClinicBackdrop(c: ShotContext) {
   for (let wx = -40; wx <= 1320; wx += 76) {
     g.beginPath();
     g.moveTo(wx, 348);
-    g.lineTo(wx, 544);
+    g.lineTo(wx, 558);
     g.stroke();
   }
   g.restore();
-  fillPaperGrain(g, -60, 348, 1400, 196, 207, 220, 0.055);
+  fillPaperGrain(g, -60, 348, 1400, 206, 207, 220, 0.055);
 
   // Cream cardstock dado moulding strip
   g.save();
@@ -592,10 +668,10 @@ export function drawPapercutClinicBackdrop(c: ShotContext) {
   g.shadowBlur = 6;
   g.shadowOffsetY = 3;
   g.fillStyle = '#fbf6eb';
-  g.fillRect(-100, 330, 1480, 15);
+  g.fillRect(-160, 330, 1600, 15);
   g.restore();
   g.fillStyle = '#fffdf7';
-  g.fillRect(-100, 330, 1480, 2);
+  g.fillRect(-160, 330, 1600, 2);
 
   // Framed layered cardstock botanical relief on upper-right wall
   g.save();
@@ -670,11 +746,23 @@ export function drawPapercutClinicBackdrop(c: ShotContext) {
   g.restore();
   g.restore();
 
+  // Default dark walnut bottom apron (y=562..780) so omitting drawPapercutDesk never leaves
+  // pale cream wall under captions; drawPapercutDesk cleanly paints over this when called.
+  g.fillStyle = '#b48659';
+  g.fillRect(-160, 558, 1600, 14);
+  g.fillStyle = '#f7e5c5';
+  g.fillRect(-160, 558, 1600, 2);
+  const apronGrad = g.createLinearGradient(0, 572, 0, 740);
+  apronGrad.addColorStop(0, '#63432b');
+  apronGrad.addColorStop(1, '#4c321e');
+  g.fillStyle = apronGrad;
+  g.fillRect(-160, 572, 1600, 220);
+
   const vig = g.createRadialGradient(640, 340, 290, 640, 360, 820);
   vig.addColorStop(0, 'rgba(72,54,32,0)');
   vig.addColorStop(1, 'rgba(72,54,32,0.10)');
   g.fillStyle = vig;
-  g.fillRect(-100, -60, 1480, 820);
+  g.fillRect(-240, -180, 1760, 1080);
   g.restore();
   c.stage.tracking = prev;
 }
@@ -1382,7 +1470,7 @@ function _splitBalancedCardLines(
 }
 
 /**
- * Centered top stage heading that preserves full grammatical titles (no 22-char mid-word slice)
+ * Centered top stage heading pinned to screen coordinates that preserves full grammatical titles
  * while fitting strictly within maxWidth=940 (x=170..1110, clear of top-left brand badge x<146, G11).
  */
 export function drawFittedStageHeading(
@@ -1415,16 +1503,19 @@ export function drawFittedStageHeading(
   });
   if (!c.clean) {
     const fg = opts.dark ? (opts.lightColor ?? '#fff3d8') : (opts.darkColor ?? '#163f3a');
-    c.stage.text(headingText, opts.x ?? 640, opts.y ?? 86, fitted.size, fg, {
-      weight: 800,
-      owner: opts.owner ?? 'heading',
+    withScreenSpace(c, () => {
+      c.stage.text(headingText, opts.x ?? 640, opts.y ?? 86, fitted.size, fg, {
+        weight: 800,
+        placement: 'screen',
+        owner: opts.owner ?? 'heading',
+      });
     });
   }
   return fitted;
 }
 
 /**
- * Subtitle-safe stage note (y <= 520) with automatic warm-cream contrast (#fff3d8)
+ * Screen-pinned subtitle-safe stage note (y <= 520) with automatic warm-cream contrast (#fff3d8)
  * when rendered over dark mats (G10).
  */
 export function drawFittedStageNote(
@@ -1451,9 +1542,12 @@ export function drawFittedStageNote(
     weight,
   });
   if (!c.clean) {
-    c.stage.text(noteText, x, safeY, fitted.size, resolvedColor, {
-      weight,
-      owner: opts.owner ?? noteText,
+    withScreenSpace(c, () => {
+      c.stage.text(noteText, x, safeY, fitted.size, resolvedColor, {
+        weight,
+        placement: 'screen',
+        owner: opts.owner ?? noteText,
+      });
     });
   }
   return { size: fitted.size, width: fitted.width, safeY, color: resolvedColor };

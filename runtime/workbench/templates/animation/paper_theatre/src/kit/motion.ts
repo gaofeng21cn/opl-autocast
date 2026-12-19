@@ -504,16 +504,22 @@ export function handmade(
 
 // Camera moves. These return a camera target for one shot; the director owns
 // when a shot pushes in, pans with an object or drifts. Amounts are relative.
+const STAGE_CAMERA_ANCHOR: Point = { x: 640, y: 302.4 };
+
 export function pushIn(
   t: number,
   start: number,
   end: number,
   from = 1,
   to = 1.22,
-  target: Point = { x: 640, y: 306 },
+  target: Point = STAGE_CAMERA_ANCHOR,
 ): Camera {
   const p = smooth(phase(t, start, end));
-  return { x: mix(640, target.x, p), y: mix(306, target.y, p), zoom: mix(from, to, p) };
+  return {
+    x: mix(STAGE_CAMERA_ANCHOR.x, target.x, p),
+    y: mix(STAGE_CAMERA_ANCHOR.y, target.y, p),
+    zoom: mix(from, to, p),
+  };
 }
 export function panWith(
   t: number,
@@ -532,7 +538,7 @@ export function pullOut(
   end: number,
   from = 1.24,
   to = 1,
-  target: Point = { x: 640, y: 306 },
+  target: Point = STAGE_CAMERA_ANCHOR,
 ): Camera {
   return pushIn(t, start, end, from, to, target);
 }
@@ -544,15 +550,15 @@ export function tiltDrift(
 ): Camera {
   const p = smooth(phase(t, start, end));
   return {
-    x: 640 + Math.sin(p * Math.PI) * 9,
-    y: 306 + Math.sin(p * Math.PI * 0.7) * 5,
-    zoom: 1 + p * 0.012,
+    x: STAGE_CAMERA_ANCHOR.x + Math.sin(p * Math.PI) * 9,
+    y: STAGE_CAMERA_ANCHOR.y + Math.sin(p * Math.PI * 0.7) * 5,
+    zoom: 1.045 + p * 0.012,
     rotation: (degrees * Math.PI / 180) * Math.sin(p * Math.PI),
   };
 }
 
 // Focus a world point onto a chosen screen offset (relative to Stage.camera's
-// default focus center `(640, 306)`), so zooming in never pushes subjects into
+// default focus center `(640, 302.4)`), so zooming in never pushes subjects into
 // the lower subtitle band or over a co-present presenter.
 export function focusOn(
   t: number,
@@ -582,7 +588,7 @@ export function gentleDrift(
   end: number,
   fromZoom = 1,
   toZoom = 1.045,
-  target: Point = { x: 640, y: 306 },
+  target: Point = STAGE_CAMERA_ANCHOR,
 ): Camera {
   const p = progress(t, start, end);
   return {

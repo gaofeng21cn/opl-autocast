@@ -107,6 +107,7 @@ export type ShotContext = {
   t: number;
   globalTime: number;
   beat: Beat;
+  score?: Score;
   performanceStates: ActingState[];
   actingProfiles: Record<string, ActingProfile>;
   clean: boolean;
@@ -127,7 +128,7 @@ export type Brand = {
   accent: string;
   paper: string;
 };
-export type Layout = { subjects: Rect[]; text: Rect[]; subtitle?: Rect };
+export type Layout = { subjects: Rect[]; text: Rect[]; subtitle?: Rect; brand?: Rect };
 declare global {
   interface Window {
     __ready: Promise<void>;

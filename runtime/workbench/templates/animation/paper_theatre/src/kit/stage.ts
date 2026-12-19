@@ -1,19 +1,92 @@
-import type { Asset, Camera, Layout, Point, Pose, Rect } from "./types";
-import { textBox, type CardTitleOptions } from "./labels";
-import { hash } from "./motion";
-import { humanImageWidth } from './humanScale';
+import type { Asset, Camera, Layout, Point, Pose, Rect } from "./types.ts";
+import { textBox, type CardTitleOptions } from "./labels.ts";
+import { hash } from "./motion.ts";
+import { humanImageWidth } from "./humanScale.ts";
+export const CAMERA_ANCHOR_Y_RATIO = 0.42;
+
 export class Stage {
   readonly images: Record<string, HTMLImageElement> = {};
   readonly assets: Record<string, Asset> = {};
   private extents: Record<string, Rect> = {};
   private layoutData: Layout = { subjects: [], text: [] };
   private clips: Rect[] = [];
+  readonly g: CanvasRenderingContext2D;
+  readonly width: number;
+  readonly height: number;
   tracking = true;
   constructor(
-    readonly g: CanvasRenderingContext2D,
-    readonly width = 1280,
-    readonly height = 720,
-  ) {}
+    g: CanvasRenderingContext2D,
+    width = 1280,
+    height = 720,
+  ) {
+    this.g = g;
+    this.width = width;
+    this.height = height;
+  }
+  defaultCamera(): Camera {
+    return {
+      x: this.width / 2,
+      y: this.height * CAMERA_ANCHOR_Y_RATIO,
+      zoom: 1,
+    };
+  }
+  /**
+   * Clamp camera frustum so the authored [0..width] x [0..height] stage always covers
+   * all four viewport corners under translation, zoom, and tilt without exposing
+   * raw #e9e4d8 background margins or shifting headings into the top-left brand badge.
+   */
+  clampCamera(c: Camera, opts?: { clamp?: boolean }): Camera {
+    if (opts?.clamp === false) return c;
+    const w = this.width;
+    const h = this.height;
+    const ax = w / 2;
+    const ay = h * CAMERA_ANCHOR_Y_RATIO;
+    const rot = Number.isFinite(c.rotation) ? (c.rotation as number) : 0;
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    const corners: [number, number][] = [
+      [-ax, -ay],
+      [w - ax, -ay],
+      [-ax, h - ay],
+      [w - ax, h - ay],
+    ];
+    const rx = corners.map(([dx, dy]) => dx * cos + dy * sin);
+    const ry = corners.map(([dx, dy]) => -dx * sin + dy * cos);
+    const minRx = Math.min(...rx);
+    const maxRx = Math.max(...rx);
+    const minRy = Math.min(...ry);
+    const maxRy = Math.max(...ry);
+    const minZoom = Math.max(1, (maxRx - minRx) / Math.max(1, w), (maxRy - minRy) / Math.max(1, h));
+    const rawZoom = Number.isFinite(c.zoom) ? c.zoom : 1;
+    const safeZoom = Math.max(minZoom, rawZoom);
+    const minX = -minRx / safeZoom;
+    const maxX = w - maxRx / safeZoom;
+    const minY = -minRy / safeZoom;
+    const maxY = h - maxRy / safeZoom;
+    const rawX = Number.isFinite(c.x) ? c.x : ax;
+    const rawY = Number.isFinite(c.y) ? c.y : ay;
+    const clampedX = minX <= maxX ? Math.min(maxX, Math.max(minX, rawX)) : (minX + maxX) / 2;
+    const clampedY = minY <= maxY ? Math.min(maxY, Math.max(minY, rawY)) : (minY + maxY) / 2;
+    return {
+      ...c,
+      x: clampedX,
+      y: clampedY,
+      zoom: safeZoom,
+      ...(c.rotation !== undefined ? { rotation: rot } : {}),
+    };
+  }
+  screen(draw: () => void) {
+    const g = this.g;
+    g.save();
+    try {
+      if (typeof g.setTransform === "function") {
+        g.setTransform(1, 0, 0, 1, 0, 0);
+      }
+      draw();
+    } finally {
+      g.restore();
+    }
+  }
   async load(list: Asset[]) {
     const imageExtRe = /\.(png|jpe?g|webp|gif|svg|avif)(?:$|[?#])/i;
     await Promise.all(
@@ -96,14 +169,15 @@ export class Stage {
       g.restore();
     }
   }
-  camera(c: Camera, draw: () => void) {
+  camera(c: Camera, draw: () => void, opts?: { clamp?: boolean }) {
+    const safe = this.clampCamera(c, opts);
     const g = this.g;
     g.save();
     try {
-      g.translate(this.width / 2, this.height * 0.42);
-      if (c.rotation) g.rotate(c.rotation);
-      g.scale(c.zoom, c.zoom);
-      g.translate(-c.x, -c.y);
+      g.translate(this.width / 2, this.height * CAMERA_ANCHOR_Y_RATIO);
+      if (safe.rotation) g.rotate(safe.rotation);
+      g.scale(safe.zoom, safe.zoom);
+      g.translate(-safe.x, -safe.y);
       draw();
     } finally {
       g.restore();
