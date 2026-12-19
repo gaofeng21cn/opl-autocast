@@ -89,10 +89,14 @@ def resolve_f0_guard_limits(ref_f0_med: float | None, runtime_profile: dict) -> 
     """Compute speaker-anchored F0 guard limits from reference pitch and runtime overrides."""
     anchor = float(ref_f0_med) if (ref_f0_med and ref_f0_med > 0) else 185.0
     return {
-        "max_median_hz": float(runtime_profile.get("f0_max_median_hz", min(232.0, round(anchor * 1.24, 1)))),
-        "min_median_hz": float(runtime_profile.get("f0_min_median_hz", max(125.0, round(anchor * 0.80, 1)))),
-        "max_p98_hz": float(runtime_profile.get("f0_max_p98_hz", min(290.0, round(anchor * 1.56, 1)))),
-        "max_jump_semitones": float(runtime_profile.get("f0_max_beat_jump_semitones", 3.0)),
+        "max_median_hz": float(
+            runtime_profile.get("f0_max_median_hz", min(285.0, max(232.0, round(anchor * 1.26, 1))))
+        ),
+        "min_median_hz": float(runtime_profile.get("f0_min_median_hz", max(82.0, round(anchor * 0.78, 1)))),
+        "max_p98_hz": float(
+            runtime_profile.get("f0_max_p98_hz", min(365.0, max(290.0, round(anchor * 1.62, 1))))
+        ),
+        "max_jump_semitones": float(runtime_profile.get("f0_max_beat_jump_semitones", 3.2)),
         "max_retries": max(0, int(runtime_profile.get("f0_max_retries", 3))),
     }
 
@@ -269,8 +273,10 @@ def main() -> None:
             prompt_wav_path=prompt_wav,
             reference_wav_path=reference,
         )
+        ref_only_prompt_cache = None
     else:
         prompt_cache = model.tts_model.build_prompt_cache(reference_wav_path=reference)
+        ref_only_prompt_cache = prompt_cache
     sync()
     print(
         json.dumps(
@@ -302,7 +308,18 @@ def main() -> None:
         started = time.perf_counter()
         model_text = beat.get("model_text", beat.get("text", ""))
         beat_direction = (beat.get("direction") or "").strip() or direction
-        prompt = build_target_text(model_text, beat_direction, prompt_text)
+        beat_prompt_text = (
+            str(beat["prompt_text"]).strip()
+            if "prompt_text" in beat and beat["prompt_text"] is not None
+            else prompt_text
+        )
+        if not beat_prompt_text and prompt_text:
+            if ref_only_prompt_cache is None:
+                ref_only_prompt_cache = model.tts_model.build_prompt_cache(reference_wav_path=reference)
+            active_prompt_cache = ref_only_prompt_cache
+        else:
+            active_prompt_cache = prompt_cache
+        prompt = build_target_text(model_text, beat_direction, beat_prompt_text)
         anchor_med = float(np.median(accepted_medians)) if accepted_medians else ref_f0_med
 
         best_candidate: tuple[float, np.ndarray, dict, list[str], int] | None = None
@@ -319,7 +336,7 @@ def main() -> None:
             np.random.seed(attempt_seed)
             sync()
             wav, _, _ = model.tts_model.generate_with_prompt_cache(
-                target_text=prompt, prompt_cache=prompt_cache, **attempt_settings
+                target_text=prompt, prompt_cache=active_prompt_cache, **attempt_settings
             )
             audio = wav.squeeze(0).cpu().numpy()
             del wav

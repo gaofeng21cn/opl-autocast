@@ -1574,8 +1574,12 @@ def package(a):
         clone_or_copy(source, user / 'video.mp4')
         clone_or_copy(p / c['score'], record / 'score.json')
         clone_or_copy(p / c['narration'], record / 'narration.json')
+        def _srt_lines(q):
+            sub = str(q.get('subtext') or '').strip()
+            return f"{q['text']}\n{sub}" if sub else str(q['text'])
+
         (user / 'subtitles.srt').write_text(
-            "\n\n".join(f"{i + 1}\n{tc(q['start'])} --> {tc(q['end'])}\n{q['text']}"
+            "\n\n".join(f"{i + 1}\n{tc(q['start'])} --> {tc(q['end'])}\n{_srt_lines(q)}"
                          for i, q in enumerate(score['cues'])) + "\n", encoding='utf-8')
         if sha(user / 'video.mp4') != r['sha256']:
             raise ValueError("交付复制不一致")

@@ -1321,6 +1321,66 @@ export function fitCanvasFontSize(
   return { size: sz, width: w, fits: w <= maxWidth + 0.5 };
 }
 
+function _splitBalancedCardLines(
+  g: Pick<CanvasRenderingContext2D, 'save' | 'restore' | 'font' | 'measureText'>,
+  label: string,
+  availWidth: number,
+  startSize: number,
+  minSingleSize: number,
+  weight: number,
+): { lines: string[]; size: number; maxLineWidth: number } {
+  const single = fitCanvasFontSize(g, label, startSize, availWidth, {
+    minSize: minSingleSize,
+    weight,
+  });
+  if (single.fits) {
+    return { lines: [label], size: single.size, maxLineWidth: single.width };
+  }
+
+  const chars = Array.from(label.trim());
+  const mid = chars.length / 2;
+  const breakAfterRe = /^[ ·—\-/:：，、；,;)]$/;
+  const hangingEnd = new Set(['的', '了', '和', '与', '或', '在', '把', '让', '是', '不', '更', '(']);
+  const hangingStart = new Set(['的', '了', '着', '过', '。', '，', '、', '：', '；', '！', '？', '.', ',', ':', ';', ')', '”']);
+
+  let bestIdx = -1;
+  let bestScore = -Infinity;
+  for (let i = 2; i < chars.length - 2; i++) {
+    const prev = chars[i - 1];
+    const next = chars[i];
+    const isAsciiMidWord = /[A-Za-z0-9']/.test(prev) && /[A-Za-z0-9']/.test(next);
+    if (isAsciiMidWord) continue;
+    if (hangingStart.has(next)) continue;
+    let score = -Math.abs(i - mid) * 3;
+    if (prev === ' ') score += 45;
+    else if (breakAfterRe.test(prev)) score += 38;
+    if (hangingEnd.has(prev)) score -= 40;
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0) bestIdx = Math.max(1, Math.floor(mid));
+  const line1 = chars.slice(0, bestIdx).join('').trim();
+  const line2 = chars.slice(bestIdx).join('').trim();
+  if (!line1 || !line2) {
+    const shrunk = fitCanvasFontSize(g, label, minSingleSize, availWidth, { minSize: 11, weight });
+    return { lines: [label], size: shrunk.size, maxLineWidth: shrunk.width };
+  }
+
+  const twoLineStart = Math.min(startSize, 20);
+  const f1 = fitCanvasFontSize(g, line1, twoLineStart, availWidth, { minSize: 12, weight });
+  const f2 = fitCanvasFontSize(g, line2, twoLineStart, availWidth, { minSize: 12, weight });
+  const finalSize = Math.min(f1.size, f2.size);
+  const m1 = fitCanvasFontSize(g, line1, finalSize, availWidth, { minSize: finalSize, weight });
+  const m2 = fitCanvasFontSize(g, line2, finalSize, availWidth, { minSize: finalSize, weight });
+  return {
+    lines: [line1, line2],
+    size: finalSize,
+    maxLineWidth: Math.max(m1.width, m2.width),
+  };
+}
+
 /**
  * Centered top stage heading that preserves full grammatical titles (no 22-char mid-word slice)
  * while fitting strictly within maxWidth=940 (x=170..1110, clear of top-left brand badge x<146, G11).
@@ -1340,9 +1400,17 @@ export function drawFittedStageHeading(
   } = {},
 ): { size: number; width: number; fits: boolean } {
   const baseSz =
-    headingText.length > 24 ? 35 : headingText.length > 21 ? 38 : headingText.length > 18 ? 41 : 44;
+    headingText.length > 44
+      ? 31
+      : headingText.length > 24
+        ? 35
+        : headingText.length > 21
+          ? 38
+          : headingText.length > 18
+            ? 41
+            : 44;
   const fitted = fitCanvasFontSize(c.stage.g, headingText, baseSz, opts.maxWidth ?? 940, {
-    minSize: opts.minSize ?? 26,
+    minSize: opts.minSize ?? 20,
     weight: 800,
   });
   if (!c.clean) {
@@ -1378,8 +1446,8 @@ export function drawFittedStageNote(
   const safeY = Math.min(y, opts.maxY ?? 520);
   const weight = opts.weight ?? 760;
   const resolvedColor = opts.color ?? (opts.darkMat ? '#fff3d8' : '#163f3a');
-  const fitted = fitCanvasFontSize(c.stage.g, noteText, opts.size ?? 33, opts.maxWidth ?? 1120, {
-    minSize: opts.minSize ?? 20,
+  const fitted = fitCanvasFontSize(c.stage.g, noteText, opts.size ?? 33, opts.maxWidth ?? 1080, {
+    minSize: opts.minSize ?? 18,
     weight,
   });
   if (!c.clean) {
@@ -1408,39 +1476,60 @@ export function drawFittedPillTag(
     padX?: number;
     minSize?: number;
     height?: number;
+    maxWidth?: number;
   } = {},
-): { width: number; safeX: number; safeY: number; fontSize: number } | null {
+): { width: number; safeX: number; safeY: number; fontSize: number; lines?: string[] } | null {
   const at = opts.at ?? 0;
   if (at > 0 && c.t < at) return null;
-  const maxCardW = x > 700 ? 576 : x < 560 ? 670 : 840;
-  const padX = opts.padX ?? 52;
+  const defaultMaxW = x >= 970 ? 396 : x > 700 ? 576 : x < 560 ? 670 : 840;
+  const maxCardW = opts.maxWidth ?? defaultMaxW;
+  const padX = opts.padX ?? 48;
+  const minSingle = opts.minSize ?? 17;
   const baseSz = label.length > 22 ? 23 : label.length > 16 ? 25 : label.length > 13 ? 28 : 30;
-  const fitted = fitCanvasFontSize(c.stage.g, label, baseSz, maxCardW - padX, {
-    minSize: opts.minSize ?? 17,
+  const probe = fitCanvasFontSize(c.stage.g, label, baseSz, maxCardW - padX, {
+    minSize: minSingle,
     weight: 760,
   });
-  const autoW = Math.min(maxCardW, Math.max(w, Math.ceil(fitted.width + padX)));
-  const safeX = Math.min(Math.max(x, autoW / 2 + 36), 1280 - autoW / 2 - 36);
+  const autoW = probe.fits
+    ? Math.min(maxCardW, Math.max(w, Math.ceil(probe.width + padX)))
+    : maxCardW;
+  const availTextW = Math.max(120, autoW - padX);
+  const layout = _splitBalancedCardLines(c.stage.g, label, availTextW, baseSz, minSingle, 760);
+  const cardH = layout.lines.length > 1 ? Math.max(opts.height ?? 62, 78) : (opts.height ?? 62);
+  const edgeMargin = 82;
+  const safeX = Math.min(Math.max(x, autoW / 2 + edgeMargin), 1280 - autoW / 2 - edgeMargin);
   const safeY = Math.min(y, 494);
   const p = at > 0 ? springEase(Math.min(1, (c.t - at) * 2.2), 110, 18) : 1;
-  _contactShadow(c.stage.g, safeX, safeY + 33, autoW * 0.42, 8, 0.24);
+  _contactShadow(c.stage.g, safeX, safeY + cardH * 0.53, autoW * 0.42, 8, 0.24);
   c.stage.paper({
     x: safeX,
     y: safeY,
     w: autoW * (0.94 + 0.06 * p),
-    h: opts.height ?? 62,
+    h: cardH,
     rotation: 0,
     color: opts.fill ?? '#f7ebd2',
     lift: 4,
     seed: Math.round(safeX + safeY),
   });
   if (!c.clean) {
-    c.stage.text(label, safeX, safeY + 2, fitted.size, opts.fg ?? '#163f3a', {
-      weight: 760,
-      owner: label,
-    });
+    if (layout.lines.length === 1) {
+      c.stage.text(layout.lines[0], safeX, safeY + 2, layout.size, opts.fg ?? '#163f3a', {
+        weight: 760,
+        owner: label,
+      });
+    } else {
+      const gap = Math.round(layout.size * 0.68);
+      c.stage.text(layout.lines[0], safeX, safeY - gap + 1, layout.size, opts.fg ?? '#163f3a', {
+        weight: 760,
+        owner: label,
+      });
+      c.stage.text(layout.lines[1], safeX, safeY + gap + 2, layout.size, opts.fg ?? '#163f3a', {
+        weight: 760,
+        owner: label,
+      });
+    }
   }
-  return { width: autoW, safeX, safeY, fontSize: fitted.size };
+  return { width: autoW, safeX, safeY, fontSize: layout.size, lines: layout.lines };
 }
 
 /**
@@ -1460,19 +1549,27 @@ export function drawFittedChecklistCard(
     at?: number;
     badgeReserve?: number;
     minSize?: number;
+    maxWidth?: number;
   } = {},
-): { width: number; x: number; y: number; fontSize: number } | null {
+): { width: number; x: number; y: number; fontSize: number; lines?: string[] } | null {
   const at = opts.at ?? 0;
   if (at > 0 && c.t < at) return null;
-  const maxCardW = x > 700 ? 568 : 780;
-  const badgeReserve = opts.badgeReserve ?? 96;
+  const maxCardW = opts.maxWidth ?? (x > 700 ? 560 : 760);
+  const badgeReserve = opts.badgeReserve ?? 90;
+  const minSingle = opts.minSize ?? 17;
   const baseSz = label.length > 22 ? 22 : label.length > 16 ? 24 : label.length > 14 ? 26 : 28;
-  const fitted = fitCanvasFontSize(c.stage.g, label, baseSz, maxCardW - badgeReserve, {
-    minSize: opts.minSize ?? 17,
+  const probe = fitCanvasFontSize(c.stage.g, label, baseSz, maxCardW - badgeReserve, {
+    minSize: minSingle,
     weight: 760,
   });
-  const autoW = Math.min(maxCardW, Math.max(w, Math.ceil(fitted.width + badgeReserve)));
-  const safeX = Math.min(Math.max(x, autoW / 2 + 36), 1280 - autoW / 2 - 36);
+  const autoW = probe.fits
+    ? Math.min(maxCardW, Math.max(w, Math.ceil(probe.width + badgeReserve)))
+    : maxCardW;
+  const availTextW = Math.max(140, autoW - badgeReserve);
+  const layout = _splitBalancedCardLines(c.stage.g, label, availTextW, baseSz, minSingle, 760);
+  const cardH = layout.lines.length > 1 ? 80 : 66;
+  const edgeMargin = 82;
+  const safeX = Math.min(Math.max(x, autoW / 2 + edgeMargin), 1280 - autoW / 2 - edgeMargin);
   const safeY = Math.min(y, 492);
   const settled = landPose(
     c.t,
@@ -1483,29 +1580,44 @@ export function drawFittedChecklistCard(
   );
   const breath = shotBreath(c.t, c.beat, autoW, { ampY: 1.4, ampRot: 0.002 });
   const cy = Math.min(settled.y + breath.dy, 494);
-  _contactShadow(c.stage.g, settled.x, cy + 35, autoW * 0.44, 9, 0.27);
+  _contactShadow(c.stage.g, settled.x, cy + cardH * 0.53, autoW * 0.44, 9, 0.27);
   c.stage.paper({
     x: settled.x,
     y: cy,
     w: autoW,
-    h: 66,
+    h: cardH,
     rotation: breath.rotation,
     color: opts.fill ?? '#f8ebd3',
     lift: 4,
     seed: Math.round(settled.x + cy),
   });
-  circle(c, settled.x - autoW / 2 + 34, cy, 19, opts.accent ?? '#82b3a5', '#fff5de');
+  const badgeX = settled.x - autoW / 2 + 34;
+  circle(c, badgeX, cy, 19, opts.accent ?? '#82b3a5', '#fff5de');
   if (!c.clean) {
-    c.stage.text(badge, settled.x - autoW / 2 + 34, cy + 2, 20, '#fff7e2', {
+    const badgeFontSz = badge.length >= 3 ? 13 : badge.length === 2 ? 15.5 : 19.5;
+    c.stage.text(badge, badgeX, cy + 1.5, badgeFontSz, '#fff7e2', {
       weight: 800,
       owner: badge + label,
     });
-    c.stage.text(label, settled.x + 22, cy + 2, fitted.size, opts.fg ?? '#163f3a', {
-      weight: 760,
-      owner: label,
-    });
+    const textCenterX = settled.x + 23;
+    if (layout.lines.length === 1) {
+      c.stage.text(layout.lines[0], textCenterX, cy + 2, layout.size, opts.fg ?? '#163f3a', {
+        weight: 760,
+        owner: label,
+      });
+    } else {
+      const gap = Math.round(layout.size * 0.68);
+      c.stage.text(layout.lines[0], textCenterX, cy - gap + 1, layout.size, opts.fg ?? '#163f3a', {
+        weight: 760,
+        owner: label,
+      });
+      c.stage.text(layout.lines[1], textCenterX, cy + gap + 2, layout.size, opts.fg ?? '#163f3a', {
+        weight: 760,
+        owner: label,
+      });
+    }
   }
-  return { width: autoW, x: settled.x, y: cy, fontSize: fitted.size };
+  return { width: autoW, x: settled.x, y: cy, fontSize: layout.size, lines: layout.lines };
 }
 
 type BlendLayer = { canvas: CanvasImageSource; ctx: CanvasRenderingContext2D };

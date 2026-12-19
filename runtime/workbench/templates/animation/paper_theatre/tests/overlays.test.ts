@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { drawTopScholarlyNote, registerProtectedTerms, splitBalancedLines, wordBoundaries } from "../src/kit/overlays.ts";
+import { brandMark, caption, drawTopScholarlyNote, registerProtectedTerms, splitBalancedLines, wordBoundaries } from "../src/kit/overlays.ts";
 
 test("wordBoundaries protects compound Chinese medical terms and ASCII tokens", () => {
   const line = "回家每天坚持自主盆底肌训练才是真正省钱管用的一线主力";
@@ -54,4 +54,48 @@ test("splitBalancedLines keeps guillemet titles and custom registered proper nou
   fakeStage.clean = true;
   drawTopScholarlyNote(fakeStage, "不应在clean模式绘制");
   assert.equal(calls.length, 1);
+});
+
+test("brandMark adapts width for Latin titles and captions render selective two-tier subtext", () => {
+  const papers: Array<{ x: number; y: number; w: number; h: number }> = [];
+  const texts: Array<{ text: string; size: number; color: string }> = [];
+  const fakeStage: any = {
+    clean: false,
+    width: 1280,
+    height: 720,
+    tracking: true,
+    g: {
+      font: "760 17px sans-serif",
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      save() {}, restore() {}, beginPath() {}, roundRect() {}, rect() {}, fill() {}, stroke() {}, moveTo() {}, lineTo() {},
+      measureText: (t: string) => ({ width: t.length * 9.5, actualBoundingBoxLeft: t.length * 4.75, actualBoundingBoxRight: t.length * 4.75, actualBoundingBoxAscent: 12, actualBoundingBoxDescent: 4 }),
+      fillText: (t: string) => {
+        const m = /(\d+(?:\.\d+)?)px/.exec(fakeStage.g.font);
+        texts.push({ text: t, size: m ? Number(m[1]) : 0, color: String(fakeStage.g.fillStyle) });
+      },
+      strokeText() {},
+    },
+    group(_opts: any, fn: () => void) { fn(); },
+    paper(spec: { x: number; y: number; w: number; h: number }) { papers.push(spec); },
+    text(t: string, _x: number, _y: number, size: number, color: string) { texts.push({ text: t, size, color }); },
+  };
+  brandMark(fakeStage, { text: "Traveling Anthropologist", ink: "#254a48", accent: "#b55243", paper: "#f5eddc", enabled: true } as any);
+  assert.ok(papers[0].w > 118 && papers[0].w <= 212, `Latin brandMark width ${papers[0].w} must adapt within (118, 212]`);
+
+  texts.length = 0;
+  const cues = [
+    { start: 0, end: 3, text: "在意大利餐厅点菜先分清三种馆子" },
+    { start: 3, end: 7, text: "最正式的是正餐厅，而家常小馆最地道", subtext: "Il ristorante, la trattoria, e l'osteria." },
+  ];
+  caption(fakeStage, { cues } as any, 1.5);
+  assert.equal(texts.length, 1, "Mandarin-only cue without subtext must render crisp single-line Chinese");
+  assert.equal(texts[0].text, "在意大利餐厅点菜先分清三种馆子");
+
+  texts.length = 0;
+  caption(fakeStage, { cues } as any, 4.5);
+  assert.equal(texts.length, 2, "Foreign segment with subtext must render two-tier bilingual caption");
+  assert.equal(texts[0].text, "最正式的是正餐厅，而家常小馆最地道");
+  assert.equal(texts[1].text, "Il ristorante, la trattoria, e l'osteria.");
 });

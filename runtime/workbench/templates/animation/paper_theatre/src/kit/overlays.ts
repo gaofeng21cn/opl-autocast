@@ -1,35 +1,56 @@
 import type { Stage } from "./stage";
 import type { Brand, Score } from "./types";
 export function brandMark(s: Stage, brand: Brand) {
-  s.group({ x: 69, y: 44, rotation: -0.035 }, () => {
+  const g = s.g;
+  const isLatin = /[A-Za-z]/.test(brand.text) && !/[\u4e00-\u9fff]/.test(brand.text);
+  const maxBadgeW = isLatin ? 212 : 156;
+  const padX = isLatin ? 22 : 20;
+  let fontSize = isLatin ? (brand.text.length >= 18 ? 13 : 15) : (brand.text.length >= 7 ? 15 : 18);
+  g.save();
+  g.font = `700 ${fontSize}px "PingFang SC","Noto Sans CJK SC",sans-serif`;
+  let mainW = g.measureText(brand.text).width;
+  while (mainW + padX > maxBadgeW && fontSize > 11) {
+    fontSize -= 0.5;
+    g.font = `700 ${fontSize}px "PingFang SC","Noto Sans CJK SC",sans-serif`;
+    mainW = g.measureText(brand.text).width;
+  }
+  g.restore();
+
+  const w = Math.min(maxBadgeW, Math.max(97, Math.ceil(mainW + padX)));
+  const h = isLatin ? 38 : 40;
+  const cx = Math.round(brand.text.length >= 7 ? 14 + w / 2 : 69);
+  const cy = isLatin ? 38 : (brand.text.length >= 7 ? 42 : 44);
+
+  s.group({ x: cx, y: cy, rotation: -0.025 }, () => {
     s.paper({
       x: 0,
       y: 0,
-      w: 97,
-      h: 40,
+      w,
+      h,
       color: brand.paper,
       seed: 99,
       name: "brand",
     });
-    s.text(brand.text, 0, -1, 21, brand.ink);
-    const g = s.g;
-    g.strokeStyle = brand.accent;
-    g.lineWidth = 2;
-    g.beginPath();
-    g.moveTo(-29, 13);
-    g.lineTo(25, 12);
-    g.stroke();
+    s.text(brand.text, 0, -2, fontSize, brand.ink);
+    const sg = s.g;
+    sg.strokeStyle = brand.accent;
+    sg.lineWidth = 2;
+    sg.beginPath();
+    sg.moveTo(-w * 0.36, 11.5);
+    sg.lineTo(w * 0.36, 10.5);
+    sg.stroke();
   });
 }
 export function imprint(s: Stage, brand: Brand, x: number, y: number) {
-  s.group({ x, y, rotation: -0.1 }, () => {
+  const rx = Math.max(47, Math.min(76, Math.ceil(brand.text.length * 8.5 + 14)));
+  s.group({ x, y, rotation: -0.08 }, () => {
     const g = s.g;
     g.strokeStyle = brand.paper;
     g.lineWidth = 2.2;
     g.beginPath();
-    g.ellipse(0, 0, 47, 26, 0, 0, Math.PI * 2);
+    g.ellipse(0, 0, rx, 26, 0, 0, Math.PI * 2);
     g.stroke();
-    s.text(brand.text, 0, -1, 20, brand.paper);
+    s.text(brand.text, 0, -1, brand.text.length > 5 ? 15 : 20, brand.paper);
   });
 }
 const HANGING_END = new Set(["的", "了", "和", "与", "或", "在", "把", "让", "是", "并", "仍", "才", "不", "很", "更", "就", "得", "地", "被", "给"]);
@@ -149,10 +170,103 @@ function wrapCaptionLine(
   return splitBalancedLines(raw, (t) => g.measureText(t).width, targetW, hardMaxW);
 }
 
+function fitSingleCaptionFont(
+  g: CanvasRenderingContext2D,
+  text: string,
+  basePx: number,
+  minPx: number,
+  maxW: number,
+  weight: number,
+  family: string,
+): number {
+  let px = basePx;
+  g.font = `${weight} ${px}px ${family}`;
+  let w = g.measureText(text).width;
+  if (w > maxW && w > 0) {
+    px = Math.max(minPx, Math.floor((px * maxW) / w));
+    g.font = `${weight} ${px}px ${family}`;
+    while (g.measureText(text).width > maxW && px > minPx) {
+      px -= 1;
+      g.font = `${weight} ${px}px ${family}`;
+    }
+  }
+  return px;
+}
+
 export function caption(s: Stage, score: Score, t: number) {
   const c = score.cues.find((c) => t >= c.start && t < c.end);
   if (!c) return;
   const g = s.g;
+  const subRaw = typeof c.subtext === "string" ? c.subtext.trim() : "";
+  if (subRaw) {
+    g.save();
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    const primaryLine = c.text.replace(/\s*\r?\n\s*/g, " ").trim();
+    const maxWPrimary = Math.max(480, s.width - 136);
+    const maxWSub = Math.max(480, s.width - 116);
+    const primaryFam = '"PingFang SC","Noto Sans CJK SC",sans-serif';
+    const subFam = '"Avenir Next","Helvetica Neue","PingFang SC",sans-serif';
+    const yTop = s.height - 96;
+    const ySub = s.height - 50;
+
+    let luminance = 60;
+    try {
+      const samples = [yTop, ySub].flatMap((yy) =>
+        [0.25, 0.375, 0.5, 0.625, 0.75].map((x) => {
+          const d = g.getImageData(Math.round(s.width * x), yy, 1, 1).data;
+          return d[0] * 0.2126 + d[1] * 0.7152 + d[2] * 0.0722;
+        }),
+      );
+      luminance = samples.reduce((a, b) => a + b, 0) / samples.length;
+    } catch { /* Local rendering normally permits pixel reads. */ }
+    const dark = luminance < 152;
+
+    g.lineJoin = "round";
+    g.shadowColor = dark ? "rgba(0,0,0,.44)" : "rgba(255,253,247,.90)";
+    g.shadowBlur = 2;
+
+    const topPx = fitSingleCaptionFont(g, primaryLine, 31, 21, maxWPrimary, 700, primaryFam);
+    g.font = `700 ${topPx}px ${primaryFam}`;
+    g.lineWidth = 5.2;
+    g.strokeStyle = dark ? "rgba(10,20,18,.98)" : "rgba(255,253,247,.98)";
+    g.fillStyle = dark ? "#fffdf5" : "#081715";
+    g.strokeText(primaryLine, s.width / 2, yTop);
+    g.fillText(primaryLine, s.width / 2, yTop);
+    const mTop = g.measureText(primaryLine);
+
+    const subPx = fitSingleCaptionFont(g, subRaw, 22, 16, maxWSub, 700, subFam);
+    g.font = `700 ${subPx}px ${subFam}`;
+    g.lineWidth = 4.6;
+    g.strokeStyle = dark ? "rgba(10,20,18,.98)" : "rgba(255,253,247,.98)";
+    g.fillStyle = dark ? "#f5dfa8" : "#1c3833";
+    g.strokeText(subRaw, s.width / 2, ySub);
+    g.fillText(subRaw, s.width / 2, ySub);
+    const mSub = g.measureText(subRaw);
+
+    g.shadowColor = "transparent";
+    g.shadowBlur = 0;
+    const pad = 5.2 / 2 + 5;
+    const left = Math.max(
+      Math.max(mTop.width / 2, mTop.actualBoundingBoxLeft),
+      Math.max(mSub.width / 2, mSub.actualBoundingBoxLeft),
+    ) + pad;
+    const right = Math.max(
+      Math.max(mTop.width / 2, mTop.actualBoundingBoxRight),
+      Math.max(mSub.width / 2, mSub.actualBoundingBoxRight),
+    ) + pad;
+    const top = Math.min(yTop - Math.ceil(topPx * 0.62) - pad, yTop - mTop.actualBoundingBoxAscent - pad);
+    const bottom = Math.max(ySub + Math.ceil(subPx * 0.56) + pad, ySub + mSub.actualBoundingBoxDescent + pad);
+    const rect = {
+      x: s.width / 2 - left,
+      y: top,
+      w: left + right,
+      h: bottom - top,
+      name: `${primaryLine}\n${subRaw}`,
+    };
+    g.restore();
+    return rect;
+  }
   g.save();
   g.font = '700 38px "PingFang SC",sans-serif';
   g.textAlign = "center";

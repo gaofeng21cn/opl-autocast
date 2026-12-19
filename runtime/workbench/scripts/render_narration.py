@@ -129,18 +129,18 @@ def voxcpm_text(value):
         # Numbers and units may also carry an explicit Mandarin reading, while
         # the editorial text retains the original digits (e.g. <5mg|WU3 HAO2 KE4>).
         numbered = all(VOXCPM_PINYIN.fullmatch(token) for token in tokens)
-        if re.search(r"[\u3400-\u9fff]", word) or numbered and all(
-            token.lower().replace("ü", "v")[:-1] in PINYIN_SYLLABLES
-            for token in tokens
+        if re.search(r"[\u3400-\u9fff]", word) or (
+            numbered
+            and all(
+                token.lower().replace("ü", "v")[:-1] in PINYIN_SYLLABLES
+                for token in tokens
+            )
         ):
             return "".join(f"{{{_voxcpm_pinyin_token(token, word)}}}" for token in tokens)
-        tokens = [token.upper() for token in tokens]
-        for token in tokens:
-            if token not in CMU_CONSONANTS and not (
-                token[-1:] in ("0", "1", "2") and token[:-1] in CMU_VOWELS
-            ):
-                raise ValueError(f"VoxCPM 英文 CMU 音素无效 {token!r}（{word}）")
-        return "{" + " ".join(tokens) + "}"
+        raise ValueError(
+            f"VoxCPM2 原生花括号 {{...}} 仅支持中文带调拼音（如 <茶|CHA2>、<5mg|WU3 HAO2 KE4>），"
+            f"不支持英文 CMU 音素 {phones!r}（{word}）；外语词汇请直接书写原语种拼写或使用 segments 分语种合成"
+        )
 
     validate_annotations(value)
     converted = ANNOTATION.sub(replace, value)
@@ -293,17 +293,36 @@ def synthesize(
             if not 0.5 <= pitch_shift_ratio <= 2.0:
                 raise ValueError(f"pitch_shift_ratio 超出安全范围 [0.5, 2.0]: {pitch_shift_ratio}")
             settings["pitch_shift_ratio"] = pitch_shift_ratio
+        explicit_prompt_text = (
+            prompt_text_override is not None or "prompt_text" in narration_doc
+        )
         prompt_text_val = (
             prompt_text_override
             if prompt_text_override is not None
+            else narration_doc.get("prompt_text")
+            if "prompt_text" in narration_doc
             else (
                 style_profile.get("prompt_text")
                 if style_profile and "prompt_text" in style_profile
                 else voice.get("prompt_text")
             )
         )
+        primary_lang = str(settings.get("language", "zh")).strip().lower().split("-")[0]
+        is_chinese_primary = primary_lang in ("zh", "cmn", "yue")
+        if (
+            not explicit_prompt_text
+            and not is_chinese_primary
+            and prompt_text_val
+            and re.search(r"[\u3400-\u9fff]", str(prompt_text_val))
+        ):
+            # Cross-lingual continuation guard: Mandarin prompt_text forces continuation
+            # mode and suppresses parenthesized (direction). Clear CJK prompt_text on
+            # foreign-language tracks so VoxCPM2 uses pure <ref_start>..<ref_end> timbre
+            # cloning plus the target-language style direction.
+            prompt_text_val = ""
         prompt_wav_val = (
             prompt_wav_override
+            or narration_doc.get("prompt_wav_path")
             or (style_profile.get("prompt_wav_path") if style_profile else None)
             or voice.get("prompt_wav_path")
         )
@@ -320,7 +339,7 @@ def synthesize(
             runtime_profile=rt_profile,
             pronunciation_control="voxcpm_native_pinyin_braces_with_required_listening",
         )
-        if prompt_text_val:
+        if prompt_text_val and str(prompt_text_val).strip():
             p_wav = locate(prompt_wav_val) if prompt_wav_val else settings["reference"]
             settings["prompt_text"] = str(prompt_text_val).strip()
             settings["prompt_wav_path"] = p_wav
@@ -375,7 +394,20 @@ def synthesize(
                 all_controls.extend(s_controls)
                 s_dir = str(seg.get("direction") or b.get("direction") or settings["direction"]).strip()
                 s_lang = str(seg.get("lang") or b.get("lang") or settings["language"]).strip()
-                s_cache_in = {"text": seg_obj["text"], "settings": {**settings, "direction": s_dir, "language": s_lang}}
+                s_primary = s_lang.lower().split("-")[0]
+                s_clear_cjk_prompt = (
+                    s_primary not in ("zh", "cmn", "yue")
+                    and bool(settings.get("prompt_text"))
+                    and bool(re.search(r"[\u3400-\u9fff]", str(settings.get("prompt_text", ""))))
+                )
+                s_eff_settings = {**settings, "direction": s_dir, "language": s_lang}
+                if s_clear_cjk_prompt:
+                    s_eff_settings = {
+                        k: v
+                        for k, v in s_eff_settings.items()
+                        if k not in ("prompt_text", "prompt_wav_path", "prompt_wav_sha256")
+                    }
+                s_cache_in = {"text": seg_obj["text"], "settings": s_eff_settings}
                 if s_spoken != seg_obj["text"]:
                     s_cache_in["tts_text"] = s_spoken
                 if s_actual != s_spoken:
@@ -396,14 +428,17 @@ def synthesize(
                     )
                 if not s_valid or (force and (not selected or b["id"] in selected)):
                     s_target.parent.mkdir(exist_ok=True)
-                    jobs.append({
+                    job_row = {
                         **seg_obj,
                         "direction": s_dir,
                         "lang": s_lang,
                         "model_text": s_actual,
                         "output": str(s_target),
                         "key": s_key,
-                    })
+                    }
+                    if s_clear_cjk_prompt:
+                        job_row["prompt_text"] = ""
+                    jobs.append(job_row)
                 sub_entries.append({
                     **seg,
                     "sub_id": seg_obj["id"],

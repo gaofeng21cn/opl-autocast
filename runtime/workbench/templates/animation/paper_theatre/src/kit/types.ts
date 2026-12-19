@@ -82,11 +82,17 @@ export type Sound = {
   gain?: number;
   offset?: number;
 };
+export type Cue = {
+  start: number;
+  end: number;
+  text: string;
+  subtext?: string;
+};
 export type Score = {
   fps: number;
   duration: number;
   shots: Beat[];
-  cues: { start: number; end: number; text: string }[];
+  cues: Cue[];
   sounds: Sound[];
   style?: AnimationStyleSelection;
 };

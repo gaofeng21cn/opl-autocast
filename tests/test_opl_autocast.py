@@ -136,5 +136,25 @@ class TestOplAutocast(unittest.TestCase):
             self.assertEqual(bundle["duration_seconds"], 142.5)
 
 
+    def test_multilingual_bilingual_srt_and_cmu_retirement(self) -> None:
+        sys.path.insert(0, str(ROOT / "runtime/workbench/scripts"))
+        import render_narration as rn
+        import zero_split_guard as zsg
+
+        with self.assertRaisesRegex(ValueError, "不支持英文 CMU 音素"):
+            rn.voxcpm_text("<hello|HH AH0 L OW1>")
+        self.assertEqual(rn.voxcpm_text("<茶|CHA2>"), "{cha2}")
+
+        bilingual_srt = (
+            "1\n00:00:00,000 --> 00:00:04,200\n"
+            "陆路丝绸之路把“茶”的发音传向欧亚大陆\n"
+            "Overland Silk Road caravans carried the northern Mandarin word Cha across Eurasia.\n\n"
+            "2\n00:00:04,200 --> 00:00:08,000\n"
+            "在意大利餐厅点菜先分清三种馆子\n"
+        )
+        rep = zsg.audit_srt_zero_split(bilingual_srt, protected_terms=["丝绸之路", "意大利餐厅"])
+        self.assertTrue(rep["ok"], f"Expected bilingual + selective single-line SRT to pass: {rep}")
+
+
 if __name__ == "__main__":
     unittest.main()

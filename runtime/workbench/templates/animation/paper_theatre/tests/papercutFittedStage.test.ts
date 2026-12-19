@@ -180,3 +180,21 @@ test('drawAdaptiveRevealOrCompare lays out mismatched aspect-ratio pairs side by
   assert.ok(bounds[0].y + bounds[0].h <= 454.5 && bounds[1].y + bounds[1].h <= 454.5);
   assert.equal(drawnImages.length, 2);
 });
+
+test('drawFittedChecklistCard and drawFittedPillTag wrap long English cards into 2 balanced word-boundary lines and clamp x<=1198', () => {
+  const { ctx, papers, texts } = createMockContext();
+  const longEnglish = 'Early non-contrast head CT misses over 50% of posterior fossa strokes in acute vertigo';
+  const card = drawFittedChecklistCard(ctx, '01', longEnglish, 980, 320, 430);
+  assert.ok(card);
+  const paperRect = papers[papers.length - 1];
+  const rightEdge = paperRect.x + paperRect.w / 2;
+  assert.ok(rightEdge <= 1198.5, `card right edge ${rightEdge} must clamp inside x<=1198`);
+  assert.ok(paperRect.h >= 76, `2-line wrapped card height ${paperRect.h} must expand >=76`);
+  assert.ok(texts.length >= 3, 'badge + 2 wrapped text lines expected');
+
+  const rightColPill = drawFittedPillTag(ctx, 'Osteria: Casual Wine & Simple Daily Plates', 1030, 430, 460);
+  assert.ok(rightColPill);
+  const pillRect = papers[papers.length - 1];
+  assert.ok(pillRect.w <= 396, `3-column right pill width ${pillRect.w} at x>=970 must cap <=396`);
+  assert.ok(pillRect.x + pillRect.w / 2 <= 1198.5, 'right pill must never overflow inner mat border');
+});
