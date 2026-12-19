@@ -186,9 +186,22 @@ def cmd_audit_episode(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_audit_narration(args: argparse.Namespace) -> int:
+    guard = WORKBENCH_ROOT / "scripts/narration_text_guard.py"
+    cmd = [sys.executable, str(guard), "--narration", str(args.narration.resolve())]
+    if args.normalize:
+        cmd.append("--normalize")
+    if args.language:
+        cmd.extend(["--language", args.language])
+    if args.strict_warnings:
+        cmd.append("--strict-warnings")
+    cp = subprocess.run(cmd, text=True)
+    return cp.returncode
+
+
 def cmd_audit_zero_split(args: argparse.Namespace) -> int:
     guard = WORKBENCH_ROOT / "scripts/zero_split_guard.py"
-    cmd = [sys.executable, str(guard), "--srt", str(args.srt.resolve())]
+    cmd = [sys.executable, str(guard), "--srt", str(args.srt.resolve()), "--max-line-units", str(args.max_line_units)]
     if args.terms:
         cmd.extend(["--terms", str(args.terms.resolve())])
     for t in args.term:
@@ -328,10 +341,18 @@ def main() -> int:
     p_aud.add_argument("--duration-profile", default="narrative_chapter")
     p_aud.set_defaults(func=cmd_audit_episode)
 
+    p_nar = sub.add_parser("audit-narration")
+    p_nar.add_argument("--narration", type=Path, required=True)
+    p_nar.add_argument("--normalize", action="store_true")
+    p_nar.add_argument("--language", default="")
+    p_nar.add_argument("--strict-warnings", action="store_true")
+    p_nar.set_defaults(func=cmd_audit_narration)
+
     p_zs = sub.add_parser("audit-zero-split")
     p_zs.add_argument("--srt", type=Path, required=True)
     p_zs.add_argument("--terms", type=Path, default=None)
     p_zs.add_argument("--term", action="append", default=[])
+    p_zs.add_argument("--max-line-units", type=float, default=21.5)
     p_zs.set_defaults(func=cmd_audit_zero_split)
 
     p_mix = sub.add_parser("mix-looped-bgm")

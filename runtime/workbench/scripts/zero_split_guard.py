@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""3-Layer Proper-Noun, Compound-Word & Guillemet Zero-Split Guard for OPL AutoCast."""
+"""3-Layer Proper-Noun, Numeral-Quantifier Compound, Guillemet & 20-Char Line-Length Zero-Split Guard for OPL AutoCast."""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +16,23 @@ except ModuleNotFoundError:
 HANGING_OPEN_AT_EOL = re.compile(r"[《“（(\[][ \t]*\n")
 HANGING_CLOSE_AT_SOL = re.compile(r"\n[ \t]*[》”）,。！？、：；,.!?;:\])]")
 
+# Automatically protect Chinese numeral + quantifier compounds (e.g. 一万两千只, 两千五百年, 三百八十公里, 近两百个)
+NUMERAL_QUANTIFIER_RE = re.compile(
+    r"[上下近数几整约超多半]?[零一二三四五六七八九十百千万亿两半点]+(?:多|余|来|几)?"
+    r"(?:个|只|件|条|座|块|粒|滴|克|斤|两|吨|米|尺|寸|里|公里|海里|年|万年|千年|百年|天|日|夜|月|岁|代|世|纪|世纪|"
+    r"倍|成|次|场|回|番|种|类|层|重|道|把|口|杯|碗|盘|罐|桶|船|艘|辆|匹|头|枚|张|片|卷|册|部|篇|首|句|字|人|名|位|户|家|国|城|邦|州|省)"
+)
+
+
+def display_char_units(line: str) -> float:
+    total = 0.0
+    for ch in line.strip():
+        if ord(ch) < 128:
+            total += 0.55
+        else:
+            total += 1.0
+    return round(total, 2)
+
 
 def parse_srt_blocks(srt_text: str) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
@@ -28,27 +45,43 @@ def parse_srt_blocks(srt_text: str) -> list[dict[str, Any]]:
     return blocks
 
 
-def audit_srt_zero_split(srt_text: str, protected_terms: list[str]) -> dict[str, Any]:
+def audit_srt_zero_split(
+    srt_text: str,
+    protected_terms: list[str],
+    max_line_units: float = 21.5,
+) -> dict[str, Any]:
     blocks = parse_srt_blocks(srt_text)
     full_flat = "".join(b["text"].replace("\n", "") for b in blocks)
+    auto_quantifier_terms = sorted(set(m.group(0) for m in NUMERAL_QUANTIFIER_RE.finditer(full_flat) if len(m.group(0)) >= 2))
+    effective_terms = list(dict.fromkeys([*protected_terms, *auto_quantifier_terms]))
+
     split_violations: list[dict[str, Any]] = []
     hanging_violations: list[dict[str, Any]] = []
+    line_length_violations: list[dict[str, Any]] = []
 
     for b in blocks:
         txt = b["text"]
         if HANGING_OPEN_AT_EOL.search(txt) or HANGING_CLOSE_AT_SOL.search(txt):
             hanging_violations.append({"cue": b["index"], "text": txt})
+        for line in txt.splitlines():
+            units = display_char_units(line)
+            if units > max_line_units:
+                line_length_violations.append({
+                    "cue": b["index"],
+                    "line": line,
+                    "units": units,
+                    "max_line_units": max_line_units,
+                })
         if "\n" in txt:
             flat_cue = txt.replace("\n", "")
-            for term in protected_terms:
+            for term in effective_terms:
                 if term and term in flat_cue and term not in txt:
                     split_violations.append({"kind": "intra_cue_line_wrap_split", "cue": b["index"], "term": term, "text": txt})
 
-    # Also detect terms broken across adjacent SRT cues
     cue_flats = [b["text"].replace("\n", "") for b in blocks]
     for idx in range(len(cue_flats) - 1):
         joined = cue_flats[idx] + cue_flats[idx + 1]
-        for term in protected_terms:
+        for term in effective_terms:
             if term and term in joined and term not in cue_flats[idx] and term not in cue_flats[idx + 1]:
                 split_violations.append({
                     "kind": "cross_cue_boundary_split",
@@ -56,14 +89,16 @@ def audit_srt_zero_split(srt_text: str, protected_terms: list[str]) -> dict[str,
                     "term": term,
                 })
 
-    ok = not split_violations and not hanging_violations
+    ok = not split_violations and not hanging_violations and not line_length_violations
     return {
         "ok": ok,
         "cue_count": len(blocks),
-        "protected_terms_checked": len(protected_terms),
-        "present_protected_terms": sum(1 for t in protected_terms if t and t in full_flat),
+        "protected_terms_checked": len(effective_terms),
+        "auto_numeral_quantifiers_checked": len(auto_quantifier_terms),
+        "present_protected_terms": sum(1 for t in effective_terms if t and t in full_flat),
         "split_violations": split_violations,
         "hanging_punctuation_violations": hanging_violations,
+        "line_length_violations": line_length_violations,
     }
 
 
@@ -88,10 +123,11 @@ def main() -> int:
     ap.add_argument("--srt", type=Path, required=True)
     ap.add_argument("--terms", type=Path, default=None)
     ap.add_argument("--term", action="append", default=[])
+    ap.add_argument("--max-line-units", type=float, default=21.5)
     args = ap.parse_args()
 
     terms = list(dict.fromkeys([*load_terms(args.terms), *args.term]))
-    report = audit_srt_zero_split(args.srt.read_text(encoding="utf-8"), terms)
+    report = audit_srt_zero_split(args.srt.read_text(encoding="utf-8"), terms, max_line_units=args.max_line_units)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["ok"] else 1
 

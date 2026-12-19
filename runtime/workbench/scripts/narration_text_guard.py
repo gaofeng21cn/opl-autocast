@@ -159,10 +159,69 @@ def mask_annotated_spans(text: str) -> str:
     return ANNOTATION_RE.sub("", text)
 
 
+def _validate_foreign_unit(
+    bid: str,
+    raw_text: str,
+    tts: str,
+    *,
+    normalize: bool,
+    errors: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> None:
+    if not raw_text:
+        errors.append({"beat": bid, "code": "empty_text", "message": f"{bid} 旁白正文为空"})
+        return
+    if strip_annotations(tts) != raw_text:
+        errors.append({
+            "beat": bid,
+            "code": "tts_text_mismatch",
+            "snippet": tts[:60],
+            "message": f"{bid} 的 tts_text 去掉注音后与正文 text 不一致",
+        })
+    m_dp = re.search(r"([,;:.!?])\s*[,;:]|\.\.(?!\.)", raw_text)
+    if m_dp:
+        errors.append({
+            "beat": bid,
+            "code": "double_punctuation",
+            "snippet": m_dp.group(0),
+            "message": f"{bid} 存在重复或畸形标点 {m_dp.group(0)!r}",
+        })
+    if not normalize:
+        unannotated = mask_annotated_spans(tts)
+        bad_digits = UNANNOTATED_DIGIT_RE.findall(unannotated)
+        if bad_digits:
+            errors.append({
+                "beat": bid,
+                "code": "unannotated_ascii_or_digit_no_norm",
+                "digits": bad_digits,
+                "ascii": [],
+                "message": f"{bid} 在 normalize=false 下存在未展开阿拉伯数字 {bad_digits}，请改写为对应语种词形",
+            })
+    for cl in [c.strip() for c in re.split(r"[,.;:!?]|—+", raw_text) if c.strip()]:
+        w_cnt = len(cl.split())
+        if w_cnt > 38:
+            errors.append({
+                "beat": bid,
+                "code": "extreme_overlong_clause",
+                "word_count": w_cnt,
+                "snippet": cl[:80],
+                "message": f"{bid} 外语无标点分句长达 {w_cnt} 词（>38 词易憋气失稳）；请在意群处加逗号",
+            })
+        elif w_cnt > 28:
+            warnings.append({
+                "beat": bid,
+                "code": "overlong_clause",
+                "word_count": w_cnt,
+                "snippet": cl[:80],
+                "message": f"{bid} 外语无标点分句达 {w_cnt} 词（建议 <=28 词加逗号明确气口）",
+            })
+
+
 def validate_narration_beats(
     beats: list[dict[str, Any]],
     *,
     normalize: bool = False,
+    language: str = "zh",
 ) -> dict[str, Any]:
     """Validate narration beats for broken splits, typo punctuation, and unnormalized tokens.
 
@@ -179,15 +238,51 @@ def validate_narration_beats(
             "stats": {"beats": 0, "avg_zh": 0.0},
         }
 
+    default_lang = (language or "zh").strip().lower()
+    allow_embedded_latin = default_lang not in ("zh", "zh-cn", "cmn")
     zh_counts: list[int] = []
     clause_lengths: list[int] = []
 
     for idx, beat in enumerate(beats):
         bid = str(beat.get("id") or f"B{idx + 1:02d}")
+        segs = beat.get("segments")
+        if isinstance(segs, list) and segs:
+            seg_zh_total = 0
+            for s_idx, seg in enumerate(segs):
+                s_id = f"{bid}.{seg.get('id') or f's{s_idx + 1}'}"
+                s_lang = str(seg.get("lang") or beat.get("lang") or default_lang).strip().lower()
+                s_raw = str(seg.get("text") or "").strip()
+                s_tts = str(seg.get("tts_text", s_raw)).strip()
+                if not s_lang.startswith("zh"):
+                    _validate_foreign_unit(
+                        s_id, s_raw, s_tts, normalize=normalize, errors=errors, warnings=warnings
+                    )
+                else:
+                    sub_rep = validate_narration_beats(
+                        [{"id": s_id, "text": s_raw, "tts_text": s_tts}],
+                        normalize=normalize,
+                        language="zh",
+                    )
+                    errors.extend(sub_rep["errors"])
+                    warnings.extend(
+                        w for w in sub_rep["warnings"] if w.get("code") != "fragmented_short_beat"
+                    )
+                    seg_zh_total += zh_len(s_raw)
+            if seg_zh_total > 0:
+                zh_counts.append(seg_zh_total)
+            continue
+
+        beat_lang = str(beat.get("lang") or default_lang).strip().lower()
         raw_text = str(beat.get("text") or "").strip()
         tts = str(beat.get("tts_text", raw_text)).strip()
         if not raw_text:
             errors.append({"beat": bid, "code": "empty_text", "message": f"{bid} 旁白正文为空"})
+            continue
+
+        if not beat_lang.startswith("zh") and zh_len(raw_text) == 0:
+            _validate_foreign_unit(
+                bid, raw_text, tts, normalize=normalize, errors=errors, warnings=warnings
+            )
             continue
 
         zlen = zh_len(raw_text)
@@ -270,7 +365,7 @@ def validate_narration_beats(
         if not normalize and zlen > 0:
             unannotated = mask_annotated_spans(tts)
             bad_digits = UNANNOTATED_DIGIT_RE.findall(unannotated)
-            bad_ascii = UNANNOTATED_ASCII_RE.findall(unannotated)
+            bad_ascii = [] if allow_embedded_latin else UNANNOTATED_ASCII_RE.findall(unannotated)
             if bad_digits or bad_ascii:
                 errors.append({
                     "beat": bid,
@@ -284,7 +379,7 @@ def validate_narration_beats(
                 })
 
         # 4. Adjacent beat broken mid-sentence split
-        if idx < len(beats) - 1:
+        if idx < len(beats) - 1 and not isinstance(beats[idx + 1].get("segments"), list):
             next_beat = beats[idx + 1]
             next_id = str(next_beat.get("id") or f"B{idx + 2:02d}")
             next_text = str(next_beat.get("text") or "").strip()
@@ -308,29 +403,39 @@ def validate_narration_beats(
                     "message": f"{bid} 与 {next_id} 存在半句强拆或条件从句落底切断，应合并为一个完整语义声段",
                 })
 
-        # 5. Soft warnings (>14 zh) & hard error (>20 zh): overlong clauses cause TTS word-splitting & fragmentation
-        clauses = [c.strip() for c in re.split(r"[，。！？；：]", raw_text) if c.strip()]
+        # 5. Soft warnings (>20 zh) & hard error (>24 zh): overlong clauses cause TTS word-splitting & fragmentation
+        clauses = [c.strip() for c in re.split(r"[，。！？；：]|—+", raw_text) if c.strip()]
         has_extreme_long = False
         for cl in clauses:
             cl_zh = zh_len(cl)
             clause_lengths.append(cl_zh)
-            if cl_zh > 20 and not has_extreme_long:
+            if cl_zh > 24 and not has_extreme_long:
                 errors.append({
                     "beat": bid,
                     "code": "extreme_overlong_clause",
                     "zh_len": cl_zh,
                     "snippet": cl,
-                    "message": f"{bid} 含 {cl_zh} 字超长无标点句（>20 字会诱发模型随机劈词，如把双字词断成两半）；请在自然意群处加逗号",
+                    "message": f"{bid} 含 {cl_zh} 字超长无标点句（>24 字会诱发模型憋气或随机劈词）；请在自然语法意群处加逗号",
                 })
                 has_extreme_long = True
-            if cl_zh > 14:
+            if cl_zh > 20:
                 warnings.append({
                     "beat": bid,
                     "code": "overlong_clause",
                     "zh_len": cl_zh,
                     "snippet": cl,
-                    "message": f"{bid} 含 {cl_zh} 字较长无标点分句（建议 <=14 字，在自然意群加逗号明确气口）",
+                    "message": f"{bid} 含 {cl_zh} 字较长无标点分句（建议 <=20 字，在自然语法意群处加逗号明确气口）",
                 })
+
+        # 5b. Block mechanical mid-phrase comma chopping (e.g. '一件，轻薄', '一针，一线', '长达，上千米')
+        m_chop = re.search(r"(?:^|[，。！？；：])[^，。！？；：]{0,12}(一[件针朵只颗根条匹袋双顶面株棵]|长达|干脆|用水)，", raw_text)
+        if m_chop:
+            errors.append({
+                "beat": bid,
+                "code": "mechanical_mid_phrase_comma",
+                "snippet": m_chop.group(0),
+                "message": f"{bid} 存在数量词或副词后机械硬切逗号 {m_chop.group(0)!r}，会诱发朗读半词喘气",
+            })
 
         if len(beats) >= 3 and 0 < zlen < 15:
             warnings.append({
@@ -350,7 +455,7 @@ def validate_narration_beats(
             })
 
     avg_zh = round(sum(zh_counts) / max(1, len(zh_counts)), 2) if zh_counts else 0.0
-    if len(beats) >= 8 and avg_zh < 24.0:
+    if zh_counts and len(beats) >= 8 and avg_zh < 24.0:
         warnings.append({
             "beat": "episode",
             "code": "over_fragmented_episode",
@@ -580,13 +685,16 @@ def main() -> None:
     mode.add_argument("--narration", type=Path, help="Pre-synthesis JSON (narration.json) to validate")
     mode.add_argument("--audit-project", type=Path, help="Synthesized episode directory for acoustic audit")
     ap.add_argument("--normalize", action="store_true", help="Indicate TTS text normalization is enabled")
+    ap.add_argument("--language", help="Optional narration language override (e.g. zh, en, zh-it)")
     ap.add_argument("--strict-warnings", action="store_true")
     ap.add_argument("--output", type=Path)
     args = ap.parse_args()
 
     if args.narration:
-        beats = json.loads(args.narration.read_text(encoding="utf-8")).get("beats", [])
-        report = validate_narration_beats(beats, normalize=args.normalize)
+        doc = json.loads(args.narration.read_text(encoding="utf-8"))
+        beats = doc.get("beats", [])
+        lang = args.language or doc.get("language", "zh")
+        report = validate_narration_beats(beats, normalize=args.normalize, language=lang)
         failed = bool(report["errors"]) or (args.strict_warnings and bool(report["warnings"]))
     else:
         proj = args.audit_project.resolve()

@@ -133,6 +133,70 @@ def score_f0_guard(
     return round(penalty, 3), reasons
 
 
+def trim_waveform_breath_edges(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    pre_cushion_ms: int = 105,
+    post_cushion_ms: int = 145,
+    fade_in_ms: int = 12,
+    fade_out_ms: int = 20,
+) -> np.ndarray:
+    """Remove detached pre-roll dead air and isolated opening/closing breath noise while preserving fricative/lateral attacks."""
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if arr.size == 0 or sample_rate <= 0:
+        return arr
+    win = max(1, int(round(sample_rate * 0.005)))
+    if arr.size < win * 12:
+        return arr
+    n_win = arr.size // win
+    trimmed_view = arr[: n_win * win].reshape(n_win, win)
+    env = np.sqrt(np.mean(trimmed_view * trimmed_view, axis=1))
+    peak = float(np.max(env))
+    if peak <= 1e-5:
+        return arr
+
+    hi_thr = max(0.007, peak * 0.055)
+    lo_thr = max(0.0018, peak * 0.010)
+    first_voicing = 0
+    for idx in range(max(1, n_win - 3)):
+        if bool(np.all(env[idx : idx + 4] >= hi_thr)):
+            first_voicing = idx
+            break
+    onset_win = first_voicing
+    min_back = max(0, first_voicing - 42)
+    while onset_win > min_back and env[onset_win - 1] >= lo_thr:
+        onset_win -= 1
+
+    hi_tail_thr = max(0.008, peak * 0.055)
+    lo_tail_thr = max(0.0025, peak * 0.013)
+    last_voicing = n_win - 1
+    for idx in range(n_win - 4, -1, -1):
+        if bool(np.all(env[idx : idx + 4] >= hi_tail_thr)):
+            last_voicing = idx + 3
+            break
+    offset_win = last_voicing
+    max_fwd = min(n_win - 1, last_voicing + 36)
+    while offset_win < max_fwd and env[offset_win + 1] >= lo_tail_thr:
+        offset_win += 1
+
+    start_sample = max(0, onset_win * win - int(round(sample_rate * pre_cushion_ms / 1000.0)))
+    end_sample = min(arr.size, (offset_win + 1) * win + int(round(sample_rate * post_cushion_ms / 1000.0)))
+    if end_sample <= start_sample + win * 8:
+        return arr
+
+    out = arr[start_sample:end_sample].copy()
+    fi = min(out.size // 4, int(round(sample_rate * fade_in_ms / 1000.0)))
+    if fi > 1:
+        ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fi, dtype=np.float32)))
+        out[:fi] *= ramp_in
+    fo = min(out.size // 4, int(round(sample_rate * fade_out_ms / 1000.0)))
+    if fo > 1:
+        ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fo, dtype=np.float32)))
+        out[-fo:] *= ramp_out
+    return out
+
+
 def build_target_text(model_text: str, direction: str | None, prompt_text: str | None) -> str:
     """Only attach parenthesized style instructions when prompt_text continuation is not active."""
     if direction and not (prompt_text or "").strip():
@@ -237,7 +301,8 @@ def main() -> None:
     for beat in job["beats"]:
         started = time.perf_counter()
         model_text = beat.get("model_text", beat.get("text", ""))
-        prompt = build_target_text(model_text, direction, prompt_text)
+        beat_direction = (beat.get("direction") or "").strip() or direction
+        prompt = build_target_text(model_text, beat_direction, prompt_text)
         anchor_med = float(np.median(accepted_medians)) if accepted_medians else ref_f0_med
 
         best_candidate: tuple[float, np.ndarray, dict, list[str], int] | None = None
@@ -274,6 +339,8 @@ def main() -> None:
 
         assert best_candidate is not None
         best_penalty, best_audio, best_f0, best_reasons, _ = best_candidate
+        if bool(runtime_profile.get("trim_preroll_breath", False)):
+            best_audio = trim_waveform_breath_edges(best_audio, sample_rate)
         if best_f0.get("f0_med") is not None:
             accepted_medians.append(float(best_f0["f0_med"]))
 

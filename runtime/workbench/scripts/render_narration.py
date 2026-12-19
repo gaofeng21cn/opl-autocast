@@ -143,7 +143,20 @@ def voxcpm_text(value):
         return "{" + " ".join(tokens) + "}"
 
     validate_annotations(value)
-    return ANNOTATION.sub(replace, value)
+    converted = ANNOTATION.sub(replace, value)
+    # Preserve Latin contractions/elisions (don’t -> don't, l’osteria -> l'osteria) before stripping wrappers
+    converted = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])[’‘](?=[A-Za-zÀ-ÖØ-öø-ÿ])", "'", converted)
+    # Strip non-spoken orthographic quote/book-title wrappers so VoxCPM2 never stalls on 《...》 or “...”
+    converted = re.sub(r"[《》“”‘’「」『』]", "", converted)
+    if re.search(r"[\u3400-\u9fff]", converted):
+        # Normalize em-dashes and mid-sentence colons to natural comma breath pauses in CJK model_text
+        converted = re.sub(r"—+|：", "，", converted)
+        converted = re.sub(r"，{2,}", "，", converted)
+        converted = re.sub(r"，([。！？；])", r"\1", converted)
+    else:
+        converted = re.sub(r"\s*—+\s*", ", ", converted)
+        converted = re.sub(r",\s*,+", ", ", converted)
+    return converted
 
 
 def prepare_model_text(value, definition, model_root=None):
@@ -192,14 +205,24 @@ def synthesize(
     root = Path(root).resolve()
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    rows = json.loads(Path(narration).read_text())["beats"]
+    narration_doc = json.loads(Path(narration).read_text())
+    rows = narration_doc["beats"]
     ids = [b["id"] for b in rows]
     if (
         not rows
         or len(ids) != len(set(ids))
-        or any(not str(b.get("text", "")).strip() for b in rows)
+        or any(
+            not str(b.get("text", "")).strip() and not b.get("segments")
+            for b in rows
+        )
     ):
         raise ValueError("旁白声段缺失、重复或为空")
+    for b in rows:
+        if isinstance(b.get("segments"), list) and b["segments"]:
+            if not str(b.get("text", "")).strip():
+                b["text"] = " ".join(str(s.get("text", "")).strip() for s in b["segments"] if str(s.get("text", "")).strip())
+            if "tts_text" not in b:
+                b["tts_text"] = b["text"]
     if selected and set(selected) - set(ids):
         raise ValueError("指定声段不存在")
     profile, author = load_author_profile(
@@ -215,6 +238,8 @@ def synthesize(
     effective_gap = (
         float(gap_seconds)
         if gap_seconds is not None
+        else float(narration_doc["gap_seconds"])
+        if "gap_seconds" in narration_doc
         else float(style_profile["gap_seconds"])
         if style_profile and "gap_seconds" in style_profile
         else 0.26
@@ -223,15 +248,18 @@ def synthesize(
     def locate(v):
         return str((root / Path(v).expanduser()).resolve())
 
+    doc_direction = narration_doc.get("direction")
+    doc_language = narration_doc.get("language")
     settings = {
         "backend": backend,
         "definition": spec["definition"],
         "direction": (
             direction_override
+            or doc_direction
             or (style_profile.get("direction") if style_profile else None)
             or voice.get("direction", "平静、自然、清晰")
         ),
-        "language": language_override or voice.get("language", "zh"),
+        "language": language_override or doc_language or voice.get("language", "zh"),
         "seed": 1601,
     }
     if style_profile and style_profile.get("baseline_id"):
@@ -244,6 +272,7 @@ def synthesize(
             for key in (
                 "cfg_value",
                 "inference_timesteps",
+                "trim_preroll_breath",
                 "f0_guard",
                 "f0_max_median_hz",
                 "f0_min_median_hz",
@@ -320,17 +349,102 @@ def synthesize(
     else:
         raise ValueError("当前统一旁白入口仅支持已登记的 VoxCPM2 或 Edge；不会静默回退")
     norm_enabled = bool((settings.get("runtime_profile") or {}).get("normalize", False))
-    text_guard = validate_narration_beats(rows, normalize=norm_enabled)
+    text_guard = validate_narration_beats(
+        rows, normalize=norm_enabled, language=str(settings.get("language", "zh"))
+    )
     if text_guard["errors"] and not skip_text_guard:
         details = "; ".join(f"{e.get('beat')}: [{e['code']}] {e['message']}" for e in text_guard["errors"][:5])
         raise ValueError(f"旁白配音前置断句/文本门禁未通过（可用 narration_text_guard.py 检查）: {details}")
     jobs = []
     records = []
+    composite_plans = {}
     for b in rows:
+        segs = b.get("segments")
+        if isinstance(segs, list) and segs:
+            sub_entries = []
+            all_controls = []
+            for s_idx, seg in enumerate(segs):
+                seg_obj = {
+                    "id": f"{b['id']}_{seg.get('id') or f's{s_idx + 1}'}",
+                    "text": str(seg["text"]).strip(),
+                    "tts_text": str(seg.get("tts_text", seg["text"])).strip(),
+                }
+                s_spoken = tts_text(seg_obj)
+                s_actual = prepare_model_text(s_spoken, spec["definition"], locals().get("model"))
+                s_controls = pronunciation_controls(s_spoken)
+                all_controls.extend(s_controls)
+                s_dir = str(seg.get("direction") or b.get("direction") or settings["direction"]).strip()
+                s_lang = str(seg.get("lang") or b.get("lang") or settings["language"]).strip()
+                s_cache_in = {"text": seg_obj["text"], "settings": {**settings, "direction": s_dir, "language": s_lang}}
+                if s_spoken != seg_obj["text"]:
+                    s_cache_in["tts_text"] = s_spoken
+                if s_actual != s_spoken:
+                    s_cache_in["model_text"] = s_actual
+                if s_controls:
+                    s_cache_in["pronunciation_controls"] = s_controls
+                s_key = digest(s_cache_in)
+                s_target = output / "segments" / f"{s_key}.wav"
+                s_receipt = s_target.with_suffix(".json")
+                s_valid = s_target.is_file() and s_receipt.is_file()
+                if s_valid:
+                    meta = json.loads(s_receipt.read_text())
+                    s_valid = (
+                        meta.get("sha256") == sha256_file(s_target)
+                        and meta.get("tts_text", meta.get("text")) == s_spoken
+                        and meta.get("model_text", meta.get("tts_text", meta.get("text"))) == s_actual
+                        and not audio_rejected(meta)
+                    )
+                if not s_valid or (force and (not selected or b["id"] in selected)):
+                    s_target.parent.mkdir(exist_ok=True)
+                    jobs.append({
+                        **seg_obj,
+                        "direction": s_dir,
+                        "lang": s_lang,
+                        "model_text": s_actual,
+                        "output": str(s_target),
+                        "key": s_key,
+                    })
+                sub_entries.append({
+                    **seg,
+                    "sub_id": seg_obj["id"],
+                    "lang": s_lang,
+                    "direction": s_dir,
+                    "text": seg_obj["text"],
+                    "tts_text": s_spoken,
+                    "model_text": s_actual,
+                    "audio": str(s_target),
+                    "cache_key": s_key,
+                })
+            intra_gap_s = float(b.get("intra_gap_seconds", 0.14))
+            comp_key = digest({
+                "kind": "composite_beat/v1",
+                "intra_gap_seconds": intra_gap_s,
+                "subs": [e["cache_key"] for e in sub_entries],
+            })
+            target = output / "segments" / f"{comp_key}.wav"
+            composite_plans[b["id"]] = {
+                "target": target,
+                "key": comp_key,
+                "intra_gap_seconds": intra_gap_s,
+                "subs": sub_entries,
+            }
+            records.append({
+                **b,
+                "tts_text": " ".join(e["tts_text"] for e in sub_entries),
+                "model_text": " / ".join(e["model_text"] for e in sub_entries),
+                "audio": str(target),
+                "cache_key": comp_key,
+                "pronunciation_controls": all_controls,
+                "control_status": "manual_review_required" if all_controls else "none",
+            })
+            continue
+
         spoken = tts_text(b)
         actual = prepare_model_text(spoken, spec["definition"], locals().get("model"))
         controls = pronunciation_controls(spoken)
-        cache_input = {"text": b["text"], "settings": settings}
+        b_dir = str(b.get("direction") or settings["direction"]).strip()
+        eff_settings = {**settings, "direction": b_dir} if b_dir != settings["direction"] else settings
+        cache_input = {"text": b["text"], "settings": eff_settings}
         if spoken != b["text"]:
             cache_input["tts_text"] = spoken
         if actual != spoken:
@@ -355,7 +469,7 @@ def synthesize(
             )
         if not valid or (force and (not selected or b["id"] in selected)):
             target.parent.mkdir(exist_ok=True)
-            jobs.append({**b, "model_text": actual, "output": str(target), "key": key})
+            jobs.append({**b, "direction": b_dir, "model_text": actual, "output": str(target), "key": key})
         records.append({
             **b,
             "model_text": actual,
@@ -470,6 +584,68 @@ def synthesize(
     # A second inline implementation had drifted from narration_splice.join;
     # fixes made there therefore did not necessarily reach fresh synthesis.
     rate = 24000
+    if composite_plans:
+        with tempfile.TemporaryDirectory(prefix="mac-comp-", dir=output) as ctmp:
+            ctmp_dir = Path(ctmp)
+            for bid, plan in composite_plans.items():
+                c_target = Path(plan["target"])
+                c_receipt = c_target.with_suffix(".json")
+                sub_paths = []
+                for s_idx, sub in enumerate(plan["subs"]):
+                    sp = Path(sub["audio"])
+                    if not sp.is_file():
+                        raise ValueError(f"子声段 {sub['sub_id']} 音频不存在: {sp}")
+                    if is_audio_container(sp):
+                        lv = ctmp_dir / f"{bid}_{s_idx:02d}_lv.wav"
+                        info = level_beat(sp, lv)
+                        sub_paths.append(lv if info.get("leveled") else sp)
+                    else:
+                        sub_paths.append(sp)
+                c_staged = ctmp_dir / f"{bid}_comp.wav"
+                sub_rep = join(
+                    sub_paths,
+                    c_staged,
+                    rate=rate,
+                    gap_ms=round(float(plan["intra_gap_seconds"]) * 1000),
+                    lead_ms=40,
+                    tail_ms=60,
+                )
+                c_target.parent.mkdir(parents=True, exist_ok=True)
+                c_staged.replace(c_target)
+                rel_timings = []
+                for sub, s_row in zip(plan["subs"], sub_rep):
+                    rel_timings.append({
+                        "sub_id": sub["sub_id"],
+                        "lang": sub["lang"],
+                        "text": sub["text"],
+                        "subtext": sub.get("subtext"),
+                        "caption_text": sub.get("caption_text"),
+                        "rel_start": s_row["placed_at"],
+                        "rel_end": s_row["placed_end"],
+                    })
+                plan["rel_timings"] = rel_timings
+                rec = next(r for r in records if r["id"] == bid)
+                save(
+                    c_receipt,
+                    {
+                        "cache_key": plan["key"],
+                        "sha256": sha256_file(c_target),
+                        "text": rec["text"],
+                        "tts_text": rec["tts_text"],
+                        "model_text": rec["model_text"],
+                        "rel_timings": rel_timings,
+                        "pronunciation_review": {
+                            "status": "pending",
+                            "required": bool(rec["pronunciation_controls"]),
+                            "controls": rec["pronunciation_controls"],
+                            "method": "manual_full_listening",
+                        },
+                        "pronunciation_controls": rec["pronunciation_controls"],
+                        "control_status": rec["control_status"],
+                        "baseline": settings,
+                        "full_listening": "pending",
+                    },
+                )
     if not 0 <= effective_gap <= 3:
         raise ValueError("声段停顿须在 0 到 3 秒之间")
     source_paths = [Path(b["audio"]) for b in records]
@@ -500,6 +676,15 @@ def synthesize(
             b["trimmed_tail_seconds"] = round(row["duration"] - row["trim_end"], 3)
             b["source_sample_rate"] = row["source_sample_rate"]
             b["source_sha256"] = sha256_file(orig_path)
+            if b["id"] in composite_plans:
+                b["segment_timings"] = [
+                    {
+                        **rt,
+                        "start": round(float(row["placed_at"]) + float(rt["rel_start"]), 6),
+                        "end": round(min(float(row["placed_end"]), float(row["placed_at"]) + float(rt["rel_end"])), 6),
+                    }
+                    for rt in composite_plans[b["id"]].get("rel_timings", [])
+                ]
             row["id"] = b["id"]
             row["file"] = orig_path.name
             row["source_sha256"] = b["source_sha256"]
@@ -519,6 +704,16 @@ def synthesize(
         raw.replace(output / "narration.wav")
         normalized.replace(output / "narration-normalized.wav")
     normalized = output / "narration-normalized.wav"
+    generated_job_keys = {j["key"] for j in jobs}
+    generated_beat_ids = [
+        b["id"]
+        for b in records
+        if b["cache_key"] in generated_job_keys
+        or (
+            b["id"] in composite_plans
+            and any(s["cache_key"] in generated_job_keys for s in composite_plans[b["id"]]["subs"])
+        )
+    ]
     result = {
         "source": str(Path(narration).resolve()),
         "author_profile": str(profile),
@@ -527,8 +722,8 @@ def synthesize(
         "duration": round(actual_duration, 6),
         "audio": str(normalized),
         "beats": records,
-        "generated": [b["id"] for b in jobs],
-        "reused": [b["id"] for b in records if b["id"] not in [j["id"] for j in jobs]],
+        "generated": generated_beat_ids,
+        "reused": [b["id"] for b in records if b["id"] not in generated_beat_ids],
         "text_guard": text_guard,
         "full_listening": "pending",
         "tone_consistency": "pending",
@@ -554,13 +749,13 @@ def synthesize(
         "status": "pending",
         "method": "先审听各声段原音，再复核最终混音；注音输入与ASR同字转写均不证明实际读音",
         "beats": [{
-            "id": b["id"], "text": b["text"], "tts_text": tts_text(b),
+            "id": b["id"], "text": b["text"], "tts_text": b.get("tts_text", b["text"]),
             "model_text": b["model_text"],
             "audio": b["audio"],
             "sha256": sha256_file(Path(b["audio"])),
             "start": b["start"], "end": b["end"],
-            "requested_pronunciations": pronunciation_controls(tts_text(b)),
-            "control_status": "manual_review_required" if pronunciation_controls(tts_text(b)) else "none",
+            "requested_pronunciations": b.get("pronunciation_controls", []),
+            "control_status": b.get("control_status", "none"),
             "review": json.loads(Path(b["audio"]).with_suffix(".json").read_text()).get(
                 "pronunciation_review", {"status": "pending"}
             ),

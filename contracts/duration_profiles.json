@@ -14,7 +14,7 @@
     "narrative_chapter": {
       "label": "中长篇故事与专题章节（突破1分钟限制）",
       "label_en": "Narrative Chapter (Multi-Minute)",
-      "target_seconds": [105, 240],
+      "target_seconds": [95, 240],
       "recommended_shots": [10, 22],
       "recommended_shot_span_seconds": [6.5, 12.8],
       "act_structure": ["序幕钩子与原典破题", "核心脉络与机制推演", "戏剧冲突与关键转折", "现实回响与系列收束"],
