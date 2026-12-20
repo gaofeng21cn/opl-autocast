@@ -12,7 +12,6 @@ function dependency(name: string) {
     process.env.MED_AUTOCAST_WORKSPACE_ROOT,
     process.env.MED_AUTOCAST_WORKSPACE_ROOT &&
       path.join(process.env.MED_AUTOCAST_WORKSPACE_ROOT, "templates/animation/paper_theatre"),
-    "/Users/gaofeng/workspace/opl-ops-content-matrix/studios/general-science-video/.cache/node-deps/9c3c9463ddcd2e87",
     ...[1, 2, 3, 4, 5, 6].map((n) => path.resolve(root, ...Array(n).fill(".."))),
   ]) {
     if (!directory) continue;

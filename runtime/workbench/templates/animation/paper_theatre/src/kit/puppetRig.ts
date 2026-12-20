@@ -596,7 +596,7 @@ function drawPart(stage: Stage, image: HTMLImageElement, part: PuppetPartRect | 
 
 /**
  * Resolve calibrated cut-paper mouth overlay anchor in head-part pixel coordinates
- * so both `dr_mie` and `traveling_anthropologist` articulate crisp layered paper mouth visemes
+ * so all host puppet rigs articulate crisp layered paper mouth visemes
  * even during `warm` and `focus` expressions!
  */
 function resolveMouthOverlay(rig: PuppetRigSpec, headPartRect: PuppetPartRect): Required<PuppetMouthOverlaySpec> {

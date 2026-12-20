@@ -38,7 +38,7 @@ class TestOplAutocast(unittest.TestCase):
             cues = [{"start": i * 10.0 + 0.4, "end": (i + 1) * 10.0 - 0.4, "text": f"叙事字幕 {i + 1}"} for i in range(15)]
             (ep_dir / "score.json").write_text(json.dumps({"duration": 150.0, "shots": shots, "cues": cues}), encoding="utf-8")
             aud = subprocess.run(
-                [sys.executable, str(CTL), "audit-episode", "--project", str(ep_dir), "--duration-profile", "narrative_chapter"],
+                [sys.executable, str(CTL), "audit-episode", "--project", str(ep_dir), "--duration-profile", "narrative_chapter", "--allow-legacy-ppt"],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -85,15 +85,31 @@ class TestOplAutocast(unittest.TestCase):
             self.assertTrue((scaf_dir / "src/kit/papercutStage.ts").is_file())
             self.assertTrue((scaf_dir / "src/kit/overlays.ts").is_file())
 
+            import hashlib
+
             pub = tmp / "pub"
             vault = tmp / "vault"
             pub.mkdir()
-            (pub / "video.mp4").write_bytes(b"fake-mp4-payload")
+            fake_mp4 = b"fake-mp4-payload"
+            (pub / "video.mp4").write_bytes(fake_mp4)
             (pub / "封面.jpg").write_bytes(b"fake-jpg-cover")
             (pub / "subtitles.srt").write_text("1\n00:00:00,000 --> 00:00:05,000\n从混沌到盗火\n", encoding="utf-8")
             (pub / "小红书文案.txt").write_text("希腊神话01：盗火与潘多拉\n正文说明 #希腊神话\n", encoding="utf-8")
             (pub / "微信视频号文案.txt").write_text("希腊神话第一集\n", encoding="utf-8")
             (pub / "发布交付包.md").write_text("# 发布交付包\n", encoding="utf-8")
+            (scaf_dir / "qa").mkdir(parents=True, exist_ok=True)
+            (scaf_dir / "qa/visual_review_report.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "opl_visual_review_report/v2",
+                        "ok": True,
+                        "video_sha256": hashlib.sha256(fake_mp4).hexdigest(),
+                        "total_score_50": 47.5,
+                        "measured_telemetry": {"blank_strip_violations": 0},
+                    }
+                ),
+                encoding="utf-8",
+            )
 
             em_cp = subprocess.run(
                 [
@@ -102,6 +118,8 @@ class TestOplAutocast(unittest.TestCase):
                     "emit-vault-bundle",
                     "--publish-dir",
                     str(pub),
+                    "--project",
+                    str(scaf_dir),
                     "--vault-root",
                     str(vault),
                     "--account",

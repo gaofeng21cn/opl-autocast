@@ -25,8 +25,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+# numpy and Pillow are imported lazily inside pixel/video evaluation functions
+# so pure JSON/AST contract checks run cleanly in stdlib-only environments.
 
 PHYSICAL_MECHANISM_TOKENS = (
     "drawOpenChronicleCodex",
@@ -373,7 +373,9 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
     }
 
 
-def _extract_frame_rgb(video_mp4: Path, t_sec: float, tmp_png: Path) -> np.ndarray:
+def _extract_frame_rgb(video_mp4: Path, t_sec: float, tmp_png: Path) -> Any:
+    import numpy as np
+    from PIL import Image
     subprocess.run(
         [
             "ffmpeg",
@@ -394,8 +396,9 @@ def _extract_frame_rgb(video_mp4: Path, t_sec: float, tmp_png: Path) -> np.ndarr
     return np.asarray(Image.open(tmp_png).convert("RGB"), dtype=np.float32)
 
 
-def _zone_edge_density(rgb: np.ndarray) -> float:
+def _zone_edge_density(rgb: Any) -> float:
     """Measure crisp cut-paper structural detail density via Sobel-like gradient magnitude."""
+    import numpy as np
     gray = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
     gx = np.abs(gray[:, 1:] - gray[:, :-1])
     gy = np.abs(gray[1:, :] - gray[:-1, :])
@@ -410,6 +413,8 @@ def evaluate_rendered_video_50pt(
     out_grid_jpg: Path | None = None,
 ) -> dict[str, Any]:
     """Compute an authentic, non-hardcoded 50-point visual & temporal-motion QA score on `video_mp4`."""
+    import numpy as np
+    from PIL import Image, ImageDraw
     pdir = project_dir.resolve()
     vpath = video_mp4.resolve()
     anti_ppt = audit_project_anti_ppt(pdir)
