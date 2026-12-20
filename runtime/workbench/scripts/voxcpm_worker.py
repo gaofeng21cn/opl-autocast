@@ -63,9 +63,20 @@ def _configure_cuda_runtime_flags(torch_mod: Any) -> None:
         pass
 
 
+def _has_c_compiler() -> bool:
+    import shutil
+    cc = os.environ.get("CC", "").strip()
+    if cc and (shutil.which(cc) or Path(cc).is_file()):
+        return True
+    return any(shutil.which(name) for name in ("gcc", "cc", "clang"))
+
+
 def resolve_should_optimize(device: str, runtime_profile: dict[str, Any], num_beats: int) -> bool:
     """Decide whether to enable VoxCPM2 `torch.compile(mode='reduce-overhead', fullgraph=True)` on CUDA."""
     if not str(device).startswith("cuda"):
+        return False
+    if not _has_c_compiler():
+        print("[voxcpm_worker] WARN: no C compiler (gcc/cc/clang) found; falling back to eager mode", file=sys.stderr, flush=True)
         return False
     env_override = os.environ.get("OPL_VOXCPM_OPTIMIZE", "").strip().lower()
     if env_override in ("1", "true", "yes", "on"):
@@ -789,11 +800,14 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool) -
 
     if device.startswith("cuda"):
         _configure_cuda_runtime_flags(torch)
+    use_opt = bool(optimize_flag and device.startswith("cuda") and _has_c_compiler())
+    if optimize_flag and device.startswith("cuda") and not use_opt:
+        print("[voxcpm_worker] WARN: no C compiler (gcc/cc/clang) found; daemon worker running eager", file=sys.stderr, flush=True)
     t0 = time.perf_counter()
     model = VoxCPM.from_pretrained(
         model_root,
         load_denoiser=False,
-        optimize=bool(optimize_flag and device.startswith("cuda")),
+        optimize=use_opt,
         device=device,
     )
     _sync_device(torch, device)
@@ -803,7 +817,7 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool) -
         "event": "ready",
         "pid": os.getpid(),
         "device": device,
-        "optimize": bool(optimize_flag and device.startswith("cuda")),
+        "optimize": use_opt,
         "load_seconds": round(load_s, 3),
     })
 
