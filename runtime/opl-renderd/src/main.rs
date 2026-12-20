@@ -3,9 +3,11 @@
 //! Supports:
 //! - One-shot CLI mode: `opl-renderd --render-config render.json`
 //! - Persistent HTTP daemon: `opl-renderd --listen 0.0.0.0:18930 --max-jobs 3`
-//!   - `GET /healthz`: encoder capability, active/max slots, cumulative stats
-//!   - `POST /render`: upload `tar.gz` bundle + metadata, returns MP4 bytes + `X-Opl-Render-Receipt` header
+//!   - `GET /healthz`: encoder capability, active/max slots, CAS stats, cumulative stats
+//!   - `POST /cas/missing`: query missing SHA-256 content-addressed asset blobs
+//!   - `POST /render`: upload `tar.zst` / `tar.gz` / `tar` bundle + metadata, returns MP4 bytes + `X-Opl-Render-Receipt` header
 
+mod cas;
 mod pipeline;
 mod qa50;
 #[cfg(feature = "native-vello")]
@@ -19,8 +21,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use cas::{CasStore, is_valid_sha256};
 use flate2::read::GzDecoder;
 use pipeline::{EncoderInfo, RenderConfig, detect_best_encoder, run_render_job};
+use ruzstd::decoding::StreamingDecoder;
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
@@ -35,6 +39,7 @@ struct AppState {
     node_bin: String,
     encoder_h264: EncoderInfo,
     encoder_hevc: EncoderInfo,
+    cas: Arc<CasStore>,
     semaphore: Arc<Semaphore>,
     max_jobs: usize,
     require_ac_power: bool,
@@ -76,14 +81,18 @@ fn parse_arg(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1).cloned())
 }
 
-fn safe_extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dest).map_err(|e| format!("创建临时目录失败: {e}"))?;
-    let gz = GzDecoder::new(Cursor::new(bytes));
-    let mut ar = Archive::new(gz);
-    for entry_res in ar.entries().map_err(|e| format!("读取 tar.gz 失败: {e}"))? {
+fn is_safe_rel_path(rel: &Path) -> bool {
+    !rel.as_os_str().is_empty()
+        && !rel.is_absolute()
+        && !rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+}
+
+fn unpack_archive<R: std::io::Read>(reader: R, dest: &Path) -> Result<(), String> {
+    let mut ar = Archive::new(reader);
+    for entry_res in ar.entries().map_err(|e| format!("读取 tar 流失败: {e}"))? {
         let mut entry = entry_res.map_err(|e| format!("读取 tar 条目失败: {e}"))?;
         let rel = entry.path().map_err(|e| format!("非法路径: {e}"))?.into_owned();
-        if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
+        if !is_safe_rel_path(&rel) {
             return Err(format!("拒绝越界路径: {}", rel.display()));
         }
         let target = dest.join(&rel);
@@ -99,9 +108,35 @@ fn safe_extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn safe_extract_bundle(bytes: &[u8], dest: &Path) -> Result<&'static str, String> {
+    std::fs::create_dir_all(dest).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    if bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        let dec = StreamingDecoder::new(Cursor::new(bytes))
+            .map_err(|e| format!("初始化 zstd 解压失败: {e}"))?;
+        unpack_archive(dec, dest)?;
+        Ok("zstd")
+    } else if bytes.starts_with(&[0x1F, 0x8B]) {
+        let gz = GzDecoder::new(Cursor::new(bytes));
+        unpack_archive(gz, dest)?;
+        Ok("gzip")
+    } else {
+        unpack_archive(Cursor::new(bytes), dest)?;
+        Ok("tar")
+    }
+}
+
+fn default_cas_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home).join(".cache").join("opl-renderd-cas")
+    } else {
+        std::env::temp_dir().join("opl-renderd-cas")
+    }
+}
+
 async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let available = state.semaphore.available_permits();
     let ac_ok = !state.require_ac_power || is_ac_power_connected();
+    let (cas_entries, cas_bytes) = state.cas.stats();
     Json(serde_json::json!({
         "ok": true,
         "ready": ac_ok,
@@ -112,12 +147,58 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "h264": state.encoder_h264.name,
             "hevc": state.encoder_hevc.name,
         },
+        "capabilities": {
+            "cas": true,
+            "zstd": true,
+        },
+        "cas": {
+            "entries": cas_entries,
+            "bytes": cas_bytes,
+            "maxMib": state.cas.max_mib(),
+        },
         "maxJobs": state.max_jobs,
         "busyJobs": state.max_jobs.saturating_sub(available),
         "totalJobsCompleted": state.total_jobs.load(Ordering::Relaxed),
         "totalFramesRendered": state.total_frames.load(Ordering::Relaxed),
         "workbenchDir": state.workbench_dir,
     }))
+}
+
+#[derive(serde::Deserialize)]
+struct CasMissingReq {
+    hashes: Vec<String>,
+}
+
+async fn cas_missing(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CasMissingReq>,
+) -> Response {
+    if !check_auth(&headers, &state.auth_token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
+    }
+    let mut missing = Vec::new();
+    let mut present = Vec::new();
+    for h in req.hashes {
+        let low = h.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&low) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid sha256: {h}") })),
+            )
+                .into_response();
+        }
+        if state.cas.has(&low) {
+            present.push(low);
+        } else {
+            missing.push(low);
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "missing": missing, "present": present })),
+    )
+        .into_response()
 }
 
 async fn render_local_http(
@@ -204,8 +285,78 @@ async fn render_http(
     }
     let _cleanup = DropCleanup(job_dir.clone());
 
-    if let Err(e) = safe_extract_tar_gz(&tar_data, &job_dir) {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response();
+    let bundle_bytes_len = tar_data.len();
+    let bundle_codec = match safe_extract_bundle(&tar_data, &job_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response();
+        }
+    };
+
+    // Ingest any uploaded content-addressed asset blobs before hydrating links.
+    let mut cas_ingested: usize = 0;
+    let cas_blobs_dir = job_dir.join("cas_blobs");
+    if cas_blobs_dir.is_dir() {
+        let entries = match std::fs::read_dir(&cas_blobs_dir) {
+            Ok(it) => it,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("读取 cas_blobs 失败: {e}") }))).into_response();
+            }
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let h = name.to_ascii_lowercase();
+            if let Err(e) = state.cas.put_verified(&h, &p) {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response();
+            }
+            cas_ingested += 1;
+        }
+        let _ = std::fs::remove_dir_all(&cas_blobs_dir);
+    }
+
+    // Hydrate `cas_links: { "assets/...": "<sha256>" }` via zero-copy hardlinks (return 409 if any blob missing).
+    let mut cas_hits: usize = 0;
+    if let Some(links_obj) = meta.get("cas_links").and_then(|v| v.as_object()) {
+        let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(links_obj.len());
+        let mut missing: Vec<String> = Vec::new();
+        for (rel_str, hash_val) in links_obj {
+            let rel_path = Path::new(rel_str);
+            if !is_safe_rel_path(rel_path) {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("非法 cas_links 路径: {rel_str}") }))).into_response();
+            }
+            let Some(h_raw) = hash_val.as_str() else {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("非法 cas_links 哈希类型: {rel_str}") }))).into_response();
+            };
+            let h = h_raw.trim().to_ascii_lowercase();
+            if !is_valid_sha256(&h) {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("非法 cas_links SHA-256: {h_raw}") }))).into_response();
+            }
+            if !state.cas.has(&h) {
+                if !missing.contains(&h) {
+                    missing.push(h.clone());
+                }
+            }
+            pairs.push((job_dir.join(rel_path), h));
+        }
+        if !missing.is_empty() {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "cas_missing", "missing": missing })),
+            )
+                .into_response();
+        }
+        for (dest_p, h) in pairs {
+            if let Err(e) = state.cas.hydrate_link(&h, &dest_p) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response();
+            }
+            cas_hits += 1;
+        }
     }
 
     let audio_cand = if job_dir.join("audio.m4a").is_file() {
@@ -251,9 +402,17 @@ async fn render_http(
     let mut resp = Response::new(Body::from(mp4_bytes));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
-    if let Ok(hdr_json) = serde_json::to_string(&receipt) {
-        if let Ok(hv) = HeaderValue::from_str(&hdr_json) {
-            resp.headers_mut().insert("x-opl-render-receipt", hv);
+    if let Ok(mut hdr_val) = serde_json::to_value(&receipt) {
+        if let Some(obj) = hdr_val.as_object_mut() {
+            obj.insert("bundle_bytes".into(), serde_json::json!(bundle_bytes_len));
+            obj.insert("bundle_codec".into(), serde_json::json!(bundle_codec));
+            obj.insert("cas_hits".into(), serde_json::json!(cas_hits));
+            obj.insert("cas_ingested".into(), serde_json::json!(cas_ingested));
+        }
+        if let Ok(hdr_json) = serde_json::to_string(&hdr_val) {
+            if let Ok(hv) = HeaderValue::from_str(&hdr_json) {
+                resp.headers_mut().insert("x-opl-render-receipt", hv);
+            }
         }
     }
     resp
@@ -316,6 +475,15 @@ async fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2)
         .max(1);
+    let cas_dir = parse_arg(&args, "--cas-dir")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("OPL_RENDERD_CAS_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(default_cas_dir);
+    let cas_max_mib: u64 = parse_arg(&args, "--cas-max-mib")
+        .and_then(|s| s.parse().ok())
+        .or_else(|| std::env::var("OPL_RENDERD_CAS_MAX_MIB").ok().and_then(|s| s.parse().ok()))
+        .unwrap_or(4096);
+    let cas = Arc::new(CasStore::new(cas_dir.clone(), cas_max_mib.saturating_mul(1024 * 1024)));
     let require_ac_power = std::env::var("OPL_REQUIRE_AC_POWER").ok().as_deref() == Some("1");
     let auth_token = std::env::var("OPL_RENDERD_TOKEN").ok().filter(|s| !s.is_empty());
 
@@ -324,6 +492,7 @@ async fn main() {
         node_bin,
         encoder_h264: encoder_h264.clone(),
         encoder_hevc: encoder_hevc.clone(),
+        cas,
         semaphore: Arc::new(Semaphore::new(max_jobs)),
         max_jobs,
         require_ac_power,
@@ -334,6 +503,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/cas/missing", post(cas_missing))
         .route("/render", post(render_http))
         .route("/render-local", post(render_local_http))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
@@ -348,8 +518,75 @@ async fn main() {
             "encoderH264": encoder_h264.name,
             "encoderHevc": encoder_hevc.name,
             "maxJobs": max_jobs,
+            "casDir": cas_dir,
+            "casMaxMib": cas_max_mib,
             "requireAcPower": require_ac_power,
         })
     );
     axum::serve(listener, app).await.expect("serve failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    fn make_sample_tar() -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let data = b"hello opl-renderd";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, "dist/film.js", &data[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        tar_bytes
+    }
+
+    #[test]
+    fn extracts_raw_and_gzip_bundles() {
+        let raw = make_sample_tar();
+        let d1 = std::env::temp_dir().join(format!("opl_tar_raw_{}", uuid::Uuid::new_v4().simple()));
+        assert_eq!(safe_extract_bundle(&raw, &d1).unwrap(), "tar");
+        assert_eq!(std::fs::read(d1.join("dist/film.js")).unwrap(), b"hello opl-renderd");
+        let _ = std::fs::remove_dir_all(&d1);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&raw).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let d2 = std::env::temp_dir().join(format!("opl_tar_gz_{}", uuid::Uuid::new_v4().simple()));
+        assert_eq!(safe_extract_bundle(&gz_bytes, &d2).unwrap(), "gzip");
+        assert_eq!(std::fs::read(d2.join("dist/film.js")).unwrap(), b"hello opl-renderd");
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn extracts_real_zstd_cli_bundle_when_available() {
+        let zstd_bin = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".local/bin/zstd"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("zstd"));
+        let Ok(mut child) = std::process::Command::new(zstd_bin)
+            .args(["-1", "-q", "-c"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let raw = make_sample_tar();
+        child.stdin.take().unwrap().write_all(&raw).unwrap();
+        let out = child.wait_with_output().unwrap();
+        if !out.status.success() {
+            return;
+        }
+        let d3 = std::env::temp_dir().join(format!("opl_tar_zst_{}", uuid::Uuid::new_v4().simple()));
+        assert_eq!(safe_extract_bundle(&out.stdout, &d3).unwrap(), "zstd");
+        assert_eq!(std::fs::read(d3.join("dist/film.js")).unwrap(), b"hello opl-renderd");
+        let _ = std::fs::remove_dir_all(&d3);
+    }
 }

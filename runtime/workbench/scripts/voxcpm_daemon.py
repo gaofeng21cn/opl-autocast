@@ -11,17 +11,21 @@ Design invariants:
   2) external/gaming GPU VRAM usage (`foreign_vram_mib`) exceeds `--yield-foreign-vram-mib` (default 4096 MiB), OR
   3) GPU temperature >= `--max-temp-c` (default 82°C).
 - `POST /unload` immediately releases all idle workers (or `?force=1` kills busy ones too).
-- `POST /synthesize-shard?format=tar` executes a shard and streams back all produced WAVs in one HTTP response.
+- `POST /synthesize-shard?format=tar-flac|tar|json` executes a shard and streams back all produced
+  audio in one HTTP response (`tar-flac` uses lossless FLAC for ~40-50% smaller wire payload).
+- `POST /gc-runs` triggers TTL + size-cap garbage collection of stale `<runtime_root>/runs/*` dirs.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as _cf
 import io
 import json
 import os
 import pathlib
 import queue
+import shutil
 import signal
 import socket
 import subprocess
@@ -37,7 +41,23 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 import uvicorn
 
-APP = FastAPI(title="opl-voxcpm-daemon", version="1.0.0")
+try:
+    import _opl_audio_codec as _audio_codec  # type: ignore
+except Exception:
+    _audio_codec = None  # type: ignore
+
+
+def _encode_wav_to_flac_bytes(wav_path: pathlib.Path) -> bytes:
+    if _audio_codec is not None:
+        return _audio_codec.wav_file_to_flac_bytes(wav_path)
+    import soundfile as sf  # type: ignore
+
+    data, sr = sf.read(str(wav_path), dtype="int16")
+    buf = io.BytesIO()
+    sf.write(buf, data, sr, format="FLAC", subtype="PCM_16")
+    return buf.getvalue()
+
+APP = FastAPI(title="opl-voxcpm-daemon", version="1.1.0")
 
 
 def _query_gpu_telemetry(owned_pids: set[int]) -> dict[str, Any]:
@@ -189,6 +209,8 @@ class WorkerPool:
         max_temp_c: int,
         yield_foreign_vram_mib: int,
         reject_foreign_vram_mib: int,
+        runs_ttl_hours: float = 24.0,
+        runs_max_gib: float = 4.0,
     ) -> None:
         self.runtime_root = runtime_root
         self.model_root = model_root
@@ -200,15 +222,114 @@ class WorkerPool:
         self.max_temp_c = int(max_temp_c)
         self.yield_foreign_vram_mib = int(yield_foreign_vram_mib)
         self.reject_foreign_vram_mib = int(reject_foreign_vram_mib)
+        self.runs_ttl_hours = float(runs_ttl_hours)
+        self.runs_max_gib = float(runs_max_gib)
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._slots: list[WorkerSlot] = []
         self._next_slot_id = 0
         self._last_activity = time.monotonic()
+        self._active_run_dirs: dict[str, int] = {}
+        self._last_gc_at = 0.0
+        self._last_gc_report: dict[str, Any] = {"reclaimed_mib": 0.0, "removed_dirs": 0}
         self._stop = threading.Event()
         self._watchdog = threading.Thread(target=self._watchdog_loop, name="voxcpm-watchdog", daemon=True)
         self._watchdog.start()
+
+    def mark_run_dirs_active(self, dirs: set[str]) -> None:
+        if not dirs:
+            return
+        with self._lock:
+            for d in dirs:
+                self._active_run_dirs[d] = self._active_run_dirs.get(d, 0) + 1
+
+    def unmark_run_dirs_active(self, dirs: set[str]) -> None:
+        if not dirs:
+            return
+        with self._lock:
+            for d in dirs:
+                cnt = self._active_run_dirs.get(d, 0) - 1
+                if cnt <= 0:
+                    self._active_run_dirs.pop(d, None)
+                else:
+                    self._active_run_dirs[d] = cnt
+
+    def gc_runs_dir(self, *, grace_sec: float = 1800.0) -> dict[str, Any]:
+        runs_root = self.runtime_root / "runs"
+        if not runs_root.is_dir():
+            report = {"ok": True, "removed_dirs": 0, "reclaimed_mib": 0.0, "remaining_mib": 0.0}
+            self._last_gc_report = report
+            return report
+        now_ts = time.time()
+        ttl_sec = max(0.0, self.runs_ttl_hours * 3600.0)
+        cap_bytes = max(0, int(self.runs_max_gib * (1024**3)))
+        target_bytes = int(cap_bytes * 0.80)
+        with self._lock:
+            active_names = {pathlib.Path(d).name for d in self._active_run_dirs}
+        entries: list[tuple[pathlib.Path, int, float, bool]] = []
+        for child in runs_root.iterdir():
+            if not child.is_dir() or child.is_symlink():
+                continue
+            newest_mtime = 0.0
+            total_sz = 0
+            try:
+                newest_mtime = child.stat().st_mtime
+                for root_s, _dirs, files in os.walk(child):
+                    for fn in files:
+                        fp = os.path.join(root_s, fn)
+                        try:
+                            st = os.stat(fp)
+                            total_sz += st.st_size
+                            if st.st_mtime > newest_mtime:
+                                newest_mtime = st.st_mtime
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            protected = (child.name in active_names) or ((now_ts - newest_mtime) < grace_sec)
+            entries.append((child, total_sz, newest_mtime, protected))
+
+        removed = 0
+        reclaimed = 0
+        kept: list[tuple[pathlib.Path, int, float, bool]] = []
+        for child, sz, mt, protected in entries:
+            if not protected and ttl_sec > 0 and (now_ts - mt) >= ttl_sec:
+                try:
+                    shutil.rmtree(child)
+                    removed += 1
+                    reclaimed += sz
+                    continue
+                except OSError:
+                    pass
+            kept.append((child, sz, mt, protected))
+
+        remaining = sum(sz for _, sz, _, _ in kept)
+        if cap_bytes > 0 and remaining > cap_bytes:
+            kept.sort(key=lambda item: item[2])
+            for child, sz, _mt, protected in kept:
+                if remaining <= target_bytes:
+                    break
+                if protected:
+                    continue
+                try:
+                    shutil.rmtree(child)
+                    removed += 1
+                    reclaimed += sz
+                    remaining = max(0, remaining - sz)
+                except OSError:
+                    pass
+
+        report = {
+            "ok": True,
+            "removed_dirs": removed,
+            "reclaimed_mib": round(reclaimed / (1024**2), 2),
+            "remaining_mib": round(remaining / (1024**2), 2),
+            "ttl_hours": self.runs_ttl_hours,
+            "max_gib": self.runs_max_gib,
+        }
+        self._last_gc_report = report
+        return report
 
     def _owned_pids_locked(self) -> set[int]:
         return {s.pid for s in self._slots if s.alive()}
@@ -363,19 +484,32 @@ class WorkerPool:
             "optimize": self.optimize,
             "idle_seconds": round(idle_s, 1),
             "idle_unload_sec": self.idle_unload_sec,
+            "formats": ["json", "tar", "tar-flac"],
+            "runs_gc": {
+                "ttl_hours": self.runs_ttl_hours,
+                "max_gib": self.runs_max_gib,
+                **self._last_gc_report,
+            },
             **gpu,
         }
 
     def _watchdog_loop(self) -> None:
+        start_mono = time.monotonic()
         while not self._stop.wait(15.0):
             try:
+                now_mono = time.monotonic()
+                if (self._last_gc_at == 0.0 and (now_mono - start_mono) >= 30.0) or (now_mono - self._last_gc_at) >= 600.0:
+                    self._last_gc_at = now_mono
+                    rep = self.gc_runs_dir()
+                    if rep.get("removed_dirs"):
+                        print(f"[voxcpm-daemon gc] removed={rep['removed_dirs']} reclaimed={rep['reclaimed_mib']} MiB", flush=True)
                 with self._lock:
                     self._prune_dead_locked()
                     if not self._slots:
                         continue
                     owned = self._owned_pids_locked()
                     any_busy = any(s.busy for s in self._slots)
-                    idle_s = time.monotonic() - self._last_activity
+                    idle_s = now_mono - self._last_activity
                 if any_busy:
                     continue
                 if idle_s >= self.idle_unload_sec:
@@ -414,6 +548,12 @@ def unload_endpoint(force: int = Query(default=0)) -> JSONResponse:
     return JSONResponse({"ok": True, **res})
 
 
+@APP.post("/gc-runs")
+def gc_runs_endpoint(grace_sec: float = Query(default=1800.0)) -> JSONResponse:
+    assert POOL is not None
+    return JSONResponse(POOL.gc_runs_dir(grace_sec=max(0.0, grace_sec)))
+
+
 @APP.post("/synthesize-shard")
 async def synthesize_shard(request: Request, format: str = Query(default="json")) -> Response:
     assert POOL is not None
@@ -436,6 +576,12 @@ async def synthesize_shard(request: Request, format: str = Query(default="json")
     rt_prof["optimize"] = POOL.optimize
     job["runtime_profile"] = rt_prof
 
+    active_dirs: set[str] = set()
+    for beat in job.get("beats") or []:
+        if isinstance(beat, dict) and beat.get("output"):
+            active_dirs.add(str(pathlib.Path(str(beat["output"])).parent))
+    POOL.mark_run_dirs_active(active_dirs)
+
     slot, spawned = POOL.acquire_slot()
     failed = False
     t0 = time.perf_counter()
@@ -449,17 +595,41 @@ async def synthesize_shard(request: Request, format: str = Query(default="json")
         receipt["worker_spawned"] = spawned
         receipt["wall_seconds"] = round(time.perf_counter() - t0, 3)
 
-        if format.lower() == "tar":
+        fmt_low = format.lower().strip()
+        if fmt_low in ("tar", "tar-flac"):
+            out_paths = [pathlib.Path(p) for p in (receipt.get("outputs") or []) if pathlib.Path(p).is_file()]
+            raw_wav_bytes = sum(fp.stat().st_size for fp in out_paths)
             buf = io.BytesIO()
-            with tarfile.open(fileobj=buf, mode="w") as tf:
-                for out_p in receipt.get("outputs") or []:
-                    fp = pathlib.Path(out_p)
-                    if fp.is_file():
+            audio_codec = "wav"
+            if fmt_low == "tar-flac":
+                def _enc_one(fp: pathlib.Path) -> tuple[str, bytes, bool]:
+                    try:
+                        return f"{fp.stem}.flac", _encode_wav_to_flac_bytes(fp), True
+                    except Exception:
+                        return fp.name, fp.read_bytes(), False
+
+                with _cf.ThreadPoolExecutor(max_workers=min(4, max(1, len(out_paths)))) as enc_pool:
+                    encoded_items = list(enc_pool.map(_enc_one, out_paths))
+                if encoded_items and all(ok_flac for _, _, ok_flac in encoded_items):
+                    audio_codec = "flac"
+                with tarfile.open(fileobj=buf, mode="w") as tf:
+                    for arc_name, payload_bytes, _ in encoded_items:
+                        info = tarfile.TarInfo(name=arc_name)
+                        info.size = len(payload_bytes)
+                        info.mtime = int(time.time())
+                        tf.addfile(info, io.BytesIO(payload_bytes))
+            else:
+                with tarfile.open(fileobj=buf, mode="w") as tf:
+                    for fp in out_paths:
                         tf.add(fp, arcname=fp.name)
+            wire_bytes = buf.getvalue()
             compact_receipt = {k: v for k, v in receipt.items() if k not in ("outputs", "beats")}
+            compact_receipt["audio_codec"] = audio_codec
+            compact_receipt["raw_wav_bytes"] = raw_wav_bytes
+            compact_receipt["wire_bytes"] = len(wire_bytes)
             hdr_val = urllib.parse.quote(json.dumps(compact_receipt, ensure_ascii=False))
             return Response(
-                content=buf.getvalue(),
+                content=wire_bytes,
                 media_type="application/x-tar",
                 headers={"X-Opl-Voxcpm-Receipt": hdr_val},
             )
@@ -470,6 +640,7 @@ async def synthesize_shard(request: Request, format: str = Query(default="json")
         failed = True
         raise HTTPException(status_code=500, detail=repr(exc)) from exc
     finally:
+        POOL.unmark_run_dirs_active(active_dirs)
         POOL.release_slot(slot, failed=failed)
 
 
@@ -485,6 +656,8 @@ def main() -> None:
     ap.add_argument("--max-temp-c", type=int, default=82)
     ap.add_argument("--yield-foreign-vram-mib", type=int, default=4096)
     ap.add_argument("--reject-foreign-vram-mib", type=int, default=6144)
+    ap.add_argument("--runs-ttl-hours", type=float, default=float(os.environ.get("OPL_VOXCPM_RUNS_TTL_HOURS", "24")))
+    ap.add_argument("--runs-max-gib", type=float, default=float(os.environ.get("OPL_VOXCPM_RUNS_MAX_GIB", "4.0")))
     args = ap.parse_args()
 
     rt_root = args.runtime_root.resolve()
@@ -497,6 +670,8 @@ def main() -> None:
         max_temp_c=args.max_temp_c,
         yield_foreign_vram_mib=args.yield_foreign_vram_mib,
         reject_foreign_vram_mib=args.reject_foreign_vram_mib,
+        runs_ttl_hours=args.runs_ttl_hours,
+        runs_max_gib=args.runs_max_gib,
     )
 
     def _on_term(signum: int, _frame: Any) -> None:

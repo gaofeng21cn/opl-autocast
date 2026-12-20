@@ -3,6 +3,7 @@
 
 import argparse, concurrent.futures as _cf, hashlib, json, os, re, subprocess, sys, tempfile, wave
 from _opl_file_hash import sha256_file
+import _opl_audio_codec as _audio_codec
 from pathlib import Path
 from workbench_config import (
     load_author_profile,
@@ -443,17 +444,29 @@ def synthesize(
                     )
                 if not s_valid or (force and (not selected or b["id"] in selected)):
                     s_target.parent.mkdir(exist_ok=True)
-                    job_row = {
-                        **seg_obj,
-                        "direction": s_dir,
-                        "lang": s_lang,
-                        "model_text": s_actual,
-                        "output": str(s_target),
-                        "key": s_key,
-                    }
-                    if s_clear_mismatched_prompt:
-                        job_row["prompt_text"] = ""
-                    jobs.append(job_row)
+                    cas_hit = None
+                    if not force:
+                        cas_hit = _audio_codec.voice_cas_lookup(
+                            s_key,
+                            s_target,
+                            expected_tts_text=s_spoken,
+                            expected_model_text=s_actual,
+                        )
+                    if cas_hit is not None:
+                        save(s_target.with_suffix(".json"), cas_hit)
+                        s_valid = True
+                    else:
+                        job_row = {
+                            **seg_obj,
+                            "direction": s_dir,
+                            "lang": s_lang,
+                            "model_text": s_actual,
+                            "output": str(s_target),
+                            "key": s_key,
+                        }
+                        if s_clear_mismatched_prompt:
+                            job_row["prompt_text"] = ""
+                        jobs.append(job_row)
                 sub_entries.append({
                     **seg,
                     "sub_id": seg_obj["id"],
@@ -519,7 +532,19 @@ def synthesize(
             )
         if not valid or (force and (not selected or b["id"] in selected)):
             target.parent.mkdir(exist_ok=True)
-            jobs.append({**b, "direction": b_dir, "model_text": actual, "output": str(target), "key": key})
+            cas_hit = None
+            if not force:
+                cas_hit = _audio_codec.voice_cas_lookup(
+                    key,
+                    target,
+                    expected_tts_text=spoken,
+                    expected_model_text=actual,
+                )
+            if cas_hit is not None:
+                save(target.with_suffix(".json"), cas_hit)
+                valid = True
+            else:
+                jobs.append({**b, "direction": b_dir, "model_text": actual, "output": str(target), "key": key})
         records.append({
             **b,
             "model_text": actual,
@@ -615,29 +640,28 @@ def synthesize(
                             target.with_suffix(".json"), history / "receipt.json"
                         )
                 candidate.replace(target)
-                save(
-                    target.with_suffix(".json"),
-                    {
-                        "cache_key": b["key"],
-                        "sha256": sha256_file(target),
-                        "text": b["text"],
-                        "tts_text": tts_text(b),
-                        "model_text": b["model_text"],
-                        "pronunciation_review": {
-                            "status": "pending",
-                            "required": bool(pronunciation_controls(tts_text(b))),
-                            "controls": pronunciation_controls(tts_text(b)),
-                            "method": "manual_full_listening",
-                        },
-                        "pronunciation_controls": pronunciation_controls(tts_text(b)),
-                        "control_status": (
-                            "manual_review_required" if pronunciation_controls(tts_text(b))
-                            else "none"
-                        ),
-                        "baseline": settings,
-                        "full_listening": "pending",
+                receipt_doc = {
+                    "cache_key": b["key"],
+                    "sha256": sha256_file(target),
+                    "text": b["text"],
+                    "tts_text": tts_text(b),
+                    "model_text": b["model_text"],
+                    "pronunciation_review": {
+                        "status": "pending",
+                        "required": bool(pronunciation_controls(tts_text(b))),
+                        "controls": pronunciation_controls(tts_text(b)),
+                        "method": "manual_full_listening",
                     },
-                )
+                    "pronunciation_controls": pronunciation_controls(tts_text(b)),
+                    "control_status": (
+                        "manual_review_required" if pronunciation_controls(tts_text(b))
+                        else "none"
+                    ),
+                    "baseline": settings,
+                    "full_listening": "pending",
+                }
+                save(target.with_suffix(".json"), receipt_doc)
+                _audio_codec.voice_cas_store(b["key"], target, receipt_doc)
         finally:
             staging.cleanup()
     # Keep the tested splice implementation as the single source of truth.

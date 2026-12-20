@@ -440,6 +440,9 @@ def _sync_worker_and_anchors(
     local_daemon_py = local_worker_py.with_name("voxcpm_daemon.py")
     if local_daemon_py.is_file():
         expected[f"{REMOTE_VOXCPM_ROOT}/voxcpm_daemon.py"] = (local_daemon_py, _sha256_file(local_daemon_py))
+    local_codec_py = local_worker_py.with_name("_opl_audio_codec.py")
+    if local_codec_py.is_file():
+        expected[f"{REMOTE_VOXCPM_ROOT}/_opl_audio_codec.py"] = (local_codec_py, _sha256_file(local_codec_py))
     for remote_path, local_path in local_anchor_wavs.items():
         if local_path.is_file():
             expected[remote_path] = (local_path, _sha256_file(local_path))
@@ -518,6 +521,7 @@ class LeasedCudaNode:
     weight: float = 1.0
     keepawake_pid: str | None = None
     daemon_url: str | None = None
+    daemon_formats: tuple[str, ...] = ("json", "tar")
     local_coexec_only: bool = False
     local_lock_fh: Any = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -849,7 +853,9 @@ def acquire_cuda_pool(
                 vram_total_mib = int(gpu_info.get("vram_total_mib") or 0)
                 is_4090 = "4090" in gpu_name
                 is_24gb_dual_shard = is_4090 or ("3090" in gpu_name) or (vram_total_mib >= 22000)
-                daemon_url, _daemon_snap = _probe_voxcpm_daemon(node_id, route)
+                daemon_url, daemon_snap = _probe_voxcpm_daemon(node_id, route)
+                raw_fmts = daemon_snap.get("formats") if isinstance(daemon_snap, dict) else None
+                daemon_fmts = tuple(str(x).lower() for x in raw_fmts) if isinstance(raw_fmts, list) and raw_fmts else ("json", "tar")
                 node_handle = LeasedCudaNode(
                     node_id=node_id,
                     ssh_alias=ssh_alias,
@@ -865,6 +871,7 @@ def acquire_cuda_pool(
                     weight=1.40 if is_4090 else (1.00 if is_24gb_dual_shard else 0.65),
                     keepawake_pid=keepawake_pid,
                     daemon_url=daemon_url,
+                    daemon_formats=daemon_fmts,
                     local_coexec_only=local_coexec_only,
                     local_lock_fh=local_lock_fh,
                 )
@@ -961,14 +968,14 @@ def prehydrate_remote_wave_wavs(wave_slug: str, dest_dir: Path) -> int:
         ssh_alias = resolve_fast_ssh_alias(node_id, route)
         if _ssh_run(ssh_alias, f"test -d {remote_dir}", timeout=5).returncode != 0:
             continue
-        tar_cmd = f"cd {remote_dir} && ls *.wav >/dev/null 2>&1 && tar -cf - *.wav"
+        tar_cmd = f"cd {remote_dir} && ls *.wav >/dev/null 2>&1 && tar -czf - *.wav"
         cp = _ssh_run(ssh_alias, tar_cmd, timeout=90)
         if cp.returncode == 0 and cp.stdout:
-            with tempfile.NamedTemporaryFile(suffix=".tar", delete=False) as tf:
+            with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tf:
                 tf.write(cp.stdout)
                 tar_path = Path(tf.name)
             try:
-                subprocess.run(["tar", "-xf", str(tar_path), "-C", str(dest_dir)], check=False)
+                subprocess.run(["tar", "-xzf", str(tar_path), "-C", str(dest_dir)], check=False)
             finally:
                 tar_path.unlink(missing_ok=True)
     for wav in dest_dir.glob("*.wav"):
@@ -1057,13 +1064,14 @@ def dispatch_episode_buckets_across_pool(
 
             p = urllib.parse.urlparse(node.daemon_url.rstrip("/"))
             body = json.dumps(payload_doc, ensure_ascii=False).encode("utf-8")
+            req_fmt = "tar-flac" if "tar-flac" in (node.daemon_formats or ()) else "tar"
             conn: http.client.HTTPConnection | None = None
             t_d0 = time.perf_counter()
             try:
                 conn = http.client.HTTPConnection(p.hostname or "127.0.0.1", p.port or 18940, timeout=shard_timeout_sec)
                 conn.request(
                     "POST",
-                    "/synthesize-shard?format=tar",
+                    f"/synthesize-shard?format={req_fmt}",
                     body=body,
                     headers={"Content-Type": "application/json", "Content-Length": str(len(body)), "Connection": "close"},
                 )
@@ -1072,11 +1080,26 @@ def dispatch_episode_buckets_across_pool(
                 if resp.status != 200 or not raw:
                     print(f"[FLEET CUDA DAEMON FALLBACK] {node.node_id} shard_{s_idx} status={resp.status}; falling back to SSH", flush=True)
                     return None
+                flac_members: list[tuple[str, bytes]] = []
                 with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
                     for member in tf.getmembers():
                         if not member.isfile() or "/" in member.name or ".." in member.name:
                             continue
-                        tf.extract(member, path=download_dir, filter="data")
+                        if member.name.lower().endswith(".flac"):
+                            fh = tf.extractfile(member)
+                            if fh is not None:
+                                flac_members.append((Path(member.name).stem, fh.read()))
+                        else:
+                            tf.extract(member, path=download_dir, filter="data")
+                if flac_members:
+                    import _opl_audio_codec as _audio_codec
+
+                    def _dec_one(item: tuple[str, bytes]) -> None:
+                        stem, fbytes = item
+                        _audio_codec.flac_bytes_to_wav_file(fbytes, download_dir / f"{stem}.wav")
+
+                    with cf.ThreadPoolExecutor(max_workers=min(4, len(flac_members))) as dec_pool:
+                        list(dec_pool.map(_dec_one, flac_members))
                 dur = round(time.perf_counter() - t_d0, 2)
                 rec_raw = resp.getheader("x-opl-voxcpm-receipt") or ""
                 rec_info = {}
@@ -1085,9 +1108,13 @@ def dispatch_episode_buckets_across_pool(
                         rec_info = json.loads(urllib.parse.unquote(rec_raw))
                     except Exception:
                         rec_info = {}
+                wire_mib = len(raw) / (1024**2)
+                raw_wav_b = int(rec_info.get("raw_wav_bytes") or 0)
+                ratio_txt = f" ({100.0 * (1.0 - len(raw) / raw_wav_b):.0f}% smaller)" if raw_wav_b > 0 else ""
                 print(
                     f"[FLEET CUDA DAEMON DONE] {node.node_id} ({node.gpu_name}) -> shard_{s_idx} ok "
                     f"({len(payload_doc['beats'])} sub-segments in {dur:.1f}s, rtf={rec_info.get('rtf')}, "
+                    f"wire={wire_mib:.2f}MiB {rec_info.get('audio_codec', req_fmt)}{ratio_txt}, "
                     f"cache_hit={rec_info.get('prompt_cache_hit')}, spawned={rec_info.get('worker_spawned')})",
                     flush=True,
                 )
@@ -1097,6 +1124,7 @@ def dispatch_episode_buckets_across_pool(
                     "shard_index": s_idx,
                     "segments": len(payload_doc["beats"]),
                     "seconds": dur,
+                    "wire_bytes": len(raw),
                     "transport": "voxcpm_daemon_http",
                     "receipt": rec_info,
                 }
@@ -1223,13 +1251,13 @@ def dispatch_episode_buckets_across_pool(
         for node in active_nodes:
             if node.node_id not in ssh_fallback_node_ids:
                 continue
-            tar_cmd = f"cd {remote_dir} && tar -cf - *.wav"
+            tar_cmd = f"cd {remote_dir} && tar -czf - *.wav"
             cp = _ssh_run(node.ssh_alias, tar_cmd, timeout=180)
             if cp.returncode != 0 or not cp.stdout:
                 raise RuntimeError(f"Failed to retrieve synthesized WAV archive from {node.node_id}")
-            tar_file = tmp_stage / f"{node.node_id}_wavs.tar"
+            tar_file = tmp_stage / f"{node.node_id}_wavs.tar.gz"
             tar_file.write_bytes(cp.stdout)
-            subprocess.run(["tar", "-xf", str(tar_file), "-C", str(download_dir)], check=True)
+            subprocess.run(["tar", "-xzf", str(tar_file), "-C", str(download_dir)], check=True)
 
     return {
         "wave_slug": wave_slug,
