@@ -1,20 +1,19 @@
-# Quality Gate: Voice Prosody, Zero-Split Score & Papercut Render
+# Quality Gate: Voice Prosody, 4D Continuity, Lexical Zero-Split & Anti-PPT Render
 
 Verify all `media-production` artifacts and zero-regression receipts before vault emission:
 
-1. **Pre-TTS Narration Prosody Gate (`audit-narration`)**:
-   - Run `opl_autocast_ctl.py audit-narration --narration preproduction/narration.json` before voice synthesis (`errors == 0`, clause length `<= 23` CJK chars, zero unspoken punctuation or raw ASCII acronym leaks).
-2. **Voice Synthesis & Mastering Baseline**:
-   - Use zero-mid-breath reference audio in reference-only `direction` mode (`prompt_text: ""`), `trim_preroll_breath: true`, and `gap_seconds: 0.30`.
-   - Content-address beat audio by `sha256(model_text)` when dispatching parallel LAN GPU workers (`3` CUDA shards on 24 GiB VRAM, `0` local MPS fallback contention).
-   - Verify median F0 stays inside the author profile's target register (e.g. `108–122 Hz` baritone) and mixed master loudness lands inside `-14.5 ± 0.8 LUFS` (`true_peak <= -1.0 dBFS`).
-3. **Zero-Split Subtitle & Visual Layout Gate (`audit-zero-split` + `audit-episode`)**:
-   - Run `opl_autocast_ctl.py audit-zero-split --srt subtitles.srt --terms subtitle_terms.yaml` (`split_violations == []`, `hanging_punctuation_violations == []`, `line_length_violations == []` at `<= 20` CJK chars/line including auto-detected numeral-quantifier compounds).
-   - Run `opl_autocast_ctl.py audit-episode --project <dir> --duration-profile narrative_chapter` (`duration >= 95s`, `overlong_shots_ge_13s == []`, `cue_count >= shot_count`).
-   - Cap concurrent Chromium 24fps renderers at `4` workers with `3` automatic retry attempts verifying `final.mp4` exists and `size > 100 KB`, followed by 8-frame QA grid multimodal visual inspection.
+1. **Mandatory Pre-TTS Polish & Zero-Warning Narration Gate (`polish-narration` -> `audit-narration --strict-warnings`)**:
+   - Run `opl_autocast_ctl.py polish-narration --narration preproduction/narration.json --terms subtitle_terms.yaml --in-place` BEFORE voice synthesis to auto-heal mid-word commas (`自，己`, `的，` modifier splits), auto-wrap overlong bilingual caption pairs (`<= 35.2 / 53.0` units), and auto-inject/canonicalize 220+ Tier-1 `<词|PIN1 YIN2>` polyphone & neutral-tone tags (e.g. `<作坊|ZUO1 FANG5>`) in `tts_text` while keeping display `text` and `cues` clean.
+   - Run `opl_autocast_ctl.py audit-narration --narration preproduction/narration.json --strict-warnings` (`errors == 0` AND `warnings == 0`, clause length `<= 22–23` CJK chars, zero unannotated Tier-1 polyphones, zero mid-word comma splits, zero third-person `"请听原声"` framing cliches, and zero English CMU `{...}` braces).
+2. **4D Cross-Sentence Voice Continuity & Mastering Baseline**:
+   - Bind same-language `ref_continuation` voice anchors for pure foreign-language tracks (`papercut_theatre_en` `voice_anchor_en_v1.wav` + matching target-language `prompt_text` with trailing space `" "` to prevent word-boundary gluing; strip mismatched CJK `prompt_text`) and enable `auto_lang_continuation` (`merge_prompt_cache`) for code-switched foreign segments.
+   - Dispatch multi-GPU / multi-worker synthesis in **whole-episode contiguous buckets** grouped by `voice_style_id` (never interleave adjacent sentences of one episode across separate workers).
+   - Enforce 4D `score_f0_guard` across every adjacent segment pair: median F0 within author register, `f0_max_adj_jump_semitones <= 1.9st`, `max_tilt_jump_db <= 3.8 dB`, and 16-band log-spectrum `max_timbre_dist <= 0.32` (with `< 4.2s` sub-segments leveled via voiced active-speech RMS `-19.5 dBFS` fallback in `audio_baseline.level_beat`), mastered with looped sidechain-ducked BGM to `-15.0 ± 0.6 LUFS` (`true_peak <= -1.0 dBFS`).
+3. **4-Layer Lexical Zero-Split Subtitle & Anti-PPT Visual Gate (`audit-zero-split` + `audit-episode`)**:
+   - Normalize timed cues via `chinese_prosody_lexicon.normalize_timed_cues_within_limits` before writing `subtitles.srt`, then run `opl_autocast_ctl.py audit-zero-split --srt subtitles.srt --terms subtitle_terms.yaml` (`split_violations == []` across domain terms, guillemets, middle-dot names, numeral-quantifiers, and `jieba` `HMM=False` lexical words; `hanging_punctuation_violations == []`; `line_length_violations == []` at `<= 21.5` units monolingual / `<= 36.0` primary + `<= 54.0` secondary bilingual).
+   - Run `opl_autocast_ctl.py audit-episode --project <dir> --duration-profile narrative_chapter` (`duration >= 95s`, `overlong_shots_ge_13s == []`, `cue_count >= shot_count`, `anti_ppt.ok == True`).
+   - Verify rendered 24fps MP4 via `evaluate_rendered_video_50pt` (`qa/visual_review_report.json` `total_score_50 >= 43.0`, `mean_intra_shot_motion_l1 >= 2.0`, `blank_strip_violations == 0`) alongside multimodal frame review.
 4. **Multi-Surface Platform Moderation & Video-OCR Compliance Gate (`audit-compliance` + `emit-vault-bundle`)**:
    - Platform moderation engines (e.g. Xiaohongshu `违禁医疗医美-agent`, Rule 195) inspect **both** post copy (`笔记-正文`) **and** rendered video frame text/subtitles (`笔记-OCR`).
-   - Run `opl_autocast_ctl.py audit-compliance --publish-dir <dir> --project <dir>` (also enforced automatically fail-closed inside `audit-narration` and `emit-vault-bundle`):
-     - Zero recreational inhalant slang (`笑气`) or recreational/party framing (`杂耍派对`, `狂欢夜`, `娱乐玩具`, `吸一袋`) paired with controlled anesthetics/psychoactive substances (`一氧化二氮`, `乙醚`, `氯仿`, `麻沸散`, `曼陀罗`); use academic medical-history terminology (`氧化亚氮`, `1799年皇家研究院挥发气体实验观察`, `双口玻璃球海绵控量挥发器`).
-     - Zero affirmative medical advertising superlatives (`救命神药`, `包治百病`, `祖传秘方`, `永不复发`) on stage banners, cards, subtitles, or copy unless explicitly negated in a debunking context (`别信所谓...`, `并非...`).
-     - Zero high-arousal surgical gore phrasing (`清醒锯腿`, `嘴咬血刀`, `血流如注`, `像屠宰场`); append an explicit non-clinical humanities disclaimer on medical-history episodes.
+   - Run `opl_autocast_ctl.py audit-compliance --publish-dir <dir> --project <dir>` (also enforced fail-closed inside `audit-narration` and `emit-vault-bundle`):
+     - Zero recreational inhalant slang (`笑气`) or party framing paired with controlled substances; zero unnegated medical superlatives (`救命神药`, `包治百病`, `祖传秘方`, `永不复发`); zero graphic surgical gore phrasing.

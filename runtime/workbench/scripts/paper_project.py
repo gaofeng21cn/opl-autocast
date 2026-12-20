@@ -207,6 +207,20 @@ def project_style_selection(project, config):
     }
 
 
+def enforce_anti_ppt_if_papercut(project: Path, style_selection: dict, *, allow_legacy: bool = False) -> dict | None:
+    style_id = str(style_selection.get("style_id") or "")
+    if not style_id.startswith("papercut_theatre"):
+        return None
+    if allow_legacy or os.environ.get("AUTOCAST_ALLOW_LEGACY_PPT") == "1":
+        return None
+    import anti_ppt_gate
+    rep = anti_ppt_gate.audit_project_anti_ppt(project)
+    if not rep["ok"]:
+        details = "; ".join(f"[{v['code']}] {v['message']}" for v in rep.get("violations", [])[:6])
+        raise ValueError(f"反 PPT 导演/分镜硬门禁拦截 ({len(rep.get('violations', []))} 项违规): {details}")
+    return rep
+
+
 def register(workspace, p, c):
     path = workspace / "workbench.yaml"
     data = yaml.safe_load(path.read_text())
@@ -504,6 +518,8 @@ def build(a):
     from first_draft_preflight import interaction_source, preflight
 
     p, c = get_project(a)
+    style_selection = project_style_selection(p, c)
+    enforce_anti_ppt_if_papercut(p, style_selection, allow_legacy=bool(getattr(a, "allow_legacy_ppt", False)))
     manifest = read(p / c["assets"])
     scale_contract = manifest.get("scale_contract") or {}
     if scale_contract.get("enforcement") == "required":
@@ -530,6 +546,7 @@ def build(a):
         "brand.json",
         "package-lock.json",
         "index.html",
+        "preproduction/storyboard.json",
     ]:
         if (p / f).exists():
             inputs[f] = sha(p / f)
@@ -1295,6 +1312,8 @@ def mix(a):
 def render(a):
     p, c = get_project(a)
     style_selection = project_style_selection(p, c)
+    allow_legacy = bool(getattr(a, "allow_legacy_ppt", False))
+    enforce_anti_ppt_if_papercut(p, style_selection, allow_legacy=allow_legacy)
     assert_narration(p, c)
     assert_built(p)
     r = read(p / "audio/mix-receipt.json")
@@ -1376,6 +1395,32 @@ def render(a):
         "render_receipt": str(render_receipt_path) if render_receipt_path.is_file() else None,
         "release_eligible": False,
     }
+    if result["status"] == "rendered" and str(style_selection.get("style_id") or "").startswith("papercut_theatre"):
+        if not (allow_legacy or os.environ.get("AUTOCAST_ALLOW_LEGACY_PPT") == "1"):
+            import anti_ppt_gate
+            vr_report_path = p / "qa/visual_review_report.json"
+            vr_grid_path = p / "qa/qa_8frames.jpg"
+            vr_rep = anti_ppt_gate.evaluate_rendered_video_50pt(
+                p,
+                out,
+                out_report_json=vr_report_path,
+                out_grid_jpg=vr_grid_path,
+            )
+            result["qa_score_50"] = vr_rep["total_score_50"]
+            result["visual_review_v2"] = {
+                "ok": vr_rep["ok"],
+                "total_score_50": vr_rep["total_score_50"],
+                "subscores_10": vr_rep["subscores_10"],
+                "mean_intra_shot_motion_l1": vr_rep["measured_telemetry"]["mean_intra_shot_motion_l1"],
+                "report": str(vr_report_path),
+                "contact_sheet": str(vr_grid_path),
+            }
+            if not vr_rep["ok"]:
+                raise ValueError(
+                    f"成片动态与视觉 50 分制实测未达标 (得分 {vr_rep['total_score_50']}/50, "
+                    f"帧内动态 dM={vr_rep['measured_telemetry']['mean_intra_shot_motion_l1']}): "
+                    f"详情见 {vr_report_path}"
+                )
     if result["status"] == "rendered":
         save(p / "out/current.json", result)
     return result
@@ -1615,6 +1660,9 @@ def package(a):
             ('audio/mix-receipt.json', 'mix-receipt.json', 'mix_receipt'),
             ('audio/narration-foley-only.receipt.json', 'no-music-receipt.json', 'no_music_receipt'),
             ('preproduction/music-plan.json', 'music-plan.json', 'music_plan'),
+            ('preproduction/storyboard.json', 'storyboard.json', 'storyboard'),
+            ('qa/visual_review_report.json', 'visual_review_report.json', 'visual_review_report'),
+            ('qa/qa_8frames.jpg', 'qa_8frames.jpg', 'visual_review_contact'),
         ]:
             if (p / src).is_file():
                 clone_or_copy(p / src, record / name)
@@ -1767,7 +1815,8 @@ def main():
     s = sub.add_parser("revise")
     s.add_argument("--from-project", type=Path, required=True, help="明确源工程；独立复制可编辑文件，不使用硬链接")
     s.add_argument("--refresh-kit", action="store_true", help="创建修订后顺带从工作台模板同步最新 src/kit/*.ts（保留源工程独有文件）")
-    sub.add_parser("build")
+    s = sub.add_parser("build")
+    s.add_argument("--allow-legacy-ppt", action="store_true", help="仅用于历史旧稿只读排查，正式生产严禁开启")
     s = sub.add_parser("retime")
     s.add_argument("--reference-score", type=Path, help="可选：用精确旧版Score恢复原字幕断句，不改变当前镜头动作")
     s.add_argument("--reference-narration", type=Path, help="可选：原声段回执，用真实声音区间映射字幕；优先读取参考Score同目录回执")
@@ -1831,6 +1880,7 @@ def main():
                                help="Reuse unchanged audio bytes from the same episode before visual revision")
     s = sub.add_parser("render")
     s.add_argument("--output", type=Path)
+    s.add_argument("--allow-legacy-ppt", action="store_true", help="仅用于历史旧稿只读排查，正式生产严禁开启")
     s = sub.add_parser("package")
     s.add_argument("--output", type=Path)
     s.add_argument("--review", type=Path)

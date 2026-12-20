@@ -1,0 +1,1565 @@
+import type { Point, ShotContext } from "./types";
+import { clamp, landPose, mix, phase, SPRING, springEase } from "./motion";
+import { contactShadow, landGroup } from "./staging";
+import {
+  foldPanel,
+  snapClip,
+  tearSheet,
+  turnPage,
+  unfoldMap,
+  unrollTape,
+} from "./actions";
+import {
+  drawPuppetRig,
+  type PuppetBeat,
+  type PuppetMood,
+  type PuppetRigSpec,
+} from "./puppetRig";
+import {
+  drawAdaptiveRevealOrCompare,
+  drawCrossBadge,
+  drawEaselStandee,
+  drawPapercutCheckBadge,
+  drawPapercutPointerLine,
+  drawStackedCard,
+  drawWarnBadge,
+  drawWashiTape,
+  fillPaperGrain,
+  fitCanvasFontSize,
+  roundRectPath,
+} from "./papercutStage";
+
+export type HostBlockingMode =
+  | "offstage"
+  | "left_walk_in"
+  | "left_stand"
+  | "right_walk_in"
+  | "right_stand"
+  | "center_left_inspect"
+  | "desk_left"
+  | "desk_right";
+
+export type StagePuppetOptions = {
+  blocking: HostBlockingMode;
+  rig: PuppetRigSpec;
+  focusTarget?: Point;
+  secondaryTarget?: Point;
+  moodOpen?: PuppetMood;
+  moodPeak?: PuppetMood;
+  moodSettle?: PuppetMood;
+  warnMode?: boolean;
+  at?: number;
+  seed?: number;
+};
+
+function smooth01(c: ShotContext, at: number, dur = 0.85): number {
+  const p = phase(c.t, at, at + Math.max(0.12, dur));
+  return p * p * (3 - 2 * p);
+}
+
+/**
+ * Draw an asset cutout cleanly fitted inside `(maxW, maxH)` with contact shadow and parabolic landing,
+ * WITHOUT repetitive idle sine-wobble.
+ */
+export function placePhysicalCutout(
+  c: ShotContext,
+  assetId: string,
+  x: number,
+  y: number,
+  maxW: number,
+  opts: {
+    maxH?: number;
+    at?: number;
+    fromDx?: number;
+    fromDy?: number;
+    rotation?: number;
+    lift?: number;
+    shadow?: boolean;
+  } = {},
+): { w: number; h: number; x: number; y: number } | null {
+  const at = opts.at ?? 0;
+  if (at > 0 && c.t < at) return null;
+  const im = c.stage.images[assetId];
+  if (!im) return null;
+  const maxH = opts.maxH ?? 248;
+  const sc = Math.min(maxW / Math.max(1, im.width), maxH / Math.max(1, im.height));
+  const effW = Math.round(im.width * sc);
+  const effH = Math.round(im.height * sc);
+  const safeY = Math.min(y, 502 - effH * 0.5);
+
+  if (at <= 0.01) {
+    if (opts.shadow !== false) {
+      contactShadow(c.stage, x, Math.min(safeY + effH * 0.48, 514), effW * 0.34, 9, 0.34);
+    }
+    c.stage.image(assetId, {
+      x,
+      y: safeY,
+      w: effW,
+      rotation: opts.rotation ?? 0,
+      lift: opts.lift ?? 3,
+    });
+    return { w: effW, h: effH, x, y: safeY };
+  }
+
+  landGroup(
+    c.stage,
+    c.t,
+    at,
+    { x: x + (opts.fromDx ?? -24), y: safeY + (opts.fromDy ?? -32), rotation: (opts.rotation ?? 0) - 0.04 },
+    { x, y: safeY, rotation: opts.rotation ?? 0 },
+    {
+      lift: opts.lift ?? 14,
+      shadowW: opts.shadow === false ? 0 : effW * 0.32,
+      shadowY: Math.min(effH * 0.46, 136),
+    },
+    (lift) => {
+      c.stage.image(assetId, {
+        x: 0,
+        y: 0,
+        w: effW,
+        rotation: 0,
+        lift: 1 + lift * 0.4,
+      });
+    },
+  );
+  return { w: effW, h: effH, x, y: safeY };
+}
+
+/**
+ * Compact object-anchored paper callout tag (`<= 340px`) with optional leader pointer line
+ * directly touching `(anchor.x, anchor.y)`. Replaces bloated PPT right-column ChecklistCards.
+ */
+export type AnchoredObjectTagOpts = {
+  anchor?: Point;
+  badge?: string;
+  accent?: string;
+  fill?: string;
+  fg?: string;
+  at?: number;
+  maxWidth?: number;
+  tilt?: number;
+  tape?: boolean;
+};
+
+export function drawAnchoredObjectTag(
+  c: ShotContext,
+  label: string,
+  tagCenter: Point,
+  opts?: AnchoredObjectTagOpts,
+): void;
+export function drawAnchoredObjectTag(
+  c: ShotContext,
+  label: string,
+  anchor: Point,
+  tagCenter: Point,
+  opts?: AnchoredObjectTagOpts,
+): void;
+export function drawAnchoredObjectTag(
+  c: ShotContext,
+  label: string,
+  pointA: Point,
+  pointBOrOpts: Point | AnchoredObjectTagOpts = {},
+  maybeOpts?: AnchoredObjectTagOpts,
+): void {
+  const hasTwoPoints =
+    maybeOpts !== undefined ||
+    (typeof (pointBOrOpts as Point).x === "number" && typeof (pointBOrOpts as Point).y === "number");
+  const tagCenter: Point = hasTwoPoints ? (pointBOrOpts as Point) : pointA;
+  const opts: AnchoredObjectTagOpts = hasTwoPoints ? (maybeOpts ?? {}) : (pointBOrOpts as AnchoredObjectTagOpts);
+  const anchor: Point | undefined = hasTwoPoints ? pointA : opts.anchor;
+
+  const at = opts.at ?? 0.25;
+  if (c.t < at || !label) return;
+  const p = smooth01(c, at, 0.55);
+  const accent = opts.accent ?? "#1f6356";
+
+  if (anchor) {
+    drawPapercutPointerLine(
+      c,
+      [
+        [anchor.x, anchor.y],
+        [tagCenter.x, tagCenter.y],
+      ],
+      accent,
+      p,
+      3.8,
+    );
+  }
+
+  // In clean/mute visual-storytelling audit mode, do not clutter stage with empty blank text boxes!
+  if (c.clean) return;
+
+  const maxW = opts.maxWidth ?? 336;
+  const badge = (opts.badge ?? "").trim();
+  const badgePad = badge ? 58 : 28;
+  const fitted = fitCanvasFontSize(c.stage.g, label, 22, maxW - badgePad, {
+    minSize: 15,
+    weight: 760,
+  });
+  const cardW = clamp(Math.ceil(fitted.width + badgePad + 16), 124, maxW);
+  const cardH = fitted.fits ? 48 : 64;
+  const sx = clamp(tagCenter.x, cardW * 0.5 + 54, 1280 - cardW * 0.5 - 54);
+  const sy = clamp(tagCenter.y, 126, 506);
+  const scaleP = 0.9 + 0.1 * springEase(Math.min(1, (c.t - at) * 2.4), 120, 17);
+
+  contactShadow(c.stage, sx, sy + cardH * 0.52, cardW * 0.38, 7, 0.25 * p);
+  c.stage.group({ x: sx, y: sy, rotation: opts.tilt ?? 0, scale: scaleP, opacity: p }, () => {
+    c.stage.paper({
+      x: 0,
+      y: 0,
+      w: cardW,
+      h: cardH,
+      color: opts.fill ?? "#fcf5e3",
+      lift: 3,
+      seed: Math.round(sx * 3 + sy),
+      name: `tag:${label.slice(0, 12)}`,
+    });
+    if (opts.tape) {
+      drawWashiTape(c, 0, -cardH * 0.5 + 1, 48, 13, -0.05, Math.round(sx), accent);
+    }
+    const g = c.stage.g;
+    let textX = 0;
+    if (badge) {
+      const bx = -cardW * 0.5 + 24;
+      g.save();
+      g.fillStyle = accent;
+      g.beginPath();
+      g.arc(bx, 0, 14, 0, Math.PI * 2);
+      g.fill();
+      g.strokeStyle = "#fff8e8";
+      g.lineWidth = 1.6;
+      g.stroke();
+      g.restore();
+      c.stage.text(badge.slice(0, 4), bx, 1, badge.length >= 3 ? 11.5 : 13.5, "#fff8ea", {
+        weight: 800,
+        owner: `${badge}:${label}`,
+      });
+      textX = 14;
+    }
+    c.stage.text(label, textX, 1.5, fitted.size, opts.fg ?? "#153b36", {
+      weight: 760,
+      owner: label,
+    });
+  });
+}
+
+/**
+ * Expressive multi-zone puppet blocking director with target-aimed IK gaze, pointing,
+ * stepping walk-ons, right/left stage variety, desk lectern mode, and true offstage support.
+ */
+export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
+  if (opts.blocking === "offstage") return;
+  const at = opts.at ?? 0;
+  if (c.t < at) return;
+  const localT = Math.max(0, c.t - at);
+  const span = Math.max(2.2, c.beat.end - c.beat.start - at);
+
+  const focalA = opts.focusTarget ?? { x: 640, y: 304 };
+  const focalB = opts.secondaryTarget ?? { x: focalA.x + 80, y: focalA.y + 24 };
+
+  const beats: PuppetBeat[] = [
+    {
+      at: 0.0,
+      mood: opts.moodOpen ?? (opts.warnMode ? "focus" : "warm"),
+      gesture: opts.warnMode ? "remind" : "open_palm",
+      farGesture: "open_assist",
+      lookAt: focalA,
+      stanceShift: 2,
+      event: "puppet_enter_engage",
+    },
+    {
+      at: Math.min(1.35, span * 0.25),
+      mood: opts.moodPeak ?? "focus",
+      gesture: "point_card",
+      farGesture: "counter_balance",
+      lookAt: focalA,
+      pointAt: focalA,
+      stanceShift: 5,
+      blinkOnShift: true,
+      event: "puppet_ik_point_primary",
+    },
+    {
+      at: Math.min(3.6, span * 0.56),
+      mood: opts.warnMode ? "focus" : "neutral",
+      gesture: opts.secondaryTarget ? "point_card" : "read_down",
+      farGesture: opts.secondaryTarget ? "open_assist" : "rest_down",
+      lookAt: focalB,
+      ...(opts.secondaryTarget ? { pointAt: focalB } : {}),
+      stanceShift: 3,
+      blinkOnShift: true,
+      event: "puppet_shift_secondary",
+    },
+    {
+      at: Math.min(5.6, span * 0.78),
+      mood: opts.moodSettle ?? (opts.warnMode ? "neutral" : "warm"),
+      gesture: "open_palm",
+      farGesture: "rest_down",
+      lookAt: focalA,
+      stanceShift: 0,
+      blinkOnShift: true,
+      event: "puppet_settle_close",
+    },
+  ];
+
+  const layerShadow = {
+    blur: 3.5,
+    dx: 1.5,
+    dy: 2.5,
+    color: "rgba(20, 14, 10, 0.22)",
+  };
+
+  if (opts.blocking === "desk_left" || opts.blocking === "desk_right") {
+    const isRight = opts.blocking === "desk_right";
+    const px = isRight ? 1066 : 210;
+    const podiumY = 426;
+    drawPuppetRig(c.stage, localT, {
+      rig: opts.rig,
+      beats,
+      x: px,
+      y: podiumY + 106,
+      width: 178,
+      spanOrBeat: c.beat,
+      cues: c.score?.cues,
+      facing: isRight ? "left" : "right",
+      clipBottomY: podiumY + 3,
+      quantizeFps: 12,
+      seed: opts.seed ?? 41,
+      layerShadow,
+      context: c,
+    });
+
+    const g = c.stage.g;
+    const prev = c.stage.tracking;
+    c.stage.tracking = false;
+    const podiumW = 206;
+    g.save();
+    g.shadowColor = "rgba(28,18,10,0.28)";
+    g.shadowBlur = 8;
+    g.shadowOffsetY = 3;
+    roundRectPath(g, px - podiumW / 2, podiumY, podiumW, 14, 4);
+    g.fillStyle = "#c08e5c";
+    g.fill();
+    g.fillStyle = "#7a5334";
+    g.fillRect(px - podiumW / 2 + 12, podiumY + 14, podiumW - 24, 28);
+    g.strokeStyle = "#f7e7c8";
+    g.lineWidth = 1.8;
+    roundRectPath(g, px - podiumW / 2, podiumY, podiumW, 14, 4);
+    g.stroke();
+    g.restore();
+    c.stage.tracking = prev;
+    return;
+  }
+
+  const floorY = 466;
+  let targetX = 198;
+  let walkFromX: number | undefined;
+  let facing: "left" | "right" = "right";
+  let rigW = 148;
+
+  switch (opts.blocking) {
+    case "left_walk_in":
+      targetX = 198;
+      walkFromX = 76;
+      facing = "right";
+      break;
+    case "left_stand":
+      targetX = 196;
+      facing = "right";
+      break;
+    case "right_walk_in":
+      targetX = 1082;
+      walkFromX = 1196;
+      facing = "left";
+      break;
+    case "right_stand":
+      targetX = 1084;
+      facing = "left";
+      break;
+    case "center_left_inspect":
+      targetX = 286;
+      walkFromX = 176;
+      facing = "right";
+      rigW = 154;
+      break;
+  }
+
+  const walkU = walkFromX !== undefined ? clamp(localT / 1.05, 0, 1) : 1;
+  const shadowX = walkFromX !== undefined ? mix(walkFromX, targetX, 0.5 - 0.5 * Math.cos(walkU * Math.PI)) : targetX;
+  contactShadow(c.stage, shadowX + (facing === "right" ? 4 : -4), floorY, rigW * 0.37, 9, 0.35);
+
+  drawPuppetRig(c.stage, localT, {
+    rig: opts.rig,
+    beats,
+    x: targetX,
+    y: floorY,
+    walkFromX,
+    walkDuration: 1.05,
+    width: rigW,
+    spanOrBeat: c.beat,
+    cues: c.score?.cues,
+    facing,
+    quantizeFps: 12,
+    seed: opts.seed ?? 37,
+    layerShadow,
+    context: c,
+  });
+}
+
+/**
+ * 1. OPEN CHRONICLE CODEX / CLINICAL CASEBOOK (`turnPage` + wax/clinical seal + live ink underline)
+ */
+export function drawOpenChronicleCodex(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    cy?: number;
+    w?: number;
+    h?: number;
+    leftAsset: string;
+    rightAsset: string;
+    turnAt?: number;
+    leftTag?: string;
+    rightTag?: string;
+    badgeLeft?: string;
+    badgeRight?: string;
+    accent?: string;
+    sealText?: string;
+  },
+): { leftFocus: Point; rightFocus: Point } {
+  const cx = opts.cx ?? 664;
+  const cy = opts.cy ?? 310;
+  const w = opts.w ?? 740;
+  const h = opts.h ?? 346;
+  const turnAt = opts.turnAt ?? 0.65;
+  const accent = opts.accent ?? "#aa453b";
+
+  // Leather/cloth outer folio binding board
+  const g = c.stage.g;
+  const prev = c.stage.tracking;
+  c.stage.tracking = false;
+  g.save();
+  g.translate(cx, cy);
+  g.shadowColor = "rgba(24,16,8,0.34)";
+  g.shadowBlur = 16;
+  g.shadowOffsetY = 7;
+  roundRectPath(g, -w * 0.5 - 16, -h * 0.5 - 14, w + 32, h + 28, 16);
+  g.fillStyle = "#5c3d28";
+  g.fill();
+  g.shadowColor = "transparent";
+  g.strokeStyle = "#d9b37c";
+  g.lineWidth = 2;
+  g.stroke();
+  // Spine rib shadow
+  g.fillStyle = "#3e2718";
+  g.fillRect(-10, -h * 0.5 - 14, 20, h + 28);
+  g.restore();
+  c.stage.tracking = prev;
+
+  // Left open leaf
+  c.stage.paper({
+    x: cx - w * 0.25 - 3,
+    y: cy,
+    w: w * 0.49,
+    h,
+    color: "#faf2df",
+    seed: 601,
+    lift: 3,
+    name: "codex-left-leaf",
+  });
+
+  // Animated page turn on right leaf (`actions.ts` turnPage)
+  const tp = turnPage(c.stage, c.t, {
+    start: turnAt,
+    end: turnAt + 1.25,
+    x: cx,
+    y: cy,
+    w,
+    h,
+    color: "#f6ebd2",
+    seed: 607,
+  });
+
+  const leftPt = { x: cx - w * 0.25, y: cy - 16 };
+  const rightPt = { x: cx + w * 0.25, y: cy - 16 };
+
+  placePhysicalCutout(c, opts.leftAsset, leftPt.x, leftPt.y, w * 0.34, {
+    maxH: h * 0.62,
+    at: 0.1,
+    shadow: true,
+  });
+
+  if (tp.flip > 0.48) {
+    placePhysicalCutout(c, opts.rightAsset, rightPt.x, rightPt.y, w * 0.34, {
+      maxH: h * 0.62,
+      at: turnAt + 0.55,
+      fromDx: 18,
+      fromDy: -18,
+      shadow: true,
+    });
+  }
+
+  // Hand-drawn ink underline & wax/clinical stamp on right page after turn
+  const inkP = smooth01(c, turnAt + 1.05, 0.75);
+  if (inkP > 0.02) {
+    const prevT = c.stage.tracking;
+    c.stage.tracking = false;
+    g.save();
+    g.strokeStyle = accent;
+    g.lineWidth = 3.2;
+    g.lineCap = "round";
+    const x0 = rightPt.x - w * 0.15;
+    const x1 = x0 + w * 0.3 * inkP;
+    g.beginPath();
+    g.moveTo(x0, cy + h * 0.33);
+    g.lineTo(x1, cy + h * 0.33);
+    g.stroke();
+
+    // Embossed wax / verification seal
+    if (inkP > 0.55) {
+      const sp = springEase(Math.min(1, (inkP - 0.55) * 2.4), 130, 15);
+      const sx = cx + w * 0.41;
+      const sy = cy - h * 0.35;
+      g.translate(sx, sy);
+      g.scale(sp, sp);
+      g.fillStyle = accent;
+      g.beginPath();
+      g.arc(0, 0, 22, 0, Math.PI * 2);
+      g.fill();
+      g.strokeStyle = "#fff4dc";
+      g.lineWidth = 2;
+      g.beginPath();
+      g.arc(0, 0, 17, 0, Math.PI * 2);
+      g.stroke();
+    }
+    g.restore();
+    c.stage.tracking = prevT;
+  }
+
+  if (opts.leftTag) {
+    drawAnchoredObjectTag(c, opts.leftTag, { x: leftPt.x, y: leftPt.y + 72 }, { x: leftPt.x, y: cy + h * 0.36 }, {
+      badge: opts.badgeLeft,
+      accent: "#2c5364",
+      at: 0.32,
+      maxWidth: w * 0.44,
+    });
+  }
+  if (opts.rightTag) {
+    drawAnchoredObjectTag(c, opts.rightTag, { x: rightPt.x, y: rightPt.y + 72 }, { x: rightPt.x, y: cy + h * 0.36 }, {
+      badge: opts.badgeRight,
+      accent,
+      at: turnAt + 0.95,
+      maxWidth: w * 0.44,
+    });
+  }
+
+  return { leftFocus: leftPt, rightFocus: rightPt };
+}
+
+/**
+ * 2. UNFOLDING EXPEDITION / ANATOMICAL ATLAS MAP (`unfoldMap` + compass rose + live route + waypoint pins)
+ */
+export function drawUnfoldingExpeditionMap(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    cy?: number;
+    w?: number;
+    h?: number;
+    waypoints: Array<{
+      assetId: string;
+      pt: Point;
+      tag?: string;
+      badge?: string;
+    }>;
+    accent?: string;
+  },
+): { startPt: Point; endPt: Point } {
+  const cx = opts.cx ?? 640;
+  const cy = opts.cy ?? 312;
+  const w = opts.w ?? 960;
+  const h = opts.h ?? 356;
+  const accent = opts.accent ?? "#c3934d";
+
+  unfoldMap(c.stage, c.t, {
+    start: 0.05,
+    end: 1.05,
+    x: cx,
+    y: cy,
+    w,
+    h,
+    panels: 4,
+    color: "#f3e6c8",
+    seed: 709,
+    label: (s, idx, open) => {
+      if (open < 0.35) return;
+      const g = s.g;
+      const prev = s.tracking;
+      s.tracking = false;
+      g.save();
+      g.strokeStyle = "rgba(122,96,60,0.16)";
+      g.lineWidth = 1.1;
+      const lw = w / 4;
+      for (let gy = -h * 0.36; gy <= h * 0.36; gy += 56) {
+        g.beginPath();
+        g.moveTo(-lw * 0.44, gy);
+        g.lineTo(lw * 0.44, gy);
+        g.stroke();
+      }
+      if (idx === 3) {
+        // Tactile paper compass rose on eastern panel
+        g.translate(lw * 0.24, -h * 0.32);
+        g.strokeStyle = "rgba(138,72,44,0.48)";
+        g.lineWidth = 1.8;
+        g.beginPath();
+        g.arc(0, 0, 22, 0, Math.PI * 2);
+        g.stroke();
+        g.fillStyle = "rgba(170,69,59,0.65)";
+        g.beginPath();
+        g.moveTo(0, -26);
+        g.lineTo(6, 0);
+        g.lineTo(0, -6);
+        g.lineTo(-6, 0);
+        g.closePath();
+        g.fill();
+      }
+      g.restore();
+      s.tracking = prev;
+    },
+  });
+
+  const pts = opts.waypoints.map((wp) => wp.pt);
+  const routeP = smooth01(c, 0.85, 1.6);
+  if (pts.length >= 2 && routeP > 0.01) {
+    const g = c.stage.g;
+    const prev = c.stage.tracking;
+    c.stage.tracking = false;
+    g.save();
+    g.setLineDash([9, 7]);
+    g.strokeStyle = "rgba(110,82,48,0.34)";
+    g.lineWidth = 3.5;
+    g.beginPath();
+    pts.forEach((p, i) => (i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)));
+    g.stroke();
+    g.setLineDash([]);
+
+    // Live progressive expedition trail
+    g.strokeStyle = accent;
+    g.lineWidth = 5.5;
+    g.lineCap = "round";
+    g.lineJoin = "round";
+    let rem = routeP * (pts.length - 1);
+    let headX = pts[0].x;
+    let headY = pts[0].y;
+    g.beginPath();
+    g.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length && rem > 0; i++) {
+      const seg = Math.min(1, rem);
+      headX = mix(pts[i - 1].x, pts[i].x, seg);
+      headY = mix(pts[i - 1].y, pts[i].y, seg);
+      g.lineTo(headX, headY);
+      rem -= 1;
+    }
+    g.stroke();
+
+    // Traveling brass expedition pin
+    g.fillStyle = accent;
+    g.beginPath();
+    g.arc(headX, headY, 9.5, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = "#fff8e6";
+    g.lineWidth = 2.4;
+    g.stroke();
+    g.restore();
+    c.stage.tracking = prev;
+  }
+
+  opts.waypoints.forEach((wp, idx) => {
+    const landAt = 0.7 + idx * 0.55;
+    placePhysicalCutout(c, wp.assetId, wp.pt.x, wp.pt.y - 18, 186, {
+      maxH: 174,
+      at: landAt,
+      fromDy: -28,
+    });
+    if (wp.tag) {
+      const tagY = wp.pt.y > 312 ? wp.pt.y + 98 : wp.pt.y + 92;
+      drawAnchoredObjectTag(c, wp.tag, { x: wp.pt.x, y: wp.pt.y + 42 }, { x: wp.pt.x, y: Math.min(484, tagY) }, {
+        badge: wp.badge,
+        accent,
+        at: landAt + 0.25,
+        maxWidth: 288,
+      });
+    }
+  });
+
+  return {
+    startPt: pts[0] ?? { x: cx - 220, y: cy },
+    endPt: pts[pts.length - 1] ?? { x: cx + 220, y: cy },
+  };
+}
+
+/**
+ * 3. ARTICULATED BALANCE SCALE PARADOX (Real fulcrum, spring-tilting beam, dual suspended pans & weights)
+ */
+export function drawArticulatedBalanceScale(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    baseY?: number;
+    beamWidth?: number;
+    leftAsset: string;
+    rightAsset: string;
+    leftTag?: string;
+    rightTag?: string;
+    badgeLeft?: string;
+    badgeRight?: string;
+    /** Negative tilts left heavy, positive tilts right heavy, 0 settles balanced */
+    finalTilt?: number;
+    accentLeft?: string;
+    accentRight?: string;
+  },
+): { pivotPt: Point; heavyPt: Point } {
+  const cx = opts.cx ?? 680;
+  const baseY = opts.baseY ?? 468;
+  const pillarH = 236;
+  const pivotY = baseY - pillarH;
+  const halfBeam = (opts.beamWidth ?? 460) * 0.5;
+
+  const dropLeftP = springEase(clamp((c.t - 0.25) / 0.85, 0, 1), 118, 13);
+  const dropRightP = springEase(clamp((c.t - 1.35) / 0.95, 0, 1), 112, 13);
+  const finalTilt = opts.finalTilt ?? 0.16;
+  const currentTilt = -0.15 * dropLeftP * (1 - dropRightP) + finalTilt * dropRightP;
+
+  const g = c.stage.g;
+  const prev = c.stage.tracking;
+  c.stage.tracking = false;
+
+  // Base pedestal & turned brass/walnut pillar
+  contactShadow(c.stage, cx, baseY + 5, 118, 11, 0.5);
+  g.save();
+  roundRectPath(g, cx - 96, baseY - 18, 192, 22, 8);
+  g.fillStyle = "#6e492c";
+  g.fill();
+  g.strokeStyle = "#f2dec0";
+  g.lineWidth = 1.8;
+  g.stroke();
+
+  roundRectPath(g, cx - 11, pivotY, 22, pillarH - 16, 6);
+  g.fillStyle = "#c8964e";
+  g.fill();
+  g.strokeStyle = "#fff3d6";
+  g.lineWidth = 1.6;
+  g.stroke();
+  g.restore();
+
+  const cosT = Math.cos(currentTilt);
+  const sinT = Math.sin(currentTilt);
+  const leftTip = { x: cx - halfBeam * cosT, y: pivotY - halfBeam * sinT };
+  const rightTip = { x: cx + halfBeam * cosT, y: pivotY + halfBeam * sinT };
+  const hangH = 112;
+  const leftPan = { x: leftTip.x, y: leftTip.y + hangH };
+  const rightPan = { x: rightTip.x, y: rightTip.y + hangH };
+
+  // Articulated cross-beam
+  g.save();
+  g.translate(cx, pivotY);
+  g.rotate(currentTilt);
+  g.shadowColor = "rgba(28,18,8,0.25)";
+  g.shadowBlur = 7;
+  g.shadowOffsetY = 3;
+  roundRectPath(g, -halfBeam - 12, -8, halfBeam * 2 + 24, 16, 8);
+  g.fillStyle = "#d9a657";
+  g.fill();
+  g.strokeStyle = "#fff6e0";
+  g.lineWidth = 1.8;
+  g.stroke();
+  g.beginPath();
+  g.arc(0, 0, 14, 0, Math.PI * 2);
+  g.fillStyle = "#8a5a36";
+  g.fill();
+  g.stroke();
+  g.restore();
+
+  // Draw suspended cords & brass scale pans (always hanging vertically under gravity!)
+  for (const [tip, pan] of [
+    [leftTip, leftPan],
+    [rightTip, rightPan],
+  ] as const) {
+    g.save();
+    g.strokeStyle = "#8c6d46";
+    g.lineWidth = 2.2;
+    g.beginPath();
+    g.moveTo(tip.x, tip.y);
+    g.lineTo(pan.x - 68, pan.y);
+    g.moveTo(tip.x, tip.y);
+    g.lineTo(pan.x + 68, pan.y);
+    g.stroke();
+
+    g.fillStyle = "#cfa054";
+    g.beginPath();
+    g.arc(pan.x, pan.y - 4, 76, 0.06 * Math.PI, 0.94 * Math.PI);
+    g.closePath();
+    g.fill();
+    g.strokeStyle = "#fff4db";
+    g.lineWidth = 1.8;
+    g.stroke();
+    g.restore();
+  }
+  c.stage.tracking = prev;
+  c.stage.bounds({ x: cx - halfBeam - 80, y: pivotY - 30, w: (halfBeam + 80) * 2, h: baseY - pivotY + 45, name: "动平衡天平机关" });
+
+  placePhysicalCutout(c, opts.leftAsset, leftPan.x, leftPan.y - 68, 174, {
+    maxH: 156,
+    at: 0.2,
+    shadow: false,
+  });
+  placePhysicalCutout(c, opts.rightAsset, rightPan.x, rightPan.y - 68, 174, {
+    maxH: 156,
+    at: 1.3,
+    fromDx: 22,
+    shadow: false,
+  });
+
+  if (opts.leftTag) {
+    drawAnchoredObjectTag(c, opts.leftTag, { x: leftPan.x, y: leftPan.y + 8 }, { x: leftPan.x - 16, y: Math.min(492, leftPan.y + 62) }, {
+      badge: opts.badgeLeft,
+      accent: opts.accentLeft ?? "#aa453b",
+      at: 0.55,
+      maxWidth: 286,
+    });
+  }
+  if (opts.rightTag) {
+    drawAnchoredObjectTag(c, opts.rightTag, { x: rightPan.x, y: rightPan.y + 8 }, { x: rightPan.x + 16, y: Math.min(492, rightPan.y + 62) }, {
+      badge: opts.badgeRight,
+      accent: opts.accentRight ?? "#1f6356",
+      at: 1.65,
+      maxWidth: 286,
+    });
+  }
+
+  return {
+    pivotPt: { x: cx, y: pivotY + 40 },
+    heavyPt: finalTilt >= 0 ? { x: rightPan.x, y: rightPan.y - 45 } : { x: leftPan.x, y: leftPan.y - 45 },
+  };
+}
+
+/**
+ * 4. PEELING STRATA / ANATOMICAL CUTAWAY (`foldPanel` + deep truth reveal underneath surface layer)
+ */
+export function drawPeelingStrataCutaway(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    cy?: number;
+    w?: number;
+    h?: number;
+    surfaceAsset: string;
+    deepAsset: string;
+    peelAt?: number;
+    surfaceTag?: string;
+    deepTag?: string;
+    badgeSurface?: string;
+    badgeDeep?: string;
+    accent?: string;
+  },
+): { centerPt: Point } {
+  const cx = opts.cx ?? 684;
+  const cy = opts.cy ?? 306;
+  const w = opts.w ?? 640;
+  const h = opts.h ?? 332;
+  const peelAt = opts.peelAt ?? 0.9;
+  const accent = opts.accent ?? "#1f6356";
+
+  // Deep stratum / internal mechanism frame
+  c.stage.group({ x: cx, y: cy }, () => {
+    drawStackedCard(c, w + 24, h + 24, "深层剖面底座", {
+      backColor: "#243b38",
+      midColor: "#c8b38c",
+      faceColor: "#1d3138",
+      borderColor: "#d9b779",
+      tape: true,
+    });
+  });
+
+  // Fold-open cover layer (`actions.ts` foldPanel: `from: 1` shut -> `to: 0.08` folded aside!)
+  const fp = foldPanel(c.stage, c.t, {
+    start: peelAt,
+    end: peelAt + 1.3,
+    from: 1,
+    to: 0.08,
+    x: cx,
+    y: cy,
+    w,
+    h,
+    color: "#efe2c6",
+    inner: "#8c7250",
+    seed: 811,
+    contents: () => {
+      // Deep hidden artifact/organ revealed inside!
+      const im = c.stage.images[opts.deepAsset];
+      if (im) {
+        const sc = Math.min((w * 0.48) / im.width, (h * 0.72) / im.height);
+        c.stage.image(opts.deepAsset, {
+          x: 34,
+          y: -6,
+          w: im.width * sc,
+          lift: 4,
+        });
+      }
+    },
+  });
+
+  // Surface myth/symptom emblem visible before flap folds open
+  if (fp.openness > 0.35) {
+    c.stage.group({ x: cx, y: cy, opacity: clamp((fp.openness - 0.35) / 0.5, 0, 1) }, () => {
+      placePhysicalCutout(c, opts.surfaceAsset, 0, -10, 210, { maxH: 196, shadow: false });
+    });
+  }
+
+  if (opts.surfaceTag && c.t < peelAt + 0.6) {
+    drawAnchoredObjectTag(c, opts.surfaceTag, { x: cx, y: cy + 60 }, { x: cx, y: cy + h * 0.44 }, {
+      badge: opts.badgeSurface,
+      accent: "#aa453b",
+      at: 0.18,
+      maxWidth: 340,
+    });
+  }
+  if (opts.deepTag) {
+    drawAnchoredObjectTag(c, opts.deepTag, { x: cx + 44, y: cy + 46 }, { x: cx + 36, y: cy + h * 0.44 }, {
+      badge: opts.badgeDeep,
+      accent,
+      at: peelAt + 0.85,
+      maxWidth: 360,
+    });
+  }
+
+  return { centerPt: { x: cx + 28, y: cy } };
+}
+
+/**
+ * 5. MAGNIFYING LOUPE MICRO-INSPECTION (Sweeping brass loupe with real 1.48x circular clip zoom!)
+ */
+export function drawMagnifyingLoupeInspection(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    cy?: number;
+    primaryAsset: string;
+    contextAsset?: string;
+    clueTag?: string;
+    contextTag?: string;
+    badgeClue?: string;
+    badgeContext?: string;
+    accent?: string;
+  },
+): { loupePt: Point } {
+  const cx = opts.cx ?? 660;
+  const cy = opts.cy ?? 302;
+  const accent = opts.accent ?? "#c3934d";
+
+  // Specimen examination mat
+  c.stage.group({ x: cx, y: cy }, () => {
+    drawStackedCard(c, 700, 344, "显微勘验台板", {
+      faceColor: "#f9f1df",
+      borderColor: "#cbb998",
+      tape: true,
+    });
+  });
+
+  const mainX = opts.contextAsset ? cx - 120 : cx - 24;
+  const mainPlaced = placePhysicalCutout(c, opts.primaryAsset, mainX, cy - 8, 256, {
+    maxH: 238,
+    at: 0.05,
+  });
+
+  if (opts.contextAsset) {
+    placePhysicalCutout(c, opts.contextAsset, cx + 178, cy - 4, 198, {
+      maxH: 190,
+      at: 0.35,
+      fromDx: 24,
+    });
+  }
+
+  // Sweeping brass-rimmed magnifying glass
+  const sweepU = smooth01(c, 0.45, 1.35);
+  const lx = mix(mainX - 108, mainX + 24, sweepU);
+  const ly = mix(cy + 62, cy - 16, sweepU);
+  const r = 94;
+
+  const g = c.stage.g;
+  const im = c.stage.images[opts.primaryAsset];
+  if (im && mainPlaced) {
+    c.stage.clip(
+      () => {
+        g.beginPath();
+        g.arc(lx, ly, r, 0, Math.PI * 2);
+      },
+      { x: lx - r, y: ly - r, w: r * 2, h: r * 2 },
+      () => {
+        const prev = c.stage.tracking;
+        c.stage.tracking = false;
+        g.save();
+        g.fillStyle = "#fffaf0";
+        g.fillRect(lx - r, ly - r, r * 2, r * 2);
+        const zoom = 1.48;
+        const zw = mainPlaced.w * zoom;
+        const zh = mainPlaced.h * zoom;
+        const zx = lx - (lx - mainPlaced.x) * zoom;
+        const zy = ly - (ly - mainPlaced.y) * zoom;
+        g.drawImage(im, zx - zw * 0.5, zy - zh * 0.5, zw, zh);
+
+        // Precision measurement reticle ticks inside lens
+        g.strokeStyle = "rgba(170,69,59,0.42)";
+        g.lineWidth = 1.4;
+        g.beginPath();
+        g.moveTo(lx - 18, ly);
+        g.lineTo(lx + 18, ly);
+        g.moveTo(lx, ly - 18);
+        g.lineTo(lx, ly + 18);
+        g.stroke();
+        g.restore();
+        c.stage.tracking = prev;
+      },
+    );
+  }
+
+  // Brass loupe bezel + walnut handle
+  const prevT = c.stage.tracking;
+  c.stage.tracking = false;
+  g.save();
+  g.translate(lx, ly);
+  g.shadowColor = "rgba(24,16,8,0.30)";
+  g.shadowBlur = 12;
+  g.shadowOffsetY = 5;
+  // Handle at 42 deg
+  g.save();
+  g.rotate(0.74);
+  roundRectPath(g, r - 4, -10, 96, 20, 8);
+  g.fillStyle = "#6e462a";
+  g.fill();
+  g.strokeStyle = "#f2dfc0";
+  g.lineWidth = 1.6;
+  g.stroke();
+  g.restore();
+
+  g.beginPath();
+  g.arc(0, 0, r, 0, Math.PI * 2);
+  g.strokeStyle = "#d4a152";
+  g.lineWidth = 9;
+  g.stroke();
+  g.strokeStyle = "#fff6e2";
+  g.lineWidth = 2;
+  g.stroke();
+
+  // Glass specular crescent
+  g.shadowColor = "transparent";
+  g.strokeStyle = "rgba(255,255,255,0.48)";
+  g.lineWidth = 4;
+  g.lineCap = "round";
+  g.beginPath();
+  g.arc(0, 0, r - 13, -2.35, -1.35);
+  g.stroke();
+  g.restore();
+  c.stage.tracking = prevT;
+
+  if (opts.clueTag) {
+    drawAnchoredObjectTag(c, opts.clueTag, { x: lx, y: ly + r * 0.72 }, { x: mainX - 10, y: cy + 168 }, {
+      badge: opts.badgeClue,
+      accent,
+      at: 0.95,
+      maxWidth: 330,
+      tape: true,
+    });
+  }
+  if (opts.contextTag && opts.contextAsset) {
+    drawAnchoredObjectTag(c, opts.contextTag, { x: cx + 178, y: cy + 68 }, { x: cx + 190, y: cy + 168 }, {
+      badge: opts.badgeContext,
+      accent: "#2c5364",
+      at: 1.25,
+      maxWidth: 310,
+    });
+  }
+
+  return { loupePt: { x: lx, y: ly } };
+}
+
+/**
+ * 6. UNROLLING CHRONOLOGY / CLINICAL TIMELINE SCROLL (`unrollTape` + `snapClip` milestone stations)
+ */
+export function drawUnrollingChronologyScroll(
+  c: ShotContext,
+  opts: {
+    startX?: number;
+    cy?: number;
+    length?: number;
+    stations: Array<{
+      assetId: string;
+      tag?: string;
+      badge?: string;
+    }>;
+    accent?: string;
+  },
+): { firstPt: Point; lastPt: Point } {
+  const startX = opts.startX ?? 200;
+  const cy = opts.cy ?? 312;
+  const length = opts.length ?? 880;
+  const accent = opts.accent ?? "#1f6356";
+
+  const up = unrollTape(c.stage, c.t, {
+    start: 0.08,
+    end: 1.35,
+    x: startX,
+    y: cy,
+    length,
+    h: 226,
+    color: "#f5e8cc",
+    seed: 913,
+    ticks: (s, curLen) => {
+      const g = s.g;
+      const prev = s.tracking;
+      s.tracking = false;
+      g.save();
+      g.strokeStyle = "rgba(116,88,52,0.36)";
+      g.lineWidth = 2.6;
+      g.beginPath();
+      g.moveTo(24, 0);
+      g.lineTo(Math.max(26, curLen - 22), 0);
+      g.stroke();
+      for (let tx = 60; tx < curLen - 24; tx += 76) {
+        g.beginPath();
+        g.moveTo(tx, -12);
+        g.lineTo(tx, 12);
+        g.stroke();
+      }
+      g.restore();
+      s.tracking = prev;
+    },
+  });
+
+  const n = Math.max(1, opts.stations.length);
+  const pts: Point[] = [];
+  opts.stations.forEach((st, idx) => {
+    const frac = n === 1 ? 0.5 : 0.18 + (idx / (n - 1)) * 0.66;
+    const sx = startX + length * frac;
+    const sy = cy - 18;
+    pts.push({ x: sx, y: sy });
+    if (up.length >= length * frac - 15) {
+      const arriveAt = 0.35 + frac * 1.1;
+      placePhysicalCutout(c, st.assetId, sx, sy, 178, {
+        maxH: 162,
+        at: arriveAt,
+      });
+      snapClip(c.stage, c.t, {
+        closeAt: arriveAt + 0.25,
+        x: sx,
+        y: cy - 112,
+        angle: -0.06 + idx * 0.05,
+        color: accent,
+      });
+      if (st.tag) {
+        drawAnchoredObjectTag(c, st.tag, { x: sx, y: cy + 54 }, { x: sx, y: cy + 148 }, {
+          badge: st.badge,
+          accent,
+          at: arriveAt + 0.35,
+          maxWidth: 282,
+        });
+      }
+    }
+  });
+
+  return {
+    firstPt: pts[0] ?? { x: startX + 140, y: cy },
+    lastPt: pts[pts.length - 1] ?? { x: startX + length - 140, y: cy },
+  };
+}
+
+/**
+ * 7. SPLIT-WORLD TORN PAPER CONTRAST (`tearSheet` physical deckle rift + counter-seals)
+ */
+export function drawSplitWorldTornCompare(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    cy?: number;
+    w?: number;
+    h?: number;
+    leftAsset: string;
+    rightAsset: string;
+    leftTag?: string;
+    rightTag?: string;
+    badgeLeft?: string;
+    badgeRight?: string;
+    leftMode?: "warn" | "cross" | "neutral";
+    rightMode?: "check" | "warn" | "neutral";
+  },
+): { leftPt: Point; rightPt: Point } {
+  const cx = opts.cx ?? 664;
+  const cy = opts.cy ?? 298;
+  const w = opts.w ?? 820;
+  const h = opts.h ?? 336;
+
+  tearSheet(c.stage, c.t, {
+    start: 0.2,
+    end: 1.15,
+    axis: "v",
+    x: cx,
+    y: cy,
+    w,
+    h,
+    color: "#f4e6cb",
+    seed: 1021,
+    drawLeft: (s) => {
+      const g = s.g;
+      const prev = s.tracking;
+      s.tracking = false;
+      g.save();
+      roundRectPath(g, -w * 0.46, -h * 0.44, w * 0.42, h * 0.88, 14);
+      g.fillStyle = "rgba(170,69,59,0.10)";
+      g.fill();
+      g.restore();
+      s.tracking = prev;
+    },
+    drawRight: (s) => {
+      const g = s.g;
+      const prev = s.tracking;
+      s.tracking = false;
+      g.save();
+      roundRectPath(g, w * 0.04, -h * 0.44, w * 0.42, h * 0.88, 14);
+      g.fillStyle = "rgba(31,99,86,0.11)";
+      g.fill();
+      g.restore();
+      s.tracking = prev;
+    },
+  });
+
+  const leftPt = { x: cx - w * 0.25 - 12, y: cy - 12 };
+  const rightPt = { x: cx + w * 0.25 + 12, y: cy - 12 };
+
+  placePhysicalCutout(c, opts.leftAsset, leftPt.x, leftPt.y, 204, { maxH: 196, at: 0.15 });
+  placePhysicalCutout(c, opts.rightAsset, rightPt.x, rightPt.y, 204, { maxH: 196, at: 0.48, fromDx: 22 });
+
+  if (c.t > 0.95) {
+    if (opts.leftMode === "cross") drawCrossBadge(c, leftPt.x + 76, leftPt.y - 74, 17);
+    else if (opts.leftMode === "warn") drawWarnBadge(c, leftPt.x + 76, leftPt.y - 74, 17);
+
+    if (opts.rightMode === "check") {
+      drawPapercutCheckBadge(c, rightPt.x + 76, rightPt.y - 74, smooth01(c, 0.95, 0.55));
+    } else if (opts.rightMode === "warn") {
+      drawWarnBadge(c, rightPt.x + 76, rightPt.y - 74, 17);
+    }
+  }
+
+  if (opts.leftTag) {
+    drawAnchoredObjectTag(c, opts.leftTag, { x: leftPt.x, y: leftPt.y + 72 }, { x: leftPt.x, y: cy + h * 0.44 }, {
+      badge: opts.badgeLeft,
+      accent: "#aa453b",
+      at: 0.55,
+      maxWidth: 320,
+    });
+  }
+  if (opts.rightTag) {
+    drawAnchoredObjectTag(c, opts.rightTag, { x: rightPt.x, y: rightPt.y + 72 }, { x: rightPt.x, y: cy + h * 0.44 }, {
+      badge: opts.badgeRight,
+      accent: "#1f6356",
+      at: 0.95,
+      maxWidth: 320,
+    });
+  }
+
+  return { leftPt, rightPt };
+}
+
+/**
+ * 8. CAUSAL DOMINO WORKBENCH (Staggered easel standees + animated physical impulse connectors)
+ */
+export function drawCausalDominoWorkbench(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    cy?: number;
+    steps: Array<{
+      assetId: string;
+      tag?: string;
+      badge?: string;
+      accent?: string;
+    }>;
+  },
+): { firstPt: Point; lastPt: Point } {
+  const cx = opts.cx ?? 664;
+  const cy = opts.cy ?? 292;
+  const steps = opts.steps.slice(0, 3);
+  const count = Math.max(2, steps.length);
+  const spanW = count === 2 ? 460 : 720;
+  const startX = cx - spanW * 0.5;
+
+  const centers: Point[] = [];
+  steps.forEach((st, idx) => {
+    const sx = startX + (spanW * idx) / Math.max(1, count - 1);
+    const sy = cy;
+    centers.push({ x: sx, y: sy });
+    const at = 0.12 + idx * 0.68;
+    if (c.t >= at) {
+      const landed = landPose(
+        c.t,
+        at,
+        { x: sx - 24, y: sy - 34, rotation: -0.05 },
+        { x: sx, y: sy, rotation: (idx - 1) * 0.018 },
+        { lift: 12, preset: SPRING.paper },
+      );
+      c.stage.group(landed, () => {
+        drawEaselStandee(c, 224, 246, `因果立牌-${idx + 1}`, {
+          baseColor: st.accent ?? "#8e623d",
+          cardColor: "#fcf5e4",
+          borderColor: "#d4c3a3",
+          seed: 310 + idx * 23,
+        });
+      });
+      placePhysicalCutout(c, st.assetId, sx, sy - 10, 168, {
+        maxH: 162,
+        at: at + 0.08,
+        shadow: false,
+      });
+      if (st.tag) {
+        drawAnchoredObjectTag(c, st.tag, { x: sx, y: sy + 94 }, { x: sx, y: sy + 168 }, {
+          badge: st.badge,
+          accent: st.accent ?? "#1f6356",
+          at: at + 0.28,
+          maxWidth: 268,
+        });
+      }
+    }
+
+    if (idx > 0) {
+      const prevPt = centers[idx - 1];
+      const arrowP = smooth01(c, 0.45 + (idx - 1) * 0.68, 0.55);
+      if (arrowP > 0.02) {
+        drawPapercutPointerLine(
+          c,
+          [
+            [prevPt.x + 116, prevPt.y],
+            [sx - 116, sy],
+          ],
+          st.accent ?? "#c3934d",
+          arrowP,
+          5,
+        );
+      }
+    }
+  });
+
+  return {
+    firstPt: centers[0] ?? { x: cx - 220, y: cy },
+    lastPt: centers[centers.length - 1] ?? { x: cx + 220, y: cy },
+  };
+}
+
+/**
+ * 9. DETECTIVE / CLINICAL EVIDENCE PINBOARD (Cork-linen board, polaroid clue cards, clips & red/gold threads)
+ */
+export function drawDetectiveEvidenceBoard(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    cy?: number;
+    centralAsset: string;
+    clueAssets: string[];
+    centralTag?: string;
+    clueTag?: string;
+    badgeCentral?: string;
+    badgeClue?: string;
+    accent?: string;
+  },
+): { centerPt: Point } {
+  const cx = opts.cx ?? 684;
+  const cy = opts.cy ?? 298;
+  const accent = opts.accent ?? "#aa453b";
+
+  // Framed cork-linen board
+  const g = c.stage.g;
+  const prev = c.stage.tracking;
+  c.stage.tracking = false;
+  g.save();
+  g.translate(cx, cy);
+  g.shadowColor = "rgba(24,16,8,0.30)";
+  g.shadowBlur = 14;
+  g.shadowOffsetY = 6;
+  roundRectPath(g, -400, -172, 800, 344, 16);
+  g.fillStyle = "#7a5436";
+  g.fill();
+  g.shadowColor = "transparent";
+  roundRectPath(g, -382, -154, 764, 308, 10);
+  g.fillStyle = "#d9c5a0";
+  g.fill();
+  fillPaperGrain(g, -376, -148, 752, 296, 1117, 260, 0.08);
+  g.restore();
+  c.stage.tracking = prev;
+
+  const clueOffsets: Array<[number, number, number]> = [
+    [-242, -32, -0.05],
+    [244, -28, 0.045],
+  ];
+  const clues = opts.clueAssets.slice(0, 2);
+
+  clues.forEach((aid, idx) => {
+    const [dx, dy, rot] = clueOffsets[idx];
+    const px = cx + dx;
+    const py = cy + dy;
+    const at = 0.2 + idx * 0.45;
+    if (c.t >= at) {
+      c.stage.group({ x: px, y: py, rotation: rot }, () => {
+        c.stage.paper({
+          x: 0,
+          y: 0,
+          w: 196,
+          h: 196,
+          color: "#fdf6e7",
+          lift: 4,
+          seed: 1200 + idx,
+          name: `evidence-card-${idx}`,
+        });
+      });
+      placePhysicalCutout(c, aid, px, py, 152, { maxH: 146, at: at + 0.06, rotation: rot, shadow: false });
+      snapClip(c.stage, c.t, { closeAt: at + 0.25, x: px, y: py - 94, color: "#8c4a32" });
+
+      const threadP = smooth01(c, 0.9 + idx * 0.35, 0.55);
+      drawPapercutPointerLine(
+        c,
+        [
+          [px, py - 84],
+          [cx, cy - 98],
+        ],
+        accent,
+        threadP,
+        3.5,
+      );
+    }
+  });
+
+  // Central key evidence specimen + reveal/focus
+  c.stage.group({ x: cx, y: cy + 6 }, () => {
+    c.stage.paper({
+      x: 0,
+      y: 0,
+      w: 232,
+      h: 232,
+      color: "#fff8eb",
+      lift: 6,
+      seed: 1299,
+      name: "central-evidence",
+    });
+    drawWashiTape(c, -72, -112, 56, 16, -0.2, 31, accent);
+    drawWashiTape(c, 72, -112, 56, 16, 0.2, 47, "#1f6356");
+  });
+  placePhysicalCutout(c, opts.centralAsset, cx, cy + 8, 188, { maxH: 180, at: 0.65, shadow: false });
+
+  if (opts.centralTag) {
+    drawAnchoredObjectTag(c, opts.centralTag, { x: cx, y: cy + 106 }, { x: cx - 140, y: cy + 178 }, {
+      badge: opts.badgeCentral,
+      accent,
+      at: 1.05,
+      maxWidth: 330,
+    });
+  }
+  if (opts.clueTag) {
+    drawAnchoredObjectTag(c, opts.clueTag, { x: cx + 230, y: cy + 68 }, { x: cx + 200, y: cy + 178 }, {
+      badge: opts.badgeClue,
+      accent: "#1f6356",
+      at: 1.35,
+      maxWidth: 310,
+    });
+  }
+
+  return { centerPt: { x: cx, y: cy } };
+}
+
+/**
+ * 10. KINETIC PROCEDURAL DIAL / ASTROLABE / CLINICAL GAUGE + 1:1 REVEAL PEDESTAL
+ * Gives AI scenes authentic continuous mechanical motion (precession rings, clockwork, BP/dose gauge)
+ * paired with aspect-matched 1:1 papercut transformation!
+ */
+export function drawKineticDialAndRevealStage(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    cy?: number;
+    assetA: string;
+    assetB: string;
+    revealAt?: number;
+    tagA?: string;
+    tagB?: string;
+    badgeA?: string;
+    badgeB?: string;
+    accent?: string;
+    dark?: boolean;
+  },
+): { centerPt: Point } {
+  const cx = opts.cx ?? 668;
+  const cy = opts.cy ?? 296;
+  const revealAt = opts.revealAt ?? 0.75;
+  const accent = opts.accent ?? "#c3934d";
+
+  // Kinetic rotating brass/cardstock astrolabe / gauge ring behind the 1:1 transformation
+  const spin = smooth01(c, 0.1, 2.4);
+  const g = c.stage.g;
+  const prev = c.stage.tracking;
+  c.stage.tracking = false;
+  g.save();
+  g.translate(cx, cy);
+  g.beginPath();
+  g.arc(0, 0, 166, 0, Math.PI * 2);
+  g.fillStyle = opts.dark ? "rgba(255,244,218,0.07)" : "rgba(31,99,86,0.07)";
+  g.fill();
+  g.strokeStyle = opts.dark ? "rgba(235,194,112,0.42)" : "rgba(162,122,62,0.46)";
+  g.lineWidth = 2.4;
+  g.stroke();
+
+  // Rotating tick ring
+  g.save();
+  g.rotate(spin * Math.PI * 0.42 - 0.2);
+  for (let i = 0; i < 24; i++) {
+    const ang = (i / 24) * Math.PI * 2;
+    const r0 = i % 3 === 0 ? 144 : 152;
+    g.beginPath();
+    g.moveTo(Math.cos(ang) * r0, Math.sin(ang) * r0);
+    g.lineTo(Math.cos(ang) * 162, Math.sin(ang) * 162);
+    g.stroke();
+  }
+  // Sweeping indicator needle
+  g.strokeStyle = accent;
+  g.lineWidth = 3.6;
+  g.beginPath();
+  g.moveTo(0, 0);
+  g.lineTo(148, 0);
+  g.stroke();
+  g.fillStyle = accent;
+  g.beginPath();
+  g.arc(148, 0, 6.5, 0, Math.PI * 2);
+  g.fill();
+  g.restore();
+  g.restore();
+  c.stage.tracking = prev;
+
+  drawAdaptiveRevealOrCompare(c, opts.assetA, opts.assetB, cx, cy, 246, revealAt, {
+    sec: 1.3,
+    maxAspectDiff: 0.28,
+  });
+
+  if (opts.tagA) {
+    drawAnchoredObjectTag(c, opts.tagA, { x: cx - 72, y: cy + 84 }, { x: cx - 175, y: cy + 178 }, {
+      badge: opts.badgeA,
+      accent: "#2c5364",
+      at: 0.35,
+      maxWidth: 310,
+    });
+  }
+  if (opts.tagB) {
+    drawAnchoredObjectTag(c, opts.tagB, { x: cx + 72, y: cy + 84 }, { x: cx + 175, y: cy + 178 }, {
+      badge: opts.badgeB,
+      accent,
+      at: revealAt + 0.85,
+      maxWidth: 310,
+      tape: true,
+    });
+  }
+
+  return { centerPt: { x: cx, y: cy } };
+}

@@ -1,25 +1,25 @@
 ---
 name: opl-autocast
-description: Universal general-science, humanities, mythology, and engineering 2.5D papercut-theatre animation agent supporting unconstrained episode durations, primary-source verification, 4-layer smooth prosody, 3-layer zero-split subtitles, neural voice alignment, and standard content-bundle delivery.
+description: Universal general-science, humanities, mythology, and engineering 2.5D papercut-theatre animation agent supporting unconstrained episode durations, primary-source verification, AutoCast v2 theatrical storyboarding, 4D cross-sentence voice continuity, 220+ polyphone & jieba lexical zero-split guards, and standard content-bundle delivery.
 ---
 
 # OPL AutoCast — 通用科普与人文叙事动画智能体
 
 `opl-autocast` 将跨学科通识、神话文明、世界历史、工程机械与自然科学主题转化为 **2.5D 立体剪纸剧场 (`papercut_theatre`)** 叙事动画。
 
-## 核心能力
+## 核心能力与初稿一次成片防线
 
-1. **自由时长叙事（不受 60 秒短视频上限束缚）**：通过 [duration_profiles.json](../../contracts/duration_profiles.json) 原生支持 `short_explainer`（40–75s）、`narrative_chapter`（95–240s，去句首吸气紧凑叙事基线）与 `deep_documentary`（240–900s），单镜跨度控制在 `6.5–12.8s`，配乐通过 `mix_looped_bgm.py` 自动无缝循环与侧链闪避混音（目标 `-14.5 ± 0.6 LUFS`）。
-2. **四层丝滑配音韵律架构（初稿零喘气、零断句卡顿）**：
-   - **初稿文稿韵律门禁（TTS 合成前必跑）**：所有 `narration.json` 初稿必须在合成前通过 `opl_autocast_ctl.py audit-narration`（底层 `narration_text_guard.py`），强制每个自然意群分句 `<= 22` 个汉字（严禁 30–40 字长句憋气，也严禁按固定字数几何硬切词语）、零裸英文缩写/阿拉伯单位直读。
-   - **零句中喘气参考音 + 纯 `direction` 声线引导**：参考音必须选用 `5–8s` 连续饱满、句中无 `>0.25s` 换气孔的干声片段，并将 `prompt_text` 置空改走纪录片叙事 `direction` 模式，彻底杜绝 VoxCPM2 将参考音的字词停顿对齐强行克隆到目标句中。
-   - **`prepare_model_text` 非朗读标点净化**：送入模型前自动剥离 `《》“”‘’【】` 并把破折号 `——`、冒号 `：` 归一为自然口语逗号，同时完整保留屏幕字幕的学术书名号与引号。
-   - **辅音保护型句首吸气裁剪 + 恒定 `0.30s` 段间呼吸**：启用 `trim_preroll_breath: true` 切除句首 `0.8–1.5s` 空白与吸气噪声（自动回退保护 `s/sh/x/f/h/q/c/ch/t/k/p` 清擦音与送气塞音字头），并以 `gap_seconds: 0.30` 拼接为松弛连贯的纪录片语流。
-3. **三层专名、书名号与数量词零拆词硬锁（单行 `<= 20` 字）**：
-   - 口播 `<词|PIN1 YIN2>` 韵律注音；
-   - `zero_split_guard.py` 同时锁定领域专名表、`《书名号》` 原子词以及全部中文数词+量词复合结构（如 `一万两千只`、`两千五百年`、`三百八十公里`），并强制单行显示宽度 `<= 20` 个汉字（`< 760px`，低于画布 `820px` 安全折行阈值），从源头杜绝画布二次硬折行拆词；
-   - Canvas2D `src/kit/overlays.ts` `PROTECTED_ZH_TERMS` 同步注入全集词表。
-4. **万兆局域网多卡分片缓存合成与稳健渲染**：
-   - 按 `sha256(model_text)` 内容寻址缓存语音干声，避免跨集/微调重复合成；在具备局域网 RTX 4090（24 GiB VRAM）时优先以 3 路 CUDA Worker 并行合成（锁死本地 0 路 MPS 竞争）；
-   - `render_javascript_animation.py` 并发控制在 `<= 4` 路 Chromium Worker 并内置 3 次幂等重试门禁。
-5. **标准内容包交付 (`opl.content_bundle.v1`)**：完片后经八帧九宫格多模态视觉抽检输出 `video.mp4`、`封面.jpg`、`subtitles.srt`、平台文案与精确 SHA-256 `bundle.json`。
+1. **自由时长叙事与前置戏剧分镜契约（`autocast_storyboard/v2`）**：
+   - 通过 [duration_profiles.json](../../contracts/duration_profiles.json) 原生支持 `short_explainer`（40–75s）、`narrative_chapter`（95–240s）与 `deep_documentary`（240–900s），单镜跨度控制在 `6.5–12.8s`（`< 13.0s` 硬上限）。
+   - 编写 TypeScript 镜头前必须产出 `preproduction/storyboard.json`（含逐镜 `silent_read` 去字静音可见物理事件、`visual_mechanism`、`camera_mode` 与 `host_blocking`），以 10 套物理纸艺机关（`theatreDirector.ts`）为下限、自由程序化 Canvas2D 机关（`freeform_canvas:*`）为无上限探索空间，由 `anti_ppt_gate.py` 闭环拦截三栏 PPT 退化并计算实测 50 分制动态视觉报告（`qa/visual_review_report.json`）。
+2. **初稿文稿词法自愈与 220+ 多音字硬门禁（TTS 合成前必跑两步）**：
+   - **Step 1 自动润色自愈**：初稿写出后立即执行 `opl_autocast_ctl.py polish-narration --narration preproduction/narration.json --terms subtitle_terms.yaml --in-place`（底层 `chinese_prosody_lexicon.py`），自动基于 `jieba`（`HMM=False`）+ 领域复合词表（含 `意为/称为/名为/译为` 等跨字边界保护）清除词中误插逗点（如 `自，己`、`的，` 裂口），按词界重切超长从句，自动折行超长中英双语字幕对（`<= 35.2 / 53.0` 宽度单元），并在 `tts_text` 中自动注入/纠偏 220+ 高危多音字与轻声标签（如 `<龟兹|QIU1 CI2>`、`<拓片|TA4 PIAN4>`、`<作坊|ZUO1 FANG5>`、`<契约|QI4 YUE1>`、`<档案|DANG4 AN4>`），同时保持屏幕 `text` 与 `cues` 纯净无注音标记。
+   - **Step 2 零警告严格准入**：合成前必须通过 `opl_autocast_ctl.py audit-narration --narration preproduction/narration.json --strict-warnings`（**0 errors, 0 warnings**），同时拦截未标注高危多音字、词中破词逗号、第三方录音报幕套话（`请听原声` / `先听某语`，强制第一人称多语主讲人语码切换）、裸英文缩写及平台风控违禁措辞。
+3. **四维跨句声线连续性与多语种同声纹锚定（根治英文/外语跨句变声与吞词）**：
+   - **同语种 `ref_continuation` 声学锚定 + 尾部词界空格保护**：纯外语剧集（如 `papercut_theatre_en`）必须绑定目标语种同声纹干净锚点音频（`voice_anchor_en_v1.wav`）与对应英文 `prompt_text`（自动剥离中文 `prompt_text` 防止跨语种韵律串扰，并在拉丁 `prompt_text` 末尾强制补齐空格 `" "` 防止 `prompt_text + target_text` 词首粘连吞音）；多语混用外语子段自动开启 `auto_lang_continuation`（首句合格声学特征经 `merge_prompt_cache` 升级为后续同语种句段的动态续写锚点）。严禁使用英文 CMU 花括号音素（`{...}` 仅限小写带调汉语拼音）。
+   - **4D 相邻句声学护栏（`score_f0_guard`）**：逐句联合考核基频中位数偏移（`<= 2.4st`）、**相邻句基频跳变（`f0_max_adj_jump_semitones <= 1.9st`）**、**高低频频谱倾斜跳变（`max_tilt_jump_db <= 3.8 dB`）**与 **16 频带声道音色距离（`max_timbre_dist <= 0.32`）**，超限自动换种重采样择优。
+   - **整集连续分片 + 短句有效语音 RMS 均衡**：多卡/多进程 GPU 并发必须按**整集连续分片**派发（严禁将同集相邻句奇偶交错拆至不同 worker）；`< 4.2s` 短子句在 `audio_baseline.py` 中自动切换有效语音段 RMS 均衡（`-19.5 dBFS`），消除 `ebur128` 短窗门限失稳造成的相邻句响度跳变，最终与循环 BGM 侧链闪避混音至 `-15.0 ± 0.6 LUFS`。
+4. **四层词法防断词与双模式行宽硬门禁（`zero_split_guard.py`）**：
+   - 同时锁定领域专名表、`《书名号》`、中圆点译名（`路易·巴斯德`）、全部中文数词+量词复合结构（`一万两千只`、`三分之一`）及 `jieba` 通用多字词边界（零 `发/明`、`古罗/马` 跨卡或折行拆词）；
+   - `normalize_timed_cues_within_limits` 与 `audit-zero-split` 严格执行单语中文单行 `<= 21.5` 宽度单元（`<= 20` 汉字）、双层双语字幕上行中文 `<= 36.0` 单元 / 下行外语 `<= 54.0` 单元。
+5. **标准内容包交付 (`opl.content_bundle.v1`)**：完片后经实测 50 分制动态与八帧底栏像素完整性核验（`blank_strip_violations == 0`）及全表层风控 OCR 门禁，输出 `video.mp4`、`封面.jpg`、`subtitles.srt`、平台文案与精确 SHA-256 `bundle.json`。

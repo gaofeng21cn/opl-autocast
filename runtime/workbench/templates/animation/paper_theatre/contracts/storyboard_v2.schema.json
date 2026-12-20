@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AutoCast Storyboard v2 Contract",
+  "type": "object",
+  "required": [
+    "schema",
+    "shots"
+  ],
+  "properties": {
+    "schema": {
+      "const": "autocast_storyboard/v2"
+    },
+    "series_id": {
+      "type": "string"
+    },
+    "episode_id": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "language_mode": {
+      "type": "string",
+      "enum": [
+        "zh_or_multilingual",
+        "pure_en"
+      ]
+    },
+    "curated_props": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "shots": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "required": [
+          "shot_id",
+          "visual_mechanism",
+          "camera_mode",
+          "host_blocking",
+          "silent_read"
+        ],
+        "properties": {
+          "shot_id": {
+            "type": "string"
+          },
+          "heading": {
+            "type": "string"
+          },
+          "visual_mechanism": {
+            "type": "string"
+          },
+          "camera_mode": {
+            "type": "string",
+            "enum": [
+              "push_in",
+              "pull_back",
+              "pan_follow",
+              "two_point_rack",
+              "tabletop_drift"
+            ]
+          },
+          "depth": {
+            "type": "string",
+            "enum": [
+              "theatre",
+              "flat"
+            ]
+          },
+          "host_blocking": {
+            "type": "string",
+            "enum": [
+              "left_walk_in",
+              "left_stand",
+              "right_walk_in",
+              "right_stand",
+              "center_left_inspect",
+              "desk_left",
+              "desk_right",
+              "offstage"
+            ]
+          },
+          "silent_read": {
+            "type": "string",
+            "minLength": 10
+          }
+        }
+      }
+    }
+  }
+}

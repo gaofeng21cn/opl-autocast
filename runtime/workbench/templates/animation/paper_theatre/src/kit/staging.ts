@@ -4,22 +4,30 @@ import { tornEllipse } from "./materials";
 import { landPose, shotBreath, SPRING, type SpringPreset } from "./motion";
 
 /**
- * Unify the whole frame into one medium.
- *
- * The biggest reason a collage still reads as a slide is that the environment
- * plate is photographic while every subject is drawn paper. This pass lays a
- * paper grain, a warm wash and an edge vignette over the finished frame so the
- * two media share the same surface. It is deliberately subtle: it should pull
- * the plate into the paper world, not repaint it.
+ * Safe proscenium stage bottom Y (above the screen-pinned dark walnut caption apron y=558..720).
+ * Keeping unified paper wash and foreground side-curtains strictly above y=558 guarantees
+ * crisp white subtitle contrast and zero phantom layout bounding-box overlaps.
+ */
+const PROSCENIUM_TOP_Y = 56;
+const PROSCENIUM_BOTTOM_Y = 558;
+
+/**
+ * Unify the stage window into one tactile paper medium without dimming bottom captions.
  */
 export function paperWorld(stage: Stage, t: number, amount = 1) {
   if (amount <= 0.001) return;
-  const w = stage.width,
-    h = stage.height,
-    g = stage.g;
+  const w = stage.width;
+  const h = Math.min(stage.height, PROSCENIUM_BOTTOM_Y);
+  const g = stage.g;
+  const prevTrack = stage.tracking;
+  stage.tracking = false;
   g.save();
   try {
-    g.globalAlpha = 0.13 * amount;
+    g.beginPath();
+    g.rect(0, 0, w, h);
+    g.clip();
+
+    g.globalAlpha = 0.11 * amount;
     g.globalCompositeOperation = "multiply";
     const wash = g.createLinearGradient(0, 0, w, h);
     wash.addColorStop(0, "#f6efdd");
@@ -27,46 +35,42 @@ export function paperWorld(stage: Stage, t: number, amount = 1) {
     wash.addColorStop(1, "#d8ccae");
     g.fillStyle = wash;
     g.fillRect(0, 0, w, h);
+
     g.globalCompositeOperation = "overlay";
-    g.globalAlpha = 0.10 * amount;
-    // A slow fibre drift keeps the surface alive without shaking the picture.
+    g.globalAlpha = 0.085 * amount;
     const drift = Math.sin(t * 0.18) * 6;
-    for (let i = 0; i < 220; i++) {
-      const x = ((i * 97.13 + drift * 3) % w + w) % w,
-        y = ((i * 61.77 + drift) % h + h) % h,
-        len = 18 + ((i * 37) % 46);
+    for (let i = 0; i < 190; i++) {
+      const x = (((i * 97.13 + drift * 3) % w) + w) % w;
+      const y = (((i * 61.77 + drift) % h) + h) % h;
+      const len = 18 + ((i * 37) % 44);
       g.strokeStyle = i % 3 ? "#8d7f61" : "#fff8e6";
       g.lineWidth = 1;
       g.beginPath();
       g.moveTo(x, y);
-      g.lineTo(x + len, y + ((i % 5) - 2) * 2.2);
+      g.lineTo(x + len, y + ((i % 5) - 2) * 2.1);
       g.stroke();
     }
+
     g.globalCompositeOperation = "source-over";
     g.globalAlpha = 1;
-    // Edge vignette pushes the eye to the middle of the stage.
-    const vig = g.createRadialGradient(w / 2, h * 0.46, h * 0.28, w / 2, h * 0.5, h * 0.92);
+    const vig = g.createRadialGradient(w / 2, h * 0.5, h * 0.34, w / 2, h * 0.52, w * 0.64);
     vig.addColorStop(0, "rgba(58,48,32,0)");
-    vig.addColorStop(1, `rgba(58,48,32,${0.24 * amount})`);
+    vig.addColorStop(1, `rgba(58,48,32,${0.19 * amount})`);
     g.fillStyle = vig;
     g.fillRect(0, 0, w, h);
   } finally {
     g.restore();
+    stage.tracking = prevTrack;
   }
 }
 
 /**
- * Foreground paper plane.
+ * 2.5D Shadowbox Foreground Paper Wing Plane.
  *
- * A collage that is only one plane deep reads as a slide, not as a paper
- * theatre. This layer is drawn *outside* the shot camera and moved with a
- * slightly different rate, so it sweeps past the subject faster than the
- * background does. That differential is what produces depth in Canvas 2D, and
- * it costs no extra asset: the occluders are torn edges of the same paper
- * stock the scene already uses.
- *
- * `amount` scales the whole layer; 0 disables it without a branch at the call
- * site, which keeps every shot able to opt out with one number.
+ * Drawn *outside* the shot camera and coupled inversely to `camera.x` and `camera.zoom`
+ * so camera pans and pushes sweep the torn cardstock wing at a differential parallax rate.
+ * Clipped strictly to `y = 56..558` with `stage.tracking = false` so it never collides
+ * with top brand/scholarly badges or the bottom walnut caption apron.
  */
 export function foreground(
   stage: Stage,
@@ -85,92 +89,84 @@ export function foreground(
   if (amount <= 0.001) return;
   const side = opts.side ?? 0;
   const seed = opts.seed ?? 61;
-  const drift = opts.drift ?? 16;
+  const drift = opts.drift ?? 14;
   const w = stage.width;
-  const h = stage.height;
-  // Caption baseline sits at height-67 and is centred, so the foreground may
-  // never enter the middle band. `inward` below is capped well inside it: a
-  // torn edge across a subtitle is worse than no depth at all.
-  // The foreground plane tracks the camera, then runs ahead of it. Amplitude is
-  // tied to the zoom so a close-up does not tear the frame apart.
-  const lead = (camera.zoom - 1) * 90 + drift;
-  const sweep = Math.sin(t * 0.32 + seed) * lead * 0.22;
-  // Clamp so an aggressive zoom cannot slide the leaf across the subtitle.
-  const inward = Math.min(lead * 0.55, w * 0.14);
+  const bandTop = PROSCENIUM_TOP_Y;
+  const bandBottom = Math.min(stage.height, PROSCENIUM_BOTTOM_Y);
+  const bandH = Math.max(120, bandBottom - bandTop);
+
+  const camPanDelta = (w * 0.5 - (Number.isFinite(camera.x) ? camera.x : w * 0.5)) * 0.16;
+  const zoomLead = Math.max(0, (Number.isFinite(camera.zoom) ? camera.zoom : 1) - 1) * 76 + drift;
+  const sweep = Math.sin(t * 0.34 + seed) * 5.5 + (side ? -camPanDelta : camPanDelta);
+  const inward = Math.max(8, Math.min(zoomLead * 0.5 + Math.abs(camPanDelta) * 0.45, 76));
+
   const g = stage.g;
-  stage.group(
-    {
-      x: side ? w + 150 - inward + sweep : -150 + inward + sweep,
-      y: h * 0.5,
-      rotation: (side ? -1 : 1) * 0.014 + Math.sin(t * 0.21 + seed) * 0.006,
-      opacity: amount,
-    },
-    () => {
-      // Two overlapping torn leaves read as a stack rather than a border.
-      for (let i = 0; i < 2; i++) {
-        const lw = i ? 128 : 172;
-        const g2 = stage.g;
-        g2.save();
-        try {
-          g2.scale(side ? -1 : 1, 1);
-          const poly = tornEllipse(lw * 0.62, h * 0.74, seed + i * 17, 2.4);
-          stage.clip(
-            () => {
-              g2.beginPath();
-              poly.forEach((pt, k) =>
-                k ? g2.lineTo(pt.x - lw * 0.5, pt.y) : g2.moveTo(pt.x - lw * 0.5, pt.y),
-              );
-              g2.closePath();
-            },
-            { x: -lw, y: -h * 0.5, w: lw * 2, h: h },
-            () => {
-              stage.paper({
-                x: 0,
-                y: i ? 26 : 0,
-                w: lw,
-                h: h * 1.2,
-                color: i ? "#e6dcc4" : "#d9cfb4",
-                seed: seed + i * 31,
-                lift: 9 + i * 4,
-                name: `foreground-leaf-${i}`,
-              });
-            },
-          );
-        } finally {
-          g2.restore();
-        }
-      }
-    },
-  );
-  // A whisper of contact shadow keeps the leaf from looking pasted on.
+  const prevTrack = stage.tracking;
+  stage.tracking = false;
   g.save();
   try {
-    g.globalAlpha = 0.1 * amount;
-    const grad = g.createLinearGradient(side ? w : 0, 0, side ? w - 120 : 120, 0);
+    g.beginPath();
+    g.rect(0, bandTop, w, bandH);
+    g.clip();
+
+    stage.group(
+      {
+        x: side ? w + 148 - inward + sweep * 0.35 : -148 + inward + sweep * 0.35,
+        y: bandTop + bandH * 0.52,
+        rotation: (side ? -1 : 1) * 0.014 + Math.sin(t * 0.22 + seed) * 0.005,
+        opacity: Math.min(0.92, amount),
+      },
+      () => {
+        for (let i = 0; i < 2; i++) {
+          const lw = i ? 116 : 154;
+          const g2 = stage.g;
+          g2.save();
+          try {
+            g2.scale(side ? -1 : 1, 1);
+            const poly = tornEllipse(lw * 0.6, bandH * 0.64, seed + i * 17, 2.2);
+            stage.clip(
+              () => {
+                g2.beginPath();
+                poly.forEach((pt, k) =>
+                  k ? g2.lineTo(pt.x - lw * 0.5, pt.y) : g2.moveTo(pt.x - lw * 0.5, pt.y),
+                );
+                g2.closePath();
+              },
+              { x: -lw, y: -bandH * 0.55, w: lw * 2, h: bandH * 1.1 },
+              () => {
+                stage.paper({
+                  x: 0,
+                  y: i ? 20 : 0,
+                  w: lw,
+                  h: bandH * 1.08,
+                  color: i ? "#e6dcc4" : "#d7ccb0",
+                  seed: seed + i * 31,
+                  lift: 8 + i * 4,
+                  name: `foreground-leaf-${i}`,
+                });
+              },
+            );
+          } finally {
+            g2.restore();
+          }
+        }
+      },
+    );
+
+    g.globalAlpha = 0.09 * amount;
+    const grad = g.createLinearGradient(side ? w : 0, 0, side ? w - 96 : 96, 0);
     grad.addColorStop(0, "#2b2418");
     grad.addColorStop(1, "rgba(43,36,24,0)");
     g.fillStyle = grad;
-    g.fillRect(side ? w - 150 : 0, 0, 150, h);
+    g.fillRect(side ? w - 110 : 0, bandTop, 110, bandH);
   } finally {
     g.restore();
+    stage.tracking = prevTrack;
   }
 }
 
-
 /**
  * Backdrop as a pasted paper sheet.
- *
- * A collage fails the moment the backdrop is a photograph or a smooth digital
- * illustration: the frame then reads as a photo with paper stuck on it. No
- * amount of subject craft repairs that, and replacing every stock image is not
- * a sustainable fix either. So the medium is enforced here, at draw time: the
- * plate is pulled toward paper stock, given fibre and blotch, and its border
- * is torn with a soft shadow so it reads as a sheet that was laid down rather
- * than a window onto somewhere else.
- *
- * Drawn before the subject, so cut-paper subjects stay crisp on top.
- * strength dials the treatment back for a deliberately photographic moment;
- * 0 disables it.
  */
 export function paperPlate(
   stage: Stage,
@@ -188,31 +184,29 @@ export function paperPlate(
   }
   g.save();
   try {
-    // 1. the sheet itself: pulled toward paper stock, gently flattened.
     g.filter =
       `saturate(${(0.74 - 0.1 * strength).toFixed(3)}) ` +
       `contrast(${(0.95 - 0.06 * strength).toFixed(3)}) ` +
       `brightness(${(1.02 + 0.03 * strength).toFixed(3)}) ` +
       `sepia(${(0.1 * strength).toFixed(3)})`;
     g.drawImage(image, 0, 0, w, h);
-    g.filter = 'none';
+    g.filter = "none";
 
-    // 2. fibre and blotch, so large flats are never dead.
-    g.globalCompositeOperation = 'multiply';
+    g.globalCompositeOperation = "multiply";
     g.globalAlpha = 0.1 * strength;
     const drift = Math.sin(seed) * 4;
     for (let i = 0; i < 260; i++) {
       const x = (((i * 97.13 + drift) % w) + w) % w;
       const y = (((i * 53.71 + drift * 2) % h) + h) % h;
       const len = 14 + ((i * 31) % 40);
-      g.strokeStyle = i % 3 ? '#8b7c5c' : '#fff6e2';
+      g.strokeStyle = i % 3 ? "#8b7c5c" : "#fff6e2";
       g.lineWidth = 1;
       g.beginPath();
       g.moveTo(x, y);
       g.lineTo(x + len, y + ((i % 5) - 2) * 2.4);
       g.stroke();
     }
-    g.globalCompositeOperation = 'source-over';
+    g.globalCompositeOperation = "source-over";
     g.globalAlpha = 1;
   } finally {
     g.restore();
@@ -220,13 +214,11 @@ export function paperPlate(
 
   if (opts.torn === false) return;
 
-  // 3. torn border: the plate stops being a viewport and becomes a sheet with
-  //    an edge, which is what tells the eye it belongs in the collage.
   const bite = 14;
   g.save();
   try {
     g.globalAlpha = 0.3 * strength;
-    g.strokeStyle = '#4a3f2c';
+    g.strokeStyle = "#4a3f2c";
     g.lineWidth = 3;
     g.beginPath();
     let x = 0;
@@ -243,7 +235,7 @@ export function paperPlate(
     }
     g.stroke();
     g.globalAlpha = 0.12 * strength;
-    g.strokeStyle = '#fff8e8';
+    g.strokeStyle = "#fff8e8";
     g.lineWidth = 1.4;
     g.stroke();
   } finally {

@@ -1,0 +1,33 @@
+{
+  "schema": "autocast_storyboard/v2",
+  "series_id": "starter_series_s01",
+  "episode_id": "01_starter_episode",
+  "title": "2.5D Papercut Theatre Starter Storyboard",
+  "language_mode": "zh_or_multilingual",
+  "shots": [
+    {
+      "shot_id": "fold",
+      "visual_mechanism": "drawOpenChronicleCodex",
+      "camera_mode": "push_in",
+      "depth": "theatre",
+      "host_blocking": "left_walk_in",
+      "silent_read": "皮质纸册沿中缝铰接向右卷页翻开（turnPage），底层关键图样随折痕阴影显露。"
+    },
+    {
+      "shot_id": "stow",
+      "visual_mechanism": "drawUnfoldingExpeditionMap",
+      "camera_mode": "pan_follow",
+      "depth": "theatre",
+      "host_blocking": "offstage",
+      "silent_read": "分层剪纸卡片滑入前景插袋口并由遮罩裁切落定，无需文字即可辨识收纳前后层级关系。"
+    },
+    {
+      "shot_id": "stamp",
+      "visual_mechanism": "freeform_canvas:drawBespokeStampContactAndLift",
+      "camera_mode": "two_point_rack",
+      "depth": "theatre",
+      "host_blocking": "right_walk_in",
+      "silent_read": "印章纸件下压接触纸面留下朱砂印记后回弹抬起，形成准备—接触—落定完整物理因果。"
+    }
+  ]
+}

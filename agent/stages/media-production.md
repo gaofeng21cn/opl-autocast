@@ -1,3 +1,3 @@
-# 配音混音与代码动画合成 (Voice, Score & Papercut Render)
+# Stage: Media Production & 2.5D Canvas2D Animation
 
-执行 VoxCPM2 合成、Whisper+Jieba 零断词对齐、循环配乐侧链混音与无头 Chromium 确定性渲染。
+Synthesize 4D-continuity VoxCPM2 narration, align zero-split cues (subdividing any `>= 12.6s` visual shot strictly at cue midpoints), implement deterministic `window.__seek(t)` TypeScript scenes passing `first_draft_preflight.py` and `paper_project.py build` (`anti_ppt_gate`), mix looped BGM, and render 24fps H.264 MP4.

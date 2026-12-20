@@ -57,6 +57,7 @@ DOMAIN_COMPOUND_WORDS: tuple[str, ...] = (
     "碳十四", "放射性", "同位素", "显微镜", "望远镜", "光谱仪", "基因组", "微生物",
     "三分之一", "三分之二", "四分之一", "四分之三", "五分之一", "十分之一", "二分之一",
     "欧美", "中世纪", "文艺复兴", "工业革命", "启蒙运动", "新石器", "旧石器", "青铜时代", "铁器时代",
+    "意为", "称为", "名为", "译为", "定为", "视为", "列为", "分为", "普路同",
 )
 
 # Fallback core disyllabic/trisyllabic vocabulary when jieba is unavailable
@@ -846,7 +847,14 @@ def heal_zh_spoken_text(
                 if cur_left and nxt_p and CJK_CHAR_RE.match(cur_left[-1]) and CJK_CHAR_RE.match(nxt_p[0]):
                     for st, en, surface in spans:
                         if st < offset < en and _boundary_leaves_dangling_chars(
-                            unsplit[:offset], unsplit[offset:], surface, explicit_set, protected_terms
+                            unsplit[:offset],
+                            unsplit[offset:],
+                            surface,
+                            explicit_set,
+                            protected_terms,
+                            span_start=st,
+                            span_end=en,
+                            cut_offset=offset,
                         ):
                             is_mid_word = True
                             break
@@ -1123,13 +1131,207 @@ def _reconcile_tts_with_healed_text(old_text: str, old_tts: str, new_text: str) 
     return res if strip_annotations(res) == new_text else new_text
 
 
+def split_latin_subtext_two(en_text: str) -> tuple[str, str]:
+    """Split a Latin/foreign secondary subtitle line into two balanced halves at punctuation or word spaces."""
+    en = re.sub(r"\s+", " ", (en_text or "").strip())
+    words = en.split(" ")
+    if len(words) < 4:
+        return en, en
+    mid_char = len(en) / 2.0
+    best_cut: tuple[str, str] | None = None
+    best_score = -1e9
+
+    # 1. Clause punctuation (`—`, `; `, `, `, `: `, ` - `)
+    for m in re.finditer(r"(?:—|--|[,;:]\s+|\s+-\s+)", en):
+        cut_end = m.end()
+        left = en[:cut_end].strip()
+        right = en[cut_end:].strip()
+        if len(left.split()) >= 2 and len(right.split()) >= 2:
+            sc = 25.0 - abs(m.start() - mid_char) * 0.9
+            if display_char_units(left) <= 53.0 and display_char_units(right) <= 53.0:
+                sc += 40.0
+            if sc > best_score:
+                best_score = sc
+                best_cut = (left, right)
+
+    # 2. Discourse conjunctions (` while `, ` and `, ` but `, ` where `, ` which `, ` giving `, ` creating `)
+    if best_cut is None or max(display_char_units(best_cut[0]), display_char_units(best_cut[1])) > 53.0:
+        for m in re.finditer(r"\s+(?:while|and|but|where|which|that|as|from|into|to|for|with|creating|giving|turning)\s+", en, flags=re.IGNORECASE):
+            pos = m.start()
+            left = en[:pos].strip()
+            right = en[pos:].strip()
+            if len(left.split()) >= 2 and len(right.split()) >= 2:
+                sc = 15.0 - abs(pos - mid_char) * 0.9
+                if display_char_units(left) <= 53.0 and display_char_units(right) <= 53.0:
+                    sc += 40.0
+                if sc > best_score:
+                    best_score = sc
+                    best_cut = (left, right)
+
+    if best_cut is not None:
+        return best_cut
+
+    # 3. Balanced word-space midpoint fallback
+    best_w = max(1, len(words) // 2)
+    best_diff = 1e9
+    for k in range(2, len(words) - 1):
+        la = " ".join(words[:k])
+        lb = " ".join(words[k:])
+        diff = abs(display_char_units(la) - display_char_units(lb))
+        if diff < best_diff:
+            best_diff = diff
+            best_w = k
+    return " ".join(words[:best_w]), " ".join(words[best_w:])
+
+
+def _split_zh_bilingual_top_two(zh_text: str, protected_terms: list[str] | None, max_u: float = 35.2) -> tuple[str, str]:
+    """Split a primary Chinese line of a two-tier bilingual cue into 2 word-safe halves (`<= max_u` when possible)."""
+    zh = zh_text.strip().rstrip("。")
+    u_tot = display_char_units(zh)
+    half_target = max(8.0, min(max_u - 0.4, u_tot * 0.56))
+    parts = split_zh_cues_word_safe(zh, protected_terms, max_units=half_target)
+    if len(parts) < 2:
+        parts = split_zh_cues_word_safe(zh, protected_terms, max_units=max(6.5, u_tot * 0.48))
+    if len(parts) >= 2:
+        best_k = 1
+        best_gap = 1e9
+        for k in range(1, len(parts)):
+            a = "，".join(parts[:k])
+            b = "，".join(parts[k:])
+            if detect_cross_cue_word_splits([a, b], protected_terms):
+                continue
+            ua, ub = display_char_units(a), display_char_units(b)
+            pen = (40.0 if ua > max_u else 0.0) + (40.0 if ub > max_u else 0.0) + abs(ua - ub)
+            if pen < best_gap:
+                best_gap = pen
+                best_k = k
+        return "，".join(parts[:best_k]), "，".join(parts[best_k:])
+    return zh, zh
+
+
+def normalize_timed_cues_within_limits(
+    cues: list[dict[str, Any]],
+    protected_terms: list[str] | None = None,
+    *,
+    mono_max_units: float = 20.8,
+    bi_primary_max_units: float = 35.2,
+    bi_secondary_max_units: float = 53.0,
+) -> list[dict[str, Any]]:
+    """Ensure every timed cue dict satisfies `zero_split_guard.py` single-line (`<=21.5`) or bilingual (`<=36.0/54.0`) limits."""
+    out = [dict(c) for c in cues]
+    for _pass in range(6):
+        changed = False
+        nxt_list: list[dict[str, Any]] = []
+        for c in out:
+            zh_t = str(c.get("text") or "").strip()
+            sub_t = str(c.get("subtext") or "").strip()
+            t0 = float(c.get("start", 0.0))
+            t1 = float(c.get("end", t0 + 1.5))
+            dur = max(0.20, t1 - t0)
+
+            if sub_t and cjk_count(zh_t) > 0 and cjk_count(sub_t) == 0:
+                u_zh = display_char_units(zh_t)
+                u_en = display_char_units(sub_t)
+                if (u_zh > bi_primary_max_units or u_en > bi_secondary_max_units) and dur >= 0.32:
+                    zh_a, zh_b = _split_zh_bilingual_top_two(zh_t, protected_terms, max_u=bi_primary_max_units)
+                    en_a, en_b = split_latin_subtext_two(sub_t)
+                    if (zh_a != zh_t or en_a != sub_t) and zh_a and zh_b and en_a and en_b:
+                        wa = max(1.0, display_char_units(zh_a) + display_char_units(en_a) * 0.65)
+                        wb = max(1.0, display_char_units(zh_b) + display_char_units(en_b) * 0.65)
+                        tm = round(t0 + dur * (wa / (wa + wb)), 3)
+                        tm = min(round(t1 - 0.12, 3), max(round(t0 + 0.12, 3), tm))
+                        nxt_list.append({**c, "start": round(t0, 3), "end": tm, "text": zh_a, "subtext": en_a})
+                        nxt_list.append({**c, "start": tm, "end": round(t1, 3), "text": zh_b, "subtext": en_b})
+                        changed = True
+                        continue
+            else:
+                u_mono = display_char_units(zh_t)
+                if u_mono > mono_max_units and dur >= 0.28 and cjk_count(zh_t) > 0:
+                    parts = split_zh_cues_word_safe(zh_t.rstrip("。"), protected_terms, max_units=mono_max_units - 0.4)
+                    if len(parts) >= 2:
+                        weights = [max(1.0, display_char_units(p)) for p in parts]
+                        w_sum = sum(weights)
+                        acc = 0.0
+                        for idx_p, (p_str, w_p) in enumerate(zip(parts, weights)):
+                            cs = round(t0 + dur * (acc / w_sum), 3)
+                            acc += w_p
+                            ce = round(t1, 3) if idx_p == len(parts) - 1 else round(max(cs + 0.10, t0 + dur * (acc / w_sum)), 3)
+                            nxt_list.append({**c, "start": cs, "end": ce, "text": p_str})
+                        changed = True
+                        continue
+            nxt_list.append(c)
+        out = nxt_list
+        if not changed:
+            break
+    return out
+
+
+def _polish_bilingual_segment_captions(
+    seg: dict[str, Any],
+    protected_terms: list[str] | None = None,
+    *,
+    bi_primary_max_units: float = 35.2,
+    bi_secondary_max_units: float = 53.0,
+) -> bool:
+    """Heal mid-word commas and auto-split overlong bilingual caption lines inside `seg['bilingual_cues']` or `caption_text`/`subtext`."""
+    changed = False
+    if isinstance(seg.get("bilingual_cues"), list) and seg["bilingual_cues"]:
+        fake_timed: list[dict[str, Any]] = []
+        for i, bc in enumerate(seg["bilingual_cues"]):
+            if not isinstance(bc, dict):
+                continue
+            raw_zh = str(bc.get("text") or "").strip()
+            healed_zh = heal_zh_spoken_text(raw_zh, protected_terms, max_cjk=34) if cjk_count(raw_zh) > 0 else raw_zh
+            if healed_zh != raw_zh:
+                changed = True
+            fake_timed.append(
+                {
+                    **bc,
+                    "start": float(i * 4.0),
+                    "end": float((i + 1) * 4.0),
+                    "text": healed_zh,
+                    "subtext": str(bc.get("subtext") or "").strip(),
+                }
+            )
+        normed = normalize_timed_cues_within_limits(
+            fake_timed,
+            protected_terms,
+            bi_primary_max_units=bi_primary_max_units,
+            bi_secondary_max_units=bi_secondary_max_units,
+        )
+        cleaned_bcs = [{k: v for k, v in item.items() if k not in ("start", "end")} for item in normed]
+        if cleaned_bcs != seg["bilingual_cues"]:
+            seg["bilingual_cues"] = cleaned_bcs
+            changed = True
+        return changed
+
+    if seg.get("caption_text") and seg.get("subtext"):
+        raw_zh = str(seg["caption_text"]).strip()
+        raw_sub = str(seg["subtext"]).strip()
+        healed_zh = heal_zh_spoken_text(raw_zh, protected_terms, max_cjk=34) if cjk_count(raw_zh) > 0 else raw_zh
+        if healed_zh != raw_zh:
+            seg["caption_text"] = healed_zh
+            changed = True
+        if display_char_units(healed_zh) > bi_primary_max_units or display_char_units(raw_sub) > bi_secondary_max_units:
+            normed = normalize_timed_cues_within_limits(
+                [{"start": 0.0, "end": 8.0, "text": healed_zh, "subtext": raw_sub}],
+                protected_terms,
+                bi_primary_max_units=bi_primary_max_units,
+                bi_secondary_max_units=bi_secondary_max_units,
+            )
+            if len(normed) >= 2:
+                seg["bilingual_cues"] = [{"text": it["text"], "subtext": it["subtext"]} for it in normed]
+                changed = True
+    return changed
+
+
 def polish_narration_doc(
     doc: dict[str, Any],
     protected_terms: list[str] | None = None,
     *,
     auto_polyphones: bool = True,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """First-draft enhancer: heal mid-word commas, fix cross-cue splits, and inject Tier-1 `<词|PINYIN>` in `tts_text`."""
+    """First-draft enhancer: heal mid-word commas, fix cross-cue splits, wrap bilingual cues, and inject Tier-1 `<词|PINYIN>` in `tts_text`."""
     out = copy.deepcopy(doc)
     default_lang = str(out.get("language") or "zh").strip().lower()
     stats = {
@@ -1166,6 +1368,9 @@ def polish_narration_doc(
                         if new_cues != old_cues:
                             seg["cues"] = new_cues
                             stats["healed_cue_lists"] += 1
+                else:
+                    if _polish_bilingual_segment_captions(seg, protected_terms):
+                        stats["healed_cue_lists"] += 1
             # Keep parent beat `text` / `tts_text` synchronized with segments
             beat["text"] = " ".join(str(s.get("text", "")).strip() for s in segs if str(s.get("text", "")).strip())
             beat["tts_text"] = " ".join(

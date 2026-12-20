@@ -820,7 +820,8 @@ export function drawPapercutDesk(c: ShotContext, topY: number) {
  * S05 full-body eye-level clinic diorama room (G15: procedural warm wall + dado +
  * papercut sunlit window + dark-transition oak floor at floorY=562 for crisp captions).
  */
-export function drawPapercutClinicFullRoom(c: ShotContext, floorY = 562) {
+export function drawPapercutClinicFullRoom(c: ShotContext, floorY: number = 562) {
+  floorY = typeof floorY === "number" && Number.isFinite(floorY) ? floorY : 562;
   const g = c.stage.g;
   const prev = c.stage.tracking;
   c.stage.tracking = false;

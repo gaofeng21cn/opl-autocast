@@ -571,6 +571,17 @@ def preflight(project: Path, manifest_ref: Path | None = None,
     brief = _manifest_brief(manifest_path)
     naturalness = _naturalness_brief(project)
     guardrail_lint = inspect_visual_guardrails(project)
+    anti_ppt_report = None
+    score_file = project / "score.json"
+    if score_file.is_file():
+        try:
+            sc_data = json.loads(score_file.read_text(encoding="utf-8"))
+            st_id = str((sc_data.get("style") or {}).get("styleId") or "")
+            if st_id.startswith("papercut_theatre"):
+                import anti_ppt_gate
+                anti_ppt_report = anti_ppt_gate.audit_project_anti_ppt(project)
+        except Exception as exc:
+            anti_ppt_report = {"ok": False, "violations": [{"code": "anti_ppt_preflight_error", "message": str(exc)}]}
     parser = None
     if scan_interactions and (project / "package.json").is_file():
         from shared_node_deps import dependency_fingerprint, shared_cache_root
@@ -591,6 +602,8 @@ def preflight(project: Path, manifest_ref: Path | None = None,
         debts.append("interaction_source_review_pending")
     if guardrail_lint.get("count", 0) > 0:
         debts.append("visual_guardrail_lint_hits")
+    if anti_ppt_report is not None and not anti_ppt_report.get("ok", True):
+        debts.append("anti_ppt_storyboard_v2_blocked")
     if brief["status"] == "missing":
         debts.append("asset_manifest_missing")
     if brief.get("human_scale_pending"):
@@ -616,11 +629,13 @@ def preflight(project: Path, manifest_ref: Path | None = None,
             if brief["status"] == "missing"
             or ((brief.get("scale_contract") or {}).get("enforcement_required")
                 and not (brief.get("scale_contract") or {}).get("ready"))
+            or (anti_ppt_report is not None and not anti_ppt_report.get("ok", True))
             else "candidate"
         ),
         "manifest": brief,
         "naturalness": naturalness,
         "guardrail_lint": guardrail_lint,
+        "anti_ppt_storyboard_v2": anti_ppt_report,
         "interaction_source": interactions,
         "quality_debt": sorted(set(debts)),
         "required_next_checks": [

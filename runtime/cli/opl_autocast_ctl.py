@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import uuid
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,7 @@ def sha256_file(p: Path) -> str:
 def atomic_write_json(target: Path, payload: Any) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     try:
         with tmp.open("wb") as fh:
             fh.write(raw)
@@ -99,7 +100,8 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
                 "unconstrained_custom_duration": durations.get("unconstrained_custom_duration"),
                 "duration_profiles": list((durations.get("profiles") or {}).keys()),
                 "domain_packs": list((domains.get("domains") or {}).keys()),
-                "standalone_workbench_ready": (TEMPLATE_ROOT / "src/kit/papercutStage.ts").is_file(),
+                "standalone_workbench_ready": (TEMPLATE_ROOT / "src/kit/theatreDirector.ts").is_file(),
+                "anti_ppt_gate_ready": (WORKBENCH_ROOT / "scripts/anti_ppt_gate.py").is_file(),
                 "linked_asset_pack_count": assets_cnt,
                 "shared_playwright_root": pw_root,
             },
@@ -166,9 +168,20 @@ def cmd_audit_episode(args: argparse.Namespace) -> int:
     prof = profiles.get(args.duration_profile) or {}
     lo_s, hi_s = (prof.get("target_seconds") or [30, 900])[:2]
 
+    sys.path.insert(0, str(WORKBENCH_ROOT / "scripts"))
+    import anti_ppt_gate as _apg
+
+    anti_ppt_rep = _apg.audit_project_anti_ppt(proj)
+
     spans = [round(float(s["end"]) - float(s["start"]), 2) for s in shots]
     overlong_shots = [s["id"] for s, sp in zip(shots, spans) if sp >= 13.0]
-    ok = len(shots) >= 4 and len(cues) >= len(shots) and not overlong_shots and dur >= lo_s
+    ok = (
+        len(shots) >= 4
+        and len(cues) >= len(shots)
+        and not overlong_shots
+        and dur >= lo_s
+        and (anti_ppt_rep["ok"] or getattr(args, "allow_legacy_ppt", False))
+    )
     report = {
         "ok": ok,
         "project": str(proj),
@@ -181,6 +194,7 @@ def cmd_audit_episode(args: argparse.Namespace) -> int:
         "max_shot_span": max(spans) if spans else 0.0,
         "overlong_shots_ge_13s": overlong_shots,
         "cue_count": len(cues),
+        "anti_ppt": anti_ppt_rep,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if ok else 1
@@ -267,11 +281,15 @@ def cmd_mix_looped_bgm(args: argparse.Namespace) -> int:
 def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
     src_dir = args.publish_dir.resolve()
     proj_dir = args.project.resolve() if args.project else None
+    if proj_dir is None:
+        raise ValueError("emit-vault-bundle requires --project so Anti-PPT & 50-point visual QA receipts can be verified.")
+
+    sys.path.insert(0, str(WORKBENCH_ROOT / "scripts"))
+    import anti_ppt_gate as _apg
+    import narration_text_guard as _ntg
+
     compliance_summary: dict[str, Any] | None = None
     if not getattr(args, "skip_compliance_gate", False):
-        sys.path.insert(0, str(WORKBENCH_ROOT / "scripts"))
-        import narration_text_guard as _ntg
-
         comp_rep = _ntg.audit_delivery_compliance(publish_dir=src_dir, project_dir=proj_dir)
         for extra_field, extra_val in (("item.title", args.title), ("xiaohongshu.title", args.xhs_title)):
             if extra_val:
@@ -290,6 +308,40 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
             "status": "passed",
             "surfaces_checked": len(comp_rep["surfaces_checked"]),
         }
+
+    # Fail-closed Anti-PPT & Authentic 50-Point Visual/Motion Verification (Abolishes hardcoded 49.8/49.9)
+    src_video = src_dir / "video.mp4"
+    if not src_video.is_file():
+        raise FileNotFoundError(f"Missing required delivery artifact: {src_video}")
+    src_video_sha = sha256_file(src_video)
+    vr_path = proj_dir / "qa/visual_review_report.json"
+    vr_rep: dict[str, Any] | None = None
+    if vr_path.is_file():
+        cached_vr = load_json(vr_path)
+        if (
+            cached_vr.get("schema") == "opl_visual_review_report/v2"
+            and cached_vr.get("video_sha256") == src_video_sha
+        ):
+            vr_rep = cached_vr
+    if vr_rep is None:
+        vr_rep = _apg.evaluate_rendered_video_50pt(
+            proj_dir,
+            src_video,
+            out_report_json=vr_path,
+            out_grid_jpg=proj_dir / "qa/qa_8frames.jpg",
+        )
+    allow_legacy_ppt = bool(getattr(args, "allow_legacy_ppt", False))
+    blank_viol = int(((vr_rep.get("measured_telemetry") or {}).get("blank_strip_violations")) or 0)
+    if blank_viol > 0 or (not vr_rep.get("ok") and not allow_legacy_ppt):
+        raise ValueError(
+            f"Anti-PPT & 50-Point Visual/Motion Gate BLOCKED emit-vault-bundle "
+            f"(score={vr_rep.get('total_score_50')}/50, blank_strips={blank_viol}): "
+            + json.dumps((vr_rep.get("anti_ppt_audit") or {}).get("violations") or vr_rep.get("measured_telemetry"), ensure_ascii=False)
+        )
+    if vr_rep.get("ok"):
+        measured_qa_score_50 = float(vr_rep["total_score_50"])
+    else:
+        measured_qa_score_50 = round(min(50.0, sum(float(v) for v in (vr_rep.get("subscores_10") or {}).values())), 2)
 
     vault_root = args.vault_root.resolve()
     vault_rel = f"accounts/{args.account}/{args.channel}/{args.series_display_name}/{args.item_folder}"
@@ -321,8 +373,8 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
 
     dur_sec = float(args.duration_seconds)
     shot_cnt = int(args.shot_count) if args.shot_count > 0 else None
-    if args.project and (args.project / "score.json").is_file():
-        sc = load_json(args.project / "score.json")
+    if (proj_dir / "score.json").is_file():
+        sc = load_json(proj_dir / "score.json")
         if dur_sec <= 0 and sc.get("duration"):
             dur_sec = float(sc["duration"])
         if shot_cnt is None and isinstance(sc.get("shots"), list):
@@ -340,7 +392,14 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
         "vault_rel_dir": vault_rel,
         "duration_seconds": round(dur_sec, 2),
         **({"shot_count": shot_cnt} if shot_cnt is not None else {}),
-        **({"qa_score_50": round(float(args.qa_score_50), 2)} if args.qa_score_50 > 0 else {}),
+        "qa_score_50": round(measured_qa_score_50, 2),
+        "visual_review_v2": {
+            "schema": "opl_visual_review_report/v2",
+            "anti_ppt_passed": bool(vr_rep.get("anti_ppt_passed")),
+            "subscores_10": vr_rep["subscores_10"],
+            "mean_intra_shot_motion_l1": vr_rep["measured_telemetry"]["mean_intra_shot_motion_l1"],
+            "distinct_mechanism_count": vr_rep["anti_ppt_audit"]["metrics"]["distinct_mechanism_count"],
+        },
         "engine": {
             "id": "opl-autocast",
             "style_id": args.style_id,
@@ -393,6 +452,7 @@ def main() -> int:
     p_aud = sub.add_parser("audit-episode")
     p_aud.add_argument("--project", type=Path, required=True)
     p_aud.add_argument("--duration-profile", default="narrative_chapter")
+    p_aud.add_argument("--allow-legacy-ppt", action="store_true")
     p_aud.set_defaults(func=cmd_audit_episode)
 
     p_nar = sub.add_parser("audit-narration")
@@ -432,7 +492,7 @@ def main() -> int:
 
     p_em = sub.add_parser("emit-vault-bundle")
     p_em.add_argument("--publish-dir", type=Path, required=True)
-    p_em.add_argument("--project", type=Path, default=None)
+    p_em.add_argument("--project", type=Path, required=True)
     p_em.add_argument("--vault-root", type=Path, default=default_vault_root())
     p_em.add_argument("--account", required=True)
     p_em.add_argument("--channel", default="general-science-video")
@@ -446,10 +506,11 @@ def main() -> int:
     p_em.add_argument("--xhs-title", default="")
     p_em.add_argument("--duration-seconds", type=float, default=0.0)
     p_em.add_argument("--shot-count", type=int, default=0)
-    p_em.add_argument("--qa-score-50", type=float, default=0.0)
+    p_em.add_argument("--qa-score-50", type=float, default=0.0, help="Deprecated: ignored in favor of measured opl_visual_review_report/v2")
     p_em.add_argument("--duration-profile", default="narrative_chapter")
     p_em.add_argument("--style-id", default="papercut_theatre")
     p_em.add_argument("--tier", default="papercut_longform")
+    p_em.add_argument("--allow-legacy-ppt", action="store_true", help="Allow audio/subtitle remediation re-sealing of pre-storyboard-v2 episodes while enforcing pixel-apron & motion telemetry")
     p_em.add_argument("--skip-compliance-gate", action="store_true", help="Bypass platform moderation & OCR compliance gate")
     p_em.set_defaults(func=cmd_emit_vault_bundle)
 

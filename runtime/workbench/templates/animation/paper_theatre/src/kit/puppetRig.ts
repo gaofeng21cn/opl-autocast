@@ -1,5 +1,5 @@
 import type { Stage } from "./stage";
-import type { Beat, ShotContext } from "./types";
+import type { Beat, Point, ShotContext } from "./types";
 import { actorCadence, recordActorState, resolveShotCues, type CueSpan } from "./actor";
 import { clamp, mix } from "./motion";
 
@@ -32,6 +32,24 @@ export type PuppetGesture =
   | "remind"
   | "empathy";
 
+export type PuppetFarGesture =
+  | "auto"
+  | "rest_down"
+  | "open_assist"
+  | "present_both"
+  | "counter_balance";
+
+export type PuppetMouthOverlaySpec = {
+  /** Logical head-local coordinates relative to head part top-left (or normalized 0..1 when <= 1.5) */
+  anchorX: number;
+  anchorY: number;
+  radiusX?: number;
+  radiusY?: number;
+  lipColor?: string;
+  cavityColor?: string;
+  tongueColor?: string;
+};
+
 export type PuppetRigSpec = {
   version: number;
   actorId: string;
@@ -62,6 +80,7 @@ export type PuppetRigSpec = {
     softOpen: string;
     midOpen: string;
   };
+  mouthOverlay?: PuppetMouthOverlaySpec;
   forearmNearVariants: {
     rest: string;
     open_palm?: string;
@@ -78,9 +97,15 @@ export type PuppetBeat = {
   at: number;
   mood?: PuppetMood;
   gesture: PuppetGesture;
+  farGesture?: PuppetFarGesture;
   gaze?: number; // -1 (viewer-left) .. 0 .. +1 (viewer-right)
+  /** Optional stage-space target `(x, y)` for head/eye gaze tracking */
+  lookAt?: Point;
+  /** Optional stage-space target `(x, y)` for inverse-kinematics pointing / presenting */
+  pointAt?: Point;
   headTilt?: number; // extra radians
   lean?: number; // extra torso radians
+  stanceShift?: number; // horizontal weight shift in logical rig units
   armNearUpperRot?: number;
   armNearForearmRot?: number;
   armFarUpperRot?: number;
@@ -99,6 +124,11 @@ export type PuppetSolvedPose = {
   forearmFarPart: string;
   isBlinking: boolean;
   viseme?: PuppetMouthViseme;
+  drawOverlayViseme: boolean;
+  lowerBodyX: number;
+  lowerBodyY: number;
+  lowerBodyRot: number;
+  strideLift01: number;
   torsoX: number;
   torsoY: number;
   torsoRot: number;
@@ -125,73 +155,85 @@ type GestureTargets = {
   nearVariant: keyof PuppetRigSpec["forearmNearVariants"];
 };
 
+/**
+ * Upgraded natural two-arm presets:
+ * Notice `armFarUpperRot` now lowers naturally (`-0.28` -> `+0.28` in right-facing space) during `rest`/`read_down`
+ * instead of sticking rigidly out at 0 rad like a mannequin, and opens expressively during `open_palm` / `point_card`.
+ */
 const GESTURE_PRESETS: Record<PuppetGesture, GestureTargets> = {
   rest: {
     torsoRot: 0,
     torsoDx: 0,
     torsoDy: 0,
     headRot: 0,
-    armNearUpperRot: 0.04,
-    armNearForearmRot: -0.06,
-    armFarUpperRot: -0.02,
-    armFarForearmRot: 0.04,
+    armNearUpperRot: 0.05,
+    armNearForearmRot: -0.08,
+    armFarUpperRot: -0.26,
+    armFarForearmRot: 0.06,
     nearVariant: "rest",
   },
   read_down: {
-    torsoRot: -0.02,
-    torsoDx: -2,
-    torsoDy: 2,
-    headRot: -0.13,
-    armNearUpperRot: -0.04,
-    armNearForearmRot: -0.05,
-    armFarUpperRot: 0.02,
-    armFarForearmRot: 0.04,
+    torsoRot: -0.035,
+    torsoDx: -3,
+    torsoDy: 2.5,
+    headRot: -0.15,
+    armNearUpperRot: 0.14,
+    armNearForearmRot: -0.14,
+    armFarUpperRot: -0.22,
+    armFarForearmRot: 0.05,
     nearVariant: "rest",
   },
   open_palm: {
-    torsoRot: -0.03,
-    torsoDx: -3,
-    torsoDy: -1,
+    torsoRot: -0.032,
+    torsoDx: -3.5,
+    torsoDy: -1.2,
     headRot: -0.03,
-    armNearUpperRot: 0.58,
+    armNearUpperRot: 0.56,
     armNearForearmRot: -0.22,
-    armFarUpperRot: -0.02,
+    armFarUpperRot: 0.12,
     armFarForearmRot: 0.04,
     nearVariant: "open_palm",
   },
   point_card: {
-    torsoRot: -0.035,
-    torsoDx: -4,
-    torsoDy: -1,
-    headRot: -0.04,
-    armNearUpperRot: 0.42,
-    armNearForearmRot: -0.34,
-    armFarUpperRot: -0.02,
+    torsoRot: -0.045,
+    torsoDx: -5.5,
+    torsoDy: -1.5,
+    headRot: -0.045,
+    armNearUpperRot: 0.46,
+    armNearForearmRot: -0.32,
+    armFarUpperRot: -0.18,
     armFarForearmRot: 0.04,
     nearVariant: "point_card",
   },
   remind: {
-    torsoRot: -0.03,
-    torsoDx: -2,
+    torsoRot: -0.035,
+    torsoDx: -2.5,
     torsoDy: -2,
-    headRot: -0.02,
-    armNearUpperRot: 0.38,
-    armNearForearmRot: -0.18,
-    armFarUpperRot: -0.01,
+    headRot: -0.025,
+    armNearUpperRot: 0.42,
+    armNearForearmRot: -0.2,
+    armFarUpperRot: -0.14,
     armFarForearmRot: 0.03,
     nearVariant: "remind",
   },
   empathy: {
-    torsoRot: -0.02,
-    torsoDx: -2,
+    torsoRot: -0.025,
+    torsoDx: -2.5,
     torsoDy: 1,
-    headRot: 0.03,
-    armNearUpperRot: 0.22,
-    armNearForearmRot: -0.42,
-    armFarUpperRot: 0.04,
+    headRot: 0.035,
+    armNearUpperRot: 0.24,
+    armNearForearmRot: -0.44,
+    armFarUpperRot: 0.08,
     armFarForearmRot: -0.05,
     nearVariant: "empathy",
   },
+};
+
+const FAR_GESTURE_ROT: Record<Exclude<PuppetFarGesture, "auto">, number> = {
+  rest_down: -0.28,
+  open_assist: 0.14,
+  present_both: 0.28,
+  counter_balance: -0.16,
 };
 
 function cosineEase(u: number): number {
@@ -205,7 +247,7 @@ function delayedEase(dt: number, dur: number, delay: number): number {
 }
 
 function tailEnvelope(t: number, span: number, tailMargin?: number, fadeWindow = 0.65): number {
-  const margin = Math.max(tailMargin ?? 1.65, span * 0.17);
+  const margin = Math.max(tailMargin ?? 1.65, span * 0.16);
   const settleBefore = Math.max(0, span - margin);
   if (t >= settleBefore) return 0;
   const fw = Math.max(0.05, fadeWindow);
@@ -244,31 +286,103 @@ function resolveNearVariantPart(
   return rig.forearmNearVariants.rest;
 }
 
+type StagePlacementContext = {
+  actorX: number;
+  actorY: number;
+  width: number;
+  facing: "left" | "right";
+};
+
+/**
+ * Solve 2D stage-space target IK for head gaze and pointing/presenting arm angles.
+ */
+function solveIkOffsets(
+  beat: PuppetBeat,
+  rig: PuppetRigSpec,
+  placement?: StagePlacementContext,
+): { headAim: number; upperAim?: number; foreAim?: number; leanAim: number; shiftAim: number } {
+  if (!placement) return { headAim: 0, leanAim: 0, shiftAim: 0 };
+  const dir = rig.sourceFacesRight ? -1 : 1;
+  const facingSign = placement.facing === "right" ? 1 : -1;
+  const scale = placement.width / Math.max(1, rig.logicalWidth);
+  const [ox, oy] = rig.origin;
+
+  const headWorldX = placement.actorX + (rig.joints.head.x - ox) * scale * (rig.sourceFacesRight ? facingSign : -facingSign);
+  const headWorldY = placement.actorY + (rig.joints.head.y - oy) * scale;
+  const shoulderWorldX =
+    placement.actorX +
+    (rig.joints.armNearUpper.x - ox) * scale * (rig.sourceFacesRight ? facingSign : -facingSign);
+  const shoulderWorldY = placement.actorY + (rig.joints.armNearUpper.y - oy) * scale;
+
+  let headAim = 0;
+  let leanAim = 0;
+  let shiftAim = 0;
+  const gazeTarget = beat.lookAt ?? beat.pointAt;
+  if (gazeTarget) {
+    const dx = (gazeTarget.x - headWorldX) * facingSign;
+    const dy = gazeTarget.y - headWorldY;
+    if (dx > 20 || Math.abs(dy) > 15) {
+      const pitch = Math.atan2(dy, Math.max(90, Math.abs(dx)));
+      // Positive pitch = looking down, negative pitch = looking up.
+      // In local rig space: `dir * (-pitch)` pitches chin toward target.
+      headAim = clamp(-pitch * 0.52, -0.22, 0.24) * dir;
+      leanAim = clamp(-0.025 - pitch * 0.04, -0.07, 0.04) * dir;
+      shiftAim = clamp((dx / 420) * -6, -9, 4) * dir;
+    }
+  }
+
+  let upperAim: number | undefined;
+  let foreAim: number | undefined;
+  if (beat.pointAt) {
+    const dx = (beat.pointAt.x - shoulderWorldX) * facingSign;
+    const dy = beat.pointAt.y - shoulderWorldY;
+    const pitch = Math.atan2(dy, Math.max(85, Math.abs(dx)));
+    // Base `point_card` aims slightly above horizontal (~ -10 deg). Adjust smoothly toward target elevation:
+    const liftAdjust = clamp(0.48 - pitch * 0.62, 0.16, 0.88);
+    const elbowBend = clamp(-0.32 - pitch * 0.24, -0.62, -0.06);
+    upperAim = liftAdjust * dir;
+    foreAim = elbowBend * dir;
+  }
+
+  return { headAim, upperAim, foreAim, leanAim, shiftAim };
+}
+
 function resolveTargets(
   beat: PuppetBeat,
   rig: PuppetRigSpec,
-): GestureTargets & { gazeAngle: number; headTilt: number; lean: number } {
+  placement?: StagePlacementContext,
+): GestureTargets & { gazeAngle: number; headTilt: number; lean: number; stanceShift: number } {
   const base = GESTURE_PRESETS[beat.gesture] ?? GESTURE_PRESETS.rest;
   const dir = rig.sourceFacesRight ? -1 : 1;
+  const ik = solveIkOffsets(beat, rig, placement);
+  const farRotRaw =
+    beat.farGesture && beat.farGesture !== "auto"
+      ? FAR_GESTURE_ROT[beat.farGesture]
+      : base.armFarUpperRot;
+
   return {
     ...base,
-    torsoRot: base.torsoRot * dir,
-    torsoDx: base.torsoDx * dir,
-    headRot: base.headRot * dir,
-    armNearUpperRot: beat.armNearUpperRot ?? base.armNearUpperRot * dir,
-    armNearForearmRot: beat.armNearForearmRot ?? base.armNearForearmRot * dir,
-    armFarUpperRot: beat.armFarUpperRot ?? base.armFarUpperRot * dir,
+    torsoRot: base.torsoRot * dir + ik.leanAim,
+    torsoDx: base.torsoDx * dir + ik.shiftAim,
+    torsoDy: base.torsoDy,
+    headRot: base.headRot * dir + ik.headAim,
+    armNearUpperRot: beat.armNearUpperRot ?? ik.upperAim ?? base.armNearUpperRot * dir,
+    armNearForearmRot: beat.armNearForearmRot ?? ik.foreAim ?? base.armNearForearmRot * dir,
+    armFarUpperRot: beat.armFarUpperRot ?? farRotRaw * dir,
     armFarForearmRot: beat.armFarForearmRot ?? base.armFarForearmRot * dir,
-    gazeAngle: clamp(beat.gaze ?? 0, -1, 1) * 0.08,
+    gazeAngle: clamp(beat.gaze ?? 0, -1, 1) * 0.08 * (-dir),
     headTilt: beat.headTilt ?? 0,
     lean: beat.lean ?? 0,
+    stanceShift: (beat.stanceShift ?? 0) * (-dir),
   };
 }
 
 /**
- * Deterministic 2D layered cutout puppet pose solver.
- * Produces smooth cosine easing with cinematic overlapping action (head -> torso -> upper arm -> forearm),
- * natural blinks on gaze shifts, and strict settling to exact zero before pose11.
+ * Deterministic 2D layered cutout puppet pose solver v2:
+ * - Target-aimed gaze & pointing IK (`lookAt` / `pointAt`)
+ * - Coordinated two-arm acting (`armNear` + `armFar` overlapping follow-through)
+ * - Stop-motion walking gait & lower-body weight shifts (`walkProgress`)
+ * - Mood-preserving speech visemes (supports both atlas talk heads and cut-paper mouth overlays)
  */
 export function solvePuppetPose(
   t: number,
@@ -280,6 +394,8 @@ export function solvePuppetPose(
     seed?: number;
     tailMargin?: number;
     quantizeFps?: number;
+    placement?: StagePlacementContext;
+    walkProgress?: { active: boolean; u: number; distancePx: number };
   },
 ): PuppetSolvedPose {
   if (!beats.length) {
@@ -290,7 +406,6 @@ export function solvePuppetPose(
       ? Math.max(0.5, opts.spanOrBeat)
       : Math.max(0.5, opts.spanOrBeat.end - opts.spanOrBeat.start);
   const env = tailEnvelope(t, span, opts.tailMargin, 0.65);
-  // Quantize animation sample time for tactile stop-motion on-twos feel while keeping pose11 tail strictly clamped by real `t`.
   const sampleT =
     opts.quantizeFps && opts.quantizeFps > 0 && env > 0
       ? Math.floor(Math.max(0, t) * opts.quantizeFps) / opts.quantizeFps
@@ -308,30 +423,53 @@ export function solvePuppetPose(
   const cad = actorCadence(sampleT, opts.spanOrBeat, {
     cues: opts.cues,
     seed: opts.seed ?? 37,
-    ampY: 0.85,
-    ampRot: 0.0022,
-    ampNod: 0.8,
+    ampY: 0.9,
+    ampRot: 0.0024,
+    ampNod: 0.85,
     tailMargin: opts.tailMargin,
   });
 
-  const curT = resolveTargets(active, rig);
-  const prevT = resolveTargets(prev, rig);
+  const curT = resolveTargets(active, rig, opts.placement);
+  const prevT = resolveTargets(prev, rig, opts.placement);
 
   const dur = Math.max(0.2, active.transition ?? 0.55);
   const dt = Math.max(0, sampleT - active.at);
   const hasPrevTransition = activeIdx > 0;
 
-  // Overlapping action delays: head leads, torso follows, upper arm lifts, forearm lands last.
+  // Overlapping action delays: head leads -> torso leans -> near upper arm -> near forearm & far arm settle
   const uHead = hasPrevTransition ? delayedEase(dt, dur, 0.0) : 1;
   const uTorso = hasPrevTransition ? delayedEase(dt, dur, 0.06) : 1;
-  const uUpper = hasPrevTransition ? delayedEase(dt, dur, 0.12) : 1;
+  const uUpper = hasPrevTransition ? delayedEase(dt, dur, 0.11) : 1;
+  const uFar = hasPrevTransition ? delayedEase(dt, dur, 0.15) : 1;
   const uFore = hasPrevTransition ? delayedEase(dt, dur, 0.18) : 1;
   const inTransition = hasPrevTransition && dt < dur + 0.2;
 
+  // Stepping locomotion stride solver (tactile on-twos papercut gait)
+  let lowerBodyX = mix(prevT.stanceShift * 0.35, curT.stanceShift * 0.35, uTorso);
+  let lowerBodyY = 0;
+  let lowerBodyRot = 0;
+  let strideLift01 = 0;
+  let walkArmSwing = 0;
+  let walkTorsoBob = 0;
+  if (opts.walkProgress?.active && opts.walkProgress.u < 0.995) {
+    const wu = opts.walkProgress.u;
+    const damp = Math.sin(wu * Math.PI);
+    const steps = Math.max(2, Math.min(5, Math.round(Math.abs(opts.walkProgress.distancePx) / 48)));
+    const phaseAngle = wu * steps * Math.PI;
+    strideLift01 = Math.abs(Math.sin(phaseAngle)) * damp;
+    lowerBodyY = -strideLift01 * 11.5;
+    lowerBodyRot = Math.sin(phaseAngle) * 0.048 * damp;
+    walkTorsoBob = -strideLift01 * 5.5;
+    walkArmSwing = Math.sin(phaseAngle) * 0.16 * damp;
+  }
+
   const torsoRot =
-    mix(prevT.torsoRot + prevT.lean, curT.torsoRot + curT.lean, uTorso) + cad.rotation * 0.7;
-  const torsoX = mix(prevT.torsoDx, curT.torsoDx, uTorso) + cad.dx * 0.6;
-  const torsoY = mix(prevT.torsoDy, curT.torsoDy, uTorso) + cad.dy * 0.8;
+    mix(prevT.torsoRot + prevT.lean, curT.torsoRot + curT.lean, uTorso) +
+    cad.rotation * 0.7 -
+    lowerBodyRot * 0.45;
+  const torsoX =
+    mix(prevT.torsoDx + prevT.stanceShift, curT.torsoDx + curT.stanceShift, uTorso) + cad.dx * 0.6;
+  const torsoY = mix(prevT.torsoDy, curT.torsoDy, uTorso) + cad.dy * 0.8 + walkTorsoBob;
 
   const headRot =
     mix(
@@ -339,25 +477,26 @@ export function solvePuppetPose(
       curT.headRot + curT.gazeAngle + curT.headTilt,
       uHead,
     ) +
-    cad.nod * 0.008 * env;
+    cad.nod * 0.009 * env;
 
   const armNearUpperRot =
-    mix(prevT.armNearUpperRot, curT.armNearUpperRot, uUpper) + cad.rotation * 0.85;
+    mix(prevT.armNearUpperRot, curT.armNearUpperRot, uUpper) +
+    cad.rotation * 0.85 +
+    walkArmSwing;
   const armNearForearmRot =
     mix(prevT.armNearForearmRot, curT.armNearForearmRot, uFore) - cad.rotation * 0.6;
 
-  // Subtle counter-balance on far arm during speaking/gesturing (kept steady to prevent jitter)
   const armFarUpperRot =
-    mix(prevT.armFarUpperRot, curT.armFarUpperRot, uUpper) - cad.rotation * 0.16;
+    mix(prevT.armFarUpperRot, curT.armFarUpperRot, uFar) -
+    cad.rotation * 0.22 -
+    walkArmSwing * 0.85;
   const armFarForearmRot =
-    mix(prevT.armFarForearmRot, curT.armFarForearmRot, uFore) + cad.rotation * 0.14;
+    mix(prevT.armFarForearmRot, curT.armFarForearmRot, uFore) + cad.rotation * 0.16;
 
-  // Swap forearm shape mid-motion (uUpper >= 0.42) so silhouette swap rides motion blurlessly.
-  const nearVariant = uUpper >= 0.42 ? curT.nearVariant : prevT.nearVariant;
+  const nearVariant = uFore >= 0.35 ? curT.nearVariant : prevT.nearVariant;
   const forearmNearPart = resolveNearVariantPart(rig, nearVariant);
   const forearmFarPart = rig.forearmFarVariants?.rest ?? "arm_far_forearm";
 
-  // Natural shift blink right as head initiates a gaze turn, plus periodic calm blinks; clamped off at tail.
   let shiftBlink = false;
   if (env > 0.35 && activeIdx > 0 && active.blinkOnShift) {
     if (dt >= 0.02 && dt <= 0.145) {
@@ -368,10 +507,15 @@ export function solvePuppetPose(
   const isBlinking = env > 0.35 && (shiftBlink || (mood !== "warm" && cad.blink01 > 0.55));
   const moodPart = resolveMoodPart(rig, mood);
   let headPart = isBlinking ? rig.expressions.blink : moodPart;
-  let viseme: PuppetMouthViseme | undefined;
+  const supportsOverlayMouth = Boolean(
+    rig.mouthOverlay ||
+      (!rig.mouthVisemes && rig.imageId.includes("papercut_fullbody")),
+  );
+  const supportsVisemes = Boolean(rig.mouthVisemes || supportsOverlayMouth);
+  let viseme: PuppetMouthViseme | undefined = supportsVisemes ? "closed" : undefined;
+  let drawOverlayViseme = false;
 
-  if (rig.mouthVisemes) {
-    viseme = "closed";
+  if (supportsVisemes) {
     const localCues = resolveShotCues(opts.cues, opts.spanOrBeat);
     const inCueSpeech = localCues.some(
       (q) => sampleT >= q.start + 0.04 && sampleT <= q.end - 0.06,
@@ -388,15 +532,15 @@ export function solvePuppetPose(
         "midOpen",
       ];
       const seedOffset = Math.abs(Math.trunc(opts.seed ?? 37)) % cycle.length;
-      const step = Math.floor(Math.max(0, sampleT) * 6) + seedOffset;
-      const picked = cycle[((step % cycle.length) + cycle.length) % cycle.length];
-      const candidate = rig.mouthVisemes[picked];
-      if (candidate && rig.parts[candidate]) {
-        viseme = picked;
-        if (picked !== "closed") {
+      const step = Math.floor(Math.max(0, sampleT) * 6.2) + seedOffset;
+      viseme = cycle[((step % cycle.length) + cycle.length) % cycle.length];
+
+      if (viseme !== "closed") {
+        const candidate = !rig.mouthOverlay ? rig.mouthVisemes?.[viseme] : undefined;
+        if (candidate && rig.parts[candidate]) {
           headPart = candidate;
-        } else if (mood === "neutral") {
-          headPart = candidate;
+        } else if (supportsOverlayMouth) {
+          drawOverlayViseme = true;
         }
       }
     }
@@ -409,7 +553,12 @@ export function solvePuppetPose(
     forearmNearPart,
     forearmFarPart,
     isBlinking,
-    ...(viseme !== undefined ? { viseme } : {}),
+    viseme,
+    drawOverlayViseme,
+    lowerBodyX,
+    lowerBodyY,
+    lowerBodyRot,
+    strideLift01,
     torsoX,
     torsoY,
     torsoRot,
@@ -446,10 +595,83 @@ function drawPart(stage: Stage, image: HTMLImageElement, part: PuppetPartRect | 
 }
 
 /**
- * Draw a 2D hierarchically rigged cutout character onto the Canvas 2D stage.
- * Zero internal shadow seams, strict constant character volume, optional desk clipBottomY,
- * and automatic `recordActorState` telemetry for motion audit.
+ * Resolve calibrated cut-paper mouth overlay anchor in head-part pixel coordinates
+ * so both `dr_mie` and `traveling_anthropologist` articulate crisp layered paper mouth visemes
+ * even during `warm` and `focus` expressions!
  */
+function resolveMouthOverlay(rig: PuppetRigSpec, headPartRect: PuppetPartRect): Required<PuppetMouthOverlaySpec> {
+  const custom = rig.mouthOverlay;
+  const isDrMie = rig.actorId.includes("dr_mie");
+  // Calibrated directly against dr_mie_papercut_fullbody_v1 (419x469) & anthropologist_papercut_fullbody_v1 (393x430)
+  const normX = custom?.anchorX !== undefined
+    ? (custom.anchorX <= 1.5 ? custom.anchorX : custom.anchorX / headPartRect.w)
+    : (isDrMie ? 0.618 : 0.606);
+  const normY = custom?.anchorY !== undefined
+    ? (custom.anchorY <= 1.5 ? custom.anchorY : custom.anchorY / headPartRect.h)
+    : (isDrMie ? 0.778 : 0.785);
+  return {
+    anchorX: (normX - headPartRect.pivotX) * headPartRect.w,
+    anchorY: (normY - headPartRect.pivotY) * headPartRect.h,
+    radiusX: custom?.radiusX ?? (isDrMie ? 16.5 : 15.5),
+    radiusY: custom?.radiusY ?? (isDrMie ? 11.5 : 11.0),
+    lipColor: custom?.lipColor ?? "#c76856",
+    cavityColor: custom?.cavityColor ?? "#6e2a23",
+    tongueColor: custom?.tongueColor ?? "#de7d6b",
+  };
+}
+
+function drawLayeredPaperViseme(
+  stage: Stage,
+  rig: PuppetRigSpec,
+  headPartRect: PuppetPartRect | undefined,
+  viseme: PuppetMouthViseme,
+  headScale: number,
+) {
+  if (!headPartRect || viseme === "closed") return;
+  const spec = resolveMouthOverlay(rig, headPartRect);
+  const openScale = viseme === "midOpen" ? 1.0 : 0.64;
+  const rx = spec.radiusX * (viseme === "midOpen" ? 1.02 : 0.84);
+  const ry = Math.max(4.2, spec.radiusY * openScale);
+
+  const g = stage.g;
+  g.save();
+  if (headScale !== 1) g.scale(headScale, headScale);
+  g.translate(spec.anchorX, spec.anchorY);
+  g.shadowColor = "transparent";
+
+  // Soft skin-tone paper patch masking static closed smile line underneath
+  g.fillStyle = "#f4be93";
+  g.beginPath();
+  g.ellipse(0, -1.5, rx * 1.38, Math.max(8.5, ry * 1.15), -0.04, 0, Math.PI * 2);
+  g.fill();
+
+  // Outer warm terracotta cut-paper lip rim
+  g.fillStyle = spec.lipColor;
+  g.beginPath();
+  g.ellipse(0, 0, rx + 2.2, ry + 2.0, -0.03, 0, Math.PI * 2);
+  g.fill();
+
+  // Inner dark cardstock mouth cavity
+  g.fillStyle = spec.cavityColor;
+  g.beginPath();
+  g.ellipse(0, 0.4, rx, ry, -0.03, 0, Math.PI * 2);
+  g.fill();
+
+  // Lower warm coral tongue paper crescent on midOpen
+  if (viseme === "midOpen") {
+    g.save();
+    g.beginPath();
+    g.ellipse(0, 0.4, rx, ry, -0.03, 0, Math.PI * 2);
+    g.clip();
+    g.fillStyle = spec.tongueColor;
+    g.beginPath();
+    g.ellipse(1.5, ry * 0.72, rx * 0.76, ry * 0.62, 0, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+  }
+  g.restore();
+}
+
 export type PuppetLayerShadow = {
   blur: number;
   dx: number;
@@ -465,6 +687,9 @@ export function drawPuppetRig(
     beats: readonly PuppetBeat[];
     x: number;
     y: number;
+    /** Optional starting X for physical stepping walk-on locomotion */
+    walkFromX?: number;
+    walkDuration?: number;
     width: number;
     spanOrBeat: number | Pick<Beat, "start" | "end">;
     cues?: readonly CueSpan[];
@@ -480,17 +705,40 @@ export function drawPuppetRig(
     context?: Partial<ShotContext>;
   },
 ): PuppetSolvedPose & { x: number; y: number } {
+  const walkDur = Math.max(0.35, opts.walkDuration ?? 1.05);
+  const hasWalk = opts.walkFromX !== undefined && Math.abs(opts.walkFromX - opts.x) > 8;
+  const walkU = hasWalk ? cosineEase(t / walkDur) : 1;
+  const curX = hasWalk ? mix(opts.walkFromX!, opts.x, walkU) : opts.x;
+  const facing =
+    opts.facing ??
+    (hasWalk && walkU < 0.85
+      ? opts.x >= opts.walkFromX!
+        ? "right"
+        : "left"
+      : curX <= stage.width * 0.54
+        ? "right"
+        : "left");
+
   const solved = solvePuppetPose(t, opts.rig, opts.beats, {
     spanOrBeat: opts.spanOrBeat,
     cues: opts.cues,
     seed: opts.seed,
     tailMargin: opts.tailMargin,
     quantizeFps: opts.quantizeFps,
+    placement: {
+      actorX: curX,
+      actorY: opts.y,
+      width: opts.width,
+      facing,
+    },
+    walkProgress: hasWalk
+      ? { active: t < walkDur, u: walkU, distancePx: opts.x - opts.walkFromX! }
+      : undefined,
   });
 
   const opacity = opts.opacity ?? 1;
   if (opacity <= 0.02) {
-    return { ...solved, x: opts.x, y: opts.y };
+    return { ...solved, x: curX, y: opts.y };
   }
 
   const im = stage.images[opts.rig.imageId];
@@ -498,7 +746,6 @@ export function drawPuppetRig(
 
   const scale = opts.width / Math.max(1, opts.rig.logicalWidth);
   const sourceFacesRight = opts.rig.sourceFacesRight ?? false;
-  const facing = opts.facing ?? (opts.x < stage.width * 0.5 ? "right" : "left");
   const flipX = sourceFacesRight !== (facing === "right") ? -1 : 1;
 
   const j = opts.rig.joints;
@@ -519,20 +766,21 @@ export function drawPuppetRig(
   const paintHierarchy = () => {
     const g = stage.g;
     g.save();
-    g.translate(opts.x, opts.y);
+    g.translate(curX, opts.y);
     g.scale(flipX * scale, scale);
     g.globalAlpha *= opacity;
 
     applyLayerShadow(g);
-
-    // Move into logical rig space centered on rig.origin
     g.translate(-ox, -oy);
 
-    // Optional static grounded lower body (legs/feet locked to floor, overlapped by torso hem)
+    // Grounded lower body with stepping stride & weight shift
     if (j.lowerBody && opts.rig.parts.lower_body) {
       g.save();
-      g.translate(j.lowerBody.x, j.lowerBody.y);
-      if (j.lowerBody.restRot) g.rotate(j.lowerBody.restRot);
+      g.translate(
+        j.lowerBody.x + solved.lowerBodyX,
+        j.lowerBody.y + solved.lowerBodyY,
+      );
+      g.rotate((j.lowerBody.restRot ?? 0) + solved.lowerBodyRot);
       drawPart(stage, im, opts.rig.parts.lower_body, j.lowerBody.scale ?? 1);
       g.restore();
     }
@@ -542,7 +790,7 @@ export function drawPuppetRig(
     g.translate(j.torso.x + solved.torsoX, j.torso.y + solved.torsoY);
     g.rotate((j.torso.restRot ?? 0) + solved.torsoRot);
 
-    // 1. Far arm hierarchy (behind torso; supports either 1-piece `arm_far_arm` or 2-piece upper+forearm)
+    // 1. Far arm hierarchy (behind torso; active secondary acting & counter-swing)
     g.save();
     g.translate(j.armFarUpper.x - j.torso.x, j.armFarUpper.y - j.torso.y);
     g.rotate((j.armFarUpper.restRot ?? 0) + solved.armFarUpperRot);
@@ -563,19 +811,19 @@ export function drawPuppetRig(
     // 2. Torso core
     drawPart(stage, im, opts.rig.parts.torso, j.torso.scale ?? 1);
 
-    // 3. Head hierarchy (child of torso)
+    // 3. Head hierarchy (child of torso) + expressive layered mouth viseme
+    const chosenHeadRect =
+      opts.rig.parts[solved.headPart] ?? opts.rig.parts[opts.rig.expressions.neutral];
     g.save();
     g.translate(j.head.x - j.torso.x, j.head.y - j.torso.y);
     g.rotate((j.head.restRot ?? 0) + solved.headRot);
-    drawPart(
-      stage,
-      im,
-      opts.rig.parts[solved.headPart] ?? opts.rig.parts[opts.rig.expressions.neutral],
-      j.head.scale ?? 1,
-    );
+    drawPart(stage, im, chosenHeadRect, j.head.scale ?? 1);
+    if (solved.drawOverlayViseme && solved.viseme) {
+      drawLayeredPaperViseme(stage, opts.rig, chosenHeadRect, solved.viseme, j.head.scale ?? 1);
+    }
     g.restore();
 
-    // 4. Near arm hierarchy (in front of torso)
+    // 4. Near arm hierarchy (in front of torso; IK-aimed pointing / open palm)
     g.save();
     g.translate(j.armNearUpper.x - j.torso.x, j.armNearUpper.y - j.torso.y);
     g.rotate((j.armNearUpper.restRot ?? 0) + solved.armNearUpperRot);
@@ -629,5 +877,5 @@ export function drawPuppetRig(
     solved.inTransition ? solved.transitionProgress : 1,
   );
 
-  return { ...solved, x: opts.x, y: opts.y };
+  return { ...solved, x: curX, y: opts.y };
 }

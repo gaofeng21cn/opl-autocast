@@ -35,6 +35,7 @@
 2. **清单卡与胶囊签双行词界折行 + 画框内侧硬夹紧（`papercutStage.ts`）**：
    - `drawFittedChecklistCard` 与 `drawFittedPillTag` 先在单行可读字号下限（`17px`）内尝试排版；若仍超出卡片净空，自动调用 `_splitBalancedCardLines` 按空格词界（外语）或语义中点拆分为均衡双行（卡高自适应增至 `78–80px`），杜绝长外语术语穿出卡纸边界。
    - 所有卡片与胶囊水平外缘严格夹紧在舞台内衬框以内（`edgeMargin = 82`，即左缘 `>= 82px`、右缘 `<= 1198px`）；三栏并排布局中右侧栏（`x >= 970`）自动限宽 `maxCardW = 396`，防止向右溢出画框或向左压入中央主视觉。
-3. **双模式零断词门禁（`zero_split_guard.py`）**：
-   - 单行中文模式维持 `<= 21.5` 宽度单元（`<= 20` 汉字）与数量词/专名/书名号零断词硬门禁；
-   - 双层双语 SRT 块由 `is_bilingual_two_tier_block()` 自动识别，分别校验上行中文（`<= 36.0` 单元）与下行外语（`<= 54.0` 单元）及专名完整性，`paper_project.py package` 自动将 `score.json` 中的 `cue.subtext` 同步写入 `subtitles.srt` 第二行。
+3. **双模式零断词与自动折行门禁（`chinese_prosody_lexicon.py` + `zero_split_guard.py`）**：
+   - 初稿阶段运行 `opl_autocast_ctl.py polish-narration --in-place` 自动修复双语字幕上行中文的词中错逗点，并将超长 `caption_text`/`subtext` 或 `bilingual_cues` 按词法与英文短语边界自动拆分为合规双语字幕条（`normalize_timed_cues_within_limits`）；
+   - 单行中文模式维持 `<= 21.5` 宽度单元（`<= 20` 汉字）与数量词/专名/书名号/`jieba`（`HMM=False`）通用多字词零断词硬门禁；
+   - 双层双语 SRT 块由 `is_bilingual_two_tier_block()` 自动识别，分别校验上行中文（`<= 36.0` 单元）与下行外语（`<= 54.0` 单元）及词法完整性，`paper_project.py package` 自动将 `score.json` 中的 `cue.subtext` 同步写入 `subtitles.srt` 第二行。

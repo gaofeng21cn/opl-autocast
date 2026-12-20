@@ -1,11 +1,37 @@
 ---
 name: general-video-director
-description: Design multi-act 2.5D papercut storyboards with 6.5-12.8s shot pacing and 3-layer proper-noun prosody annotations.
+description: Design theatrical 2.5D papercut storyboards (`autocast_storyboard/v2`) with mute-readable visual events, dynamic camera choreography, multi-zone IK puppet blocking, physical paper apparatuses, and unrestricted custom Canvas storytelling.
 ---
 
-# 分幕叙事导演与镜头调度 (`general-video-director`)
+# 分幕叙事导演与 2.5D 纸剧场镜头调度 (`general-video-director`)
 
-Design multi-act 2.5D papercut storyboards with 6.5-12.8s shot pacing and 3-layer proper-noun prosody annotations.
+本 Skill 负责将单集史料/科学叙事转化为**真正可看的 2.5D 立体剪纸戏剧（而非三栏 PPT 幻灯片）**。效果与戏剧表现力永远优先于批产省事。
+
+## 1. 强制前置分镜契约（`preproduction/storyboard.json`）
+
+在编写任何 TypeScript 镜头代码前，必须先产出 `preproduction/storyboard.json`（`schema: "autocast_storyboard/v2"`）。每一镜（与 `score.json` `shots[]` 一一对应）必须显式声明：
+- `shot_id`: 如 `"S01"`
+- `silent_read`（**去字静音可读测试**，`>= 10` 字）：把旁白静音、标题与标签全部隐藏（`?clean=1`）后，观众仅凭画面能看到什么具体的物理动作、空间关系变化或反差结果？凡写不出具体物理变化、只能写“展示两张要点卡片”的镜头，一律退回重导。
+- `visual_mechanism`: 选用的物理纸剧场交互装置（`theatreDirector.ts` / `actions.ts`）**或**自由创作的专属程序化 Canvas 视觉机关（如 `"freeform_canvas:supernova_1054_shockwave"`、`"freeform_canvas:venice_lazaretto_quarantine_channel"`）。
+- `camera_mode`: `"push_in"` | `"pull_back"` | `"pan_follow"` | `"two_point_rack"` | `"tabletop_drift"`（全片主动运镜占比 `>= 70%`，`depth: "flat"` 严禁超过 `25%`）。
+- `host_blocking`: `"left_walk_in"` | `"left_stand"` | `"right_walk_in"` | `"right_stand"` | `"center_left_inspect"` | `"desk_left"` | `"desk_right"` | `"offstage"`。
+  - 全片必须至少使用 `>= 3` 种走位模式，严禁连续 `> 3` 镜把主持人钉死在同一坐标；
+  - 全片必须保留 `>= 20%` 的 `"offstage"` 纯视觉全景/特写大场面，把整个 `1280×450` 舞台完整交给地图展开、天体爆发、地层剥离或天平失衡。
+
+## 2. “保底下限 + 无上限自由探索”双层视觉架构
+
+1. **下限基座（严禁退回三栏 PPT）**：
+   - `theatreDirector.ts` 提供 10 种基于 `actions.ts` 物理纸艺动作的剧场装置（翻页古籍与火漆印 `drawOpenChronicleCodex`、四折展开探险地图与指南针航迹 `drawUnfoldingExpeditionMap`、弹簧动平衡天平 `drawArticulatedBalanceScale`、双层折叠剖面揭秘 `drawPeelingStrataCutaway`、1.48x 真实圆镜放大勘验 `drawMagnifyingLoupeInspection`、展开编年长卷与燕尾夹 `drawUnrollingChronologyScroll`、物理撕纸双界对照 `drawSplitWorldTornCompare`、多米诺因果立牌台 `drawCausalDominoWorkbench`、软木线索侦探板 `drawDetectiveEvidenceBoard`、旋转星盘/仪表揭示台 `drawKineticDialAndRevealStage`）。
+   - 上述装置**仅用于保证视觉下限**，绝非限制 AI 的固定模版库。
+2. **无上限自由探索（鼓励专属程序化 Canvas2D 创作）**：
+   - 只要本集题材有独特的空间、物理、天文、航海、建筑、器物或微观机制，导演与动画师应优先编写**本集专属的自由 TypeScript Canvas2D 戏剧机关**（`drawBespoke*` / `freeform_canvas:*`），并与 `opl-autocast-assets` 94+ 件剪纸道具自由混搭。
+   - 严禁一季 6 集共用同一张主图撑满全片；每集必须按具体史料语义从资产库精选多件不同道具与自绘动态结构组合。
+
+## 3. 严禁偷工减料红线（由 `anti_ppt_gate.py` 闭环拦截）
+
+- 严禁 `bi % 3` 机械套用“左纸偶 + 中小图 + 右两张大 ChecklistCard”三栏幻灯片（`ChecklistCard` 全片占比 `<= 20%`，严禁相邻两镜连续出现，严禁跨镜复制卡片文字）。
+- 需要命名局部结构或史料锚点时，使用紧贴物体的短签 `drawAnchoredObjectTag`（宽 `<= 336px` + 指向道具实体部位的引线），在 `?clean=1` 纯净审片模式下自动退隐。
+- 严禁用 `AUTO_SUBSHOTS` + `shots.find(...)` 克隆同一个 `render(c)` 伪造分镜切分；长句拆镜必须赋予前后两镜截然不同的景别、机位或机关推进阶段。
 
 - 制作总则：[production-policy.md](../../policies/production-policy.md)
-- 剪纸技法：[02_立体剪纸剧场代码动画技法.md](../../../runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md)
+- 剪纸技法与 API 手册：[02_立体剪纸剧场代码动画技法.md](../../../runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md)

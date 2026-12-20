@@ -1,3 +1,3 @@
-# 50分制多模态视听复核 (50-Point Multimodal Review)
+# Stage: Authentic 50-Point Motion & Multimodal Visual Review
 
-逐镜复核构图、移动端 360p 可读性、三层专名零断词、响度与原典微注准确性。
+Run `anti_ppt_gate.py --project <dir> --video <mp4>` to generate `qa/visual_review_report.json` (`opl_visual_review_report/v2`) and `qa/qa_8frames.jpg`, inspect `?clean=1` and composited frames directly, verify multi-surface OCR compliance, and seal `opl.content_bundle.v1` with SHA-256 readback.
