@@ -700,10 +700,10 @@ def synthesize_job_with_model(
 
         output = Path(beat["output"])
         output.parent.mkdir(parents=True, exist_ok=True)
-        tmp_out = output.with_name(f".{output.name}.tmp.{os.getpid()}")
+        tmp_out = output.with_name(f".{output.stem}.tmp.{os.getpid()}{output.suffix}")
         if abs(pitch_shift_ratio - 1.0) > 1e-4:
             raw_out = output.with_name(f".{output.stem}.raw{output.suffix}")
-            sf.write(raw_out, best_audio, sample_rate)
+            sf.write(raw_out, best_audio, sample_rate, format="WAV")
             tempo = 1.0 / pitch_shift_ratio
             filt = f"asetrate={sample_rate}*{pitch_shift_ratio:.8f},aresample={sample_rate},atempo={tempo:.8f}"
             subprocess.run(
@@ -713,7 +713,7 @@ def synthesize_job_with_model(
             raw_out.unlink(missing_ok=True)
             os.replace(tmp_out, output)
         else:
-            sf.write(tmp_out, best_audio, sample_rate)
+            sf.write(tmp_out, best_audio, sample_rate, format="WAV")
             os.replace(tmp_out, output)
 
         final_dur_s = float(best_audio.size) / float(max(1, sample_rate))
