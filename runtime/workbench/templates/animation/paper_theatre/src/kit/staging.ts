@@ -14,6 +14,51 @@ const PROSCENIUM_BOTTOM_Y = 558;
 /**
  * Unify the stage window into one tactile paper medium without dimming bottom captions.
  */
+const _PROSCENIUM_FIBER_CACHE = new Map<string, HTMLCanvasElement>();
+
+function _getPaperWorldFiberLayer(w: number, h: number): HTMLCanvasElement | null {
+  const key = `${w}x${h}`;
+  const hit = _PROSCENIUM_FIBER_CACHE.get(key);
+  if (hit) return hit;
+  try {
+    const off = typeof document !== "undefined" && typeof document.createElement === "function"
+      ? document.createElement("canvas")
+      : typeof OffscreenCanvas !== "undefined"
+        ? (new OffscreenCanvas(w, h) as unknown as HTMLCanvasElement)
+        : null;
+    if (!off) return null;
+    off.width = w;
+    off.height = h;
+    const ox = off.getContext("2d");
+    if (!ox) return null;
+    for (let i = 0; i < 190; i++) {
+      const x = ((i * 97.13) % w + w) % w;
+      const y = ((i * 61.77) % h + h) % h;
+      const len = 18 + ((i * 37) % 44);
+      const dy = ((i % 5) - 2) * 2.1;
+      ox.strokeStyle = i % 3 ? "#8d7f61" : "#fff8e6";
+      ox.lineWidth = 1;
+      // Draw wrapped copies so shifting by (dx, dy) matches modulo wrapping seamlessly.
+      for (const wx of x + len > w ? [x, x - w] : [x]) {
+        for (const wy of y + dy > h ? [y, y - h] : y + dy < 0 ? [y, y + h] : [y]) {
+          ox.beginPath();
+          ox.moveTo(wx, wy);
+          ox.lineTo(wx + len, wy + dy);
+          ox.stroke();
+        }
+      }
+    }
+    if (_PROSCENIUM_FIBER_CACHE.size >= 8) {
+      const oldest = _PROSCENIUM_FIBER_CACHE.keys().next().value;
+      if (oldest !== undefined) _PROSCENIUM_FIBER_CACHE.delete(oldest);
+    }
+    _PROSCENIUM_FIBER_CACHE.set(key, off);
+    return off;
+  } catch {
+    return null;
+  }
+}
+
 export function paperWorld(stage: Stage, t: number, amount = 1) {
   if (amount <= 0.001) return;
   const w = stage.width;
@@ -39,16 +84,26 @@ export function paperWorld(stage: Stage, t: number, amount = 1) {
     g.globalCompositeOperation = "overlay";
     g.globalAlpha = 0.085 * amount;
     const drift = Math.sin(t * 0.18) * 6;
-    for (let i = 0; i < 190; i++) {
-      const x = (((i * 97.13 + drift * 3) % w) + w) % w;
-      const y = (((i * 61.77 + drift) % h) + h) % h;
-      const len = 18 + ((i * 37) % 44);
-      g.strokeStyle = i % 3 ? "#8d7f61" : "#fff8e6";
-      g.lineWidth = 1;
-      g.beginPath();
-      g.moveTo(x, y);
-      g.lineTo(x + len, y + ((i % 5) - 2) * 2.1);
-      g.stroke();
+    const fibers = _getPaperWorldFiberLayer(w, h);
+    if (fibers) {
+      const dx = (((drift * 3) % w) + w) % w;
+      const dy = ((drift % h) + h) % h;
+      g.drawImage(fibers, dx, dy);
+      if (dx > 0) g.drawImage(fibers, dx - w, dy);
+      if (dy > 0) g.drawImage(fibers, dx, dy - h);
+      if (dx > 0 && dy > 0) g.drawImage(fibers, dx - w, dy - h);
+    } else {
+      for (let i = 0; i < 190; i++) {
+        const x = (((i * 97.13 + drift * 3) % w) + w) % w;
+        const y = (((i * 61.77 + drift) % h) + h) % h;
+        const len = 18 + ((i * 37) % 44);
+        g.strokeStyle = i % 3 ? "#8d7f61" : "#fff8e6";
+        g.lineWidth = 1;
+        g.beginPath();
+        g.moveTo(x, y);
+        g.lineTo(x + len, y + ((i % 5) - 2) * 2.1);
+        g.stroke();
+      }
     }
 
     g.globalCompositeOperation = "source-over";

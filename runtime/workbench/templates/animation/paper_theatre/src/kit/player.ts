@@ -62,6 +62,7 @@ export function mount(config: {
       shot = config.shots.find((s) => s.id === beat.id);
     if (!shot) throw Error(`缺少镜头 ${beat.id}`);
     s.reset();
+    s._currentShotId = beat.id;
     s.background();
     const ctx: ShotContext = {
       stage: s,
@@ -108,8 +109,10 @@ export function mount(config: {
       performance: ctx.performanceStates,
     };
     window.__styleId = beat.styleId || score.style?.appliedStyleId;
-    seek.value = String(current / score.duration);
-    clock.textContent = `${current.toFixed(2)} / ${score.duration.toFixed(2)} 秒`;
+    if (!(window as unknown as { __headlessRender?: boolean }).__headlessRender) {
+      seek.value = String(current / score.duration);
+      clock.textContent = `${current.toFixed(2)} / ${score.duration.toFixed(2)} 秒`;
+    }
   }
   window.__seek = draw;
   window.__cuts = [...score.shots.map((s) => s.start), score.duration];
@@ -199,6 +202,8 @@ export function mount(config: {
     previous = now;
     requestAnimationFrame(tick);
   }
-  requestAnimationFrame(tick);
+  if (!(window as unknown as { __headlessRender?: boolean }).__headlessRender) {
+    requestAnimationFrame(tick);
+  }
   return { stage: s, ready, draw };
 }

@@ -4,12 +4,35 @@ import { hash } from "./motion.ts";
 import { humanImageWidth } from "./humanScale.ts";
 export const CAMERA_ANCHOR_Y_RATIO = 0.42;
 
+function _makeOffscreenCanvas(w: number, h: number): HTMLCanvasElement | null {
+  try {
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.ceil(w));
+      c.height = Math.max(1, Math.ceil(h));
+      return c;
+    }
+    if (typeof OffscreenCanvas !== "undefined") {
+      return new OffscreenCanvas(Math.max(1, Math.ceil(w)), Math.max(1, Math.ceil(h))) as unknown as HTMLCanvasElement;
+    }
+  } catch {
+    // Fallback to direct draw in minimal test mocks.
+  }
+  return null;
+}
+
+const _PAPER_GRAIN_CACHE_MAX = 64;
+const _paperGrainCache = new Map<string, HTMLCanvasElement>();
+
 export class Stage {
   readonly images: Record<string, HTMLImageElement> = {};
   readonly assets: Record<string, Asset> = {};
   private extents: Record<string, Rect> = {};
   private layoutData: Layout = { subjects: [], text: [] };
   private clips: Rect[] = [];
+  private _bgCache: HTMLCanvasElement | null | undefined = undefined;
+  readonly _lumaCache = new Map<string, boolean>();
+  _currentShotId = "";
   readonly g: CanvasRenderingContext2D;
   readonly width: number;
   readonly height: number;
@@ -404,15 +427,47 @@ export class Stage {
         () => this.edge(-p.w / 2, -p.h / 2, p.w, p.h, seed),
         { x: -p.w / 2, y: -p.h / 2, w: p.w, h: p.h },
         () => {
+          const cw = Math.max(1, Math.ceil(p.w));
+          const ch = Math.max(1, Math.ceil(p.h));
+          const key = `${cw}x${ch}:${seed}`;
+          let tex = _paperGrainCache.get(key);
+          if (!tex) {
+            const off = _makeOffscreenCanvas(cw, ch);
+            const ox = off?.getContext("2d");
+            if (off && ox) {
+              for (let i = 0; i < (p.w * p.h) / 190; i++) {
+                ox.fillStyle = i % 3 ? "#816e52" : "#fffdf5";
+                ox.fillRect(
+                  cw * 0.5 + (hash(seed + i * 3) - 0.5) * p.w,
+                  ch * 0.5 + (hash(seed + i * 7) - 0.5) * p.h,
+                  0.7 + hash(i) * 2,
+                  0.5,
+                );
+              }
+              if (_paperGrainCache.size >= _PAPER_GRAIN_CACHE_MAX) {
+                const oldest = _paperGrainCache.keys().next().value;
+                if (oldest !== undefined) _paperGrainCache.delete(oldest);
+              }
+              _paperGrainCache.set(key, off);
+              tex = off;
+            }
+          } else {
+            _paperGrainCache.delete(key);
+            _paperGrainCache.set(key, tex);
+          }
           g.globalAlpha *= 0.09;
-          for (let i = 0; i < (p.w * p.h) / 190; i++) {
-            g.fillStyle = i % 3 ? "#816e52" : "#fffdf5";
-            g.fillRect(
-              (hash(seed + i * 3) - 0.5) * p.w,
-              (hash(seed + i * 7) - 0.5) * p.h,
-              0.7 + hash(i) * 2,
-              0.5,
-            );
+          if (tex) {
+            g.drawImage(tex, -cw * 0.5, -ch * 0.5);
+          } else {
+            for (let i = 0; i < (p.w * p.h) / 190; i++) {
+              g.fillStyle = i % 3 ? "#816e52" : "#fffdf5";
+              g.fillRect(
+                (hash(seed + i * 3) - 0.5) * p.w,
+                (hash(seed + i * 7) - 0.5) * p.h,
+                0.7 + hash(i) * 2,
+                0.5,
+              );
+            }
           }
         },
       );
@@ -420,6 +475,32 @@ export class Stage {
   }
   background() {
     const g = this.g;
+    if (this._bgCache === undefined) {
+      const off = _makeOffscreenCanvas(this.width, this.height);
+      const ox = off?.getContext("2d");
+      if (off && ox) {
+        ox.fillStyle = "#e9e4d8";
+        ox.fillRect(0, 0, this.width, this.height);
+        for (let i = 0; i < 2200; i++) {
+          ox.globalAlpha = 0.025 + hash(i) * 0.04;
+          ox.fillStyle = i % 4 ? "#79745f" : "#ffffff";
+          ox.fillRect(
+            hash(i + 8) * this.width,
+            hash(i + 14) * this.height,
+            0.6 + hash(i + 9) * 3,
+            0.8,
+          );
+        }
+        ox.globalAlpha = 1;
+        this._bgCache = off;
+      } else {
+        this._bgCache = null;
+      }
+    }
+    if (this._bgCache) {
+      g.drawImage(this._bgCache, 0, 0);
+      return;
+    }
     g.fillStyle = "#e9e4d8";
     g.fillRect(0, 0, this.width, this.height);
     g.save();

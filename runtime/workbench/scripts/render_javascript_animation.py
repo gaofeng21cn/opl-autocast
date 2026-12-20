@@ -227,6 +227,8 @@ def main() -> None:
     parser.add_argument("--audio", type=Path, help="共享渲染入口使用的最终旁白（可为已混音音轨）")
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
+    parser.add_argument("--concurrency", type=int, default=None, help="并发渲染槽位（默认读 OPL_RENDER_CONCURRENCY 或 4）")
+    parser.add_argument("--engine", choices=("auto", "skia", "remotion", "rust"), default=None, help="渲染引擎：auto/skia/remotion/rust")
     parser.add_argument("--asset-manifest", type=Path, default=Path("asset_manifest.json"))
     parser.add_argument("--requested-style-id")
     parser.add_argument("--requested-renderer-id")
@@ -392,9 +394,13 @@ def main() -> None:
     motion_audit = run_motion_audit(project, output.with_suffix(".motion-audit.json"))
     try:
         if args.audio:
+            eff_conc = args.concurrency if args.concurrency is not None else int(os.environ.get("OPL_RENDER_CONCURRENCY", "4") or "4")
+            eff_conc = max(1, min(16, eff_conc))
+            eff_engine = args.engine or os.environ.get("OPL_RENDER_ENGINE", "auto")
             config = {"project_root": str(project), "entry": args.html_entry,
                       "audio": str(args.audio.resolve()), "output": str(output),
-                      "fps": args.fps, "width": args.width, "height": args.height}
+                      "fps": args.fps, "width": args.width, "height": args.height,
+                      "concurrency": eff_conc, "engine": eff_engine}
             if args.remotion_entry:
                 config["remotion_entry"] = args.remotion_entry
                 config["composition_id"] = args.composition_id

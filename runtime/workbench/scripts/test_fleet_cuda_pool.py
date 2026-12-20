@@ -120,8 +120,8 @@ class FleetCudaPoolTests(unittest.TestCase):
             executed_shards: list[tuple[str, list[str]]] = []
 
             def fake_scp(cmd: list[str], **kwargs: object) -> mock.Mock:
-                src = Path(cmd[2])
-                dest = cmd[3]
+                src = Path(cmd[-2])
+                dest = cmd[-1]
                 host_alias = dest.split(":", 1)[0]
                 import json as _json
 
@@ -171,6 +171,137 @@ class FleetCudaPoolTests(unittest.TestCase):
                 self.assertEqual(len(matching), 1)
                 idx0 = matching[0].index(expected_ep_keys[0])
                 self.assertEqual(matching[0][idx0 : idx0 + 10], expected_ep_keys)
+
+    def test_backfills_approved_gpu_node_when_select_is_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py.write_text("# stub worker\n", encoding="utf-8")
+
+            nodes_meta = {
+                "cuda-workstation-01": {
+                    "approved": True,
+                    "labels": ["development", "windows", "wsl", "gpu", "linux"],
+                    "scheduling": {"priority": 850},
+                }
+            }
+            routes_map = {
+                "cuda-workstation-01": {
+                    "ssh": "cuda-workstation-01",
+                    "lan_ssh": "cuda-workstation-01-lan",
+                    "lan_host": "10.0.0.191",
+                }
+            }
+            live_inv = {
+                "scheduling": {
+                    "busy": False,
+                    "interactive_busy": False,
+                    "thermal_ok": True,
+                    "storage_ok": True,
+                }
+            }
+
+            def fake_fleet_json(args: list[str], timeout: int = 35):
+                if args[0] == "select":
+                    return 1, {"nodes": []}, "empty"
+                if args[0] == "lease" and args[1] == "acquire":
+                    return 0, {"lease": {"lease_id": "l-4090", "nonce": "n-1", "generation": 1}}, ""
+                if args[0] == "lease" and args[1] == "release":
+                    return 0, {}, ""
+                return 0, {}, ""
+
+            with (
+                mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)),
+                mock.patch.object(fcp, "_run_fleet_json", side_effect=fake_fleet_json),
+                mock.patch.object(fcp, "_tcp_reachable", return_value=True),
+                mock.patch.object(fcp, "_ssh_run", return_value=mock.Mock(returncode=0, stdout=b"", stderr=b"")),
+                mock.patch.object(fcp, "_collect_live_remote_inventory", return_value=live_inv),
+                mock.patch.object(
+                    fcp,
+                    "_probe_remote_gpu_and_runtime",
+                    return_value=(True, "ok", {"gpu_name": "NVIDIA GeForce RTX 4090", "vram_total_mib": 24564}),
+                ),
+                mock.patch.object(fcp, "_probe_voxcpm_daemon", return_value=("http://127.0.0.1:18941", {"ok": True})),
+                mock.patch.object(fcp, "_sync_worker_and_anchors"),
+                mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+                mock.patch.object(fcp, "_stop_lease_keepawake"),
+                mock.patch.object(fcp, "_unload_voxcpm_daemon") as unload_mock,
+            ):
+                with fcp.acquire_cuda_pool(
+                    owner_prefix="test-backfill",
+                    local_worker_py=worker_py,
+                    max_nodes=1,
+                    allow_wake=False,
+                    wait_if_busy=False,
+                ) as pool:
+                    self.assertEqual(len(pool.nodes), 1)
+                    self.assertEqual(pool.nodes[0].node_id, "cuda-workstation-01")
+                    self.assertEqual(pool.nodes[0].daemon_url, "http://127.0.0.1:18941")
+                # Default close() keeps compiled daemon workers warm (watchdog handles idle/gaming VRAM yield).
+                unload_mock.assert_not_called()
+
+                with mock.patch.dict(fcp.os.environ, {"OPL_VOXCPM_UNLOAD_ON_CLOSE": "1"}):
+                    with fcp.acquire_cuda_pool(
+                        owner_prefix="test-backfill-unload",
+                        local_worker_py=worker_py,
+                        max_nodes=1,
+                        allow_wake=False,
+                        wait_if_busy=False,
+                    ):
+                        pass
+                unload_mock.assert_called_once_with("http://127.0.0.1:18941")
+
+    def test_daemon_http_dispatch_and_ssh_fallback(self) -> None:
+        import http.client
+        import io
+        import tarfile
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            wav_bytes = b"RIFF" + (b"\x00" * 1200)
+            ti = tarfile.TarInfo(name="k1.wav")
+            ti.size = len(wav_bytes)
+            tf.addfile(ti, io.BytesIO(wav_bytes))
+        tar_blob = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            dl_dir = Path(td) / "dl"
+            node = fcp.LeasedCudaNode(
+                node_id="cuda-workstation-01",
+                ssh_alias="cuda-workstation-01-lan",
+                gpu_name="NVIDIA GeForce RTX 4090",
+                score=850,
+                lease_id="l-1",
+                generation=1,
+                nonce="n",
+                owner_task="t",
+                ttl_seconds=3600,
+                max_shards=1,
+                weight=1.4,
+                daemon_url="http://127.0.0.1:18941",
+            )
+            pool = fcp.FleetCudaLeasePool([node])
+            ep_groups = [("papercut_theatre", {"language": "zh"}, [{"id": "b1", "key": "k1", "text": "测试"}])]
+
+            fake_resp = mock.Mock(status=200)
+            fake_resp.read.return_value = tar_blob
+            fake_resp.getheader.return_value = '{"rtf":0.34,"prompt_cache_hit":true,"worker_spawned":false}'
+            fake_conn = mock.Mock()
+            fake_conn.getresponse.return_value = fake_resp
+
+            with (
+                mock.patch.object(http.client, "HTTPConnection", return_value=fake_conn),
+                mock.patch.object(fcp, "_ssh_run") as ssh_mock,
+            ):
+                rec = fcp.dispatch_episode_buckets_across_pool(
+                    pool=pool,
+                    wave_slug="test_daemon",
+                    episode_groups=ep_groups,
+                    remote_wav_mapper=lambda p: "/home/u/ref.wav",
+                    download_dir=dl_dir,
+                )
+            self.assertEqual(rec["shards"][0]["transport"], "voxcpm_daemon_http")
+            self.assertTrue((dl_dir / "k1.wav").is_file())
+            ssh_mock.assert_not_called()
 
 
 if __name__ == "__main__":
