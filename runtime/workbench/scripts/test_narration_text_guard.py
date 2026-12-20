@@ -467,5 +467,94 @@ class NarrationTextGuardTests(unittest.TestCase):
         self.assertTrue(any("adj_tilt=" in r for r in reasons_adj))
 
 
+    def test_xhs_rule195_blocks_manipulation_iv_drips_and_hazard_check_endorsement(self):
+        from narration_text_guard import audit_delivery_compliance, audit_platform_compliance_text
+
+        copy_errs = audit_platform_compliance_text(
+            "更危险的是，在头晕原因未查明前做高速暴力旋颈推拿（High-velocity neck manipulation），可能引发椎动脉夹层！",
+            surface="publish/小红书文案.txt",
+        )
+        self.assertTrue(any(e["code"] == "xhs_high_risk_manipulation_phrasing" for e in copy_errs))
+
+        bad_beats = [
+            {
+                "id": "B04",
+                "text": "Trap one is forceful high-velocity neck manipulation.",
+                "cues_spec": [
+                    {
+                        "text": "第一条红线是严禁暴力扳脖子！把脖子掰得咔哒响可能撕裂血管内膜",
+                        "subtext": "Trap 1: Never allow forceful neck cracking!",
+                    }
+                ],
+            },
+            {
+                "id": "B06",
+                "text": "Trap two is seasonal vessel-flushing IV drips.",
+                "cues_spec": [
+                    {
+                        "text": "第二个坑是换季排队输活血通血管针",
+                        "subtext": "Trap 2: Seasonal vessel-flushing IV drips",
+                    }
+                ],
+            },
+        ]
+        beat_rep = validate_narration_beats(bad_beats, normalize=False, language="en")
+        beat_codes = {e["code"] for e in beat_rep["errors"]}
+        self.assertIn("xhs_high_risk_manipulation_phrasing", beat_codes)
+        self.assertIn("xhs_street_iv_infusion_claim", beat_codes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "project"
+            pub = Path(tmp) / "publish"
+            (proj / "src").mkdir(parents=True)
+            (proj / "preproduction").mkdir(parents=True)
+            pub.mkdir(parents=True)
+            (proj / "src/episodeshots.ts").write_text(
+                'drawFittedStageHeading(c, "Iv Hydration Thiamine Bag", { dark: true });\n'
+                'const focus = drawSplitWorldTornCompare(c, { cx: 640, cy: 304, w: 750, h: 318, '
+                'leftAsset: "cervical_vertebral_artery_dissection_warning_papercut_v1", '
+                "rightAsset: \"iv_hydration_thiamine_bag_papercut_v1\", leftMode: 'warn', rightMode: 'check' });\n",
+                encoding="utf-8",
+            )
+            (proj / "asset_manifest.json").write_text(
+                json.dumps({"assets": [{"asset_id": "iv_hydration_thiamine_bag_papercut_v1"}]}),
+                encoding="utf-8",
+            )
+            deliv_bad = audit_delivery_compliance(publish_dir=pub, project_dir=proj)
+            self.assertFalse(deliv_bad["ok"])
+            deliv_codes = {v["code"] for v in deliv_bad["violations"]}
+            self.assertIn("xhs_stage_iv_or_injection_visual", deliv_codes)
+            self.assertIn("xhs_split_compare_endorsement_on_hazard", deliv_codes)
+
+        clean_beats = [
+            {
+                "id": "B01",
+                "text": "Eight out of ten dizzy patients blame cervical spondylosis or poor brain blood flow, and many rush for blind neck massage before checking their inner ears.",
+                "cues_spec": [
+                    {
+                        "text": "十个头晕的人里有八个误以为是颈椎退变或所谓脑供血不足",
+                        "subtext": "8 in 10 dizzy patients blame cervical spondylosis or 'poor brain blood flow' —",
+                    },
+                    {
+                        "text": "拍片见颈椎生理曲度变直，没查内耳就急着去做颈部按压复位",
+                        "subtext": "seeing a straightened neck curve on X-ray, many rush for blind neck massage.",
+                    },
+                ],
+            },
+            {
+                "id": "B06",
+                "text": "Trap two is routine seasonal preventive infusions. Clinical guidelines confirm routine fluid drips cannot clear plaques or prevent stroke, and carry allergy and phlebitis risks.",
+                "cues_spec": [
+                    {
+                        "text": "第二个误区是换季盲目挂预防性点滴，临床指南早已明确提醒",
+                        "subtext": "Trap 2: Routine seasonal preventive infusions — clinical guidelines confirm",
+                    }
+                ],
+            },
+        ]
+        clean_rep = validate_narration_beats(clean_beats, normalize=False, language="en")
+        self.assertEqual(clean_rep["errors"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

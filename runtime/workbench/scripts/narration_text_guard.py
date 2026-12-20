@@ -40,7 +40,7 @@ EXTERNAL_RECORDING_CLICHE_RE = re.compile(
     r"|听当地[^，。！？；：]{0,12}(?:语|文))"
 )
 
-# Platform moderation & video-OCR compliance rules (Xiaohongshu Rule 195 / 违禁医疗医美-agent)
+# Platform moderation & video-OCR compliance rules (Xiaohongshu Rule 195 / tag_id 79546356 / 违禁医疗医美)
 XHS_INHALANT_SLANG_RE = re.compile(r"笑气")
 XHS_CONTROLLED_SUBSTANCE_RE = re.compile(
     r"一氧化二氮|氧化亚氮|乙醚|氯仿|吗啡|鸦片|阿片|古柯碱|可卡因|海洛因|冰毒|大麻|"
@@ -64,6 +64,35 @@ XHS_DEBUNK_SUFFIX_RE = re.compile(
 XHS_GRAPHIC_GORE_RE = re.compile(
     r"清醒锯腿|活生生锯断|活生生锯开|嘴咬血刀|血流如注|血肉横飞|开膛破肚|像屠宰场|如同屠宰场"
 )
+XHS_VIOLENT_MANIPULATION_RE = re.compile(
+    r"(?:高速|猛力|大力)?暴力(?:旋颈)?(?:推拿|正骨|复位|按摩|扳脖子|掰脖子|扭脖子)"
+    r"|(?:猛|大力|使劲|乱|暴力)?(?:掰|扳)脖子"
+    r"|把脖子(?:掰|扳|扭)得咔哒响"
+    r"|(?i:\bhigh-velocity\s+(?:neck|cervical)\s+manipulation\b)"
+    r"|(?i:\bforceful\s+(?:high-velocity\s+)?neck\s+(?:cracking|manipulation)\b)"
+    r"|(?i:\bforce-crack(?:ing)?\s+(?:your\s+)?neck\b)"
+    r"|(?i:\bneck\s+cracking\b)"
+)
+XHS_STREET_IV_INFUSION_RE = re.compile(
+    r"(?:输|打|挂|排队输)(?:点)?(?:活血|通血管|疏通血管|冲血管)(?:通血管)?(?:针|液|水)"
+    r"|活血通血管针|通血管针|美白针|水光针|溶脂针|童颜针|少女针"
+    r"|(?i:\bvessel-flushing\s+iv\s+drips?\b)"
+    r"|(?i:\bflushing\s+blood\s+vessels\s+with\s+iv\b)"
+)
+XHS_STAGE_INJECTION_VISUAL_RE = re.compile(
+    r"(?i:\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|thiamine[_\s-]+bag|infusion[_\s-]+bag"
+    r"|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b)"
+    r"|(?i:iv_hydration_[a-z0-9_]+|iv_bag_[a-z0-9_]+|syringe_[a-z0-9_]+)"
+    r"|输液袋|吊瓶|注射器|针管"
+)
+XHS_VISUAL_SURFACE_HINT_RE = re.compile(
+    r"(?i:(?:^|/)(?:src|storyboard|asset_manifest|stage_tag|episodeshots|shots)\b|\.(?:ts|tsx)$)"
+)
+XHS_SPLIT_COMPARE_CALL_RE = re.compile(r"drawSplitWorldTornCompare\s*\(\s*c\s*,\s*\{([^}]*)\}\s*\)", re.DOTALL)
+XHS_HAZARD_OR_INJECTION_ASSET_RE = re.compile(
+    r"(?i:(?:warning|hazard|danger|dissection|stroke|bleed|hemorrhage|thrombus|clot|embol|rupture|tear"
+    r"|trap|myth|poison|toxin|infection|necrosis|fracture|iv_|syringe|injection))"
+)
 
 
 def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[dict[str, Any]]:
@@ -73,8 +102,9 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
     cleaned = ANNOTATION_RE.sub(lambda m: m.group(1), text)
     violations: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
+    is_visual_surface = bool(XHS_VISUAL_SURFACE_HINT_RE.search(surface))
 
-    def _record(code: str, snippet: str, message: str) -> None:
+    def _record(code: str, snippet: str, message: str, *, matched: str = "") -> None:
         key = (code, snippet)
         if key not in seen:
             seen.add(key)
@@ -82,6 +112,7 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
                 "surface": surface,
                 "code": code,
                 "snippet": snippet,
+                "matched": matched or snippet,
                 "message": message,
             })
 
@@ -91,6 +122,7 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
             "xhs_recreational_inhalant_term",
             ctx,
             f"[{surface}] 含高危管制吸入剂俗称“笑气”（{ctx!r}），易触发平台医疗医美/违禁品风控下架；请改用严谨学术表述如“氧化亚氮”或“医用挥发气体”",
+            matched=m_inh.group(0),
         )
 
     for clause in re.split(r"[。！？\n]+", cleaned):
@@ -102,6 +134,7 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
                 "xhs_controlled_substance_recreational_framing",
                 snip,
                 f"[{surface}] 将管制麻醉/精神活性物质（{m_chem.group(0)}）与娱乐滥用语境（{m_party.group(0)}）并列（{snip!r}），会触发平台正文与视频 OCR 双重违禁下架；请改为严谨科学实验/医学史表述",
+                matched=m_chem.group(0),
             )
 
     for m_sup in XHS_MED_SUPERLATIVE_RE.finditer(cleaned):
@@ -113,6 +146,7 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
                 "xhs_medical_superlative_claim",
                 ctx,
                 f"[{surface}] 含医疗功效绝对化夸大词“{m_sup.group(0)}”（{ctx!r}），在正文或画面卡片 OCR 中会触发医疗医美违规；请改为客观历史/临床描述（辟谣语境需明确前置“别信/并非/所谓”等否定词）",
+                matched=m_sup.group(0),
             )
 
     for m_gore in XHS_GRAPHIC_GORE_RE.finditer(cleaned):
@@ -121,7 +155,51 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
             "xhs_graphic_gore_phrasing",
             m_gore.group(0),
             f"[{surface}] 含高刺激血腥外科措辞“{m_gore.group(0)}”（{ctx!r}）；请改为克制专业的医学史/临床术语",
+            matched=m_gore.group(0),
         )
+
+    for m_manip in XHS_VIOLENT_MANIPULATION_RE.finditer(cleaned):
+        ctx = cleaned[max(0, m_manip.start() - 10) : min(len(cleaned), m_manip.end() + 14)].replace("\n", " ").strip()
+        _record(
+            "xhs_high_risk_manipulation_phrasing",
+            m_manip.group(0),
+            f"[{surface}] 含高危暴力正骨/掰脖子措辞“{m_manip.group(0)}”（{ctx!r}），易触发小红书规则 #195（违禁医疗医美 tag_id=79546356）正文与视频字幕 OCR 永久下架；请改用“盲目颈部按压/非正规颈部复位/sudden forceful neck rotation”等温和规范临床表述",
+            matched=m_manip.group(0),
+        )
+
+    for m_iv in XHS_STREET_IV_INFUSION_RE.finditer(cleaned):
+        ctx = cleaned[max(0, m_iv.start() - 10) : min(len(cleaned), m_iv.end() + 12)].replace("\n", " ").strip()
+        _record(
+            "xhs_street_iv_infusion_claim",
+            m_iv.group(0),
+            f"[{surface}] 含违规输液/针剂俗称“{m_iv.group(0)}”（{ctx!r}），易触发平台规则 #195（违禁医疗医美）风控；请改用“换季盲目预防性点滴/routine seasonal preventive infusions”等规范科普表述",
+            matched=m_iv.group(0),
+        )
+
+    if is_visual_surface:
+        for m_vis in XHS_STAGE_INJECTION_VISUAL_RE.finditer(cleaned):
+            ctx = cleaned[max(0, m_vis.start() - 12) : min(len(cleaned), m_vis.end() + 16)].replace("\n", " ").strip()
+            _record(
+                "xhs_stage_iv_or_injection_visual",
+                m_vis.group(0),
+                f"[{surface}] 画面舞台标题/道具清单含静脉输液袋、处方药注射剂或针管视觉元素“{m_vis.group(0)}”（{ctx!r}），视频抽帧与画面 OCR 极易被判定为违规医疗医美导流（规则 #195）；请移除该高危道具并改用解剖/分诊量表剪纸",
+                matched=m_vis.group(0),
+            )
+
+        for m_cmp in XHS_SPLIT_COMPARE_CALL_RE.finditer(cleaned):
+            body = m_cmp.group(1)
+            for side in ("left", "right"):
+                m_asset = re.search(rf"{side}Asset\s*:\s*['\"]([^'\"]+)['\"]", body)
+                m_mode = re.search(rf"{side}Mode\s*:\s*['\"]([^'\"]+)['\"]", body)
+                if m_asset and m_mode and m_mode.group(1) == "check":
+                    asset_id = m_asset.group(1)
+                    if XHS_HAZARD_OR_INJECTION_ASSET_RE.search(asset_id):
+                        _record(
+                            "xhs_split_compare_endorsement_on_hazard",
+                            f"{side}Asset={asset_id}, {side}Mode=check",
+                            f"[{surface}] 左右对比组件为高危病理/禁忌/输液道具 `{asset_id}` 赋予了绿色对勾推荐印记（`{side}Mode: 'check'`），抽帧审核会误判为推荐违规医疗操作；高危道具必须使用 `'warn'`",
+                            matched=asset_id,
+                        )
 
     return violations
 
@@ -130,7 +208,7 @@ def audit_delivery_compliance(
     publish_dir: Path | None = None,
     project_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Audit all delivery copy, SRT subtitles, and stage OCR source files before vault emission."""
+    """Audit all delivery copy, SRT subtitles, storyboard, manifest, and stage OCR source files before vault emission."""
     violations: list[dict[str, Any]] = []
     surfaces_checked: list[str] = []
 
@@ -153,7 +231,15 @@ def audit_delivery_compliance(
                     violations.extend(
                         audit_platform_compliance_text(ts_p.read_text(encoding="utf-8", errors="ignore"), surface=rel)
                     )
-        for jn in ("score.json", "captions.json", "narration.json", "preproduction/narration.json"):
+        for jn in (
+            "score.json",
+            "captions.json",
+            "narration.json",
+            "preproduction/narration.json",
+            "preproduction/storyboard.json",
+            "asset_manifest.json",
+            "subtitles.srt",
+        ):
             jp = project_dir / jn
             if jp.is_file():
                 rel = f"project/{jn}"
@@ -397,6 +483,8 @@ def validate_narration_beats(
             str(beat.get("caption_text") or ""),
             *(str(x) for x in (beat.get("cues") or [])),
             *(str(x.get("text") or "") for x in (beat.get("bilingual_cues") or []) if isinstance(x, dict)),
+            *(str(x.get("text") or "") for x in (beat.get("cues_spec") or []) if isinstance(x, dict)),
+            *(str(x.get("subtext") or "") for x in (beat.get("cues_spec") or []) if isinstance(x, dict)),
         ]
         for b_meta in beat_meta_texts:
             for comp_err in audit_platform_compliance_text(b_meta, surface=f"{bid}.meta"):
@@ -423,6 +511,8 @@ def validate_narration_beats(
                     str(seg.get("caption_text") or ""),
                     *(str(x) for x in (seg.get("cues") or [])),
                     *(str(x.get("text") or "") for x in (seg.get("bilingual_cues") or []) if isinstance(x, dict)),
+                    *(str(x.get("text") or "") for x in (seg.get("cues_spec") or []) if isinstance(x, dict)),
+                    *(str(x.get("subtext") or "") for x in (seg.get("cues_spec") or []) if isinstance(x, dict)),
                 ]
                 for s_sub in seg_subs:
                     for comp_err in audit_platform_compliance_text(s_sub, surface=f"{s_id}.sub"):
@@ -1068,13 +1158,14 @@ def main() -> None:
         lang = args.language or doc.get("language", "zh")
         report = validate_narration_beats(beats, normalize=args.normalize, language=lang)
         failed = bool(report["errors"]) or (args.strict_warnings and bool(report["warnings"]))
-        ep_title = str(doc.get("title") or "")
-        if ep_title:
-            title_errs = audit_platform_compliance_text(ep_title, surface="episode.title")
-            if title_errs:
-                report["errors"].extend({"beat": "episode", **e} for e in title_errs)
-                report["stats"]["error_count"] = len(report["errors"])
-                failed = True
+        for t_field in ("title", "title_zh"):
+            ep_title = str(doc.get(t_field) or "")
+            if ep_title:
+                title_errs = audit_platform_compliance_text(ep_title, surface=f"episode.{t_field}")
+                if title_errs:
+                    report["errors"].extend({"beat": "episode", **e} for e in title_errs)
+                    report["stats"]["error_count"] = len(report["errors"])
+                    failed = True
     elif args.audit_compliance:
         if not args.publish_dir and not args.project_dir:
             ap.error("--audit-compliance requires --publish-dir and/or --project-dir")
