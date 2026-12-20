@@ -411,10 +411,14 @@ def evaluate_rendered_video_50pt(
     video_mp4: Path,
     out_report_json: Path | None = None,
     out_grid_jpg: Path | None = None,
+    inline_qa_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute an authentic, non-hardcoded 50-point visual & temporal-motion QA score on `video_mp4`."""
-    import numpy as np
-    from PIL import Image, ImageDraw
+    """Compute an authentic, non-hardcoded 50-point visual & temporal-motion QA score on `video_mp4`.
+
+    Fast-path: automatically reuses Rust `opl-renderd` zero-decode inline QA telemetry written to
+    `<video_mp4>.qa_inline.json` (or passed via `inline_qa_telemetry`) when valid, skipping 16x
+    post-render FFmpeg frame decodes while preserving exact 50-point scoring parity.
+    """
     pdir = project_dir.resolve()
     vpath = video_mp4.resolve()
     anti_ppt = audit_project_anti_ppt(pdir)
@@ -423,84 +427,122 @@ def evaluate_rendered_video_50pt(
     shots = score_doc.get("shots") or []
     dur = float(score_doc.get("duration") or 0.0)
 
-    # Pick up to 8 evenly distributed shots across the episode
-    n_sample = min(8, len(shots))
-    sample_indices = [int(round(i * (len(shots) - 1) / max(1, n_sample - 1))) for i in range(n_sample)]
-    sample_indices = sorted(dict.fromkeys(sample_indices))
+    qa_source = "ffmpeg_decode"
+    inline_doc: dict[str, Any] | None = inline_qa_telemetry
+    if inline_doc is None:
+        sidecar = Path(f"{vpath}.qa_inline.json")
+        if sidecar.is_file():
+            try:
+                loaded = json.loads(sidecar.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    inline_doc = loaded
+            except Exception:
+                inline_doc = None
 
-    tmp_dir = pdir / "qa/.eval_frames_tmp"
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    motion_deltas: list[float] = []
-    left_densities: list[float] = []
-    center_densities: list[float] = []
-    right_densities: list[float] = []
-    mid_frames_stage: list[np.ndarray] = []
-    blank_strip_violations = 0
-    thumbs: list[Image.Image] = []
-
-    try:
-        for s_idx in sample_indices:
-            sh = shots[s_idx]
-            s0 = float(sh["start"])
-            s1 = min(dur - 0.08, float(sh["end"]))
-            span = max(0.8, s1 - s0)
-            t_early = round(s0 + min(0.55, span * 0.16), 3)
-            t_late = round(s0 + max(0.65, min(span - 0.25, span * 0.76)), 3)
-
-            arr_early = _extract_frame_rgb(vpath, t_early, tmp_dir / f"{sh['id']}_e.png")
-            arr_late = _extract_frame_rgb(vpath, t_late, tmp_dir / f"{sh['id']}_l.png")
-
-            # Check bottom walnut apron integrity (zero blank white strip at y=704..720)
-            bot_lum = float(arr_late[704:720, :, :].mean())
-            apron_lum = float(arr_late[580:645, :, :].mean())
-            if bot_lum > 165.0 and (bot_lum - apron_lum) > 75.0:
-                blank_strip_violations += 1
-
-            # Stage action window (excluding top heading y<108 and bottom caption apron y>544)
-            st_e = arr_early[112:540, 68:1212, :]
-            st_l = arr_late[112:540, 68:1212, :]
-            diff = float(np.mean(np.abs(st_l - st_e)))
-            motion_deltas.append(diff)
-            mid_frames_stage.append(st_l)
-
-            left_densities.append(_zone_edge_density(arr_late[124:516, 76:456, :]))
-            center_densities.append(_zone_edge_density(arr_late[124:516, 456:824, :]))
-            right_densities.append(_zone_edge_density(arr_late[124:516, 824:1204, :]))
-
-            im_thumb = Image.fromarray(arr_late.astype(np.uint8), "RGB").resize(
-                (640, 360), Image.Resampling.LANCZOS
-            )
-            dr = ImageDraw.Draw(im_thumb)
-            dr.rectangle([442, 6, 634, 28], fill=(18, 28, 36))
-            dr.text((448, 10), f"{sh['id']}@{t_late:.1f}s dM={diff:.1f}", fill=(246, 231, 196))
-            thumbs.append(im_thumb)
-
-        if out_grid_jpg and thumbs:
-            rows = math.ceil(len(thumbs) / 2)
-            grid = Image.new("RGB", (1280, 360 * rows), (20, 24, 30))
-            for idx, th in enumerate(thumbs):
-                grid.paste(th, ((idx % 2) * 640, (idx // 2) * 360))
-            out_grid_jpg.parent.mkdir(parents=True, exist_ok=True)
-            grid.save(out_grid_jpg, format="JPEG", quality=91)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    # Inter-shot dissimilarity
-    inter_diffs: list[float] = []
-    for i in range(1, len(mid_frames_stage)):
-        inter_diffs.append(float(np.mean(np.abs(mid_frames_stage[i] - mid_frames_stage[i - 1]))))
-
-    mean_motion = float(np.mean(motion_deltas)) if motion_deltas else 0.0
-    active_shot_frac = (
-        sum(1 for d in motion_deltas if d >= 2.2) / max(1, len(motion_deltas))
+    has_valid_inline = (
+        isinstance(inline_doc, dict)
+        and int(inline_doc.get("sampled_shots") or 0) >= 1
+        and "mean_intra_shot_motion_l1" in inline_doc
+        and isinstance(inline_doc.get("zone_edge_density"), dict)
+        and "blank_strip_violations" in inline_doc
+        and (out_grid_jpg is None or out_grid_jpg.is_file())
     )
-    mean_inter_diff = float(np.mean(inter_diffs)) if inter_diffs else 18.0
-    mean_left = float(np.mean(left_densities)) if left_densities else 0.0
-    mean_center = float(np.mean(center_densities)) if center_densities else 0.0
-    mean_right = float(np.mean(right_densities)) if right_densities else 0.0
-    balanced_zones = min(mean_left, mean_center, mean_right)
+
+    if has_valid_inline and inline_doc is not None:
+        qa_source = "rust_opl_renderd_inline"
+        n_sampled = int(inline_doc["sampled_shots"])
+        mean_motion = float(inline_doc["mean_intra_shot_motion_l1"])
+        active_shot_frac = float(inline_doc.get("active_motion_shot_fraction") or 0.0)
+        mean_inter_diff = float(inline_doc.get("mean_inter_shot_diff_l1") or 18.0)
+        zd = inline_doc["zone_edge_density"]
+        mean_left = float(zd.get("left") or 0.0)
+        mean_center = float(zd.get("center") or 0.0)
+        mean_right = float(zd.get("right") or 0.0)
+        blank_strip_violations = int(inline_doc["blank_strip_violations"])
+        balanced_zones = min(mean_left, mean_center, mean_right)
+    else:
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        # Pick up to 8 evenly distributed shots across the episode
+        n_sample = min(8, len(shots))
+        sample_indices = [int(round(i * (len(shots) - 1) / max(1, n_sample - 1))) for i in range(n_sample)]
+        sample_indices = sorted(dict.fromkeys(sample_indices))
+        n_sampled = len(sample_indices)
+
+        tmp_dir = pdir / "qa/.eval_frames_tmp"
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        motion_deltas: list[float] = []
+        left_densities: list[float] = []
+        center_densities: list[float] = []
+        right_densities: list[float] = []
+        mid_frames_stage: list[Any] = []
+        blank_strip_violations = 0
+        thumbs: list[Any] = []
+
+        try:
+            for s_idx in sample_indices:
+                sh = shots[s_idx]
+                s0 = float(sh["start"])
+                s1 = min(dur - 0.08, float(sh["end"]))
+                span = max(0.8, s1 - s0)
+                t_early = round(s0 + min(0.55, span * 0.16), 3)
+                t_late = round(s0 + max(0.65, min(span - 0.25, span * 0.76)), 3)
+
+                arr_early = _extract_frame_rgb(vpath, t_early, tmp_dir / f"{sh['id']}_e.png")
+                arr_late = _extract_frame_rgb(vpath, t_late, tmp_dir / f"{sh['id']}_l.png")
+
+                # Check bottom walnut apron integrity (zero blank white strip at y=704..720)
+                bot_lum = float(arr_late[704:720, :, :].mean())
+                apron_lum = float(arr_late[580:645, :, :].mean())
+                if bot_lum > 165.0 and (bot_lum - apron_lum) > 75.0:
+                    blank_strip_violations += 1
+
+                # Stage action window (excluding top heading y<108 and bottom caption apron y>544)
+                st_e = arr_early[112:540, 68:1212, :]
+                st_l = arr_late[112:540, 68:1212, :]
+                diff = float(np.mean(np.abs(st_l - st_e)))
+                motion_deltas.append(diff)
+                mid_frames_stage.append(st_l)
+
+                left_densities.append(_zone_edge_density(arr_late[124:516, 76:456, :]))
+                center_densities.append(_zone_edge_density(arr_late[124:516, 456:824, :]))
+                right_densities.append(_zone_edge_density(arr_late[124:516, 824:1204, :]))
+
+                im_thumb = Image.fromarray(arr_late.astype(np.uint8), "RGB").resize(
+                    (640, 360), Image.Resampling.LANCZOS
+                )
+                dr = ImageDraw.Draw(im_thumb)
+                dr.rectangle([442, 6, 634, 28], fill=(18, 28, 36))
+                dr.text((448, 10), f"{sh['id']}@{t_late:.1f}s dM={diff:.1f}", fill=(246, 231, 196))
+                thumbs.append(im_thumb)
+
+            if out_grid_jpg and thumbs:
+                rows = math.ceil(len(thumbs) / 2)
+                grid = Image.new("RGB", (1280, 360 * rows), (20, 24, 30))
+                for idx, th in enumerate(thumbs):
+                    grid.paste(th, ((idx % 2) * 640, (idx // 2) * 360))
+                out_grid_jpg.parent.mkdir(parents=True, exist_ok=True)
+                grid.save(out_grid_jpg, format="JPEG", quality=91)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        # Inter-shot dissimilarity
+        inter_diffs: list[float] = []
+        for i in range(1, len(mid_frames_stage)):
+            inter_diffs.append(float(np.mean(np.abs(mid_frames_stage[i] - mid_frames_stage[i - 1]))))
+
+        mean_motion = float(np.mean(motion_deltas)) if motion_deltas else 0.0
+        active_shot_frac = (
+            sum(1 for d in motion_deltas if d >= 2.2) / max(1, len(motion_deltas))
+        )
+        mean_inter_diff = float(np.mean(inter_diffs)) if inter_diffs else 18.0
+        mean_left = float(np.mean(left_densities)) if left_densities else 0.0
+        mean_center = float(np.mean(center_densities)) if center_densities else 0.0
+        mean_right = float(np.mean(right_densities)) if right_densities else 0.0
+        balanced_zones = min(mean_left, mean_center, mean_right)
 
     # 5 Authentic 10-point sub-scores:
     m_info = anti_ppt.get("metrics") or {}
@@ -557,8 +599,9 @@ def evaluate_rendered_video_50pt(
             "inter_shot_apparatus_variety": round(s_variety, 2),
             "craft_apron_and_audio_sync": round(s_craft, 2),
         },
+        "qa_source": qa_source,
         "measured_telemetry": {
-            "sampled_shots": len(sample_indices),
+            "sampled_shots": n_sampled,
             "mean_intra_shot_motion_l1": round(mean_motion, 3),
             "active_motion_shot_fraction": round(active_shot_frac, 3),
             "mean_inter_shot_diff_l1": round(mean_inter_diff, 3),

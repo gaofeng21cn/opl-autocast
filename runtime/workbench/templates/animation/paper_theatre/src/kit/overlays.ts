@@ -71,12 +71,63 @@ export function registerProtectedTerms(terms: readonly string[]): void {
   }
 }
 
+const _ZH_SEGMENTER =
+  typeof Intl !== "undefined" && typeof (Intl as any).Segmenter === "function"
+    ? new (Intl as any).Segmenter("zh-CN", { granularity: "word" })
+    : null;
+const _WRAP_CACHE_MAX = 256;
+const _wrapCaptionCache = new Map<string, string[]>();
+const _fitCaptionFontCache = new Map<string, number>();
+
+function _setBounded<K, V>(map: Map<K, V>, key: K, val: V, max: number): void {
+  if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, val);
+}
+
+function _sampleCaptionDarkCached(
+  s: Stage,
+  g: CanvasRenderingContext2D,
+  mode: "bi" | "mo",
+  ys: number[],
+): boolean {
+  const shotKey = `${(s as unknown as { _currentShotId?: string })._currentShotId || ""}:${mode}:${ys.join(",")}`;
+  const lumaCache = (s as unknown as { _lumaCache?: Map<string, boolean> })._lumaCache;
+  if (lumaCache && (s as unknown as { _currentShotId?: string })._currentShotId) {
+    const cached = lumaCache.get(shotKey);
+    if (cached !== undefined) return cached;
+  }
+  let luminance = mode === "bi" ? 60 : 200;
+  try {
+    const sx0 = Math.round(s.width * 0.25);
+    const sx1 = Math.round(s.width * 0.75);
+    const stripW = Math.max(1, sx1 - sx0 + 1);
+    let sum = 0;
+    let cnt = 0;
+    const xs = [0.25, 0.375, 0.5, 0.625, 0.75];
+    for (const yy of ys) {
+      const strip = g.getImageData(sx0, Math.round(yy), stripW, 1).data;
+      for (const frac of xs) {
+        const idx = Math.min(stripW - 1, Math.max(0, Math.round(s.width * frac) - sx0)) * 4;
+        sum += strip[idx] * 0.2126 + strip[idx + 1] * 0.7152 + strip[idx + 2] * 0.0722;
+        cnt += 1;
+      }
+    }
+    if (cnt > 0) luminance = sum / cnt;
+  } catch { /* Local rendering normally permits pixel reads. */ }
+  const dark = luminance < 152;
+  if (lumaCache && (s as unknown as { _currentShotId?: string })._currentShotId) {
+    _setBounded(lumaCache, shotKey, dark, 128);
+  }
+  return dark;
+}
+
 export function wordBoundaries(raw: string): Set<number> {
   const bounds = new Set<number>();
-  const Seg = typeof Intl !== "undefined" ? (Intl as any).Segmenter : undefined;
-  if (typeof Seg === "function") {
-    const seg = new Seg("zh-CN", { granularity: "word" });
-    for (const part of seg.segment(raw)) {
+  if (_ZH_SEGMENTER) {
+    for (const part of _ZH_SEGMENTER.segment(raw)) {
       if (part.index > 0) bounds.add(part.index);
     }
   } else {
@@ -168,7 +219,12 @@ function wrapCaptionLine(
   targetW: number,
   hardMaxW: number,
 ): string[] {
-  return splitBalancedLines(raw, (t) => g.measureText(t).width, targetW, hardMaxW);
+  const key = `${g.font}|${targetW}|${hardMaxW}|${raw}`;
+  const hit = _wrapCaptionCache.get(key);
+  if (hit) return hit;
+  const out = splitBalancedLines(raw, (t) => g.measureText(t).width, targetW, hardMaxW);
+  _setBounded(_wrapCaptionCache, key, out, _WRAP_CACHE_MAX);
+  return out;
 }
 
 function fitSingleCaptionFont(
@@ -180,6 +236,12 @@ function fitSingleCaptionFont(
   weight: number,
   family: string,
 ): number {
+  const key = `${weight}|${basePx}|${minPx}|${maxW}|${family}|${text}`;
+  const hit = _fitCaptionFontCache.get(key);
+  if (hit !== undefined) {
+    g.font = `${weight} ${hit}px ${family}`;
+    return hit;
+  }
   let px = basePx;
   g.font = `${weight} ${px}px ${family}`;
   let w = g.measureText(text).width;
@@ -191,6 +253,7 @@ function fitSingleCaptionFont(
       g.font = `${weight} ${px}px ${family}`;
     }
   }
+  _setBounded(_fitCaptionFontCache, key, px, _WRAP_CACHE_MAX);
   return px;
 }
 
@@ -211,17 +274,7 @@ export function caption(s: Stage, score: Score, t: number) {
     const yTop = s.height - 96;
     const ySub = s.height - 50;
 
-    let luminance = 60;
-    try {
-      const samples = [yTop, ySub].flatMap((yy) =>
-        [0.25, 0.375, 0.5, 0.625, 0.75].map((x) => {
-          const d = g.getImageData(Math.round(s.width * x), yy, 1, 1).data;
-          return d[0] * 0.2126 + d[1] * 0.7152 + d[2] * 0.0722;
-        }),
-      );
-      luminance = samples.reduce((a, b) => a + b, 0) / samples.length;
-    } catch { /* Local rendering normally permits pixel reads. */ }
-    const dark = luminance < 152;
+    const dark = _sampleCaptionDarkCached(s, g, "bi", [yTop, ySub]);
 
     g.lineJoin = "round";
     g.shadowColor = dark ? "rgba(0,0,0,.44)" : "rgba(255,253,247,.90)";
@@ -283,16 +336,12 @@ export function caption(s: Stage, score: Score, t: number) {
   const firstY = s.height - 58 - (lines.length - 1) * lineHeight;
   // A textured dark paper floor needs a light caption. Sample its current
   // rendered pixels deterministically instead of adding an opaque color band.
-  let luminance = 200;
-  try {
-    const samples = lines.flatMap((_, i) =>
-      [0.25, 0.375, 0.5, 0.625, 0.75].map(x => {
-        const d = g.getImageData(Math.round(s.width*x), firstY+i*lineHeight, 1, 1).data;
-        return d[0]*.2126 + d[1]*.7152 + d[2]*.0722;
-      }));
-    luminance = samples.reduce((a,b) => a+b,0)/samples.length;
-  } catch { /* Local rendering normally permits pixel reads. */ }
-  const dark = luminance < 152;
+  const dark = _sampleCaptionDarkCached(
+    s,
+    g,
+    "mo",
+    lines.map((_, i) => firstY + i * lineHeight),
+  );
   g.lineJoin = "round";
   g.lineWidth = 5.8;
   g.strokeStyle = dark ? "rgba(10,20,18,.98)" : "rgba(255,253,247,.98)";

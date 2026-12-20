@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Single-episode narration, exact segment selection, one registered voice baseline."""
 
-import argparse, hashlib, json, os, re, subprocess, sys, tempfile, wave
+import argparse, concurrent.futures as _cf, hashlib, json, os, re, subprocess, sys, tempfile, wave
 from _opl_file_hash import sha256_file
 from pathlib import Path
 from workbench_config import (
@@ -583,10 +583,20 @@ def synthesize(
                         check=True,
                     )
             for b in jobs:
-                subprocess.run(
-                    ["ffmpeg", "-v", "error", "-i", b["output"], "-f", "null", "-"],
-                    check=True,
-                )
+                out_p = Path(b["output"])
+                wav_ok = False
+                if out_p.suffix.lower() == ".wav" and out_p.is_file() and out_p.stat().st_size >= 64:
+                    try:
+                        with wave.open(str(out_p), "rb") as wf:
+                            if wf.getnchannels() >= 1 and wf.getframerate() > 0 and wf.getnframes() > 0:
+                                wav_ok = True
+                    except (wave.Error, OSError, EOFError):
+                        wav_ok = False
+                if not wav_ok:
+                    subprocess.run(
+                        ["ffmpeg", "-v", "error", "-i", b["output"], "-f", "null", "-"],
+                        check=True,
+                    )
             for b in jobs:
                 candidate = Path(b["output"])
                 target = originals[b["key"]]
@@ -706,15 +716,26 @@ def synthesize(
         tmp_dir = Path(tmp)
         join_paths = []
         level_infos = []
-        for idx, path in enumerate(source_paths):
-            if is_audio_container(path):
-                leveled_wav = tmp_dir / f"leveled_{idx:03d}.wav"
-                info = level_beat(path, leveled_wav)
-                join_paths.append(leveled_wav if info.get("leveled") else path)
-                level_infos.append(info)
-            else:
-                join_paths.append(path)
-                level_infos.append({"leveled": False, "reason": "non_audio_header", "gain_db": 0.0})
+
+        def _level_one(item_pair: tuple[int, Path]) -> tuple[int, Path, dict]:
+            idx_i, p_i = item_pair
+            if is_audio_container(p_i):
+                leveled_wav = tmp_dir / f"leveled_{idx_i:03d}.wav"
+                info_i = level_beat(p_i, leveled_wav)
+                return idx_i, (leveled_wav if info_i.get("leveled") else p_i), info_i
+            return idx_i, p_i, {"leveled": False, "reason": "non_audio_header", "gain_db": 0.0}
+
+        if len(source_paths) <= 2:
+            for pair in enumerate(source_paths):
+                _, jp, li = _level_one(pair)
+                join_paths.append(jp)
+                level_infos.append(li)
+        else:
+            with _cf.ThreadPoolExecutor(max_workers=min(8, len(source_paths))) as lvl_pool:
+                ordered = sorted(lvl_pool.map(_level_one, enumerate(source_paths)), key=lambda r: r[0])
+            for _, jp, li in ordered:
+                join_paths.append(jp)
+                level_infos.append(li)
         raw = tmp_dir / "narration.wav"
         splice_report = join(join_paths, raw, rate=rate,
                              gap_ms=round(effective_gap * 1000),

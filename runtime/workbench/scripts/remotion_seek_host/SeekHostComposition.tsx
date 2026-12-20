@@ -40,6 +40,7 @@ export const SeekHostComposition: React.FC<SeekHostProps> = ({ entry, width, hei
   const { fps } = useVideoConfig();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const readyPromiseRef = useRef<Promise<HostedWindow> | null>(null);
+  const lastShotRef = useRef<string | null>(null);
 
   useEffect(() => {
     const iframe = iframeRef.current;
@@ -121,14 +122,18 @@ export const SeekHostComposition: React.FC<SeekHostProps> = ({ entry, width, hei
         if (cancelled) return;
         const time = frame / fps;
         await win.__seek!(time);
-        postTelemetry({
-          kind: 'frame',
-          frame,
-          time,
-          shot: win.__state?.shot || null,
-          renderer_id: win.__rendererId || null,
-          style_id: win.__styleId || null,
-        });
+        const shotId = win.__state?.shot || null;
+        if (shotId !== lastShotRef.current) {
+          lastShotRef.current = shotId;
+          postTelemetry({
+            kind: 'frame',
+            frame,
+            time,
+            shot: shotId,
+            renderer_id: win.__rendererId || null,
+            style_id: win.__styleId || null,
+          });
+        }
         continueRender(handle);
       })
       .catch((error) => {

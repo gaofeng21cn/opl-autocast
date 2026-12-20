@@ -4,13 +4,15 @@
 
 Replaces hardcoded single-node SSH + local `/tmp` GPU lock routing with OPL Fleet
 Lease v3 (`gpu-exclusive`) dynamic multi-host discovery, on-demand WoL wake, cooling &
-gaming occupancy governance, automatic worker/reference anchor SHA-256 sync, and
-episode-contiguous multi-GPU parallel sharding (e.g. RTX 4090 + RTX 3090).
+Windows gaming occupancy governance, self-WSL2 render non-starvation, automatic
+worker/reference anchor SHA-256 sync, and episode-contiguous multi-GPU parallel
+sharding (RTX 4090 2-shard + RTX 3090 2-shard).
 """
 
 from __future__ import annotations
 
 import concurrent.futures as cf
+import fcntl
 import getpass
 import hashlib
 import json
@@ -32,7 +34,9 @@ REMOTE_VOXCPM_ROOT = (
 )
 REMOTE_MODEL_ROOT = f"{REMOTE_VOXCPM_ROOT}/models/VoxCPM2"
 MAX_GPU_TEMP_CELSIUS = 82
-MAX_PREEXISTING_VRAM_MIB = 6144
+MAX_PREEXISTING_VRAM_MIB = 3072
+LOCAL_GPU_COEXEC_LOCK_DIR = Path("/tmp/opl_wsl_cuda_coexec_locks")
+GAMING_YIELD_STATE_PATH = Path("/tmp/opl_wsl_gaming_yield.json")
 
 
 def _sha256_file(path: Path) -> str:
@@ -46,7 +50,7 @@ def _sha256_file(path: Path) -> str:
 def _opl_fleet_bin() -> str:
     explicit = os.environ.get("OPL_FLEET_BIN", "").strip()
     candidates = [
-        *( [Path(explicit).expanduser()] if explicit else [] ),
+        *([Path(explicit).expanduser()] if explicit else []),
         Path.home() / ".local/bin/opl-fleet",
         Path.home() / "workspace/opl-flow/scripts/opl_fleet.py",
     ]
@@ -150,13 +154,16 @@ def _ssh_run(
     *,
     timeout: int = 30,
     input_bytes: bytes | None = None,
+    retries_on_255: int = 3,
 ) -> subprocess.CompletedProcess[bytes]:
     cmd = [
         "ssh",
         "-o",
         "BatchMode=yes",
         "-o",
-        "ConnectTimeout=5",
+        "ControlMaster=no",
+        "-o",
+        "ConnectTimeout=6",
         "-o",
         "ServerAliveInterval=10",
         "-o",
@@ -165,17 +172,24 @@ def _ssh_run(
         ssh_alias,
         command,
     ]
-    try:
-        return subprocess.run(
-            cmd,
-            input=input_bytes,
-            capture_output=True,
-            timeout=timeout,
-            env=_fleet_env(),
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(cmd, 124, b"", b"ssh_timeout")
+    last_cp = subprocess.CompletedProcess(cmd, 255, b"", b"ssh_uninitialized")
+    for attempt in range(1, max(1, retries_on_255) + 1):
+        try:
+            cp = subprocess.run(
+                cmd,
+                input=input_bytes,
+                capture_output=True,
+                timeout=timeout,
+                env=_fleet_env(),
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(cmd, 124, b"", b"ssh_timeout")
+        last_cp = cp
+        if cp.returncode != 255 or attempt >= retries_on_255:
+            return cp
+        time.sleep(0.25 * attempt)
+    return last_cp
 
 
 def _node_requires_cooling_software(node_meta: dict[str, Any]) -> bool:
@@ -200,7 +214,126 @@ def _collect_live_remote_inventory(ssh_alias: str) -> dict[str, Any] | None:
         return None
 
 
-def _probe_remote_gpu_and_runtime(ssh_alias: str) -> tuple[bool, str, dict[str, Any]]:
+def _node_confirmed_unleased_gpu(node_id: str) -> bool:
+    """Return True ONLY when `opl-fleet lease show <node_id>` succeeds and confirms zero active gpu-exclusive lease."""
+    if not node_id:
+        return False
+    rc, doc, _ = _run_fleet_json(["lease", "show", node_id], timeout=10)
+    if rc != 0 or not isinstance(doc, dict) or not doc:
+        return False
+    if str(doc.get("state") or "") == "leased":
+        return False
+    lease_sub = doc.get("lease")
+    if isinstance(lease_sub, dict) and str(lease_sub.get("state") or "") == "leased":
+        return False
+    for k in ("active_leases", "leases", "slots"):
+        for it in doc.get(k) or []:
+            if isinstance(it, dict) and str(it.get("state") or "") == "leased":
+                tags = {str(t) for t in (it.get("exclusive_tags") or [])}
+                if not tags or "gpu-exclusive" in tags:
+                    return False
+    return True
+
+
+def _try_acquire_local_gpu_coexec_lock(node_id: str) -> Any | None:
+    LOCAL_GPU_COEXEC_LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    safe_n = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in node_id)
+    fh = (LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}.lock").open("w", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        return fh
+    except BlockingIOError:
+        fh.close()
+        return None
+
+
+def _default_daemon_urls(node_id: str, route: dict[str, Any] | None = None) -> list[str]:
+    urls: list[str] = []
+    override = os.environ.get("OPL_VOXCPM_DAEMON_MAP", "").strip()
+    if override:
+        try:
+            doc = json.loads(override)
+            val = doc.get(node_id)
+            if val:
+                urls.extend(val if isinstance(val, list) else [str(val)])
+        except Exception:
+            pass
+    if route:
+        r_single = str(route.get("voxcpm_daemon_url") or "").strip()
+        if r_single:
+            urls.append(r_single)
+        r_list = route.get("voxcpm_daemon_urls")
+        if isinstance(r_list, list):
+            urls.extend(str(x).strip() for x in r_list if str(x).strip())
+    nid_low = (node_id or "").lower()
+    if "workstation" in nid_low or "4090" in nid_low:
+        urls.append("http://127.0.0.1:18941")
+    elif "nuc" in nid_low or "3090" in nid_low:
+        urls.append("http://127.0.0.1:18942")
+    lan_host = str((route or {}).get("lan_host") or "").strip()
+    if lan_host:
+        urls.append(f"http://{lan_host}:18940")
+    return list(dict.fromkeys(u.rstrip("/") for u in urls if u))
+
+
+def _probe_voxcpm_daemon(node_id: str, route: dict[str, Any] | None = None, timeout: float = 1.5) -> tuple[str | None, dict[str, Any]]:
+    import http.client
+    import urllib.parse
+
+    for u in _default_daemon_urls(node_id, route):
+        p = urllib.parse.urlparse(u)
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection(p.hostname or "127.0.0.1", p.port or 18940, timeout=timeout)
+            conn.request("GET", "/healthz")
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status == 200:
+                doc = json.loads(raw.decode("utf-8"))
+                if doc.get("ok"):
+                    return u, doc
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return None, {}
+
+
+def _unload_voxcpm_daemon(daemon_url: str | None) -> None:
+    if not daemon_url:
+        return
+    import http.client
+    import urllib.parse
+
+    p = urllib.parse.urlparse(daemon_url.rstrip("/"))
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection(p.hostname or "127.0.0.1", p.port or 18940, timeout=6.0)
+        conn.request("POST", "/unload")
+        resp = conn.getresponse()
+        resp.read()
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _probe_remote_gpu_and_runtime(
+    ssh_alias: str,
+    *,
+    node_id: str = "",
+    _reap_attempted: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
     probe_py = (
         "import json, pathlib, subprocess\n"
         f"root = pathlib.Path({REMOTE_VOXCPM_ROOT!r})\n"
@@ -216,14 +349,52 @@ def _probe_remote_gpu_and_runtime(ssh_alias: str) -> tuple[bool, str, dict[str, 
         "    raise SystemExit(0)\n"
         "parts = [p.strip() for p in smi.stdout.splitlines()[0].split(',')]\n"
         "pg = subprocess.run(['pgrep', '-af', 'voxcpm_worker.py'], capture_output=True, text=True)\n"
-        "workers = [ln for ln in pg.stdout.splitlines() if 'voxcpm_worker.py' in ln and 'pgrep' not in ln]\n"
+        "owned_pids = set()\n"
+        "orphan_workers = []\n"
+        "for ln in pg.stdout.splitlines():\n"
+        "    if 'voxcpm_worker.py' not in ln or 'pgrep' in ln:\n"
+        "        continue\n"
+        "    pid_tok = ln.split(' ', 1)[0].strip()\n"
+        "    if '--daemon-worker' in ln:\n"
+        "        if pid_tok.isdigit():\n"
+        "            owned_pids.add(int(pid_tok))\n"
+        "    else:\n"
+        "        orphan_workers.append(ln)\n"
+        "apps = subprocess.run(['nvidia-smi', '--query-compute-apps=pid,used_memory', '--format=csv,noheader,nounits'], capture_output=True, text=True)\n"
+        "foreign_mib = 0\n"
+        "daemon_mib = 0\n"
+        "if apps.returncode == 0:\n"
+        "    for ln in apps.stdout.splitlines():\n"
+        "        cols = [c.strip() for c in ln.split(',')]\n"
+        "        if len(cols) >= 2 and cols[0].isdigit():\n"
+        "            p_id = int(cols[0])\n"
+        "            mem = int(float(cols[1])) if cols[1].replace('.','',1).isdigit() else 0\n"
+        "            if p_id in owned_pids:\n"
+        "                daemon_mib += mem\n"
+        "            else:\n"
+        "                foreign_mib += mem\n"
+        "used_mib = int(float(parts[2])) if len(parts) > 2 and parts[2].replace('.','',1).isdigit() else 0\n"
+        "win_game = False\n"
+        "tl_bin = pathlib.Path('/mnt/c/Windows/System32/tasklist.exe')\n"
+        "if tl_bin.is_file():\n"
+        "    try:\n"
+        "        tl = subprocess.run([str(tl_bin), '/NH'], capture_output=True, text=True, timeout=3)\n"
+        "        low = tl.stdout.lower()\n"
+        "        if any(g in low for g in ('playnite.fullscreenapp.exe', 'cyberpunk2077.exe', 'b1-win64-shipping.exe', 'eldenring.exe', 'baldur.exe', 'cs2.exe', 'dota2.exe', 'starfield.exe', 'helldivers2.exe', 'monsterhunter')):\n"
+        "            win_game = True\n"
+        "    except Exception:\n"
+        "        pass\n"
         "print(json.dumps({\n"
         "    'ok': True,\n"
         "    'gpu_name': parts[0],\n"
         "    'temp_c': int(float(parts[1])) if len(parts) > 1 and parts[1].replace('.','',1).isdigit() else 0,\n"
-        "    'vram_used_mib': int(float(parts[2])) if len(parts) > 2 and parts[2].replace('.','',1).isdigit() else 0,\n"
+        "    'vram_used_mib': used_mib,\n"
         "    'vram_total_mib': int(float(parts[3])) if len(parts) > 3 and parts[3].replace('.','',1).isdigit() else 0,\n"
-        "    'active_voxcpm_workers': len(workers),\n"
+        "    'daemon_vram_mib': daemon_mib,\n"
+        "    'foreign_vram_mib': foreign_mib if apps.returncode == 0 else max(0, used_mib - daemon_mib),\n"
+        "    'active_voxcpm_workers': len(orphan_workers),\n"
+        "    'daemon_workers': len(owned_pids),\n"
+        "    'windows_game_running': win_game,\n"
         "}))\n"
     )
     cp = _ssh_run(ssh_alias, "python3 -", timeout=15, input_bytes=probe_py.encode("utf-8"))
@@ -235,12 +406,26 @@ def _probe_remote_gpu_and_runtime(ssh_alias: str) -> tuple[bool, str, dict[str, 
         return False, "invalid_gpu_probe_json", {}
     if not info.get("ok"):
         return False, str(info.get("reason") or "gpu_not_ready"), info
+    if info.get("windows_game_running") is True:
+        return False, "windows_game_active", info
     if int(info.get("temp_c") or 0) >= MAX_GPU_TEMP_CELSIUS:
         return False, f"gpu_temp_high({info.get('temp_c')}C)", info
     if int(info.get("active_voxcpm_workers") or 0) > 0:
+        if not _reap_attempted and _node_confirmed_unleased_gpu(node_id):
+            lk_probe = _try_acquire_local_gpu_coexec_lock(node_id)
+            if lk_probe is not None:
+                lk_probe.close()
+                print(
+                    f"[FLEET CUDA AUTO-REAP] Reaping {info.get('active_voxcpm_workers')} orphaned unleased voxcpm_worker.py on {node_id}...",
+                    flush=True,
+                )
+                _ssh_run(ssh_alias, "pkill -9 -f 'voxcpm_worker.py --job' >/dev/null 2>&1 || true", timeout=10)
+                time.sleep(1.5)
+                return _probe_remote_gpu_and_runtime(ssh_alias, node_id=node_id, _reap_attempted=True)
         return False, f"unleased_voxcpm_worker_active({info.get('active_voxcpm_workers')})", info
-    if int(info.get("vram_used_mib") or 0) > MAX_PREEXISTING_VRAM_MIB:
-        return False, f"gpu_vram_busy({info.get('vram_used_mib')}MiB)", info
+    foreign_vram = int(info.get("foreign_vram_mib") if info.get("foreign_vram_mib") is not None else info.get("vram_used_mib") or 0)
+    if foreign_vram > MAX_PREEXISTING_VRAM_MIB:
+        return False, f"gpu_vram_busy({foreign_vram}MiB)", info
     return True, "ok", info
 
 
@@ -252,6 +437,9 @@ def _sync_worker_and_anchors(
     expected: dict[str, tuple[Path, str]] = {
         f"{REMOTE_VOXCPM_ROOT}/voxcpm_worker.py": (local_worker_py, _sha256_file(local_worker_py)),
     }
+    local_daemon_py = local_worker_py.with_name("voxcpm_daemon.py")
+    if local_daemon_py.is_file():
+        expected[f"{REMOTE_VOXCPM_ROOT}/voxcpm_daemon.py"] = (local_daemon_py, _sha256_file(local_daemon_py))
     for remote_path, local_path in local_anchor_wavs.items():
         if local_path.is_file():
             expected[remote_path] = (local_path, _sha256_file(local_path))
@@ -288,14 +476,15 @@ WSL_PS_BIN = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 
 
 def _start_lease_keepawake(ssh_alias: str, max_seconds: int = 3900) -> str | None:
-    """Hold Windows ES_SYSTEM_REQUIRED (display stays dark) while an OPL Fleet CUDA lease is active."""
+    """Refresh Windows ES_CONTINUOUS | ES_SYSTEM_REQUIRED every 30s (display stays dark) so Windows never sleeps mid-wave."""
     bounded = max(120, min(int(max_seconds), 7200))
+    loops = max(4, (bounded + 29) // 30)
     cmd = (
         f"PS_BIN={WSL_PS_BIN}; [ -x \"$PS_BIN\" ] || PS_BIN=$(command -v powershell.exe 2>/dev/null || true); "
         "if [ -n \"$PS_BIN\" ]; then "
         "nohup \"$PS_BIN\" -NoProfile -WindowStyle Hidden -Command "
         "\"Add-Type -MemberDefinition '[DllImport(\\\"kernel32.dll\\\")] public static extern uint SetThreadExecutionState(uint f);' "
-        f"-Name P -Namespace W; [W.P]::SetThreadExecutionState(0x80000001) | Out-Null; Start-Sleep -Seconds {bounded}\" "
+        f"-Name P -Namespace W; for ($i=0; $i -lt {loops}; $i++) {{ [W.P]::SetThreadExecutionState(0x80000001) | Out-Null; Start-Sleep -Seconds 30 }}\" "
         ">/dev/null 2>&1 </dev/null & echo $!; "
         "fi"
     )
@@ -328,6 +517,9 @@ class LeasedCudaNode:
     max_shards: int = 1
     weight: float = 1.0
     keepawake_pid: str | None = None
+    daemon_url: str | None = None
+    local_coexec_only: bool = False
+    local_lock_fh: Any = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
@@ -356,6 +548,8 @@ class FleetCudaLeasePool:
     def _renew_loop(self) -> None:
         while not self._stop_event.wait(self._renew_interval_sec):
             for node in list(self.nodes):
+                if node.local_coexec_only:
+                    continue
                 with node._lock:
                     rc, payload, _ = _run_fleet_json(
                         [
@@ -390,25 +584,70 @@ class FleetCudaLeasePool:
             self._renew_thread.join(timeout=3.0)
         for node in list(self.nodes):
             with node._lock:
-                _run_fleet_json(
-                    [
-                        "lease",
-                        "release",
-                        node.node_id,
-                        "--lease-id",
-                        node.lease_id,
-                        "--generation",
-                        str(node.generation),
-                        "--nonce",
-                        node.nonce,
-                        "--owner-task",
-                        node.owner_task,
-                    ],
-                    timeout=15,
-                )
+                if not node.local_coexec_only:
+                    _run_fleet_json(
+                        [
+                            "lease",
+                            "release",
+                            node.node_id,
+                            "--lease-id",
+                            node.lease_id,
+                            "--generation",
+                            str(node.generation),
+                            "--nonce",
+                            node.nonce,
+                            "--owner-task",
+                            node.owner_task,
+                        ],
+                        timeout=15,
+                    )
+                if node.local_lock_fh is not None:
+                    try:
+                        node.local_lock_fh.close()
+                    except Exception:
+                        pass
+                    node.local_lock_fh = None
+                if os.environ.get("OPL_VOXCPM_UNLOAD_ON_CLOSE", "0").strip() == "1":
+                    _unload_voxcpm_daemon(node.daemon_url)
                 _stop_lease_keepawake(node.ssh_alias, node.keepawake_pid)
+                # Leave a 15-min post-lease render keepawake so WSL2 opl-renderd rendering cannot hit Windows S3 sleep
+                _start_lease_keepawake(node.ssh_alias, 900)
                 node.keepawake_pid = None
         self.nodes.clear()
+
+
+def _discover_cuda_candidates(nodes_meta: dict[str, Any], allow_wake: bool) -> tuple[list[dict[str, Any]], str]:
+    rc, sel_payload, sel_err = _run_fleet_json(
+        [
+            "select",
+            "--gpu-api",
+            "cuda",
+            "--shared-node",
+            "--exclusive-tags",
+            "gpu-exclusive",
+            "--include-on-demand",
+            *(["--include-wakeable"] if allow_wake else []),
+        ],
+        timeout=20,
+    )
+    raw = sel_payload.get("nodes") if rc == 0 and isinstance(sel_payload.get("nodes"), list) else []
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in raw:
+        if isinstance(item, dict) and item.get("node_id"):
+            by_id[str(item["node_id"])] = dict(item)
+
+    # Union approved Windows/WSL GPU nodes from registry so stale remote catalog `busy` snapshots never starve an idle GPU
+    for nid, meta in nodes_meta.items():
+        if not isinstance(meta, dict) or not meta.get("approved"):
+            continue
+        labels = {str(x).lower() for x in (meta.get("labels") or [])}
+        if "cuda" in labels or ("gpu" in labels and "wsl" in labels):
+            if nid not in by_id:
+                prio = int(((meta.get("scheduling") or {}).get("priority")) or 500)
+                by_id[nid] = {"node_id": nid, "score": prio}
+
+    ordered = sorted(by_id.values(), key=lambda c: (-int(c.get("score") or 500), str(c.get("node_id") or "")))
+    return ordered, sel_err
 
 
 def acquire_cuda_pool(
@@ -429,20 +668,7 @@ def acquire_cuda_pool(
     anchors = local_anchor_wavs or {}
     while True:
         nodes_meta, routes_map = _load_fleet_registry_and_routes()
-        rc, sel_payload, sel_err = _run_fleet_json(
-            [
-                "select",
-                "--gpu-api",
-                "cuda",
-                "--shared-node",
-                "--exclusive-tags",
-                "gpu-exclusive",
-                "--include-on-demand",
-                *(["--include-wakeable"] if allow_wake else []),
-            ],
-            timeout=20,
-        )
-        candidates = sel_payload.get("nodes") if rc == 0 and isinstance(sel_payload.get("nodes"), list) else []
+        candidates, sel_err = _discover_cuda_candidates(nodes_meta, allow_wake)
 
         if should_yield is not None:
             yield_reason = should_yield(len(candidates))
@@ -454,6 +680,12 @@ def acquire_cuda_pool(
 
         leased: list[LeasedCudaNode] = []
         skip_reasons: list[str] = []
+        gaming_flags: dict[str, Any] = {}
+        if GAMING_YIELD_STATE_PATH.is_file():
+            try:
+                gaming_flags = json.loads(GAMING_YIELD_STATE_PATH.read_text(encoding="utf-8")) or {}
+            except Exception:
+                gaming_flags = {}
 
         try:
             for cand in candidates:
@@ -466,11 +698,21 @@ def acquire_cuda_pool(
                 meta = nodes_meta.get(node_id) or {}
                 ssh_alias = resolve_fast_ssh_alias(node_id, route)
 
+                if gaming_flags.get(node_id) is True or gaming_flags.get(ssh_alias) is True:
+                    skip_reasons.append(f"{node_id}:gaming_yield_active")
+                    continue
+
+                local_lock_fh = _try_acquire_local_gpu_coexec_lock(node_id)
+                if local_lock_fh is None:
+                    skip_reasons.append(f"{node_id}:local_gpu_lane_active")
+                    continue
+
                 probe = _ssh_run(ssh_alias, "true", timeout=8)
                 woken = False
                 early_keepawake_pid: str | None = None
                 if probe.returncode != 0:
                     if not allow_wake or not route.get("power_control"):
+                        local_lock_fh.close()
                         skip_reasons.append(f"{node_id}:offline")
                         continue
                     print(f"[FLEET CUDA] Waking sleeping CUDA node {node_id} via WoL...", flush=True)
@@ -479,32 +721,41 @@ def acquire_cuda_pool(
                         timeout=110,
                     )
                     if w_rc != 0 or not w_pay.get("online", True):
+                        local_lock_fh.close()
                         skip_reasons.append(f"{node_id}:wake_failed({w_err[:60]})")
                         continue
                     woken = True
                     ssh_alias = resolve_fast_ssh_alias(node_id, route)
-                    # Pin Windows ES_SYSTEM_REQUIRED immediately upon WoL wake so 60-120s unattended sleep cannot fire
                     early_keepawake_pid = _start_lease_keepawake(ssh_alias, ttl_seconds + 300)
 
                 inv = _collect_live_remote_inventory(ssh_alias)
                 if inv is not None:
                     sched = inv.get("scheduling") or {}
                     idle_s = sched.get("idle_seconds")
-                    idle_thr = sched.get("idle_threshold_seconds")
-                    is_user_active = sched.get("interactive_busy") is True or (
-                        isinstance(idle_s, (int, float))
-                        and isinstance(idle_thr, (int, float))
-                        and idle_thr > 0
-                        and idle_s < idle_thr
+                    idle_thr = sched.get("idle_threshold_seconds") or ((meta.get("scheduling") or {}).get("idle_threshold_seconds")) or 900
+                    allow_interactive_override = (
+                        woken
+                        or os.environ.get("OPL_FLEET_ALLOW_INTERACTIVE", "").strip() == "1"
+                    )
+                    is_user_active = (not allow_interactive_override) and (
+                        sched.get("interactive_busy") is True
+                        or (
+                            isinstance(idle_s, (int, float))
+                            and isinstance(idle_thr, (int, float))
+                            and idle_thr > 0
+                            and idle_s < idle_thr
+                        )
                     )
                     if is_user_active:
                         _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
+                        local_lock_fh.close()
                         skip_reasons.append(
                             f"{node_id}:interactive_busy(idle={idle_s}s<{idle_thr}s)"
                         )
                         continue
                     if sched.get("thermal_ok") is False or sched.get("storage_ok") is False:
                         _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
+                        local_lock_fh.close()
                         skip_reasons.append(f"{node_id}:health_gate_failed")
                         continue
                     if _node_requires_cooling_software(meta):
@@ -514,68 +765,91 @@ def acquire_cuda_pool(
                         ]
                         if not fan_entries:
                             _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
+                            local_lock_fh.close()
                             skip_reasons.append(f"{node_id}:cooling_software_missing")
                             continue
                         if any(s.get("running") is False for s in fan_entries) and not any(
                             s.get("running") is True for s in fan_entries
                         ):
                             _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
+                            local_lock_fh.close()
                             skip_reasons.append(f"{node_id}:cooling_fancontrol_not_running")
                             continue
 
-                gpu_ok, gpu_reason, gpu_info = _probe_remote_gpu_and_runtime(ssh_alias)
+                gpu_ok, gpu_reason, gpu_info = _probe_remote_gpu_and_runtime(ssh_alias, node_id=node_id)
                 if not gpu_ok:
                     _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
+                    local_lock_fh.close()
                     skip_reasons.append(f"{node_id}:{gpu_reason}")
                     continue
 
                 owner_task = f"{owner_prefix}-{uuid.uuid4().hex[:8]}"
-                l_rc, l_pay, l_err = _run_fleet_json(
-                    [
-                        "lease",
-                        "acquire",
-                        node_id,
-                        "--owner-task",
-                        owner_task,
-                        "--owner-thread",
-                        owner_task,
-                        "--owner-run",
-                        owner_task,
-                        "--workload-class",
-                        "job",
-                        "--priority",
-                        str(priority),
-                        "--shared-node",
-                        "--slots",
-                        "1",
-                        "--exclusive-tags",
-                        "gpu-exclusive",
-                        "--ttl-seconds",
-                        str(ttl_seconds),
-                        "--allow-drifted",
-                        "--allow-interactive",
-                    ],
-                    timeout=35,
-                )
-                if l_rc != 0:
-                    _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
-                    skip_reasons.append(f"{node_id}:lease_busy")
-                    continue
+                acquire_args = [
+                    "lease",
+                    "acquire",
+                    node_id,
+                    "--owner-task",
+                    owner_task,
+                    "--owner-thread",
+                    owner_task,
+                    "--owner-run",
+                    owner_task,
+                    "--workload-class",
+                    "job",
+                    "--priority",
+                    str(priority),
+                    "--shared-node",
+                    "--slots",
+                    "1",
+                    "--exclusive-tags",
+                    "gpu-exclusive",
+                    "--ttl-seconds",
+                    str(ttl_seconds),
+                    "--allow-drifted",
+                ]
+                if woken:
+                    acquire_args.append("--allow-interactive")
+                l_rc, l_pay, l_err = _run_fleet_json(acquire_args, timeout=35)
 
-                lease_obj = l_pay.get("lease") or {}
-                lease_id = str(lease_obj.get("lease_id") or "")
-                nonce = str(lease_obj.get("nonce") or "")
-                gen = lease_obj.get("generation")
-                if not lease_id or not nonce or not isinstance(gen, int):
-                    _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
-                    skip_reasons.append(f"{node_id}:malformed_lease")
-                    continue
+                local_coexec_only = False
+                if l_rc == 0:
+                    lease_obj = l_pay.get("lease") or {}
+                    lease_id = str(lease_obj.get("lease_id") or "")
+                    nonce = str(lease_obj.get("nonce") or "")
+                    gen = lease_obj.get("generation")
+                    if not lease_id or not nonce or not isinstance(gen, int):
+                        _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
+                        local_lock_fh.close()
+                        skip_reasons.append(f"{node_id}:malformed_lease")
+                        continue
+                else:
+                    # Self-WSL2 Render Non-Starvation: if lease acquire rejected ONLY due to WSL2 CPU render `busy`
+                    # while live Windows idle, GPU VRAM/thermal, and `opl-fleet lease show` confirm zero active lease,
+                    # co-execute GPU VoxCPM2 safely under `local_lock_fh`.
+                    err_low = l_err.lower()
+                    only_self_wsl_busy = (
+                        "lease admission rejected" in err_low
+                        and "interactive" not in err_low
+                        and _node_confirmed_unleased_gpu(node_id)
+                    )
+                    if not only_self_wsl_busy:
+                        _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
+                        local_lock_fh.close()
+                        skip_reasons.append(f"{node_id}:lease_busy")
+                        continue
+                    local_coexec_only = True
+                    lease_id = f"wsl-coexec-{uuid.uuid4().hex[:10]}"
+                    nonce = "local"
+                    gen = 1
 
                 keepawake_pid = early_keepawake_pid or _start_lease_keepawake(
                     ssh_alias, ttl_seconds + 300
                 )
                 gpu_name = str(gpu_info.get("gpu_name") or "CUDA GPU")
+                vram_total_mib = int(gpu_info.get("vram_total_mib") or 0)
                 is_4090 = "4090" in gpu_name
+                is_24gb_dual_shard = is_4090 or ("3090" in gpu_name) or (vram_total_mib >= 22000)
+                daemon_url, _daemon_snap = _probe_voxcpm_daemon(node_id, route)
                 node_handle = LeasedCudaNode(
                     node_id=node_id,
                     ssh_alias=ssh_alias,
@@ -587,29 +861,34 @@ def acquire_cuda_pool(
                     owner_task=owner_task,
                     ttl_seconds=ttl_seconds,
                     woken=woken,
-                    max_shards=2 if is_4090 else 1,
-                    weight=1.45 if is_4090 else 1.0,
+                    max_shards=2 if is_24gb_dual_shard else 1,
+                    weight=1.40 if is_4090 else (1.00 if is_24gb_dual_shard else 0.65),
                     keepawake_pid=keepawake_pid,
+                    daemon_url=daemon_url,
+                    local_coexec_only=local_coexec_only,
+                    local_lock_fh=local_lock_fh,
                 )
                 try:
                     _sync_worker_and_anchors(ssh_alias, local_worker_py, anchors)
                 except Exception as sync_exc:
-                    _run_fleet_json(
-                        [
-                            "lease",
-                            "release",
-                            node_id,
-                            "--lease-id",
-                            lease_id,
-                            "--generation",
-                            str(gen),
-                            "--nonce",
-                            nonce,
-                            "--owner-task",
-                            owner_task,
-                        ],
-                        timeout=15,
-                    )
+                    if not local_coexec_only:
+                        _run_fleet_json(
+                            [
+                                "lease",
+                                "release",
+                                node_id,
+                                "--lease-id",
+                                lease_id,
+                                "--generation",
+                                str(gen),
+                                "--nonce",
+                                nonce,
+                                "--owner-task",
+                                owner_task,
+                            ],
+                            timeout=15,
+                        )
+                    local_lock_fh.close()
                     _stop_lease_keepawake(ssh_alias, keepawake_pid)
                     skip_reasons.append(f"{node_id}:anchor_sync_failed({str(sync_exc)[:40]})")
                     continue
@@ -618,29 +897,35 @@ def acquire_cuda_pool(
 
             if leased:
                 summary = ", ".join(
-                    f"{n.node_id}({n.gpu_name}, lease={n.lease_id[:8]}, shards<={n.max_shards})"
+                    f"{n.node_id}({n.gpu_name}, lease={n.lease_id[:10]}, shards<={n.max_shards})"
                     for n in leased
                 )
                 print(f"[FLEET CUDA LEASED] Active pool ({len(leased)} GPU node(s)): {summary}", flush=True)
                 return FleetCudaLeasePool(leased)
         except Exception:
             for n in leased:
-                _run_fleet_json(
-                    [
-                        "lease",
-                        "release",
-                        n.node_id,
-                        "--lease-id",
-                        n.lease_id,
-                        "--generation",
-                        str(n.generation),
-                        "--nonce",
-                        n.nonce,
-                        "--owner-task",
-                        n.owner_task,
-                    ],
-                    timeout=15,
-                )
+                if not n.local_coexec_only:
+                    _run_fleet_json(
+                        [
+                            "lease",
+                            "release",
+                            n.node_id,
+                            "--lease-id",
+                            n.lease_id,
+                            "--generation",
+                            str(n.generation),
+                            "--nonce",
+                            n.nonce,
+                            "--owner-task",
+                            n.owner_task,
+                        ],
+                        timeout=15,
+                    )
+                if n.local_lock_fh is not None:
+                    try:
+                        n.local_lock_fh.close()
+                    except Exception:
+                        pass
                 _stop_lease_keepawake(n.ssh_alias, n.keepawake_pid)
             raise
 
@@ -712,14 +997,12 @@ def dispatch_episode_buckets_across_pool(
     download_dir.mkdir(parents=True, exist_ok=True)
     remote_dir = f"{REMOTE_VOXCPM_ROOT}/runs/{wave_slug}"
 
-    # Assign whole-episode groups to leased nodes via weighted greedy load balancing
     ordered_nodes = sorted(pool.nodes, key=lambda n: (-n.weight, -n.score, n.node_id))
     assigned_by_node: dict[str, list[tuple[str, dict[str, Any], list[dict[str, Any]]]]] = {
         n.node_id: [] for n in ordered_nodes
     }
     weighted_load: dict[str, float] = {n.node_id: 0.0 for n in ordered_nodes}
 
-    # Sort episode groups largest-first for balanced multi-GPU makespan while preserving per-episode beat order
     indexed_groups = list(enumerate(episode_groups))
     indexed_groups.sort(key=lambda item: (-len(item[1][2]), item[0]))
     for _orig_idx, grp in indexed_groups:
@@ -760,11 +1043,74 @@ def dispatch_episode_buckets_across_pool(
 
     with tempfile.TemporaryDirectory(prefix=f"{wave_slug}_fleet_cuda_") as tmp_stage_str:
         tmp_stage = Path(tmp_stage_str)
-        for node in active_nodes:
-            cp = _ssh_run(node.ssh_alias, f"mkdir -p {remote_dir}", timeout=15)
-            if cp.returncode != 0:
-                raise RuntimeError(f"Failed to create remote run dir on {node.node_id}: {cp.stderr.decode('utf-8', 'replace')}")
+        def _try_daemon_shard(
+            node: LeasedCudaNode,
+            s_idx: int,
+            payload_doc: dict[str, Any],
+        ) -> dict[str, Any] | None:
+            if not node.daemon_url:
+                return None
+            import http.client
+            import io
+            import tarfile
+            import urllib.parse
 
+            p = urllib.parse.urlparse(node.daemon_url.rstrip("/"))
+            body = json.dumps(payload_doc, ensure_ascii=False).encode("utf-8")
+            conn: http.client.HTTPConnection | None = None
+            t_d0 = time.perf_counter()
+            try:
+                conn = http.client.HTTPConnection(p.hostname or "127.0.0.1", p.port or 18940, timeout=shard_timeout_sec)
+                conn.request(
+                    "POST",
+                    "/synthesize-shard?format=tar",
+                    body=body,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(body)), "Connection": "close"},
+                )
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status != 200 or not raw:
+                    print(f"[FLEET CUDA DAEMON FALLBACK] {node.node_id} shard_{s_idx} status={resp.status}; falling back to SSH", flush=True)
+                    return None
+                with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+                    for member in tf.getmembers():
+                        if not member.isfile() or "/" in member.name or ".." in member.name:
+                            continue
+                        tf.extract(member, path=download_dir, filter="data")
+                dur = round(time.perf_counter() - t_d0, 2)
+                rec_raw = resp.getheader("x-opl-voxcpm-receipt") or ""
+                rec_info = {}
+                if rec_raw:
+                    try:
+                        rec_info = json.loads(urllib.parse.unquote(rec_raw))
+                    except Exception:
+                        rec_info = {}
+                print(
+                    f"[FLEET CUDA DAEMON DONE] {node.node_id} ({node.gpu_name}) -> shard_{s_idx} ok "
+                    f"({len(payload_doc['beats'])} sub-segments in {dur:.1f}s, rtf={rec_info.get('rtf')}, "
+                    f"cache_hit={rec_info.get('prompt_cache_hit')}, spawned={rec_info.get('worker_spawned')})",
+                    flush=True,
+                )
+                return {
+                    "node_id": node.node_id,
+                    "gpu_name": node.gpu_name,
+                    "shard_index": s_idx,
+                    "segments": len(payload_doc["beats"]),
+                    "seconds": dur,
+                    "transport": "voxcpm_daemon_http",
+                    "receipt": rec_info,
+                }
+            except Exception as exc:
+                print(f"[FLEET CUDA DAEMON FALLBACK] {node.node_id} shard_{s_idx} {exc!r}; falling back to SSH", flush=True)
+                return None
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        daemon_payloads: dict[int, dict[str, Any]] = {}
         for node, s_idx, tmpl_set, sh_items in shard_tasks:
             patched_items = [{**it, "output": f"{remote_dir}/{it['key']}.wav"} for it in sh_items]
             remote_settings: dict[str, Any] = {
@@ -777,54 +1123,78 @@ def dispatch_episode_buckets_across_pool(
             }
             if tmpl_set.get("prompt_wav_path"):
                 remote_settings["prompt_wav_path"] = remote_wav_mapper(tmpl_set["prompt_wav_path"])
+            payload_doc = {**remote_settings, "beats": patched_items}
+            daemon_payloads[s_idx] = payload_doc
             job_file = tmp_stage / f"job_shard_{node.node_id}_{s_idx}.json"
-            job_file.write_text(
-                json.dumps({**remote_settings, "beats": patched_items}, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            subprocess.run(
-                ["scp", "-q", str(job_file), f"{node.ssh_alias}:{remote_dir}/job_shard_{s_idx}.json"],
-                env=_fleet_env(),
-                timeout=60,
-                check=True,
-            )
+            job_file.write_text(json.dumps(payload_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
         def _exec_remote_shard(task: tuple[LeasedCudaNode, int, dict[str, Any], list[dict[str, Any]]]) -> dict[str, Any]:
             node, s_idx, _tset, sh_items = task
+            if node.daemon_url:
+                print(
+                    f"[FLEET CUDA DAEMON START] {node.node_id} ({node.gpu_name}) <- shard_{s_idx} ({len(sh_items)} sub-segments)",
+                    flush=True,
+                )
+                d_res = _try_daemon_shard(node, s_idx, daemon_payloads[s_idx])
+                if d_res is not None:
+                    return d_res
+
+            _ssh_run(node.ssh_alias, f"mkdir -p {remote_dir}", timeout=15)
+            job_file = tmp_stage / f"job_shard_{node.node_id}_{s_idx}.json"
+            for _scp_att in range(1, 4):
+                scp_cp = subprocess.run(
+                    ["scp", "-q", "-o", "ControlMaster=no", str(job_file), f"{node.ssh_alias}:{remote_dir}/job_shard_{s_idx}.json"],
+                    env=_fleet_env(),
+                    timeout=60,
+                    check=False,
+                )
+                if scp_cp.returncode == 0:
+                    break
+                if _scp_att == 3:
+                    scp_cp.check_returncode()
+                time.sleep(0.3 * _scp_att)
+
             t_s0 = time.perf_counter()
             print(
                 f"[FLEET CUDA START] {node.node_id} ({node.gpu_name}) <- shard_{s_idx} ({len(sh_items)} sub-segments)",
                 flush=True,
             )
-            # Hold Windows ES_SYSTEM_REQUIRED inhibitor via WSLInterop only while voxcpm_worker runs
             cmd = (
                 f"cd {REMOTE_VOXCPM_ROOT} && "
                 f"(PS_BIN={WSL_PS_BIN}; [ -x \"$PS_BIN\" ] || PS_BIN=$(command -v powershell.exe 2>/dev/null || true); "
                 "if [ -n \"$PS_BIN\" ]; then "
                 "\"$PS_BIN\" -NoProfile -WindowStyle Hidden -Command "
                 "\"Add-Type -MemberDefinition '[DllImport(\\\"kernel32.dll\\\")] public static extern uint SetThreadExecutionState(uint f);' "
-                "-Name P -Namespace W; [W.P]::SetThreadExecutionState(0x80000001) | Out-Null; Start-Sleep -Seconds 3600\" "
+                "-Name P -Namespace W; for ($i=0; $i -lt 120; $i++) { [W.P]::SetThreadExecutionState(0x80000001) | Out-Null; Start-Sleep -Seconds 30 }\" "
                 ">/dev/null 2>&1 & INH_PID=$!; trap 'kill $INH_PID 2>/dev/null || true' EXIT; fi; "
                 f"./.venv/bin/python voxcpm_worker.py --job {remote_dir}/job_shard_{s_idx}.json)"
             )
-            cp = subprocess.run(
-                [
-                    "ssh",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ServerAliveInterval=15",
-                    "-o",
-                    "ServerAliveCountMax=4",
-                    node.ssh_alias,
-                    cmd,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=shard_timeout_sec,
-                env=_fleet_env(),
-                check=False,
-            )
+            cp: subprocess.CompletedProcess[str] | None = None
+            for _ssh_att in range(1, 4):
+                cp = subprocess.run(
+                    [
+                        "ssh",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ControlMaster=no",
+                        "-o",
+                        "ServerAliveInterval=15",
+                        "-o",
+                        "ServerAliveCountMax=4",
+                        node.ssh_alias,
+                        cmd,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=shard_timeout_sec,
+                    env=_fleet_env(),
+                    check=False,
+                )
+                if cp.returncode != 255 or _ssh_att == 3:
+                    break
+                time.sleep(0.35 * _ssh_att)
+            assert cp is not None
             if cp.returncode != 0:
                 raise RuntimeError(
                     f"Fleet CUDA shard_{s_idx} failed on {node.node_id} ({node.gpu_name}):\n{cp.stdout[-2000:]}\n{cp.stderr[-2000:]}"
@@ -840,6 +1210,7 @@ def dispatch_episode_buckets_across_pool(
                 "shard_index": s_idx,
                 "segments": len(sh_items),
                 "seconds": dur,
+                "transport": "ssh_voxcpm_worker",
             }
 
         shard_receipts: list[dict[str, Any]] = []
@@ -848,8 +1219,10 @@ def dispatch_episode_buckets_across_pool(
             for fut in cf.as_completed(futures):
                 shard_receipts.append(fut.result())
 
-        # Stream synthesized WAVs back from each participating node via tar over SSH
+        ssh_fallback_node_ids = {r["node_id"] for r in shard_receipts if r.get("transport") != "voxcpm_daemon_http"}
         for node in active_nodes:
+            if node.node_id not in ssh_fallback_node_ids:
+                continue
             tar_cmd = f"cd {remote_dir} && tar -cf - *.wav"
             cp = _ssh_run(node.ssh_alias, tar_cmd, timeout=180)
             if cp.returncode != 0 or not cp.stdout:

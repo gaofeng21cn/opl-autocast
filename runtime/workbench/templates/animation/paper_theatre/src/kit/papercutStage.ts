@@ -121,6 +121,36 @@ export function roundRectPath(
   g.closePath();
 }
 
+const _PCS_GRAIN_CACHE_MAX = 64;
+const _pcsGrainCache = new Map<string, HTMLCanvasElement>();
+const _PCS_BG_CACHE_MAX = 16;
+const _pcsBgCache = new Map<string, HTMLCanvasElement>();
+
+function _pcsMakeOffscreen(w: number, h: number): HTMLCanvasElement | null {
+  try {
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.ceil(w));
+      c.height = Math.max(1, Math.ceil(h));
+      return c;
+    }
+    if (typeof OffscreenCanvas !== 'undefined') {
+      return new OffscreenCanvas(Math.max(1, Math.ceil(w)), Math.max(1, Math.ceil(h))) as unknown as HTMLCanvasElement;
+    }
+  } catch {
+    // Fallback to direct drawing when running under minimal canvas mocks.
+  }
+  return null;
+}
+
+function _pcsLruSet(map: Map<string, HTMLCanvasElement>, key: string, val: HTMLCanvasElement, max: number) {
+  if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, val);
+}
+
 export function fillPaperGrain(
   g: CanvasRenderingContext2D,
   x: number,
@@ -131,6 +161,35 @@ export function fillPaperGrain(
   count: number,
   alpha = 0.075,
 ) {
+  const cw = Math.max(1, Math.ceil(w) + 4);
+  const ch = Math.max(1, Math.ceil(h) + 4);
+  const key = `${cw}x${ch}:${seed}:${count}:${alpha}`;
+  let tex = _pcsGrainCache.get(key);
+  if (!tex) {
+    const off = _pcsMakeOffscreen(cw, ch);
+    const ox = off?.getContext('2d');
+    if (off && ox) {
+      for (let i = 0; i < count; i++) {
+        const gx = paperHash(seed + i * 3.1) * w;
+        const gy = paperHash(seed + i * 7.3) * h;
+        const gw = 0.8 + paperHash(seed + i * 11.7) * 2.6;
+        const gh = 0.6 + paperHash(seed + i * 5.9) * 0.8;
+        ox.globalAlpha = alpha * (0.45 + paperHash(seed + i * 13.3) * 0.55);
+        ox.fillStyle = i % 3 === 0 ? '#fffdf6' : '#7f694d';
+        ox.fillRect(gx, gy, gw, gh);
+      }
+      ox.globalAlpha = 1;
+      _pcsLruSet(_pcsGrainCache, key, off, _PCS_GRAIN_CACHE_MAX);
+      tex = off;
+    }
+  } else {
+    _pcsGrainCache.delete(key);
+    _pcsGrainCache.set(key, tex);
+  }
+  if (tex) {
+    g.drawImage(tex, x, y);
+    return;
+  }
   g.save();
   for (let i = 0; i < count; i++) {
     const gx = x + paperHash(seed + i * 3.1) * w;
@@ -463,6 +522,38 @@ export function drawPapercutPointerLine(
  * Bottom y=566..720 always renders dark walnut wood cardstock (luminance < 80)
  * so overlays.ts white 38px captions stay crisp and high-contrast.
  */
+function _renderCachedLayer(
+  g: CanvasRenderingContext2D,
+  key: string,
+  ox: number,
+  oy: number,
+  w: number,
+  h: number,
+  paint: (ctx: CanvasRenderingContext2D) => void,
+) {
+  let tex = _pcsBgCache.get(key);
+  if (!tex) {
+    const off = _pcsMakeOffscreen(w, h);
+    const ctx = off?.getContext('2d');
+    if (off && ctx) {
+      ctx.save();
+      ctx.translate(-ox, -oy);
+      paint(ctx);
+      ctx.restore();
+      _pcsLruSet(_pcsBgCache, key, off, _PCS_BG_CACHE_MAX);
+      tex = off;
+    }
+  } else {
+    _pcsBgCache.delete(key);
+    _pcsBgCache.set(key, tex);
+  }
+  if (tex) {
+    g.drawImage(tex, ox, oy);
+  } else {
+    paint(g);
+  }
+}
+
 export function drawPapercutTableStage(
   c: ShotContext,
   variant: 'warm_desk' | 'blueprint_mat' | 'compare_board',
@@ -470,112 +561,111 @@ export function drawPapercutTableStage(
   const g = c.stage.g;
   const prev = c.stage.tracking;
   c.stage.tracking = false;
-  g.save();
 
-  // Warm cream/ochre upper craft studio surface
-  const bgGrad = g.createLinearGradient(0, -40, 1280, 580);
-  if (variant === 'warm_desk') {
-    bgGrad.addColorStop(0, '#f6efe0');
-    bgGrad.addColorStop(0.6, '#ece0c7');
-    bgGrad.addColorStop(1, '#dfd0b3');
-  } else if (variant === 'blueprint_mat') {
-    bgGrad.addColorStop(0, '#f2ede0');
-    bgGrad.addColorStop(0.55, '#e5e3d6');
-    bgGrad.addColorStop(1, '#d8d7c6');
-  } else {
-    bgGrad.addColorStop(0, '#f5eee0');
-    bgGrad.addColorStop(0.6, '#eae1cd');
-    bgGrad.addColorStop(1, '#ddd0b7');
-  }
-  g.fillStyle = bgGrad;
-  g.fillRect(-240, -180, 1760, 920);
-  fillPaperGrain(g, -120, -80, 1520, 680, 130 + variant.length * 17, 460, 0.06);
+  _renderCachedLayer(g, `table-bg:${variant}`, -240, -180, 1760, 920, (ctx) => {
+    ctx.save();
+    const bgGrad = ctx.createLinearGradient(0, -40, 1280, 580);
+    if (variant === 'warm_desk') {
+      bgGrad.addColorStop(0, '#f6efe0');
+      bgGrad.addColorStop(0.6, '#ece0c7');
+      bgGrad.addColorStop(1, '#dfd0b3');
+    } else if (variant === 'blueprint_mat') {
+      bgGrad.addColorStop(0, '#f2ede0');
+      bgGrad.addColorStop(0.55, '#e5e3d6');
+      bgGrad.addColorStop(1, '#d8d7c6');
+    } else {
+      bgGrad.addColorStop(0, '#f5eee0');
+      bgGrad.addColorStop(0.6, '#eae1cd');
+      bgGrad.addColorStop(1, '#ddd0b7');
+    }
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(-240, -180, 1760, 920);
+    fillPaperGrain(ctx, -120, -80, 1520, 680, 130 + variant.length * 17, 460, 0.06);
 
-  // Layered cutting mat / workbench board anchored above the walnut lip
-  g.save();
-  g.shadowColor = 'rgba(42,32,20,0.16)';
-  g.shadowBlur = 12;
-  g.shadowOffsetY = 4;
-  if (variant === 'warm_desk') {
-    roundRectPath(g, 56, 94, 1168, 456, 22);
-    g.fillStyle = '#d3dfd4';
-    g.fill();
-    g.shadowColor = 'transparent';
-    g.strokeStyle = '#faf4e6';
-    g.lineWidth = 2.5;
-    g.stroke();
-    // Subtle craft mat corner brackets
-    g.strokeStyle = 'rgba(31,99,86,0.16)';
-    g.lineWidth = 2;
-    g.strokeRect(76, 114, 1128, 416);
-  } else if (variant === 'blueprint_mat') {
-    roundRectPath(g, 52, 94, 1176, 458, 20);
-    g.fillStyle = '#cbdbd2';
-    g.fill();
-    g.shadowColor = 'transparent';
-    g.strokeStyle = '#f8f3e6';
-    g.lineWidth = 2.5;
-    g.stroke();
-    // Subtle precision paper-cut grid ticks
-    g.strokeStyle = 'rgba(28,82,72,0.08)';
-    g.lineWidth = 1.2;
-    for (let gx = 100; gx <= 1180; gx += 64) {
-      g.beginPath();
-      g.moveTo(gx, 110);
-      g.lineTo(gx, 536);
-      g.stroke();
+    ctx.save();
+    ctx.shadowColor = 'rgba(42,32,20,0.16)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 4;
+    if (variant === 'warm_desk') {
+      roundRectPath(ctx, 56, 106, 1168, 442, 22);
+      ctx.fillStyle = '#d3dfd4';
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.strokeStyle = '#faf4e6';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(31,99,86,0.16)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(76, 124, 1128, 404);
+    } else if (variant === 'blueprint_mat') {
+      roundRectPath(ctx, 52, 106, 1176, 444, 20);
+      ctx.fillStyle = '#cbdbd2';
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.strokeStyle = '#f8f3e6';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(28,82,72,0.08)';
+      ctx.lineWidth = 1.2;
+      for (let gx = 100; gx <= 1180; gx += 64) {
+        ctx.beginPath();
+        ctx.moveTo(gx, 120);
+        ctx.lineTo(gx, 536);
+        ctx.stroke();
+      }
+      for (let gy = 148; gy <= 520; gy += 64) {
+        ctx.beginPath();
+        ctx.moveTo(72, gy);
+        ctx.lineTo(1208, gy);
+        ctx.stroke();
+      }
+    } else {
+      roundRectPath(ctx, 48, 106, 1184, 444, 22);
+      ctx.fillStyle = '#ddd4bf';
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.strokeStyle = '#fbf6ea';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      roundRectPath(ctx, 66, 120, 1148, 416, 16);
+      ctx.fillStyle = '#cfdcd4';
+      ctx.fill();
     }
-    for (let gy = 140; gy <= 520; gy += 64) {
-      g.beginPath();
-      g.moveTo(72, gy);
-      g.lineTo(1208, gy);
-      g.stroke();
-    }
-  } else {
-    // Compare stage mat: warm sage-linen double tray
-    roundRectPath(g, 48, 94, 1184, 458, 22);
-    g.fillStyle = '#ddd4bf';
-    g.fill();
-    g.shadowColor = 'transparent';
-    g.strokeStyle = '#fbf6ea';
-    g.lineWidth = 2.5;
-    g.stroke();
-    roundRectPath(g, 66, 110, 1148, 426, 16);
-    g.fillStyle = '#cfdcd4';
-    g.fill();
-  }
-  g.restore();
-  g.restore();
+    ctx.restore();
+    ctx.restore();
+  });
 
   // Screen-pinned bottom dark walnut cardstock desk apron (y=558..720+) guaranteeing
   // crisp white captions and zero bottom blank strip under any shot camera.
   withScreenSpace(c, () => {
-    g.save();
-    g.save();
-    g.shadowColor = 'rgba(26,16,8,0.28)';
-    g.shadowBlur = 10;
-    g.shadowOffsetY = -3;
-    g.fillStyle = '#b48659';
-    g.fillRect(-160, 558, 1600, 14);
-    g.restore();
-    g.fillStyle = '#f7e5c5';
-    g.fillRect(-160, 558, 1600, 2);
+    _renderCachedLayer(g, 'table-apron:walnut', -160, -80, 1600, 880, (ctx) => {
+      ctx.save();
+      ctx.save();
+      ctx.shadowColor = 'rgba(26,16,8,0.28)';
+      ctx.shadowBlur = 10;
+      ctx.shadowOffsetY = -3;
+      ctx.fillStyle = '#b48659';
+      ctx.fillRect(-160, 558, 1600, 14);
+      ctx.restore();
+      ctx.fillStyle = '#f7e5c5';
+      ctx.fillRect(-160, 558, 1600, 2);
 
-    const apronGrad = g.createLinearGradient(0, 572, 0, 740);
-    apronGrad.addColorStop(0, '#63432b');
-    apronGrad.addColorStop(1, '#4c321e');
-    g.fillStyle = apronGrad;
-    g.fillRect(-160, 572, 1600, 220);
-    g.fillStyle = 'rgba(22,12,6,0.34)';
-    g.fillRect(-160, 572, 1600, 4);
-    fillPaperGrain(g, -60, 576, 1400, 150, 389, 220, 0.04);
+      const apronGrad = ctx.createLinearGradient(0, 572, 0, 740);
+      apronGrad.addColorStop(0, '#63432b');
+      apronGrad.addColorStop(1, '#4c321e');
+      ctx.fillStyle = apronGrad;
+      ctx.fillRect(-160, 572, 1600, 220);
+      ctx.fillStyle = 'rgba(22,12,6,0.34)';
+      ctx.fillRect(-160, 572, 1600, 4);
+      fillPaperGrain(ctx, -60, 576, 1400, 150, 389, 220, 0.04);
 
-    const vig = g.createRadialGradient(640, 320, 320, 640, 340, 840);
-    vig.addColorStop(0, 'rgba(62,48,28,0)');
-    vig.addColorStop(1, 'rgba(62,48,28,0.10)');
-    g.fillStyle = vig;
-    g.fillRect(-120, -80, 1520, 880);
-    g.restore();
+      const vig = ctx.createRadialGradient(640, 320, 320, 640, 340, 840);
+      vig.addColorStop(0, 'rgba(62,48,28,0)');
+      vig.addColorStop(1, 'rgba(62,48,28,0.10)');
+      ctx.fillStyle = vig;
+      ctx.fillRect(-120, -80, 1520, 880);
+      ctx.restore();
+    });
   });
 
   c.stage.tracking = prev;
@@ -598,32 +688,37 @@ export function drawPapercutRadialBackdrop(
   const g = c.stage.g;
   const prev = c.stage.tracking;
   c.stage.tracking = false;
-  g.save();
-  const wash = g.createRadialGradient(cx, cy, 70, cx, cy, 860);
-  wash.addColorStop(0, centerColor);
-  wash.addColorStop(1, edgeColor);
-  g.fillStyle = wash;
-  g.fillRect(-240, -180, 1760, 1080);
-  fillPaperGrain(g, -60, -40, 1400, 620, 37, 520, 0.09);
-  g.restore();
+  const rKey = `radial:${edgeColor}:${centerColor}:${Math.round(cx)}:${Math.round(cy)}`;
+  _renderCachedLayer(g, rKey, -240, -180, 1760, 1080, (ctx) => {
+    ctx.save();
+    const wash = ctx.createRadialGradient(cx, cy, 70, cx, cy, 860);
+    wash.addColorStop(0, centerColor);
+    wash.addColorStop(1, edgeColor);
+    ctx.fillStyle = wash;
+    ctx.fillRect(-240, -180, 1760, 1080);
+    fillPaperGrain(ctx, -60, -40, 1400, 620, 37, 520, 0.09);
+    ctx.restore();
+  });
 
   withScreenSpace(c, () => {
-    g.save();
-    g.strokeStyle = 'rgba(255,243,216,0.16)';
-    g.lineWidth = 2;
-    g.strokeRect(44, 108, 1192, 434);
+    _renderCachedLayer(g, 'radial-apron:walnut', -160, 100, 1600, 690, (ctx) => {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,243,216,0.16)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(44, 114, 1192, 428);
 
-    g.fillStyle = '#b88b5a';
-    g.fillRect(-160, 562, 1600, 8);
-    g.fillStyle = 'rgba(255,244,218,0.45)';
-    g.fillRect(-160, 562, 1600, 2);
-    const apron = g.createLinearGradient(0, 570, 0, 720);
-    apron.addColorStop(0, '#462f1f');
-    apron.addColorStop(1, '#2f1e13');
-    g.fillStyle = apron;
-    g.fillRect(-160, 570, 1600, 220);
-    fillPaperGrain(g, 0, 572, 1280, 146, 91, 180, 0.045);
-    g.restore();
+      ctx.fillStyle = '#b88b5a';
+      ctx.fillRect(-160, 562, 1600, 8);
+      ctx.fillStyle = 'rgba(255,244,218,0.45)';
+      ctx.fillRect(-160, 562, 1600, 2);
+      const apron = ctx.createLinearGradient(0, 570, 0, 720);
+      apron.addColorStop(0, '#462f1f');
+      apron.addColorStop(1, '#2f1e13');
+      ctx.fillStyle = apron;
+      ctx.fillRect(-160, 570, 1600, 220);
+      fillPaperGrain(ctx, 0, 572, 1280, 146, 91, 180, 0.045);
+      ctx.restore();
+    });
   });
 
   c.stage.tracking = prev;
@@ -633,6 +728,7 @@ export function drawPapercutClinicBackdrop(c: ShotContext) {
   const g = c.stage.g;
   const prev = c.stage.tracking;
   c.stage.tracking = false;
+  _renderCachedLayer(g, 'clinic-backdrop:v1', -240, -180, 1760, 1080, (g) => {
   g.save();
   const wallGrad = g.createLinearGradient(-80, -40, 1360, 540);
   wallGrad.addColorStop(0, '#f7f1e3');
@@ -764,6 +860,7 @@ export function drawPapercutClinicBackdrop(c: ShotContext) {
   g.fillStyle = vig;
   g.fillRect(-240, -180, 1760, 1080);
   g.restore();
+  });
   c.stage.tracking = prev;
 }
 
@@ -1410,7 +1507,7 @@ export function fitCanvasFontSize(
   return { size: sz, width: w, fits: w <= maxWidth + 0.5 };
 }
 
-function _splitBalancedCardLines(
+export function splitBalancedCardLines(
   g: Pick<CanvasRenderingContext2D, 'save' | 'restore' | 'font' | 'measureText'>,
   label: string,
   availWidth: number,
@@ -1453,13 +1550,13 @@ function _splitBalancedCardLines(
   const line1 = chars.slice(0, bestIdx).join('').trim();
   const line2 = chars.slice(bestIdx).join('').trim();
   if (!line1 || !line2) {
-    const shrunk = fitCanvasFontSize(g, label, minSingleSize, availWidth, { minSize: 11, weight });
+    const shrunk = fitCanvasFontSize(g, label, minSingleSize, availWidth, { minSize: 10, weight });
     return { lines: [label], size: shrunk.size, maxLineWidth: shrunk.width };
   }
 
-  const twoLineStart = Math.min(startSize, 20);
-  const f1 = fitCanvasFontSize(g, line1, twoLineStart, availWidth, { minSize: 12, weight });
-  const f2 = fitCanvasFontSize(g, line2, twoLineStart, availWidth, { minSize: 12, weight });
+  const twoLineStart = Math.min(startSize, 19);
+  const f1 = fitCanvasFontSize(g, line1, twoLineStart, availWidth, { minSize: 10.5, weight });
+  const f2 = fitCanvasFontSize(g, line2, twoLineStart, availWidth, { minSize: 10.5, weight });
   const finalSize = Math.min(f1.size, f2.size);
   const m1 = fitCanvasFontSize(g, line1, finalSize, availWidth, { minSize: finalSize, weight });
   const m2 = fitCanvasFontSize(g, line2, finalSize, availWidth, { minSize: finalSize, weight });
@@ -1470,9 +1567,20 @@ function _splitBalancedCardLines(
   };
 }
 
+function _splitBalancedCardLines(
+  g: Pick<CanvasRenderingContext2D, 'save' | 'restore' | 'font' | 'measureText'>,
+  label: string,
+  availWidth: number,
+  startSize: number,
+  minSingleSize: number,
+  weight: number,
+): { lines: string[]; size: number; maxLineWidth: number } {
+  return splitBalancedCardLines(g, label, availWidth, startSize, minSingleSize, weight);
+}
+
 /**
- * Centered top stage heading pinned to screen coordinates that preserves full grammatical titles
- * while fitting strictly within maxWidth=940 (x=170..1110, clear of top-left brand badge x<146, G11).
+ * Top stage heading pinned to screen coordinates at y=48, x=672 (maxWidth=852 -> x=246..1098),
+ * guaranteed clear of both top-left brandMark (x <= 226) and stage props/mats (y >= 106).
  */
 export function drawFittedStageHeading(
   c: ShotContext,
@@ -1490,22 +1598,20 @@ export function drawFittedStageHeading(
 ): { size: number; width: number; fits: boolean } {
   const baseSz =
     headingText.length > 44
-      ? 31
-      : headingText.length > 24
-        ? 35
-        : headingText.length > 21
-          ? 38
-          : headingText.length > 18
-            ? 41
-            : 44;
-  const fitted = fitCanvasFontSize(c.stage.g, headingText, baseSz, opts.maxWidth ?? 940, {
-    minSize: opts.minSize ?? 20,
+      ? 26
+      : headingText.length > 30
+        ? 29
+        : headingText.length > 20
+          ? 31
+          : 34;
+  const fitted = fitCanvasFontSize(c.stage.g, headingText, baseSz, opts.maxWidth ?? 852, {
+    minSize: opts.minSize ?? 17.5,
     weight: 800,
   });
   if (!c.clean) {
     const fg = opts.dark ? (opts.lightColor ?? '#fff3d8') : (opts.darkColor ?? '#163f3a');
     withScreenSpace(c, () => {
-      c.stage.text(headingText, opts.x ?? 640, opts.y ?? 86, fitted.size, fg, {
+      c.stage.text(headingText, opts.x ?? 672, opts.y ?? 48, fitted.size, fg, {
         weight: 800,
         placement: 'screen',
         owner: opts.owner ?? 'heading',

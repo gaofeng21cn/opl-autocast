@@ -5,17 +5,81 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { bundle, renderMedia, resolveBrowserExecutable, selectComposition } from './remotion_runtime.mjs';
-import { collectRuntimeReceipt } from './runtime_receipt.mjs';
-
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const config = JSON.parse(await fs.readFile(process.argv[2], 'utf8'));
 const project = path.resolve(config.project_root);
+const requestedEngine = String(config.engine || process.env.OPL_RENDER_ENGINE || 'auto').toLowerCase();
+const hasFilmBundle = fsSync.existsSync(path.join(project, config.film_bundle || 'dist/film.js'));
+
+// Dual-track auto-routing:
+// 1) Prefer persistent local Rust `opl-renderd` (/render-local) for zero-overhead single-pass + inline QA
+// 2) Fallback to in-process native Rust-Skia engine (`render_skia_animation.mjs`)
+// 3) Fallback to Remotion (`@remotion/renderer`) for DOM compositions or if Skia fails.
+if (!config.remotion_entry && requestedEngine !== 'remotion' && hasFilmBundle) {
+  if (process.env.OPL_DISABLE_LOCAL_RENDERD !== '1') {
+    const localUrl = (process.env.OPL_LOCAL_RENDERD_URL || 'http://127.0.0.1:18930').replace(/\/+$/, '');
+    try {
+      const hRes = await fetch(`${localUrl}/healthz`, { signal: AbortSignal.timeout(800) });
+      if (hRes.ok) {
+        const hDoc = await hRes.json();
+        if (hDoc?.ok && hDoc?.ready !== false) {
+          const outAbs = path.resolve(config.output);
+          const payload = {
+            project_root: project,
+            audio: path.resolve(config.audio),
+            output: outAbs,
+            fps: Number(config.fps || 24),
+            width: Number(config.width || 1280),
+            height: Number(config.height || 720),
+            clean: Boolean(config.clean || String(config.entry || '').includes('clean=1')),
+            skia_workers: config.skia_workers ?? config.concurrency ?? undefined,
+            skia_gpu: config.skia_gpu === true,
+            codec: config.codec || process.env.OPL_VIDEO_CODEC || 'h264',
+            qa_grid_out: config.qa_grid_out || null,
+            qa_report_out: `${outAbs}.qa_inline.json`,
+          };
+          const headers = { 'Content-Type': 'application/json' };
+          if (process.env.OPL_RENDERD_TOKEN) headers.Authorization = `Bearer ${process.env.OPL_RENDERD_TOKEN}`;
+          const rRes = await fetch(`${localUrl}/render-local`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(Number(config.timeout_sec || 300) * 1000),
+          });
+          if (rRes.ok) {
+            const receipt = await rRes.json();
+            console.log(JSON.stringify(receipt));
+            process.exit(0);
+          }
+          console.error(`[local opl-renderd fallback -> in-proc Skia] HTTP ${rRes.status}`);
+        }
+      }
+    } catch {
+      // Local daemon not running; seamlessly fall through to in-process Skia engine.
+    }
+  }
+  try {
+    const { renderSkiaAnimation } = await import('./render_skia_animation.mjs');
+    const skiaReceipt = await renderSkiaAnimation(config);
+    console.log(JSON.stringify(skiaReceipt));
+    process.exit(0);
+  } catch (err) {
+    if (requestedEngine === 'skia') {
+      throw err;
+    }
+    console.error(`[Skia fallback -> Remotion] ${err?.message || err}`);
+  }
+}
+
+const { bundle, renderMedia, resolveBrowserExecutable, selectComposition } = await import('./remotion_runtime.mjs');
+const { collectRuntimeReceipt } = await import('./runtime_receipt.mjs');
+
 const target = path.resolve(config.output);
 const fps = Number(config.fps || 24);
 const width = Number(config.width || 1280);
@@ -117,7 +181,20 @@ async function readJsonBody(req) {
 async function serveContained(rootReal, rawSubpath, res, onError) {
   const cleanSubpath = rawSubpath.replace(/^\/+/, '') || 'index.html';
   try {
-    const candidate = path.resolve(rootReal, cleanSubpath);
+    let candidate = path.resolve(rootReal, cleanSubpath);
+    if (cleanSubpath === 'audio.wav') {
+      try {
+        await fs.access(candidate);
+      } catch {
+        const m4aAlt = path.resolve(rootReal, 'audio.m4a');
+        try {
+          await fs.access(m4aAlt);
+          candidate = m4aAlt;
+        } catch {
+          // Keep original candidate so standard 404 path runs if neither exists.
+        }
+      }
+    }
     const file = await fs.realpath(candidate);
     const rel = path.relative(rootReal, file);
     if (rel.startsWith('..') || path.isAbsolute(rel)) {
@@ -198,6 +275,7 @@ try {
       codec: 'h264',
       crf: 18,
       pixelFormat: 'yuv420p',
+      hardwareAcceleration: 'if-possible',
       muted: true,
       outputLocation: videoOnly,
       inputProps,
@@ -276,6 +354,7 @@ try {
       codec: 'h264',
       crf: 18,
       pixelFormat: 'yuv420p',
+      hardwareAcceleration: 'if-possible',
       muted: true,
       outputLocation: videoOnly,
       inputProps,
@@ -299,7 +378,14 @@ try {
     '-movflags', '+faststart',
     finalTemp,
   ]);
-  execFileSync('ffmpeg', ['-v', 'error', '-i', finalTemp, '-f', 'null', '-']);
+  const verifyProbe = JSON.parse(
+    execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height', '-of', 'json', finalTemp], {
+      encoding: 'utf8',
+    }),
+  );
+  if (!verifyProbe.streams?.some((s) => s.codec_type === 'video')) {
+    throw Error('输出视频缺少视频流');
+  }
 
   if (retainFrames) {
     const sampleFrames = [...new Set([0, Math.floor(frames / 2), frames - 1])];

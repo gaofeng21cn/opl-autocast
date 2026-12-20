@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
-"""Load VoxCPM2 once and synthesize a private local narration job with 4D acoustic continuity locking."""
+"""Load VoxCPM2 once and synthesize a private local narration job with 4D acoustic continuity locking.
+
+Supports both one-shot CLI mode (`--job job.json`) and persistent single-process worker mode
+(`--daemon-worker`, newline-delimited JSON protocol over stdin/stdout) used by `voxcpm_daemon.py`.
+"""
 
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import json
 import math
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
 CJK_OR_FULLWIDTH_END_RE = re.compile(r"[\u3400-\u9fff。！？；：，、》”’）」』]$")
+PROMPT_CACHE_LRU_MAX = 8
 
 
 def normalize_continuation_prompt_text(prompt_text: str | None) -> str:
@@ -28,8 +35,51 @@ def normalize_continuation_prompt_text(prompt_text: str | None) -> str:
     return val + " "
 
 
+def _configure_cuda_env_before_import() -> None:
+    """Enable persistent TorchInductor FX graph cache & Triton fusion before importing torch."""
+    cache_dir = Path(os.environ.get("TORCHINDUCTOR_CACHE_DIR") or (Path.home() / ".cache/opl_voxcpm_inductor"))
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(cache_dir))
+    os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
+
+def _configure_cuda_runtime_flags(torch_mod: Any) -> None:
+    if not torch_mod.cuda.is_available():
+        return
+    try:
+        torch_mod.set_float32_matmul_precision("high")
+    except Exception:
+        pass
+    try:
+        torch_mod.backends.cuda.matmul.allow_tf32 = True
+        torch_mod.backends.cudnn.allow_tf32 = True
+        torch_mod.backends.cudnn.benchmark = True
+    except Exception:
+        pass
+
+
+def resolve_should_optimize(device: str, runtime_profile: dict[str, Any], num_beats: int) -> bool:
+    """Decide whether to enable VoxCPM2 `torch.compile(mode='reduce-overhead', fullgraph=True)` on CUDA."""
+    if not str(device).startswith("cuda"):
+        return False
+    env_override = os.environ.get("OPL_VOXCPM_OPTIMIZE", "").strip().lower()
+    if env_override in ("1", "true", "yes", "on"):
+        return True
+    if env_override in ("0", "false", "no", "off"):
+        return False
+    if "optimize" in runtime_profile and runtime_profile["optimize"] is not None:
+        return bool(runtime_profile["optimize"])
+    # Cold compile ~48s (cached Inductor hit ~5s) vs eager RTF 0.78 -> compiled RTF 0.34 (breaks even by beat 2).
+    return num_beats >= 3
+
+
 def measure_waveform_f0(audio: np.ndarray, sample_rate: int) -> dict[str, float | int | None]:
-    """Measure sustained F0 contour via normalized autocorrelation + 5-frame median filter."""
+    """Measure sustained F0 contour via vectorized FFT autocorrelation + 5-frame median filter."""
     arr = np.asarray(audio, dtype=np.float64)
     if arr.ndim > 1:
         arr = np.mean(arr, axis=-1)
@@ -51,45 +101,75 @@ def measure_waveform_f0(audio: np.ndarray, sample_rate: int) -> dict[str, float 
     if max_lag <= min_lag + 2:
         return {"voiced_frames": 0, "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
 
-    starts = range(0, len(x) - win + 1, hop)
-    rms = np.array([math.sqrt(float(np.mean(x[i : i + win] ** 2))) for i in starts], dtype=np.float64)
+    x_c = np.ascontiguousarray(x, dtype=np.float64)
+    n_frames = (x_c.size - win) // hop + 1
+    frames = np.lib.stride_tricks.as_strided(
+        x_c, shape=(n_frames, win), strides=(x_c.strides[0] * hop, x_c.strides[0])
+    )
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
     if rms.size == 0 or float(np.max(rms)) < 1e-5:
         return {"voiced_frames": 0, "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
 
     thr = max(0.012, float(np.percentile(rms, 85)) * 0.22)
-    f0s: list[float] = []
-    for idx, i in enumerate(starts):
-        if rms[idx] < thr:
-            continue
-        frame = x[i : i + win]
-        frame = frame - float(np.mean(frame))
-        ac = np.correlate(frame, frame, mode="full")[win - 1 :]
-        if ac[0] <= 1e-9:
-            continue
-        sub = ac[min_lag : max_lag + 1] / ac[0]
-        if sub.size == 0:
-            continue
-        k = int(np.argmax(sub))
-        if sub[k] >= 0.45:
-            lag = float(min_lag + k)
-            if 0 < k < sub.size - 1:
-                denom = float(sub[k - 1] - 2.0 * sub[k] + sub[k + 1])
-                if abs(denom) > 1e-9:
-                    lag += float(0.5 * (sub[k - 1] - sub[k + 1]) / denom)
-            f0 = sr / max(1.0, lag)
-            if 85.0 <= f0 <= 520.0:
-                f0s.append(float(f0))
+    active_frames = frames[rms >= thr]
+    if active_frames.shape[0] < 5:
+        return {"voiced_frames": int(active_frames.shape[0]), "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
 
-    if len(f0s) < 5:
-        return {"voiced_frames": len(f0s), "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
+    # Batched Wiener-Khinchin autocorrelation (exact linear autocorrelation via zero-padded FFT).
+    centered = active_frames - np.mean(active_frames, axis=1, keepdims=True)
+    n_fft = 1 << (2 * win - 1).bit_length()
+    spec = np.fft.rfft(centered, n=n_fft, axis=1)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft, axis=1)[:, :win]
 
-    raw = np.asarray(f0s, dtype=np.float64)
-    med5 = np.array(
-        [float(np.median(raw[max(0, j - 2) : min(len(raw), j + 3)])) for j in range(len(raw))],
-        dtype=np.float64,
-    )
+    ac0 = ac[:, 0]
+    valid_energy = ac0 > 1e-9
+    if not np.any(valid_energy):
+        return {"voiced_frames": 0, "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
+
+    ac_v = ac[valid_energy]
+    ac0_v = ac0[valid_energy][:, None]
+    sub = ac_v[:, min_lag : max_lag + 1] / ac0_v
+    if sub.shape[1] == 0:
+        return {"voiced_frames": 0, "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
+
+    peak_idx = np.argmax(sub, axis=1)
+    row_idx = np.arange(sub.shape[0])
+    peak_val = sub[row_idx, peak_idx]
+    voiced_sel = peak_val >= 0.45
+    if not np.any(voiced_sel):
+        return {"voiced_frames": 0, "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
+
+    sub_ok = sub[voiced_sel]
+    k_ok = peak_idx[voiced_sel]
+    lag = (min_lag + k_ok).astype(np.float64)
+    interp_mask = (k_ok > 0) & (k_ok < (sub_ok.shape[1] - 1))
+    if np.any(interp_mask):
+        r_idx = np.nonzero(interp_mask)[0]
+        kk = k_ok[interp_mask]
+        y_m1 = sub_ok[r_idx, kk - 1]
+        y_0 = sub_ok[r_idx, kk]
+        y_p1 = sub_ok[r_idx, kk + 1]
+        denom = y_m1 - 2.0 * y_0 + y_p1
+        safe = np.abs(denom) > 1e-9
+        delta = np.zeros_like(denom)
+        delta[safe] = 0.5 * (y_m1[safe] - y_p1[safe]) / denom[safe]
+        lag[interp_mask] = lag[interp_mask] + delta
+
+    f0_arr = sr / np.maximum(1.0, lag)
+    raw = f0_arr[(f0_arr >= 85.0) & (f0_arr <= 520.0)]
+    if raw.size < 5:
+        return {"voiced_frames": int(raw.size), "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
+
+    # Exact 5-frame median filter with boundary clamping matching legacy behavior.
+    med5 = np.empty_like(raw)
+    n_raw = raw.size
+    for j in range(n_raw):
+        lo = 0 if j < 2 else j - 2
+        hi = n_raw if j + 3 > n_raw else j + 3
+        med5[j] = np.median(raw[lo:hi])
+
     return {
-        "voiced_frames": int(len(med5)),
+        "voiced_frames": int(n_raw),
         "f0_med": round(float(np.median(med5)), 1),
         "f0_p10": round(float(np.percentile(med5, 10)), 1),
         "f0_p90": round(float(np.percentile(med5, 90)), 1),
@@ -230,7 +310,6 @@ def score_f0_guard(
             penalty += (jump_st - max_jump) * 18.0
             reasons.append(f"beat_jump={jump_st:.2f}st>{max_jump:.2f}st")
 
-    # Adjacent-sentence pitch continuity check (blocks -2st -> +2st = 4st consecutive swings)
     if prev_stats and prev_stats.get("f0_med") and med > 0:
         prev_med = float(prev_stats["f0_med"])
         if prev_med > 0:
@@ -239,7 +318,6 @@ def score_f0_guard(
                 penalty += (adj_st - max_adj_jump) * 20.0
                 reasons.append(f"adj_jump={adj_st:.2f}st>{max_adj_jump:.2f}st")
 
-    # Spectral tilt & 16-band vocal-tract timbre continuity checks
     cur_tilt = stats.get("spectral_tilt_db")
     cur_tvec = stats.get("timbre_vec")
     for label, ref_s in (("adj", prev_stats), ("anc", anchor_stats)):
@@ -331,74 +409,42 @@ def build_target_text(model_text: str, direction: str | None, prompt_text: str |
     return model_text
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--job", type=Path, required=True)
-    args = parser.parse_args()
-    job = json.loads(args.job.read_text(encoding="utf-8"))
+def _file_sig(path_str: str | None) -> tuple[str, int, int] | None:
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if not p.is_file():
+        return None
+    st = p.stat()
+    return (os.path.abspath(str(p)), int(st.st_mtime_ns), int(st.st_size))
 
-    runtime_profile = job.get("runtime_profile", {})
-    # MPS reads these at initialization, so apply them before importing Torch.
-    for key in ("low", "high"):
-        ratio = runtime_profile.get(f"mps_{key}_watermark_ratio")
-        if ratio is not None:
-            os.environ[f"PYTORCH_MPS_{key.upper()}_WATERMARK_RATIO"] = str(float(ratio))
-    if runtime_profile.get("normalize", False):
-        raise ValueError("Cached VoxCPM generation requires normalize=false")
-    started = time.perf_counter()
 
-    import soundfile as sf
-    import torch
-    from voxcpm import VoxCPM
+def _lru_get_prompt_bundle(
+    model: Any,
+    lru: OrderedDict[tuple[Any, ...], dict[str, Any]],
+    *,
+    reference: str,
+    prompt_wav: str | None,
+    prompt_text: str,
+    sf_mod: Any,
+) -> tuple[dict[str, Any], bool]:
+    ref_sig = _file_sig(reference)
+    pw_sig = _file_sig(prompt_wav) if (prompt_text and prompt_wav) else None
+    key = (ref_sig, pw_sig, prompt_text if (prompt_text and prompt_wav) else "")
+    cached = lru.get(key)
+    if cached is not None:
+        lru.move_to_end(key)
+        return cached, True
 
-    device = job.get("device") or (
-        "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-    )
-    model = VoxCPM.from_pretrained(
-        job["model_root"],
-        load_denoiser=bool(runtime_profile.get("load_denoiser", False)),
-        optimize=bool(runtime_profile.get("optimize", False)),
-        device=device,
-    )
-    reference = job["reference"]
-    raw_prompt_text = (job.get("prompt_text") or "").strip()
-    prompt_text = normalize_continuation_prompt_text(raw_prompt_text)
-    prompt_wav = job.get("prompt_wav_path") or (reference if raw_prompt_text else None)
-    direction = (job.get("direction") or "").strip() or (
-        "Professional science education narration, clear and composed."
-    )
-    job_primary_lang = str(job.get("language") or "zh").strip().lower().split("-")[0]
-    auto_lang_continuation = bool(runtime_profile.get("auto_lang_continuation", True))
-    seed = int(job.get("seed", 1601))
-    settings = {
-        "cfg_value": float(runtime_profile.get("cfg_value", 2.0)),
-        "inference_timesteps": int(runtime_profile.get("inference_timesteps", 10)),
-        "max_len": int(runtime_profile.get("max_len", 4096)),
-        "retry_badcase": bool(runtime_profile.get("retry_badcase", False)),
-    }
-    if "retry_badcase_max_times" in runtime_profile:
-        settings["retry_badcase_max_times"] = int(runtime_profile["retry_badcase_max_times"])
-    if "retry_badcase_ratio_threshold" in runtime_profile:
-        settings["retry_badcase_ratio_threshold"] = float(runtime_profile["retry_badcase_ratio_threshold"])
-
-    ref_audio, ref_sr = sf.read(reference, dtype="float32")
+    ref_audio, ref_sr = sf_mod.read(reference, dtype="float32")
     ref_stats = measure_waveform_acoustics(ref_audio, int(ref_sr))
     ref_f0_med = ref_stats.get("f0_med")
     prompt_anchor_stats: dict[str, Any] | None = None
     if prompt_wav and Path(prompt_wav).is_file() and os.path.abspath(prompt_wav) != os.path.abspath(reference):
-        p_audio, p_sr = sf.read(prompt_wav, dtype="float32")
+        p_audio, p_sr = sf_mod.read(prompt_wav, dtype="float32")
         prompt_anchor_stats = measure_waveform_acoustics(p_audio, int(p_sr))
         if prompt_anchor_stats.get("f0_med"):
             ref_f0_med = prompt_anchor_stats["f0_med"]
-
-    f0_guard_enabled = bool(runtime_profile.get("f0_guard", True))
-    f0_limits = resolve_f0_guard_limits(ref_f0_med, runtime_profile)
-
-    def sync() -> None:
-        if device.startswith("cuda") and torch.cuda.is_available():
-            torch.cuda.synchronize()
-        elif device.startswith("mps") and hasattr(torch, "mps") and torch.backends.mps.is_available():
-            torch.mps.synchronize()
 
     if prompt_text and prompt_wav:
         prompt_cache = model.tts_model.build_prompt_cache(
@@ -410,28 +456,113 @@ def main() -> None:
     else:
         prompt_cache = model.tts_model.build_prompt_cache(reference_wav_path=reference)
         ref_only_prompt_cache = prompt_cache
-    sync()
-    print(
-        json.dumps(
-            {
-                "status": "model_and_reference_ready",
-                "reference_encodings": 1,
-                "clone_mode": prompt_cache.get("mode", "reference"),
-                "auto_lang_continuation": auto_lang_continuation,
-                "ref_f0_med": ref_f0_med,
-                "f0_guard": f0_guard_enabled,
-                "f0_limits": f0_limits if f0_guard_enabled else None,
-                "seconds": round(time.perf_counter() - started, 3),
-                "device": device,
-                "mps_watermarks": {
-                    key: os.environ.get(f"PYTORCH_MPS_{key.upper()}_WATERMARK_RATIO")
-                    for key in ("low", "high")
-                },
-            },
-            ensure_ascii=False,
-        ),
-        flush=True,
+
+    bundle = {
+        "prompt_cache": prompt_cache,
+        "ref_only_prompt_cache": ref_only_prompt_cache,
+        "ref_f0_med": ref_f0_med,
+        "prompt_anchor_stats": prompt_anchor_stats,
+    }
+    lru[key] = bundle
+    while len(lru) > PROMPT_CACHE_LRU_MAX:
+        lru.popitem(last=False)
+    return bundle, False
+
+
+def _sync_device(torch_mod: Any, device: str) -> None:
+    if device.startswith("cuda") and torch_mod.cuda.is_available():
+        torch_mod.cuda.synchronize()
+    elif device.startswith("mps") and hasattr(torch_mod, "mps") and torch_mod.backends.mps.is_available():
+        torch_mod.mps.synchronize()
+
+
+def _mark_cudagraph_step(torch_mod: Any, device: str) -> None:
+    if device.startswith("cuda") and hasattr(torch_mod, "compiler") and hasattr(torch_mod.compiler, "cudagraph_mark_step_begin"):
+        try:
+            torch_mod.compiler.cudagraph_mark_step_begin()
+        except Exception:
+            pass
+
+
+def synthesize_job_with_model(
+    model: Any,
+    job: dict[str, Any],
+    *,
+    device: str,
+    prompt_cache_lru: OrderedDict[tuple[Any, ...], dict[str, Any]] | None = None,
+    emit_fn: Callable[[dict[str, Any]], None] | None = None,
+    load_seconds: float = 0.0,
+    optimized: bool = False,
+) -> dict[str, Any]:
+    """Synthesize all beats in `job` using an already-loaded VoxCPM2 model & bounded prompt_cache LRU."""
+    import soundfile as sf
+    import torch
+
+    started_job = time.perf_counter()
+    runtime_profile = job.get("runtime_profile", {})
+    if runtime_profile.get("normalize", False):
+        raise ValueError("Cached VoxCPM generation requires normalize=false")
+
+    lru = prompt_cache_lru if prompt_cache_lru is not None else OrderedDict()
+    reference = job["reference"]
+    raw_prompt_text = (job.get("prompt_text") or "").strip()
+    prompt_text = normalize_continuation_prompt_text(raw_prompt_text)
+    prompt_wav = job.get("prompt_wav_path") or (reference if raw_prompt_text else None)
+    direction = (job.get("direction") or "").strip() or (
+        "Professional science education narration, clear and composed."
     )
+    job_primary_lang = str(job.get("language") or "zh").strip().lower().split("-")[0]
+    auto_lang_continuation = bool(runtime_profile.get("auto_lang_continuation", True))
+    seed = int(job.get("seed", 1601))
+    settings: dict[str, Any] = {
+        "cfg_value": float(runtime_profile.get("cfg_value", 2.0)),
+        "inference_timesteps": int(runtime_profile.get("inference_timesteps", 10)),
+        "max_len": int(runtime_profile.get("max_len", 4096)),
+        "retry_badcase": bool(runtime_profile.get("retry_badcase", False)),
+    }
+    if "retry_badcase_max_times" in runtime_profile:
+        settings["retry_badcase_max_times"] = int(runtime_profile["retry_badcase_max_times"])
+    if "retry_badcase_ratio_threshold" in runtime_profile:
+        settings["retry_badcase_ratio_threshold"] = float(runtime_profile["retry_badcase_ratio_threshold"])
+
+    t_pc = time.perf_counter()
+    pc_bundle, cache_hit = _lru_get_prompt_bundle(
+        model,
+        lru,
+        reference=reference,
+        prompt_wav=prompt_wav,
+        prompt_text=prompt_text,
+        sf_mod=sf,
+    )
+    prompt_cache = pc_bundle["prompt_cache"]
+    ref_only_prompt_cache = pc_bundle["ref_only_prompt_cache"]
+    ref_f0_med = pc_bundle["ref_f0_med"]
+    prompt_anchor_stats = pc_bundle["prompt_anchor_stats"]
+    _sync_device(torch, device)
+
+    f0_guard_enabled = bool(runtime_profile.get("f0_guard", True))
+    f0_limits = resolve_f0_guard_limits(ref_f0_med, runtime_profile)
+
+    ready_evt = {
+        "status": "model_and_reference_ready",
+        "reference_encodings": 0 if cache_hit else 1,
+        "prompt_cache_hit": cache_hit,
+        "clone_mode": prompt_cache.get("mode", "reference"),
+        "auto_lang_continuation": auto_lang_continuation,
+        "ref_f0_med": ref_f0_med,
+        "f0_guard": f0_guard_enabled,
+        "f0_limits": f0_limits if f0_guard_enabled else None,
+        "optimize": optimized,
+        "load_seconds": round(load_seconds, 3),
+        "seconds": round(time.perf_counter() - t_pc + load_seconds, 3),
+        "device": device,
+        "mps_watermarks": {
+            key: os.environ.get(f"PYTORCH_MPS_{key.upper()}_WATERMARK_RATIO")
+            for key in ("low", "high")
+        },
+    }
+    if emit_fn is not None:
+        emit_fn(ready_evt)
 
     sample_rate = int(model.tts_model.sample_rate)
     pitch_shift_ratio = float(job.get("pitch_shift_ratio", 1.0))
@@ -444,8 +575,14 @@ def main() -> None:
         lang_anchor_stats[job_primary_lang] = prompt_anchor_stats
     lang_dynamic_caches: dict[str, dict[str, Any]] = {}
 
+    beat_events: list[dict[str, Any]] = []
+    total_audio_s = 0.0
+    total_attempts = 0
+    rerolled_count = 0
+    outputs_written: list[str] = []
+
     for beat in job["beats"]:
-        started = time.perf_counter()
+        t_b = time.perf_counter()
         model_text = beat.get("model_text", beat.get("text", ""))
         beat_direction = (beat.get("direction") or "").strip() or direction
         beat_lang = str(beat.get("lang") or job_primary_lang).strip().lower().split("-")[0]
@@ -464,7 +601,16 @@ def main() -> None:
                 used_dynamic_anchor = True
             else:
                 if ref_only_prompt_cache is None:
-                    ref_only_prompt_cache = model.tts_model.build_prompt_cache(reference_wav_path=reference)
+                    ref_only_bundle, _ = _lru_get_prompt_bundle(
+                        model,
+                        lru,
+                        reference=reference,
+                        prompt_wav=None,
+                        prompt_text="",
+                        sf_mod=sf,
+                    )
+                    ref_only_prompt_cache = ref_only_bundle["prompt_cache"]
+                    pc_bundle["ref_only_prompt_cache"] = ref_only_prompt_cache
                 active_prompt_cache = ref_only_prompt_cache
                 effective_pt_for_target = ""
         else:
@@ -489,11 +635,11 @@ def main() -> None:
                 )
             torch.manual_seed(attempt_seed)
             np.random.seed(attempt_seed)
-            sync()
+            _mark_cudagraph_step(torch, device)
             wav, _, pred_feat = model.tts_model.generate_with_prompt_cache(
                 target_text=prompt, prompt_cache=active_prompt_cache, **attempt_settings
             )
-            audio = wav.squeeze(0).cpu().numpy()
+            audio = wav.squeeze(0).detach().cpu().numpy()
             pred_feat_cpu = pred_feat.detach().cpu() if pred_feat is not None else None
             del wav, pred_feat
             if not audio.size or not np.isfinite(audio).all() or np.max(np.abs(audio)) < 1e-6:
@@ -513,8 +659,6 @@ def main() -> None:
         assert best_candidate is not None
         best_penalty, best_audio, best_ac, best_reasons, _, best_feat_cpu = best_candidate
 
-        # Promote the first clean isolated-reference utterance of `beat_lang` into a `ref_continuation` anchor
-        # so Beat 2..N of that language lock onto identical pitch register, spectral tilt, and speaking cadence.
         raw_dur_s = float(best_audio.size) / float(max(1, sample_rate))
         if (
             auto_lang_continuation
@@ -545,42 +689,211 @@ def main() -> None:
 
         output = Path(beat["output"])
         output.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = output.with_name(f".{output.name}.tmp.{os.getpid()}")
         if abs(pitch_shift_ratio - 1.0) > 1e-4:
             raw_out = output.with_name(f".{output.stem}.raw{output.suffix}")
             sf.write(raw_out, best_audio, sample_rate)
             tempo = 1.0 / pitch_shift_ratio
             filt = f"asetrate={sample_rate}*{pitch_shift_ratio:.8f},aresample={sample_rate},atempo={tempo:.8f}"
             subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", str(raw_out), "-af", filt, "-c:a", "pcm_s16le", str(output)],
+                ["ffmpeg", "-y", "-v", "error", "-i", str(raw_out), "-af", filt, "-c:a", "pcm_s16le", str(tmp_out)],
                 check=True,
             )
             raw_out.unlink(missing_ok=True)
+            os.replace(tmp_out, output)
         else:
-            sf.write(output, best_audio, sample_rate)
+            sf.write(tmp_out, best_audio, sample_rate)
+            os.replace(tmp_out, output)
+
+        final_dur_s = float(best_audio.size) / float(max(1, sample_rate))
+        total_audio_s += final_dur_s
+        total_attempts += attempts_used
+        if attempts_used > 1:
+            rerolled_count += 1
+        outputs_written.append(str(output))
         del best_audio, best_feat_cpu
-        sync()
-        print(
-            json.dumps(
-                {
-                    "beat": beat["id"],
-                    "lang": beat_lang,
-                    "clone_mode": active_prompt_cache.get("mode", "reference"),
-                    "status": "synthesized",
-                    "sample_rate": sample_rate,
-                    "f0_med": best_ac.get("f0_med"),
-                    "f0_p98": best_ac.get("f0_p98"),
-                    "spectral_tilt_db": best_ac.get("spectral_tilt_db"),
-                    "active_rms_db": best_ac.get("active_rms_db"),
-                    "attempts": attempts_used,
-                    "rerolled": attempts_used > 1,
-                    "f0_penalty": best_penalty,
-                    "f0_guard_reasons": best_reasons,
-                    "seconds": round(time.perf_counter() - started, 3),
-                },
-                ensure_ascii=False,
-            ),
-            flush=True,
-        )
+        _sync_device(torch, device)
+
+        b_evt = {
+            "beat": beat["id"],
+            "lang": beat_lang,
+            "clone_mode": active_prompt_cache.get("mode", "reference"),
+            "status": "synthesized",
+            "sample_rate": sample_rate,
+            "duration_seconds": round(final_dur_s, 3),
+            "f0_med": best_ac.get("f0_med"),
+            "f0_p98": best_ac.get("f0_p98"),
+            "spectral_tilt_db": best_ac.get("spectral_tilt_db"),
+            "active_rms_db": best_ac.get("active_rms_db"),
+            "attempts": attempts_used,
+            "rerolled": attempts_used > 1,
+            "f0_penalty": best_penalty,
+            "f0_guard_reasons": best_reasons,
+            "seconds": round(time.perf_counter() - t_b, 3),
+        }
+        beat_events.append(b_evt)
+        if emit_fn is not None:
+            emit_fn(b_evt)
+
+    elapsed_gen_s = time.perf_counter() - started_job
+    return {
+        "ok": True,
+        "beats_count": len(beat_events),
+        "outputs": outputs_written,
+        "total_audio_seconds": round(total_audio_s, 3),
+        "synthesis_seconds": round(elapsed_gen_s, 3),
+        "rtf": round(elapsed_gen_s / max(0.01, total_audio_s), 3) if total_audio_s > 0 else 0.0,
+        "total_attempts": total_attempts,
+        "rerolled_count": rerolled_count,
+        "prompt_cache_hit": cache_hit,
+        "optimize": optimized,
+        "load_seconds": round(load_seconds, 3),
+        "beats": beat_events,
+    }
+
+
+def _load_model_for_job(model_root: str, runtime_profile: dict[str, Any], device: str, num_beats: int):
+    if device.startswith("cuda"):
+        _configure_cuda_env_before_import()
+    import torch
+    from voxcpm import VoxCPM
+
+    if device.startswith("cuda"):
+        _configure_cuda_runtime_flags(torch)
+    use_opt = resolve_should_optimize(device, runtime_profile, num_beats)
+    t0 = time.perf_counter()
+    model = VoxCPM.from_pretrained(
+        model_root,
+        load_denoiser=bool(runtime_profile.get("load_denoiser", False)),
+        optimize=use_opt,
+        device=device,
+    )
+    _sync_device(torch, device)
+    return model, use_opt, time.perf_counter() - t0
+
+
+def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool) -> None:
+    """Serve sequential shard requests over stdin/stdout JSON lines inside one isolated CUDA process."""
+    # Preserve real stdout strictly for JSON-RPC frames; divert library prints/tqdm to stderr.
+    proto_out = sys.stdout
+    sys.stdout = sys.stderr
+
+    def send(obj: dict[str, Any]) -> None:
+        proto_out.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        proto_out.flush()
+
+    if device.startswith("cuda"):
+        _configure_cuda_env_before_import()
+    import torch
+    from voxcpm import VoxCPM
+
+    if device.startswith("cuda"):
+        _configure_cuda_runtime_flags(torch)
+    t0 = time.perf_counter()
+    model = VoxCPM.from_pretrained(
+        model_root,
+        load_denoiser=False,
+        optimize=bool(optimize_flag and device.startswith("cuda")),
+        device=device,
+    )
+    _sync_device(torch, device)
+    load_s = time.perf_counter() - t0
+    lru: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+    send({
+        "event": "ready",
+        "pid": os.getpid(),
+        "device": device,
+        "optimize": bool(optimize_flag and device.startswith("cuda")),
+        "load_seconds": round(load_s, 3),
+    })
+
+    for line in sys.stdin:
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            req = json.loads(raw)
+        except Exception as exc:
+            send({"event": "error", "error": f"bad_json: {exc}"})
+            continue
+        cmd = req.get("cmd")
+        if cmd == "shutdown":
+            send({"event": "bye"})
+            break
+        if cmd == "ping":
+            send({"event": "pong", "pid": os.getpid(), "cache_entries": len(lru)})
+            continue
+        if cmd == "clear_cache":
+            lru.clear()
+            send({"event": "cleared"})
+            continue
+        if cmd == "synthesize":
+            req_id = req.get("req_id")
+            job = req.get("job") or {}
+            try:
+                receipt = synthesize_job_with_model(
+                    model,
+                    job,
+                    device=device,
+                    prompt_cache_lru=lru,
+                    emit_fn=None,
+                    load_seconds=0.0,
+                    optimized=bool(optimize_flag and device.startswith("cuda")),
+                )
+                send({"event": "done", "req_id": req_id, "receipt": receipt})
+            except Exception as exc:
+                import traceback
+                send({
+                    "event": "done",
+                    "req_id": req_id,
+                    "receipt": {"ok": False, "error": repr(exc), "traceback": traceback.format_exc()[-1500:]},
+                })
+        else:
+            send({"event": "error", "error": f"unknown_cmd: {cmd}"})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--job", type=Path)
+    parser.add_argument("--daemon-worker", action="store_true")
+    parser.add_argument("--model-root", type=str)
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--optimize", type=int, default=1)
+    args = parser.parse_args()
+
+    if args.daemon_worker:
+        if not args.model_root:
+            raise SystemExit("--model-root is required with --daemon-worker")
+        _run_daemon_worker_loop(args.model_root, args.device, bool(args.optimize))
+        return
+
+    if not args.job:
+        raise SystemExit("--job is required")
+    job = json.loads(args.job.read_text(encoding="utf-8"))
+    runtime_profile = job.get("runtime_profile", {})
+    # MPS reads these at initialization, so apply them before importing Torch.
+    for key in ("low", "high"):
+        ratio = runtime_profile.get(f"mps_{key}_watermark_ratio")
+        if ratio is not None:
+            os.environ[f"PYTORCH_MPS_{key.upper()}_WATERMARK_RATIO"] = str(float(ratio))
+
+    import torch
+
+    device = job.get("device") or (
+        "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+    )
+    model, used_opt, load_s = _load_model_for_job(
+        job["model_root"], runtime_profile, device, len(job.get("beats") or [])
+    )
+    synthesize_job_with_model(
+        model,
+        job,
+        device=device,
+        prompt_cache_lru=OrderedDict(),
+        emit_fn=lambda evt: print(json.dumps(evt, ensure_ascii=False), flush=True),
+        load_seconds=load_s,
+        optimized=used_opt,
+    )
 
 
 if __name__ == "__main__":

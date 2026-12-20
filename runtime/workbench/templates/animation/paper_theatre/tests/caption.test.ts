@@ -110,7 +110,8 @@ export function draw(text, background, time = 1) {
         assert.ok(fills.every((c: any, i:number) => c.x === 640 && c.y === 662-(lines.length-1-i)*52));
         assert.ok(fills.every((c: any) => c.font.startsWith("bold 38px") || c.font.startsWith("700 38px")));
         assert.ok(fills.every((c: any) => c.color === (row.background === "#263733" ? "#fffdf5" : "#081715")));
-        assert.equal(row.samples.length,lines.length*5, "sample each line's real background");
+        assert.equal(row.samples.length, lines.length, "sample each line's real background strip once");
+        assert.ok(row.samples.every((s: any) => s.w >= 640 && s.h === 1), "each line strip must cover 25%-75% stage width");
         assert.equal(row.bands,lines.length, "real pixels must occupy separate line bands");
         assert.ok(row.pixels > 0);
         assert.equal(row.escaped,0, "returned bounds must include all glyph and stroke pixels");

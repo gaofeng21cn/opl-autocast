@@ -6,11 +6,17 @@ import argparse
 import array
 import json
 import math
+import os
 import shutil
 import statistics
 import subprocess
 import wave
 from pathlib import Path
+
+try:
+    import numpy as _np
+except Exception:  # pragma: no cover
+    _np = None  # type: ignore[assignment]
 
 
 AUDIO_HEADERS = (b"RIFF", b"fLaC", b"OggS")
@@ -35,35 +41,71 @@ def measure(path: Path, start=None, end=None) -> dict:
     return {key: float(data[key]) for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")}
 
 
-def _measure_active_speech_rms_and_peak(path: Path) -> dict[str, float] | None:
-    """Measure clip duration, sample peak (dBFS), and active-speech RMS (dBFS) for short-clip leveling."""
-    samples = array.array("h")
-    rate = 24000
+def _read_pcm16_mono(path: Path) -> tuple[bytes, int, int, int] | None:
+    """Return `(raw_frames, rate, ch, nframes)` if `path` is a standard 16-bit PCM mono/stereo WAV."""
     try:
         with wave.open(str(path), "rb") as wf:
             if wf.getsampwidth() == 2 and wf.getnchannels() in (1, 2) and wf.getnframes() > 0:
-                rate = wf.getframerate()
-                ch = wf.getnchannels()
-                raw = array.array("h")
-                raw.frombytes(wf.readframes(wf.getnframes()))
-                if ch == 2:
-                    samples = array.array("h", [int((raw[i] + raw[i + 1]) // 2) for i in range(0, len(raw) - 1, 2)])
-                else:
-                    samples = raw
+                return wf.readframes(wf.getnframes()), wf.getframerate(), wf.getnchannels(), wf.getnframes()
     except (wave.Error, OSError, EOFError):
-        samples = array.array("h")
+        return None
+    return None
 
-    if not samples:
+
+def _measure_active_speech_rms_and_peak(path: Path) -> dict[str, float] | None:
+    """Measure clip duration, sample peak (dBFS), and active-speech RMS (dBFS) for short-clip leveling."""
+    pcm = _read_pcm16_mono(path)
+    rate = 24000
+    raw_bytes = b""
+    ch = 1
+    if pcm is not None:
+        raw_bytes, rate, ch, _ = pcm
+    else:
         try:
-            payload = subprocess.check_output(
+            raw_bytes = subprocess.check_output(
                 ["ffmpeg", "-v", "error", "-i", str(path), "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", "-"],
                 stderr=subprocess.PIPE,
             )
-            samples.frombytes(payload)
             rate = 24000
+            ch = 1
         except (subprocess.SubprocessError, OSError):
             return None
 
+    if _np is not None:
+        arr = _np.frombuffer(raw_bytes, dtype=_np.int16)
+        if ch == 2:
+            arr = ((arr[0::2].astype(_np.int32) + arr[1::2].astype(_np.int32)) // 2).astype(_np.int16)
+        if arr.size < max(64, int(rate * 0.05)):
+            return None
+        dur_s = arr.size / float(rate)
+        max_abs = int(_np.max(_np.abs(arr.astype(_np.int32))))
+        if max_abs <= 1:
+            return None
+        peak_dbfs = 20.0 * math.log10(max_abs / 32768.0)
+
+        win = max(32, int(round(rate * 0.010)))
+        n_win = arr.size // win
+        if n_win < 1:
+            return None
+        blocks = arr[: n_win * win].reshape(n_win, win).astype(_np.float64)
+        env = _np.sqrt(_np.mean(blocks * blocks, axis=1))
+        p85 = float(_np.sort(env)[int(0.85 * (env.size - 1))])
+        thr = max(32.0, p85 * 0.22)
+        active = env[env >= thr]
+        if active.size == 0:
+            return None
+        mean_rms = float(_np.mean(active))
+        active_rms_db = 20.0 * math.log10(max(1.0, mean_rms) / 32768.0)
+        return {
+            "duration_s": round(dur_s, 3),
+            "active_rms_db": round(active_rms_db, 3),
+            "peak_dbfs": round(peak_dbfs, 3),
+        }
+
+    samples = array.array("h")
+    samples.frombytes(raw_bytes)
+    if ch == 2:
+        samples = array.array("h", [int((samples[i] + samples[i + 1]) // 2) for i in range(0, len(samples) - 1, 2)])
     if len(samples) < max(64, int(rate * 0.05)):
         return None
     dur_s = len(samples) / float(rate)
@@ -73,25 +115,50 @@ def _measure_active_speech_rms_and_peak(path: Path) -> dict[str, float] | None:
     peak_dbfs = 20.0 * math.log10(max_abs / 32768.0)
 
     win = max(32, int(round(rate * 0.010)))
-    env = [
+    env_list = [
         math.sqrt(sum(int(x) * int(x) for x in samples[i : i + win]) / win)
         for i in range(0, len(samples) - win + 1, win)
     ]
-    if not env:
+    if not env_list:
         return None
-    sorted_env = sorted(env)
+    sorted_env = sorted(env_list)
     p85 = sorted_env[int(0.85 * (len(sorted_env) - 1))]
     thr = max(32.0, p85 * 0.22)
-    active = [v for v in env if v >= thr]
-    if not active:
+    active_list = [v for v in env_list if v >= thr]
+    if not active_list:
         return None
-    mean_rms = sum(active) / len(active)
+    mean_rms = sum(active_list) / len(active_list)
     active_rms_db = 20.0 * math.log10(max(1.0, mean_rms) / 32768.0)
     return {
         "duration_s": round(dur_s, 3),
         "active_rms_db": round(active_rms_db, 3),
         "peak_dbfs": round(peak_dbfs, 3),
     }
+
+
+def _apply_linear_gain_pcm16_fast(source: Path, output: Path, gain_db: float) -> bool:
+    """Apply pure linear gain in memory via numpy for standard 16-bit PCM WAVs (<1ms)."""
+    if _np is None:
+        return False
+    pcm = _read_pcm16_mono(source)
+    if pcm is None:
+        return False
+    raw_bytes, rate, ch, _ = pcm
+    gain = 10.0 ** (gain_db / 20.0)
+    arr = _np.frombuffer(raw_bytes, dtype=_np.int16).astype(_np.float64)
+    scaled = _np.clip(_np.rint(arr * gain), -32768.0, 32767.0).astype(_np.int16)
+    tmp = output.with_name(f".{output.name}.tmp.{os.getpid()}")
+    try:
+        with wave.open(str(tmp), "wb") as wf:
+            wf.setnchannels(ch)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            wf.writeframes(scaled.tobytes())
+        os.replace(tmp, output)
+        return True
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
 
 
 def level_beat(
@@ -111,27 +178,33 @@ def level_beat(
         return {"leveled": False, "reason": "non_audio_header", "gain_db": 0.0}
 
     rms_info = _measure_active_speech_rms_and_peak(source)
-    values = measure(source)
-    ebur_finite = math.isfinite(values["input_i"]) and math.isfinite(values["input_tp"]) and values["input_i"] > -65.0
     short_clip = rms_info is not None and rms_info["duration_s"] < 4.2
 
-    # ITU-R BS.1770 short-term gating uses 3.0s blocks and skews or returns -inf on <4.2s sub-segments.
-    # Fall back to voiced active-speech RMS (`target_lufs - 3.5 dB`, i.e. -19.5 dBFS for -16 LUFS) on short clips.
-    if (not ebur_finite or short_clip) and rms_info is not None:
+    # Short clips (<4.2s): skip slow ffmpeg EBU R128 subprocess entirely and level via active-speech RMS.
+    if short_clip and rms_info is not None:
         target_rms_db = target_lufs - 3.5
         measured_level = rms_info["active_rms_db"]
-        measured_tp = max(rms_info["peak_dbfs"], values["input_tp"] if math.isfinite(values["input_tp"]) else rms_info["peak_dbfs"])
+        measured_tp = rms_info["peak_dbfs"]
         raw_delta = target_rms_db - measured_level
         level_method = "active_rms_short_clip"
-    elif ebur_finite:
-        measured_level = values["input_i"]
-        measured_tp = values["input_tp"]
-        raw_delta = target_lufs - measured_level
-        level_method = "ebur128_integrated"
     else:
-        if source.resolve() != output.resolve():
-            shutil.copy2(source, output)
-        return {"leveled": False, "reason": "unmeasurable", "gain_db": 0.0}
+        values = measure(source)
+        ebur_finite = math.isfinite(values["input_i"]) and math.isfinite(values["input_tp"]) and values["input_i"] > -65.0
+        if ebur_finite:
+            measured_level = values["input_i"]
+            measured_tp = values["input_tp"]
+            raw_delta = target_lufs - measured_level
+            level_method = "ebur128_integrated"
+        elif rms_info is not None:
+            target_rms_db = target_lufs - 3.5
+            measured_level = rms_info["active_rms_db"]
+            measured_tp = max(rms_info["peak_dbfs"], values["input_tp"] if math.isfinite(values["input_tp"]) else rms_info["peak_dbfs"])
+            raw_delta = target_rms_db - measured_level
+            level_method = "active_rms_short_clip"
+        else:
+            if source.resolve() != output.resolve():
+                shutil.copy2(source, output)
+            return {"leveled": False, "reason": "unmeasurable", "gain_db": 0.0}
 
     gain_db = max(-max_gain_db, min(max_gain_db, raw_delta))
     headroom = max_tp - measured_tp
@@ -147,22 +220,23 @@ def level_beat(
             "input_i": measured_level,
             "gain_db": 0.0,
         }
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            str(source),
-            "-af",
-            f"volume={gain_db:.4f}dB",
-            "-c:a",
-            "pcm_s16le",
-            str(output),
-        ],
-        check=True,
-    )
+    if not _apply_linear_gain_pcm16_fast(source, output, gain_db):
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(source),
+                "-af",
+                f"volume={gain_db:.4f}dB",
+                "-c:a",
+                "pcm_s16le",
+                str(output),
+            ],
+            check=True,
+        )
     return {
         "leveled": True,
         "method": level_method,
@@ -214,7 +288,6 @@ def inspect_audio(source: Path, beats: list[dict] | None = None) -> dict:
               "scene_check": "measured" if rows else "not_measured",
               "full_listening": "pending", "tone_consistency": "pending",
               "note": "Loudness is not emotion. Review scene transitions and the full narration by listening."}
-    # JSON must remain portable when silence produces an infinite measurement.
     def clean(value):
         if isinstance(value, float) and not math.isfinite(value): return None
         if isinstance(value, dict): return {k: clean(v) for k, v in value.items()}

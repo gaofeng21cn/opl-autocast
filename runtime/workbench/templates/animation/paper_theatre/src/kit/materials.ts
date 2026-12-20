@@ -2,9 +2,57 @@ import { hash, clamp } from "./motion.ts";
 import type { Stage } from "./stage";
 import type { Point, Pose } from "./types";
 
+const _GRAIN_CACHE_MAX = 64;
+const _grainCache = new Map<string, HTMLCanvasElement>();
+
+function _makeGrainCanvas(w: number, h: number): HTMLCanvasElement | null {
+  try {
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.ceil(w));
+      c.height = Math.max(1, Math.ceil(h));
+      return c;
+    }
+    if (typeof OffscreenCanvas !== "undefined") {
+      return new OffscreenCanvas(Math.max(1, Math.ceil(w)), Math.max(1, Math.ceil(h))) as unknown as HTMLCanvasElement;
+    }
+  } catch {
+    // Fallback to direct draw in minimal test mocks.
+  }
+  return null;
+}
+
 // All marks are stable in object space. Re-seeking cannot change the paper grain.
 export function grain(g: CanvasRenderingContext2D, w: number, h: number, seed = 1,
   amount = .08, density = 450) {
+  const cw = Math.max(1, Math.ceil(w) + 6);
+  const ch = Math.max(1, Math.ceil(h) + 6);
+  const key = `${cw}x${ch}:${seed}:${amount}:${density}`;
+  let tex = _grainCache.get(key);
+  if (!tex) {
+    const off = _makeGrainCanvas(cw, ch);
+    const ox = off?.getContext("2d");
+    if (off && ox) {
+      for (let i = 0; i < density; i++) {
+        ox.fillStyle = i % 3 ? `rgba(73,61,43,${amount})` : `rgba(255,255,244,${amount})`;
+        const x = cw * 0.5 + (hash(seed+i*7)-.5)*w, y = ch * 0.5 + (hash(seed+i*11)-.5)*h;
+        ox.fillRect(x,y,.6+hash(i)*2.2,.5+hash(i+33)*.8);
+      }
+      if (_grainCache.size >= _GRAIN_CACHE_MAX) {
+        const oldest = _grainCache.keys().next().value;
+        if (oldest !== undefined) _grainCache.delete(oldest);
+      }
+      _grainCache.set(key, off);
+      tex = off;
+    }
+  } else {
+    _grainCache.delete(key);
+    _grainCache.set(key, tex);
+  }
+  if (tex) {
+    g.drawImage(tex, -cw * 0.5, -ch * 0.5);
+    return;
+  }
   g.save();
   for (let i = 0; i < density; i++) {
     g.fillStyle = i % 3 ? `rgba(73,61,43,${amount})` : `rgba(255,255,244,${amount})`;
