@@ -105,7 +105,9 @@ class TestOplAutocast(unittest.TestCase):
                         "ok": True,
                         "video_sha256": hashlib.sha256(fake_mp4).hexdigest(),
                         "total_score_50": 47.5,
-                        "measured_telemetry": {"blank_strip_violations": 0},
+                        "subscores_10": {"composition": 9.5, "motion": 9.5, "craft": 9.5, "pacing": 9.5, "clarity": 9.5},
+                        "measured_telemetry": {"blank_strip_violations": 0, "mean_intra_shot_motion_l1": 12.5},
+                        "anti_ppt_audit": {"metrics": {"distinct_mechanism_count": 4}},
                     }
                 ),
                 encoding="utf-8",
