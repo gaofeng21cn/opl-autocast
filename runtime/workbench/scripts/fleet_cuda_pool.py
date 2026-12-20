@@ -380,6 +380,9 @@ class FleetCudaLeasePool:
                         next_gen = lease_obj.get("generation")
                         if isinstance(next_gen, int):
                             node.generation = next_gen
+                        next_nonce = lease_obj.get("nonce")
+                        if isinstance(next_nonce, str) and next_nonce:
+                            node.nonce = next_nonce
 
     def close(self) -> None:
         self._stop_event.set()
