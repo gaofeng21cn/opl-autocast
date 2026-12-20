@@ -144,7 +144,7 @@ class FleetCudaPoolTests(unittest.TestCase):
             tar_blob = fake_tar_bytes()
 
             def fake_ssh_run(alias: str, command: str, **kwargs: object) -> mock.Mock:
-                if "tar -cf -" in command:
+                if "tar -czf -" in command or "tar -cf -" in command:
                     return mock.Mock(returncode=0, stdout=tar_blob, stderr=b"")
                 return mock.Mock(returncode=0, stdout=b"", stderr=b"")
 
