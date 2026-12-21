@@ -303,6 +303,193 @@ class FleetCudaPoolTests(unittest.TestCase):
             self.assertTrue((dl_dir / "k1.wav").is_file())
             ssh_mock.assert_not_called()
 
+    def test_fast_screens_sleeping_lan_node_in_milliseconds(self) -> None:
+        import time as _time
+
+        fcp._FAST_LAN_SCREEN_CACHE.clear()
+        with tempfile.TemporaryDirectory() as td:
+            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py.write_text("# stub worker\n", encoding="utf-8")
+            cooldown_p = Path(td) / "wake_cooldown.json"
+
+            nodes_meta = {
+                "cuda-sleeping-4090": {
+                    "approved": True,
+                    "labels": ["cuda", "gpu", "windows", "wsl"],
+                    "scheduling": {"priority": 900},
+                },
+                "cuda-awake-3090": {
+                    "approved": True,
+                    "labels": ["cuda", "gpu", "windows", "wsl"],
+                    "scheduling": {"priority": 800},
+                },
+            }
+            routes_map = {
+                "cuda-sleeping-4090": {
+                    "ssh": "cuda-sleeping-4090",
+                    "lan_ssh": "cuda-sleeping-4090-lan",
+                    "lan_host": "10.0.0.191",
+                    "power_control": {"kind": "wol", "mac": "02:00:00:00:00:01", "broadcast": "10.0.0.255", "port": 9},
+                },
+                "cuda-awake-3090": {
+                    "ssh": "cuda-awake-3090",
+                    "lan_ssh": "cuda-awake-3090-lan",
+                    "lan_host": "10.0.0.65",
+                },
+            }
+            live_inv = {"scheduling": {"busy": False, "interactive_busy": False, "thermal_ok": True, "storage_ok": True}}
+
+            def fake_fleet_json(args: list[str], timeout: int = 35):
+                if args[0] == "select":
+                    return 0, {"nodes": [{"node_id": "cuda-sleeping-4090", "score": 900}, {"node_id": "cuda-awake-3090", "score": 800}]}, ""
+                if args[0] == "power":
+                    raise AssertionError("Blocking power wake must NOT run when an online peer GPU is available!")
+                if args[0] == "lease" and args[1] == "acquire":
+                    return 0, {"lease": {"lease_id": "l-3090", "nonce": "n-2", "generation": 1}}, ""
+                return 0, {}, ""
+
+            ssh_calls: list[str] = []
+
+            def fake_ssh(alias: str, command: str, **kw: object):
+                ssh_calls.append(alias)
+                return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+            t0 = _time.perf_counter()
+            with (
+                mock.patch.object(fcp, "WAKE_COOLDOWN_STATE_PATH", cooldown_p),
+                mock.patch.object(fcp, "GAMING_YIELD_STATE_PATH", Path(td) / "no_gaming.json"),
+                mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)),
+                mock.patch.object(fcp, "_run_fleet_json", side_effect=fake_fleet_json),
+                mock.patch.object(fcp, "_is_same_ipv4_24_subnet", return_value=True),
+                mock.patch.object(fcp, "_tcp_reachable", side_effect=lambda h, p, t=0.12: h == "10.0.0.65"),
+                mock.patch.object(fcp, "_send_nonblocking_wol_magic_packet", return_value=True) as async_wol_mock,
+                mock.patch.object(fcp, "_ssh_run", side_effect=fake_ssh),
+                mock.patch.object(fcp, "_collect_live_remote_inventory", return_value=live_inv),
+                mock.patch.object(fcp, "_probe_remote_gpu_and_runtime", return_value=(True, "ok", {"gpu_name": "NVIDIA GeForce RTX 3090", "vram_total_mib": 24576})),
+                mock.patch.object(fcp, "_probe_voxcpm_daemon", return_value=(None, {})),
+                mock.patch.object(fcp, "_sync_worker_and_anchors"),
+                mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+                mock.patch.object(fcp, "_stop_lease_keepawake"),
+            ):
+                with fcp.acquire_cuda_pool(
+                    owner_prefix="test-fast-skip",
+                    local_worker_py=worker_py,
+                    max_nodes=2,
+                    allow_wake=True,
+                    wait_if_busy=False,
+                ) as pool:
+                    elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+                    self.assertEqual([n.node_id for n in pool.nodes], ["cuda-awake-3090"])
+                    self.assertLess(elapsed_ms, 80.0)
+                    # Zero SSH attempts against the sleeping 4090!
+                    self.assertNotIn("cuda-sleeping-4090", ssh_calls)
+                    self.assertNotIn("cuda-sleeping-4090-lan", ssh_calls)
+                    async_wol_mock.assert_called_once()
+
+    def test_mixed_styles_never_exceed_node_max_shards(self) -> None:
+        import http.client
+        import io
+        import tarfile
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            wav_bytes = b"RIFF" + (b"\x00" * 1200)
+            for k in ("zh1", "zh2", "en1", "en2"):
+                ti = tarfile.TarInfo(name=f"{k}.wav")
+                ti.size = len(wav_bytes)
+                tf.addfile(ti, io.BytesIO(wav_bytes))
+        tar_blob = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            dl_dir = Path(td) / "dl"
+            node_3090 = fcp.LeasedCudaNode(
+                node_id="cuda-node-02",
+                ssh_alias="cuda-node-02-lan",
+                gpu_name="NVIDIA GeForce RTX 3090",
+                score=800,
+                lease_id="l-3090",
+                generation=1,
+                nonce="n",
+                owner_task="t",
+                ttl_seconds=3600,
+                max_shards=2,
+                weight=1.0,
+                daemon_url="http://127.0.0.1:18942",
+            )
+            pool = fcp.FleetCudaLeasePool([node_3090])
+            ep_groups = [
+                ("papercut_theatre", {"language": "zh"}, [{"id": "b1", "key": "zh1", "text": "中文一"}]),
+                ("papercut_theatre", {"language": "zh"}, [{"id": "b2", "key": "zh2", "text": "中文二"}]),
+                ("papercut_theatre_en", {"language": "en"}, [{"id": "b3", "key": "en1", "text": "English one"}]),
+                ("papercut_theatre_en", {"language": "en"}, [{"id": "b4", "key": "en2", "text": "English two"}]),
+            ]
+            fake_resp = mock.Mock(status=200)
+            fake_resp.read.return_value = tar_blob
+            fake_resp.getheader.return_value = '{"rtf":0.42,"prompt_cache_hit":true,"worker_spawned":false}'
+            fake_conn = mock.Mock()
+            fake_conn.getresponse.return_value = fake_resp
+
+            with mock.patch.object(http.client, "HTTPConnection", return_value=fake_conn):
+                rec = fcp.dispatch_episode_buckets_across_pool(
+                    pool=pool,
+                    wave_slug="test_mixed_styles",
+                    episode_groups=ep_groups,
+                    remote_wav_mapper=lambda p: "/home/u/ref.wav",
+                    download_dir=dl_dir,
+                )
+            # 2 styles on max_shards=2 must produce 2 shards (1 ZH + 1 EN), NEVER 4!
+            self.assertEqual(len(rec["shards"]), 2)
+
+    def test_daemon_slot_fast_path_allows_concurrent_micro_batches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py.write_text("# stub worker\n", encoding="utf-8")
+            lock_dir = Path(td) / "locks"
+            nodes_meta = {
+                "cuda-workstation-01": {
+                    "approved": True,
+                    "labels": ["cuda", "gpu", "windows", "wsl"],
+                    "scheduling": {"priority": 900},
+                }
+            }
+            routes_map = {
+                "cuda-workstation-01": {
+                    "ssh": "cuda-workstation-01",
+                    "lan_ssh": "cuda-workstation-01-lan",
+                    "lan_host": "10.0.0.191",
+                }
+            }
+            daemon_snap = {
+                "ok": True,
+                "workers_max": 2,
+                "workers_busy": 0,
+                "gpu_name": "NVIDIA GeForce RTX 4090",
+                "temp_c": 41,
+                "total_vram_mib": 24564,
+                "foreign_vram_mib": 512,
+                "formats": ["json", "tar", "tar-flac"],
+            }
+            with (
+                mock.patch.object(fcp, "LOCAL_GPU_COEXEC_LOCK_DIR", lock_dir),
+                mock.patch.object(fcp, "GAMING_YIELD_STATE_PATH", Path(td) / "no_game.json"),
+                mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)),
+                mock.patch.object(fcp, "_run_fleet_json", return_value=(0, {"nodes": [{"node_id": "cuda-workstation-01", "score": 900}]}, "")),
+                mock.patch.object(fcp, "_tcp_reachable", return_value=True),
+                mock.patch.object(fcp, "_probe_voxcpm_daemon", return_value=("http://127.0.0.1:18941", daemon_snap)),
+                mock.patch.object(fcp, "_sync_worker_and_anchors"),
+                mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+            ):
+                p1 = fcp.acquire_cuda_pool(owner_prefix="mb-a", local_worker_py=worker_py, max_nodes=1, wait_if_busy=False)
+                p2 = fcp.acquire_cuda_pool(owner_prefix="mb-b", local_worker_py=worker_py, max_nodes=1, wait_if_busy=False)
+                try:
+                    self.assertEqual(len(p1.nodes), 1)
+                    self.assertEqual(len(p2.nodes), 1)
+                    self.assertTrue(p1.nodes[0].lease_id.startswith("daemon-slot-"))
+                    self.assertTrue(p2.nodes[0].lease_id.startswith("daemon-slot-"))
+                finally:
+                    p1.close()
+                    p2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

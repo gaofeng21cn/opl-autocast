@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { browserLaunchOptions } from './playwright_runtime.mjs';
+import { resolveBrowserExecutable } from './remotion_runtime.mjs';
 
 function toolVersion(name, args = ['-version']) {
   try {
@@ -40,7 +40,7 @@ export async function collectRuntimeReceipt({ project, entry = 'index.html', aud
     schema: 'medical_animation_runtime_receipt/v1',
     captured_at: new Date().toISOString(),
     host: { platform: process.platform, arch: process.arch, node: process.version, os: os.release() },
-    browser: { executable: browserLaunchOptions.executablePath || process.env.CHROME_PATH || null },
+    browser: { executable: resolveBrowserExecutable() || process.env.CHROME_PATH || null },
     tools: { ffmpeg: toolVersion('ffmpeg'), ffprobe: toolVersion('ffprobe') },
     inputs,
     contract: {

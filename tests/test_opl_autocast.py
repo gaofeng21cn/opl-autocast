@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -21,7 +22,7 @@ class TestOplAutocast(unittest.TestCase):
         )
         res = json.loads(cp.stdout)
         self.assertEqual(res["status"], "passed")
-        self.assertEqual(res["stages"], 7)
+        self.assertEqual(res["stages"], 8)
         self.assertEqual(res["professional_skills"], 8)
 
     def test_doctor_and_unconstrained_episode_audit(self) -> None:
@@ -37,8 +38,24 @@ class TestOplAutocast(unittest.TestCase):
             shots = [{"id": f"S{i + 1:02d}", "start": i * 10.0, "end": (i + 1) * 10.0} for i in range(15)]
             cues = [{"start": i * 10.0 + 0.4, "end": (i + 1) * 10.0 - 0.4, "text": f"叙事字幕 {i + 1}"} for i in range(15)]
             (ep_dir / "score.json").write_text(json.dumps({"duration": 150.0, "shots": shots, "cues": cues}), encoding="utf-8")
+            strict_aud = subprocess.run(
+                [sys.executable, str(CTL), "audit-episode", "--project", str(ep_dir), "--duration-profile", "narrative_chapter"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(strict_aud.returncode, 0)
+
             aud = subprocess.run(
-                [sys.executable, str(CTL), "audit-episode", "--project", str(ep_dir), "--duration-profile", "narrative_chapter", "--allow-legacy-ppt"],
+                [
+                    sys.executable,
+                    str(CTL),
+                    "audit-episode",
+                    "--project",
+                    str(ep_dir),
+                    "--duration-profile",
+                    "narrative_chapter",
+                    "--allow-legacy-ppt",
+                ],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -83,9 +100,8 @@ class TestOplAutocast(unittest.TestCase):
             )
             self.assertTrue(json.loads(sc_cp.stdout)["ok"])
             self.assertTrue((scaf_dir / "src/kit/papercutStage.ts").is_file())
+            self.assertTrue((scaf_dir / "src/kit/articulatedRig.ts").is_file())
             self.assertTrue((scaf_dir / "src/kit/overlays.ts").is_file())
-
-            import hashlib
 
             pub = tmp / "pub"
             vault = tmp / "vault"
@@ -102,13 +118,30 @@ class TestOplAutocast(unittest.TestCase):
                 json.dumps(
                     {
                         "schema": "opl_visual_review_report/v2",
-                        "ok": True,
+                        "layout_gate_version": "2026-12-20-v2.2-zero-leak-layout",
                         "video_sha256": hashlib.sha256(fake_mp4).hexdigest(),
+                        "ok": True,
+                        "anti_ppt_passed": True,
                         "total_score_50": 47.5,
-                        "subscores_10": {"composition": 9.5, "motion": 9.5, "craft": 9.5, "pacing": 9.5, "clarity": 9.5},
-                        "measured_telemetry": {"blank_strip_violations": 0, "mean_intra_shot_motion_l1": 12.5},
-                        "anti_ppt_audit": {"metrics": {"distinct_mechanism_count": 4}},
-                    }
+                        "subscores_10": {
+                            "motion": 9.5,
+                            "mechanism": 9.5,
+                            "layout": 9.5,
+                            "typography": 9.5,
+                            "craft": 9.5,
+                        },
+                        "measured_telemetry": {
+                            "blank_strip_violations": 0,
+                            "mean_intra_shot_motion_l1": 12.4,
+                        },
+                        "anti_ppt_audit": {
+                            "metrics": {
+                                "distinct_mechanism_count": 5,
+                            }
+                        },
+                    },
+                    ensure_ascii=False,
+                    indent=2,
                 ),
                 encoding="utf-8",
             )
@@ -154,6 +187,7 @@ class TestOplAutocast(unittest.TestCase):
             bundle = json.loads(em_cp.stdout)["bundle"]
             self.assertEqual(bundle["schema"], "opl.content_bundle.v1")
             self.assertEqual(bundle["duration_seconds"], 142.5)
+            self.assertEqual(bundle["qa_score_50"], 47.5)
 
 
     def test_multilingual_bilingual_srt_and_cmu_retirement(self) -> None:

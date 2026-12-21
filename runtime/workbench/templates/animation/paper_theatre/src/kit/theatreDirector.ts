@@ -27,6 +27,7 @@ import {
   fillPaperGrain,
   fitCanvasFontSize,
   roundRectPath,
+  splitBalancedCardLines,
 } from "./papercutStage";
 
 export type HostBlockingMode =
@@ -141,6 +142,107 @@ export type AnchoredObjectTagOpts = {
   tape?: boolean;
 };
 
+type ScreenBox = {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  cx: number;
+  cy: number;
+  w: number;
+  h: number;
+};
+
+type FrameTagLayoutState = {
+  key: string;
+  registeredBlockings: Set<string>;
+  puppetRects: ScreenBox[];
+  pillRects: ScreenBox[];
+};
+
+function _getFrameTagLayoutState(c: ShotContext): FrameTagLayoutState {
+  const stageAny = c.stage as unknown as { __tagLayoutState?: FrameTagLayoutState };
+  const key = `${c.beat?.id ?? "shot"}:${c.t.toFixed(4)}`;
+  if (!stageAny.__tagLayoutState || stageAny.__tagLayoutState.key !== key) {
+    stageAny.__tagLayoutState = {
+      key,
+      registeredBlockings: new Set<string>(),
+      puppetRects: [],
+      pillRects: [],
+    };
+  }
+  return stageAny.__tagLayoutState;
+}
+
+function _boxesOverlap(a: ScreenBox, b: ScreenBox, padX = 10, padY = 8): boolean {
+  return !(
+    a.x2 + padX <= b.x1 ||
+    a.x1 - padX >= b.x2 ||
+    a.y2 + padY <= b.y1 ||
+    a.y1 - padY >= b.y2
+  );
+}
+
+/**
+ * Pre-register the host presenter puppet's occupied stage zone at the start of `render(c)`
+ * (under the active shot camera) so object callout pills never overlap or sit behind the host.
+ */
+export function registerShotLayoutFrame(c: ShotContext, blocking: HostBlockingMode): void {
+  const st = _getFrameTagLayoutState(c);
+  if (blocking === "offstage" || st.registeredBlockings.has(blocking)) return;
+  st.registeredBlockings.add(blocking);
+
+  let wx = 196;
+  let wy = 334;
+  let ww = 176;
+  let wh = 296;
+  switch (blocking) {
+    case "left_walk_in":
+    case "left_stand":
+      wx = 192;
+      wy = 334;
+      ww = 186;
+      wh = 298;
+      break;
+    case "desk_left":
+      wx = 210;
+      wy = 342;
+      ww = 224;
+      wh = 292;
+      break;
+    case "center_left_inspect":
+      wx = 252;
+      wy = 334;
+      ww = 188;
+      wh = 298;
+      break;
+    case "right_walk_in":
+    case "right_stand":
+      wx = 1086;
+      wy = 334;
+      ww = 186;
+      wh = 298;
+      break;
+    case "desk_right":
+      wx = 1066;
+      wy = 342;
+      ww = 224;
+      wh = 292;
+      break;
+  }
+  const sr = c.stage.worldRect({ x: wx - ww * 0.5, y: wy - wh * 0.5, w: ww, h: wh });
+  st.puppetRects.push({
+    x1: sr.x,
+    y1: sr.y,
+    x2: sr.x + sr.w,
+    y2: sr.y + sr.h,
+    cx: sr.x + sr.w * 0.5,
+    cy: sr.y + sr.h * 0.5,
+    w: sr.w,
+    h: sr.h,
+  });
+}
+
 export function drawAnchoredObjectTag(
   c: ShotContext,
   label: string,
@@ -169,38 +271,163 @@ export function drawAnchoredObjectTag(
   const anchor: Point | undefined = hasTwoPoints ? pointA : opts.anchor;
 
   const at = opts.at ?? 0.25;
-  if (c.t < at || !label) return;
+  const trimmedLabel = (label ?? "").trim();
+  if (c.t < at || !trimmedLabel) return;
   const p = smooth01(c, at, 0.55);
   const accent = opts.accent ?? "#1f6356";
+
+  // In clean/mute visual-storytelling audit mode, do not clutter stage with empty blank text boxes!
+  if (c.clean) return;
+
+  const maxW = opts.maxWidth ?? 332;
+  const badge = (opts.badge ?? "").trim();
+  const leftPad = badge ? 46 : 20;
+  const rightPad = 20;
+  const hPad = leftPad + rightPad;
+  const maxAvailW = Math.max(88, maxW - hPad);
+
+  const layout = splitBalancedCardLines(c.stage.g, trimmedLabel, maxAvailW, 19.5, 15, 760);
+  const cardW = clamp(Math.ceil(layout.maxLineWidth + hPad), badge ? 132 : 104, maxW);
+  const innerAvailW = Math.max(64, cardW - hPad);
+
+  // Guarantee zero internal overflow even on unbreakable tokens
+  let finalSize = layout.size;
+  if (layout.maxLineWidth > innerAvailW + 0.5) {
+    const fAll = layout.lines.map((ln) =>
+      fitCanvasFontSize(c.stage.g, ln, finalSize, innerAvailW, { minSize: 10, weight: 760 }).size,
+    );
+    finalSize = Math.min(...fAll);
+  }
+  const cardH = layout.lines.length > 1 ? Math.max(58, Math.ceil(finalSize * 2.5 + 16)) : 46;
+
+  // Camera-aware screen-space projection & obstacle/sibling collision resolution
+  const m = c.stage.g.getTransform();
+  const scaleX = Math.max(0.5, Math.hypot(m.a, m.b));
+  const scaleY = Math.max(0.5, Math.hypot(m.c, m.d));
+  const det = m.a * m.d - m.b * m.c;
+  const toScreen = (wx: number, wy: number): Point => ({
+    x: m.a * wx + m.c * wy + m.e,
+    y: m.b * wx + m.d * wy + m.f,
+  });
+  const toWorld = (scx: number, scy: number): Point => {
+    if (Math.abs(det) < 1e-5) return { x: scx, y: scy };
+    const dx = scx - m.e;
+    const dy = scy - m.f;
+    return {
+      x: (m.d * dx - m.c * dy) / det,
+      y: (-m.b * dx + m.a * dy) / det,
+    };
+  };
+
+  const sw = cardW * scaleX;
+  const sh = cardH * scaleY;
+  // Safe proscenium viewport: clear of 2.5D foreground wings (x < 84 / x > 1196),
+  // top stage heading (y < 76), and bottom walnut caption apron (y > 554).
+  const minScX = 86 + sw * 0.5;
+  const maxScX = 1194 - sw * 0.5;
+  const minScY = 108 + sh * 0.5;
+  const maxScY = 538 - sh * 0.5;
+  if (minScX > maxScX || minScY > maxScY) return;
+
+  const initSc = toScreen(tagCenter.x, tagCenter.y);
+  const clampScX = (v: number) => clamp(v, minScX, maxScX);
+  const clampScY = (v: number) => clamp(v, minScY, maxScY);
+  const makeBox = (cx: number, cy: number): ScreenBox => ({
+    x1: cx - sw * 0.5,
+    y1: cy - sh * 0.5,
+    x2: cx + sw * 0.5,
+    y2: cy + sh * 0.5,
+    cx,
+    cy,
+    w: sw,
+    h: sh,
+  });
+
+  const frameState = _getFrameTagLayoutState(c);
+  const hitsObstacle = (box: ScreenBox): boolean => {
+    for (const pr of frameState.puppetRects) {
+      if (_boxesOverlap(box, pr, 10, 6)) return true;
+    }
+    for (const qr of frameState.pillRects) {
+      if (_boxesOverlap(box, qr, 12, 8)) return true;
+    }
+    return false;
+  };
+
+  let baseX = clampScX(initSc.x);
+  const baseY = clampScY(initSc.y);
+  // Push clear of left/right presenter puppet first
+  for (const pr of frameState.puppetRects) {
+    const probe = makeBox(baseX, baseY);
+    if (_boxesOverlap(probe, pr, 10, 6)) {
+      if (pr.cx < 640) {
+        baseX = clampScX(Math.max(baseX, pr.x2 + 12 + sw * 0.5));
+      } else {
+        baseX = clampScX(Math.min(baseX, pr.x1 - 12 - sw * 0.5));
+      }
+    }
+  }
+
+  const candidates: Array<[number, number]> = [[baseX, baseY]];
+  for (const qr of frameState.pillRects) {
+    const pushRight = clampScX(qr.x2 + 14 + sw * 0.5);
+    const pushLeft = clampScX(qr.x1 - 14 - sw * 0.5);
+    if (baseX >= qr.cx) {
+      candidates.push([pushRight, baseY], [pushLeft, baseY]);
+    } else {
+      candidates.push([pushLeft, baseY], [pushRight, baseY]);
+    }
+    const pushUp = clampScY(qr.y1 - 10 - sh * 0.5);
+    const pushDown = clampScY(qr.y2 + 10 + sh * 0.5);
+    candidates.push([baseX, pushUp], [baseX, pushDown], [pushRight, pushUp], [pushLeft, pushUp]);
+  }
+  // Scan evenly across safe horizontal rail at baseY and elevated rail as final fallback
+  for (const frac of [0.5, 0.32, 0.68, 0.2, 0.8]) {
+    const scanX = mix(minScX, maxScX, frac);
+    candidates.push([scanX, baseY], [scanX, clampScY(baseY - sh - 12)]);
+  }
+
+  let resolvedBox: ScreenBox | null = null;
+  for (const [cx, cy] of candidates) {
+    const bx = makeBox(cx, cy);
+    if (!hitsObstacle(bx)) {
+      resolvedBox = bx;
+      break;
+    }
+  }
+  if (!resolvedBox) {
+    // If stage already has a primary callout pill and viewport cannot fit a second without collision, skip cleanly!
+    if (frameState.pillRects.length > 0) return;
+    resolvedBox = makeBox(baseX, baseY);
+  }
+  frameState.pillRects.push(resolvedBox);
+
+  const worldResolved = toWorld(resolvedBox.cx, resolvedBox.cy);
+  const sx = worldResolved.x;
+  const sy = worldResolved.y;
 
   if (anchor) {
     drawPapercutPointerLine(
       c,
       [
         [anchor.x, anchor.y],
-        [tagCenter.x, tagCenter.y],
+        [sx, sy],
       ],
       accent,
       p,
-      3.8,
+      3.6,
     );
   }
 
-  // In clean/mute visual-storytelling audit mode, do not clutter stage with empty blank text boxes!
-  if (c.clean) return;
-
-  const maxW = opts.maxWidth ?? 336;
-  const badge = (opts.badge ?? "").trim();
-  const badgePad = badge ? 58 : 28;
-  const fitted = fitCanvasFontSize(c.stage.g, label, 22, maxW - badgePad, {
-    minSize: 15,
-    weight: 760,
-  });
-  const cardW = clamp(Math.ceil(fitted.width + badgePad + 16), 124, maxW);
-  const cardH = fitted.fits ? 48 : 64;
-  const sx = clamp(tagCenter.x, cardW * 0.5 + 54, 1280 - cardW * 0.5 - 54);
-  const sy = clamp(tagCenter.y, 126, 506);
   const scaleP = 0.9 + 0.1 * springEase(Math.min(1, (c.t - at) * 2.4), 120, 17);
+  const textCenterX = (leftPad - rightPad) * 0.5;
+  const localRegion = {
+    x: -cardW * 0.5 + 3,
+    y: -cardH * 0.5 + 2,
+    w: cardW - 6,
+    h: cardH - 4,
+    name: trimmedLabel,
+  };
 
   contactShadow(c.stage, sx, sy + cardH * 0.52, cardW * 0.38, 7, 0.25 * p);
   c.stage.group({ x: sx, y: sy, rotation: opts.tilt ?? 0, scale: scaleP, opacity: p }, () => {
@@ -212,34 +439,47 @@ export function drawAnchoredObjectTag(
       color: opts.fill ?? "#fcf5e3",
       lift: 3,
       seed: Math.round(sx * 3 + sy),
-      name: `tag:${label.slice(0, 12)}`,
+      name: `tag:${trimmedLabel.slice(0, 12)}`,
     });
     if (opts.tape) {
       drawWashiTape(c, 0, -cardH * 0.5 + 1, 48, 13, -0.05, Math.round(sx), accent);
     }
     const g = c.stage.g;
-    let textX = 0;
     if (badge) {
-      const bx = -cardW * 0.5 + 24;
+      const bx = -cardW * 0.5 + 22;
       g.save();
       g.fillStyle = accent;
       g.beginPath();
-      g.arc(bx, 0, 14, 0, Math.PI * 2);
+      g.arc(bx, 0, 13, 0, Math.PI * 2);
       g.fill();
       g.strokeStyle = "#fff8e8";
       g.lineWidth = 1.6;
       g.stroke();
       g.restore();
-      c.stage.text(badge.slice(0, 4), bx, 1, badge.length >= 3 ? 11.5 : 13.5, "#fff8ea", {
+      c.stage.text(badge.slice(0, 4), bx, 1, badge.length >= 3 ? 10.5 : 12.5, "#fff8ea", {
         weight: 800,
-        owner: `${badge}:${label}`,
+        owner: `${badge}:${trimmedLabel}`,
       });
-      textX = 14;
     }
-    c.stage.text(label, textX, 1.5, fitted.size, opts.fg ?? "#153b36", {
-      weight: 760,
-      owner: label,
-    });
+    if (layout.lines.length === 1) {
+      c.stage.text(layout.lines[0], textCenterX, 1.5, finalSize, opts.fg ?? "#153b36", {
+        weight: 760,
+        owner: trimmedLabel,
+        region: localRegion,
+      });
+    } else {
+      const lineGap = Math.max(9, Math.round(finalSize * 0.64));
+      c.stage.text(layout.lines[0], textCenterX, -lineGap + 1, finalSize, opts.fg ?? "#153b36", {
+        weight: 760,
+        owner: trimmedLabel,
+        region: localRegion,
+      });
+      c.stage.text(layout.lines[1], textCenterX, lineGap + 1.5, finalSize, opts.fg ?? "#153b36", {
+        weight: 760,
+        owner: trimmedLabel,
+        region: localRegion,
+      });
+    }
   });
 }
 
@@ -249,6 +489,7 @@ export function drawAnchoredObjectTag(
  */
 export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
   if (opts.blocking === "offstage") return;
+  registerShotLayoutFrame(c, opts.blocking);
   const at = opts.at ?? 0;
   if (c.t < at) return;
   const localT = Math.max(0, c.t - at);
@@ -376,10 +617,10 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
       facing = "left";
       break;
     case "center_left_inspect":
-      targetX = 286;
-      walkFromX = 176;
+      targetX = 252;
+      walkFromX = 152;
       facing = "right";
-      rigW = 154;
+      rigW = 148;
       break;
   }
 
@@ -719,10 +960,10 @@ export function drawArticulatedBalanceScale(
   },
 ): { pivotPt: Point; heavyPt: Point } {
   const cx = opts.cx ?? 680;
-  const baseY = opts.baseY ?? 468;
-  const pillarH = 236;
+  const baseY = opts.baseY ?? 442;
+  const pillarH = 198;
   const pivotY = baseY - pillarH;
-  const halfBeam = (opts.beamWidth ?? 460) * 0.5;
+  const halfBeam = (opts.beamWidth ?? 432) * 0.5;
 
   const dropLeftP = springEase(clamp((c.t - 0.25) / 0.85, 0, 1), 118, 13);
   const dropRightP = springEase(clamp((c.t - 1.35) / 0.95, 0, 1), 112, 13);
@@ -734,9 +975,9 @@ export function drawArticulatedBalanceScale(
   c.stage.tracking = false;
 
   // Base pedestal & turned brass/walnut pillar
-  contactShadow(c.stage, cx, baseY + 5, 118, 11, 0.5);
+  contactShadow(c.stage, cx, baseY + 5, 114, 10, 0.5);
   g.save();
-  roundRectPath(g, cx - 96, baseY - 18, 192, 22, 8);
+  roundRectPath(g, cx - 92, baseY - 18, 184, 22, 8);
   g.fillStyle = "#6e492c";
   g.fill();
   g.strokeStyle = "#f2dec0";
@@ -755,7 +996,7 @@ export function drawArticulatedBalanceScale(
   const sinT = Math.sin(currentTilt);
   const leftTip = { x: cx - halfBeam * cosT, y: pivotY - halfBeam * sinT };
   const rightTip = { x: cx + halfBeam * cosT, y: pivotY + halfBeam * sinT };
-  const hangH = 112;
+  const hangH = 92;
   const leftPan = { x: leftTip.x, y: leftTip.y + hangH };
   const rightPan = { x: rightTip.x, y: rightTip.y + hangH };
 
@@ -789,14 +1030,14 @@ export function drawArticulatedBalanceScale(
     g.lineWidth = 2.2;
     g.beginPath();
     g.moveTo(tip.x, tip.y);
-    g.lineTo(pan.x - 68, pan.y);
+    g.lineTo(pan.x - 64, pan.y);
     g.moveTo(tip.x, tip.y);
-    g.lineTo(pan.x + 68, pan.y);
+    g.lineTo(pan.x + 64, pan.y);
     g.stroke();
 
     g.fillStyle = "#cfa054";
     g.beginPath();
-    g.arc(pan.x, pan.y - 4, 76, 0.06 * Math.PI, 0.94 * Math.PI);
+    g.arc(pan.x, pan.y - 4, 70, 0.06 * Math.PI, 0.94 * Math.PI);
     g.closePath();
     g.fill();
     g.strokeStyle = "#fff4db";
@@ -805,34 +1046,34 @@ export function drawArticulatedBalanceScale(
     g.restore();
   }
   c.stage.tracking = prev;
-  c.stage.bounds({ x: cx - halfBeam - 80, y: pivotY - 30, w: (halfBeam + 80) * 2, h: baseY - pivotY + 45, name: "动平衡天平机关" });
+  c.stage.bounds({ x: cx - halfBeam - 76, y: pivotY - 28, w: (halfBeam + 76) * 2, h: baseY - pivotY + 38, name: "动平衡天平机关" });
 
-  placePhysicalCutout(c, opts.leftAsset, leftPan.x, leftPan.y - 68, 174, {
-    maxH: 156,
+  placePhysicalCutout(c, opts.leftAsset, leftPan.x, leftPan.y - 58, 158, {
+    maxH: 142,
     at: 0.2,
     shadow: false,
   });
-  placePhysicalCutout(c, opts.rightAsset, rightPan.x, rightPan.y - 68, 174, {
-    maxH: 156,
+  placePhysicalCutout(c, opts.rightAsset, rightPan.x, rightPan.y - 58, 158, {
+    maxH: 142,
     at: 1.3,
     fromDx: 22,
     shadow: false,
   });
 
   if (opts.leftTag) {
-    drawAnchoredObjectTag(c, opts.leftTag, { x: leftPan.x, y: leftPan.y + 8 }, { x: leftPan.x - 16, y: Math.min(492, leftPan.y + 62) }, {
+    drawAnchoredObjectTag(c, opts.leftTag, { x: leftPan.x, y: leftPan.y + 8 }, { x: cx - 195, y: 492 }, {
       badge: opts.badgeLeft,
       accent: opts.accentLeft ?? "#aa453b",
       at: 0.55,
-      maxWidth: 286,
+      maxWidth: 282,
     });
   }
   if (opts.rightTag) {
-    drawAnchoredObjectTag(c, opts.rightTag, { x: rightPan.x, y: rightPan.y + 8 }, { x: rightPan.x + 16, y: Math.min(492, rightPan.y + 62) }, {
+    drawAnchoredObjectTag(c, opts.rightTag, { x: rightPan.x, y: rightPan.y + 8 }, { x: cx + 195, y: 492 }, {
       badge: opts.badgeRight,
       accent: opts.accentRight ?? "#1f6356",
       at: 1.65,
-      maxWidth: 286,
+      maxWidth: 282,
     });
   }
 
@@ -1493,7 +1734,7 @@ export function drawKineticDialAndRevealStage(
   },
 ): { centerPt: Point } {
   const cx = opts.cx ?? 668;
-  const cy = opts.cy ?? 296;
+  const cy = opts.cy ?? 308;
   const revealAt = opts.revealAt ?? 0.75;
   const accent = opts.accent ?? "#c3934d";
 
@@ -1505,7 +1746,7 @@ export function drawKineticDialAndRevealStage(
   g.save();
   g.translate(cx, cy);
   g.beginPath();
-  g.arc(0, 0, 166, 0, Math.PI * 2);
+  g.arc(0, 0, 146, 0, Math.PI * 2);
   g.fillStyle = opts.dark ? "rgba(255,244,218,0.07)" : "rgba(31,99,86,0.07)";
   g.fill();
   g.strokeStyle = opts.dark ? "rgba(235,194,112,0.42)" : "rgba(162,122,62,0.46)";
@@ -1517,10 +1758,10 @@ export function drawKineticDialAndRevealStage(
   g.rotate(spin * Math.PI * 0.42 - 0.2);
   for (let i = 0; i < 24; i++) {
     const ang = (i / 24) * Math.PI * 2;
-    const r0 = i % 3 === 0 ? 144 : 152;
+    const r0 = i % 3 === 0 ? 126 : 134;
     g.beginPath();
     g.moveTo(Math.cos(ang) * r0, Math.sin(ang) * r0);
-    g.lineTo(Math.cos(ang) * 162, Math.sin(ang) * 162);
+    g.lineTo(Math.cos(ang) * 142, Math.sin(ang) * 142);
     g.stroke();
   }
   // Sweeping indicator needle
@@ -1528,35 +1769,35 @@ export function drawKineticDialAndRevealStage(
   g.lineWidth = 3.6;
   g.beginPath();
   g.moveTo(0, 0);
-  g.lineTo(148, 0);
+  g.lineTo(130, 0);
   g.stroke();
   g.fillStyle = accent;
   g.beginPath();
-  g.arc(148, 0, 6.5, 0, Math.PI * 2);
+  g.arc(130, 0, 6.2, 0, Math.PI * 2);
   g.fill();
   g.restore();
   g.restore();
   c.stage.tracking = prev;
 
-  drawAdaptiveRevealOrCompare(c, opts.assetA, opts.assetB, cx, cy, 246, revealAt, {
+  drawAdaptiveRevealOrCompare(c, opts.assetA, opts.assetB, cx, cy, 232, revealAt, {
     sec: 1.3,
     maxAspectDiff: 0.28,
   });
 
   if (opts.tagA) {
-    drawAnchoredObjectTag(c, opts.tagA, { x: cx - 72, y: cy + 84 }, { x: cx - 175, y: cy + 178 }, {
+    drawAnchoredObjectTag(c, opts.tagA, { x: cx - 72, y: cy + 80 }, { x: cx - 180, y: 492 }, {
       badge: opts.badgeA,
       accent: "#2c5364",
       at: 0.35,
-      maxWidth: 310,
+      maxWidth: 304,
     });
   }
   if (opts.tagB) {
-    drawAnchoredObjectTag(c, opts.tagB, { x: cx + 72, y: cy + 84 }, { x: cx + 175, y: cy + 178 }, {
+    drawAnchoredObjectTag(c, opts.tagB, { x: cx + 72, y: cy + 80 }, { x: cx + 180, y: 492 }, {
       badge: opts.badgeB,
       accent,
       at: revealAt + 0.85,
-      maxWidth: 310,
+      maxWidth: 304,
       tape: true,
     });
   }

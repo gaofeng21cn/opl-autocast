@@ -128,6 +128,7 @@
         "quality_debt_refs"
       ],
       "next_stage_refs": [
+        "bespoke-asset-production",
         "media-production"
       ],
       "route_back_targets": [
@@ -143,6 +144,65 @@
         "agent/professional_skills/general-video-director/SKILL.md",
         "agent/professional_skills/general-video-animation-craft/SKILL.md",
         "agent/professional_skills/general-video-asset-curator/SKILL.md"
+      ],
+      "policy_refs": [
+        "agent/policies/production-policy.md"
+      ],
+      "tool_refs": [
+        "runtime/cli/opl_autocast_ctl.py",
+        "runtime/native_helpers/opl_autocast.py",
+        "runtime/native_helpers/workbench_tool.py"
+      ],
+      "role": "producer",
+      "dependency_skill_ids": [
+        "opl-autocast-assets"
+      ]
+    },
+    {
+      "stage_id": "bespoke-asset-production",
+      "stage_kind": "creation",
+      "title": "Episode Bespoke & Composable Asset Production",
+      "summary": "审计本集分镜与现有素材契合度；有高度契合的原子纸件/骨架组件则直接复用，凡有缺口必须在渲染前制作单集专属原子纸件、1:1 叠化对或可动骨架组件，严禁拿跨时代三合一拼盘凑数。",
+      "goal": "按照“契合才复用、设计即可拼接/可做骨架动画、绝不为复用而勉强使用不合适素材”的原则，完成本集专属剪纸资产生产与三底色/多姿态质检。",
+      "policy_ref": "agent/stages/bespoke-asset-production.md",
+      "prompt_ref": "agent/prompts/bespoke-asset-production.md",
+      "knowledge_refs": [
+        "agent/knowledge/domain_boundary.md",
+        "docs/workspace-adapter.md",
+        "runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md",
+        "runtime/workbench/docs/05_可复用剪纸素材策展与私有形象隔离.md"
+      ],
+      "quality_gate_refs": [
+        "agent/quality_gates/bespoke-asset-production.md"
+      ],
+      "allowed_action_refs": [
+        "produce-episodes"
+      ],
+      "requires": [
+        "workspace_root",
+        "current_request",
+        "skill-ref:agent/professional_skills/general-video-asset-curator/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-animation-craft/SKILL.md"
+      ],
+      "ensures": [
+        "bespoke-asset-production_artifacts",
+        "next_stage_recommendation_ref",
+        "quality_debt_refs"
+      ],
+      "next_stage_refs": [
+        "media-production"
+      ],
+      "route_back_targets": [
+        "story-directing"
+      ],
+      "trust_lane": "domain_agent",
+      "display_names": {
+        "zh-CN": "单集专属与可拼接剪纸素材制作",
+        "en-US": "Bespoke & Composable Asset Production"
+      },
+      "skill_refs": [
+        "agent/professional_skills/general-video-asset-curator/SKILL.md",
+        "agent/professional_skills/general-video-animation-craft/SKILL.md"
       ],
       "policy_refs": [
         "agent/policies/production-policy.md"
@@ -195,6 +255,7 @@
         "visual-review"
       ],
       "route_back_targets": [
+        "bespoke-asset-production",
         "story-directing"
       ],
       "trust_lane": "domain_agent",
@@ -261,6 +322,7 @@
       "route_back_targets": [
         "source-plan",
         "story-directing",
+        "bespoke-asset-production",
         "media-production"
       ],
       "trust_lane": "domain_agent",
@@ -328,6 +390,7 @@
       "route_back_targets": [
         "source-plan",
         "story-directing",
+        "bespoke-asset-production",
         "media-production",
         "visual-review"
       ],
@@ -425,8 +488,8 @@
       "stage_id": "asset-curation",
       "stage_kind": "domain_specific",
       "title": "Papercut Asset Curation",
-      "summary": "将可复用的无损透明剪纸器物与三底色质检板归档入 opl-autocast-assets，保持私有形象隔离。",
-      "goal": "将可复用的无损透明剪纸器物与三底色质检板归档入 opl-autocast-assets，保持私有形象隔离。",
+      "summary": "将可复用的无损透明剪纸器物、1:1 叠化对、可动骨架组件与质检板归档入 opl-autocast-assets，保持私有形象隔离。",
+      "goal": "将可复用的无损透明剪纸器物、1:1 叠化对、可动骨架组件与质检板归档入 opl-autocast-assets，保持私有形象隔离。",
       "policy_ref": "agent/stages/asset-curation.md",
       "prompt_ref": "agent/prompts/asset-curation.md",
       "knowledge_refs": [
@@ -434,7 +497,8 @@
         "agent/knowledge/narrative_pacing_and_hooks.md",
         "docs/workspace-adapter.md",
         "runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md",
-        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md"
+        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md",
+        "runtime/workbench/docs/05_可复用剪纸素材策展与私有形象隔离.md"
       ],
       "quality_gate_refs": [
         "agent/quality_gates/asset-curation.md"
@@ -458,6 +522,7 @@
       "route_back_targets": [
         "source-plan",
         "story-directing",
+        "bespoke-asset-production",
         "media-production",
         "visual-review"
       ],

@@ -37,6 +37,13 @@ MAX_GPU_TEMP_CELSIUS = 82
 MAX_PREEXISTING_VRAM_MIB = 3072
 LOCAL_GPU_COEXEC_LOCK_DIR = Path("/tmp/opl_wsl_cuda_coexec_locks")
 GAMING_YIELD_STATE_PATH = Path("/tmp/opl_wsl_gaming_yield.json")
+WAKE_COOLDOWN_STATE_PATH = Path("/tmp/opl_cuda_wake_cooldown.json")
+FAST_LAN_TCP_TIMEOUT_SEC = 0.12
+WAKE_COOLDOWN_SECONDS = 300.0
+_FAST_LAN_SCREEN_CACHE: dict[str, tuple[float, bool]] = {}
+_ANCHOR_SYNC_LOCK = threading.Lock()
+_ANCHOR_SYNC_CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
+_POST_KEEPAWAKE_CACHE: dict[str, float] = {}
 
 
 def _sha256_file(path: Path) -> str:
@@ -137,13 +144,114 @@ def _tcp_reachable(host: str, port: int, timeout_sec: float = 0.75) -> bool:
         return False
 
 
-def resolve_fast_ssh_alias(node_id: str, route: dict[str, Any]) -> str:
+def _route_lan_endpoint(route: dict[str, Any]) -> tuple[str, int]:
     lan_host = str(route.get("lan_host") or "").strip()
-    lan_ssh = str(route.get("lan_ssh") or "").strip()
-    default_ssh = str(route.get("ssh") or node_id).strip()
     port_raw = route.get("lan_probe_port") or (route.get("power_control") or {}).get("lan_probe_port") or 22
     port = int(port_raw) if isinstance(port_raw, int) and 1 <= port_raw <= 65535 else 22
-    if lan_host and lan_ssh and _tcp_reachable(lan_host, port, 0.75):
+    return lan_host, port
+
+
+def _is_same_ipv4_24_subnet(lan_host: str) -> bool:
+    parts = lan_host.split(".")
+    if len(parts) != 4 or not all(p.isdigit() for p in parts):
+        return False
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((lan_host, 9))
+            local_ip = s.getsockname()[0]
+        return local_ip.split(".")[:3] == parts[:3]
+    except OSError:
+        return False
+
+
+def _fast_screen_lan_node(node_id: str, route: dict[str, Any], *, force_refresh: bool = False) -> tuple[bool, bool]:
+    """Millisecond-level LAN reachability screen.
+
+    Returns `(has_lan_screen, is_online)`:
+      - `(False, True)` when node has no same-subnet `lan_host` (defer to standard SSH route).
+      - `(True, True)` when `lan_host:port` answers TCP within `120ms` (~3.6ms on Home-LAN).
+      - `(True, False)` when same-subnet LAN host fails `120ms` TCP screen (sleeping/powered-off;
+        do NOT fall back to 19s Tailscale SSH timeout).
+    """
+    lan_host, port = _route_lan_endpoint(route)
+    if not lan_host:
+        return False, True
+    now = time.monotonic()
+    cached = _FAST_LAN_SCREEN_CACHE.get(node_id)
+    if not force_refresh and cached is not None:
+        ttl = 8.0 if cached[1] else 3.0
+        if (now - cached[0]) < ttl:
+            return True, cached[1]
+    ok = _tcp_reachable(lan_host, port, FAST_LAN_TCP_TIMEOUT_SEC)
+    if ok:
+        _FAST_LAN_SCREEN_CACHE[node_id] = (now, True)
+        return True, True
+    # Only enforce hard fast-fail without Tailscale fallback when controller sits on the same /24 LAN
+    # or when WoL power_control targets that exact /24 broadcast.
+    bcast = str(((route.get("power_control") or {}).get("broadcast")) or "").strip()
+    same_lan = _is_same_ipv4_24_subnet(lan_host) or (
+        bool(bcast) and bcast.split(".")[:3] == lan_host.split(".")[:3] and _is_same_ipv4_24_subnet(bcast)
+    )
+    if same_lan:
+        _FAST_LAN_SCREEN_CACHE[node_id] = (now, False)
+        return True, False
+    return False, True
+
+
+def _wake_cooldown_ready(node_id: str, cooldown_sec: float = WAKE_COOLDOWN_SECONDS) -> bool:
+    now = time.time()
+    try:
+        if WAKE_COOLDOWN_STATE_PATH.is_file():
+            doc = json.loads(WAKE_COOLDOWN_STATE_PATH.read_text(encoding="utf-8")) or {}
+            last_ts = float(doc.get(node_id) or 0.0)
+            if (now - last_ts) < cooldown_sec:
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def _record_wake_attempt(node_id: str) -> None:
+    now = time.time()
+    doc: dict[str, Any] = {}
+    try:
+        if WAKE_COOLDOWN_STATE_PATH.is_file():
+            doc = json.loads(WAKE_COOLDOWN_STATE_PATH.read_text(encoding="utf-8")) or {}
+    except Exception:
+        doc = {}
+    doc[node_id] = now
+    tmp = WAKE_COOLDOWN_STATE_PATH.with_name(f".{WAKE_COOLDOWN_STATE_PATH.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(doc), encoding="utf-8")
+        os.replace(tmp, WAKE_COOLDOWN_STATE_PATH)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def _send_nonblocking_wol_magic_packet(route: dict[str, Any]) -> bool:
+    pc = route.get("power_control") or {}
+    if not isinstance(pc, dict) or pc.get("kind") != "wol":
+        return False
+    mac_hex = "".join(ch for ch in str(pc.get("mac") or "") if ch in "0123456789abcdefABCDEF")
+    bcast = str(pc.get("broadcast") or "255.255.255.255").strip()
+    port = int(pc.get("port") or 9)
+    if len(mac_hex) != 12:
+        return False
+    pkt = (b"\xff" * 6) + (bytes.fromhex(mac_hex) * 16)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.sendto(pkt, (bcast, port))
+        return True
+    except OSError:
+        return False
+
+
+def resolve_fast_ssh_alias(node_id: str, route: dict[str, Any]) -> str:
+    lan_host, port = _route_lan_endpoint(route)
+    lan_ssh = str(route.get("lan_ssh") or "").strip()
+    default_ssh = str(route.get("ssh") or node_id).strip()
+    if lan_host and lan_ssh and _tcp_reachable(lan_host, port, FAST_LAN_TCP_TIMEOUT_SEC):
         return lan_ssh
     return default_ssh
 
@@ -247,6 +355,22 @@ def _try_acquire_local_gpu_coexec_lock(node_id: str) -> Any | None:
     except BlockingIOError:
         fh.close()
         return None
+
+
+def _try_acquire_daemon_slot_lock(node_id: str, slot_cap: int = 2) -> Any | None:
+    """Acquire one of `slot_cap` concurrent micro-batch HTTP dispatch slots for a persistent `voxcpm-daemon` node."""
+    LOCAL_GPU_COEXEC_LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    safe_n = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in node_id)
+    for idx in range(max(1, int(slot_cap))):
+        fh = (LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}_dslot_{idx}.lock").open("w", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fh.write(f"{os.getpid()}\n")
+            fh.flush()
+            return fh
+        except BlockingIOError:
+            fh.close()
+    return None
 
 
 def _default_daemon_urls(node_id: str, route: dict[str, Any] | None = None) -> list[str]:
@@ -447,6 +571,13 @@ def _sync_worker_and_anchors(
         if local_path.is_file():
             expected[remote_path] = (local_path, _sha256_file(local_path))
 
+    cache_key = (ssh_alias, tuple(sorted((rp, dg) for rp, (_lp, dg) in expected.items())))
+    now_mono = time.monotonic()
+    with _ANCHOR_SYNC_LOCK:
+        last_sync = _ANCHOR_SYNC_CACHE.get(cache_key)
+    if last_sync is not None and (now_mono - last_sync) < 900.0:
+        return
+
     check_py = (
         "import hashlib, json, pathlib\n"
         f"targets = {json.dumps(list(expected.keys()))}\n"
@@ -473,6 +604,8 @@ def _sync_worker_and_anchors(
             timeout=60,
             check=True,
         )
+    with _ANCHOR_SYNC_LOCK:
+        _ANCHOR_SYNC_CACHE[cache_key] = time.monotonic()
 
 
 WSL_PS_BIN = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -614,8 +747,11 @@ class FleetCudaLeasePool:
                 if os.environ.get("OPL_VOXCPM_UNLOAD_ON_CLOSE", "0").strip() == "1":
                     _unload_voxcpm_daemon(node.daemon_url)
                 _stop_lease_keepawake(node.ssh_alias, node.keepawake_pid)
-                # Leave a 15-min post-lease render keepawake so WSL2 opl-renderd rendering cannot hit Windows S3 sleep
-                _start_lease_keepawake(node.ssh_alias, 900)
+                # Leave a 15-min post-lease render keepawake (throttled once per 300s on micro-batch daemon fast-path)
+                now_ka = time.monotonic()
+                if not node.daemon_url or (now_ka - _POST_KEEPAWAKE_CACHE.get(node.ssh_alias, -999.0)) >= 300.0:
+                    _POST_KEEPAWAKE_CACHE[node.ssh_alias] = now_ka
+                    _start_lease_keepawake(node.ssh_alias, 900)
                 node.keepawake_pid = None
         self.nodes.clear()
 
@@ -692,6 +828,15 @@ def acquire_cuda_pool(
                 gaming_flags = {}
 
         try:
+            # Millisecond-level pre-screen across all candidate LAN endpoints so we know immediately
+            # whether at least one peer GPU is already awake before deciding whether WoL should block.
+            screen_by_id: dict[str, tuple[bool, bool]] = {}
+            for _c in candidates:
+                _nid = str(_c.get("node_id") or "").strip()
+                if _nid:
+                    screen_by_id[_nid] = _fast_screen_lan_node(_nid, routes_map.get(_nid) or {})
+            any_lan_peer_awake = any(is_up for _nid, (_has_s, is_up) in screen_by_id.items() if is_up and not gaming_flags.get(_nid))
+
             for cand in candidates:
                 if len(leased) >= max(1, max_nodes):
                     break
@@ -700,30 +845,111 @@ def acquire_cuda_pool(
                     continue
                 route = routes_map.get(node_id) or {}
                 meta = nodes_meta.get(node_id) or {}
-                ssh_alias = resolve_fast_ssh_alias(node_id, route)
+                lan_ssh_cfg = str(route.get("lan_ssh") or "").strip()
 
-                if gaming_flags.get(node_id) is True or gaming_flags.get(ssh_alias) is True:
+                if gaming_flags.get(node_id) is True or (lan_ssh_cfg and gaming_flags.get(lan_ssh_cfg) is True):
                     skip_reasons.append(f"{node_id}:gaming_yield_active")
                     continue
+
+                has_lan_screen, lan_awake = screen_by_id.get(node_id, (False, True))
+                woken = False
+                early_keepawake_pid: str | None = None
+
+                if has_lan_screen and not lan_awake:
+                    if not allow_wake or not route.get("power_control"):
+                        skip_reasons.append(f"{node_id}:offline_fast_skip")
+                        continue
+                    has_other_awake = bool(leased) or any(
+                        other_id != node_id and is_up and not gaming_flags.get(other_id)
+                        for other_id, (_hs, is_up) in screen_by_id.items()
+                    )
+                    if has_other_awake:
+                        # Non-blocking <1ms UDP WoL magic packet + instant spillover to online peer GPU!
+                        if _wake_cooldown_ready(node_id):
+                            _record_wake_attempt(node_id)
+                            _send_nonblocking_wol_magic_packet(route)
+                        skip_reasons.append(f"{node_id}:sleeping_fast_skip")
+                        continue
+                    if not _wake_cooldown_ready(node_id):
+                        skip_reasons.append(f"{node_id}:wake_cooldown_fast_skip")
+                        continue
+
+                # Lock-Free Per-Slot Persistent Daemon Fast-Path (<5ms HTTP healthz, zero SSH inventory/lease bubble):
+                # Activates when live voxcpm_daemon v1.1 reports real GPU telemetry (`total_vram_mib` present).
+                if not (has_lan_screen and not lan_awake):
+                    fast_d_url, fast_d_snap = _probe_voxcpm_daemon(node_id, route, timeout=1.0)
+                    if fast_d_url and isinstance(fast_d_snap, dict) and "total_vram_mib" in fast_d_snap:
+                        d_temp = int(fast_d_snap.get("temp_c") or 0)
+                        d_foreign = int(fast_d_snap.get("foreign_vram_mib") or 0)
+                        if d_temp >= MAX_GPU_TEMP_CELSIUS:
+                            skip_reasons.append(f"{node_id}:gpu_temp_high({d_temp}C)")
+                            continue
+                        if d_foreign > MAX_PREEXISTING_VRAM_MIB:
+                            skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
+                            continue
+                        d_wmax = max(1, int(fast_d_snap.get("workers_max") or 2))
+                        slot_cap = max(2, d_wmax + 1)
+                        dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
+                        if dslot_fh is None:
+                            skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
+                            continue
+                        fast_ssh = (
+                            str(route.get("lan_ssh") or route.get("ssh") or node_id).strip()
+                            if (has_lan_screen and lan_awake and route.get("lan_ssh"))
+                            else resolve_fast_ssh_alias(node_id, route)
+                        )
+                        try:
+                            _sync_worker_and_anchors(fast_ssh, local_worker_py, anchors)
+                        except Exception as sync_exc:
+                            dslot_fh.close()
+                            skip_reasons.append(f"{node_id}:anchor_sync_failed({str(sync_exc)[:40]})")
+                            continue
+                        gpu_name = str(fast_d_snap.get("gpu_name") or "CUDA GPU")
+                        vram_total_mib = int(fast_d_snap.get("total_vram_mib") or 0)
+                        is_4090 = "4090" in gpu_name
+                        is_24gb = is_4090 or ("3090" in gpu_name) or (vram_total_mib >= 22000)
+                        raw_fmts = fast_d_snap.get("formats")
+                        daemon_fmts = tuple(str(x).lower() for x in raw_fmts) if isinstance(raw_fmts, list) and raw_fmts else ("json", "tar")
+                        d_busy = int(fast_d_snap.get("workers_busy") or 0)
+                        eff_weight = (1.45 if is_4090 else (1.05 if is_24gb else 0.65)) * (
+                            1.0 if d_busy == 0 else (0.72 if d_busy == 1 else 0.45)
+                        )
+                        leased.append(
+                            LeasedCudaNode(
+                                node_id=node_id,
+                                ssh_alias=fast_ssh,
+                                gpu_name=gpu_name,
+                                score=int(cand.get("score") or 500),
+                                lease_id=f"daemon-slot-{uuid.uuid4().hex[:8]}",
+                                generation=1,
+                                nonce="daemon",
+                                owner_task=f"{owner_prefix}-{uuid.uuid4().hex[:8]}",
+                                ttl_seconds=ttl_seconds,
+                                woken=False,
+                                max_shards=min(2, d_wmax) if is_24gb else 1,
+                                weight=eff_weight,
+                                keepawake_pid=None,
+                                daemon_url=fast_d_url,
+                                daemon_formats=daemon_fmts,
+                                local_coexec_only=True,
+                                local_lock_fh=dslot_fh,
+                            )
+                        )
+                        continue
 
                 local_lock_fh = _try_acquire_local_gpu_coexec_lock(node_id)
                 if local_lock_fh is None:
                     skip_reasons.append(f"{node_id}:local_gpu_lane_active")
                     continue
 
-                probe = _ssh_run(ssh_alias, "true", timeout=8)
-                woken = False
-                early_keepawake_pid: str | None = None
-                if probe.returncode != 0:
-                    if not allow_wake or not route.get("power_control"):
-                        local_lock_fh.close()
-                        skip_reasons.append(f"{node_id}:offline")
-                        continue
-                    print(f"[FLEET CUDA] Waking sleeping CUDA node {node_id} via WoL...", flush=True)
+                if has_lan_screen and not lan_awake:
+                    _record_wake_attempt(node_id)
+                    print(f"[FLEET CUDA] Waking sleeping CUDA node {node_id} via WoL (no online peer)...", flush=True)
                     w_rc, w_pay, w_err = _run_fleet_json(
-                        ["power", "wake", node_id, "--wait", "90", "--json"],
-                        timeout=110,
+                        ["power", "wake", node_id, "--wait", "45", "--json"],
+                        timeout=55,
                     )
+                    _FAST_LAN_SCREEN_CACHE.pop(node_id, None)
                     if w_rc != 0 or not w_pay.get("online", True):
                         local_lock_fh.close()
                         skip_reasons.append(f"{node_id}:wake_failed({w_err[:60]})")
@@ -731,6 +957,39 @@ def acquire_cuda_pool(
                     woken = True
                     ssh_alias = resolve_fast_ssh_alias(node_id, route)
                     early_keepawake_pid = _start_lease_keepawake(ssh_alias, ttl_seconds + 300)
+                else:
+                    ssh_alias = (
+                        str(route.get("lan_ssh") or route.get("ssh") or node_id).strip()
+                        if (has_lan_screen and lan_awake and route.get("lan_ssh"))
+                        else resolve_fast_ssh_alias(node_id, route)
+                    )
+                    probe = _ssh_run(ssh_alias, "true", timeout=5, retries_on_255=1)
+                    if probe.returncode != 0:
+                        _FAST_LAN_SCREEN_CACHE[node_id] = (time.monotonic(), False)
+                        if not allow_wake or not route.get("power_control") or any_lan_peer_awake:
+                            if allow_wake and route.get("power_control") and _wake_cooldown_ready(node_id):
+                                _record_wake_attempt(node_id)
+                                _send_nonblocking_wol_magic_packet(route)
+                            local_lock_fh.close()
+                            skip_reasons.append(f"{node_id}:offline")
+                            continue
+                        if not _wake_cooldown_ready(node_id):
+                            local_lock_fh.close()
+                            skip_reasons.append(f"{node_id}:wake_cooldown_fast_skip")
+                            continue
+                        _record_wake_attempt(node_id)
+                        print(f"[FLEET CUDA] Waking sleeping CUDA node {node_id} via WoL...", flush=True)
+                        w_rc, w_pay, w_err = _run_fleet_json(
+                            ["power", "wake", node_id, "--wait", "45", "--json"],
+                            timeout=55,
+                        )
+                        if w_rc != 0 or not w_pay.get("online", True):
+                            local_lock_fh.close()
+                            skip_reasons.append(f"{node_id}:wake_failed({w_err[:60]})")
+                            continue
+                        woken = True
+                        ssh_alias = resolve_fast_ssh_alias(node_id, route)
+                        early_keepawake_pid = _start_lease_keepawake(ssh_alias, ttl_seconds + 300)
 
                 inv = _collect_live_remote_inventory(ssh_alias)
                 if inv is not None:
@@ -939,10 +1198,11 @@ def acquire_cuda_pool(
         reason_summary = ", ".join(skip_reasons) if skip_reasons else (sel_err[:100] or "all_cuda_leases_busy")
         if not wait_if_busy:
             raise RuntimeError(f"No OPL Fleet CUDA nodes currently available ({reason_summary})")
+        eff_poll = min(poll_seconds, 1.8) if "daemon_slots_full" in reason_summary else poll_seconds
         if on_wait:
             on_wait(f"waiting_for_fleet_cuda_lease ({reason_summary})")
-        print(f"[FLEET CUDA QUEUE] All CUDA nodes busy/gated ({reason_summary}); polling in {poll_seconds:.0f}s...", flush=True)
-        time.sleep(poll_seconds)
+        print(f"[FLEET CUDA QUEUE] All CUDA nodes busy/gated ({reason_summary}); polling in {eff_poll:.1f}s...", flush=True)
+        time.sleep(eff_poll)
 
 
 def prehydrate_remote_wave_wavs(wave_slug: str, dest_dir: Path) -> int:
@@ -1030,9 +1290,10 @@ def dispatch_episode_buckets_across_pool(
         for v_style, ep_set, beat_items in node_eps:
             by_style.setdefault(v_style, []).append((ep_set, beat_items))
 
+        num_styles = len(by_style)
         for _v_style, style_eps in by_style.items():
             tmpl_settings = style_eps[0][0]
-            if node.max_shards <= 1 or len(style_eps) == 1:
+            if node.max_shards <= 1 or len(style_eps) == 1 or num_styles >= node.max_shards:
                 merged_items = [it for _es, items in style_eps for it in items]
                 if merged_items:
                     shard_tasks.append((node, shard_seq, tmpl_settings, merged_items))
@@ -1156,8 +1417,16 @@ def dispatch_episode_buckets_across_pool(
             job_file = tmp_stage / f"job_shard_{node.node_id}_{s_idx}.json"
             job_file.write_text(json.dumps(payload_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+        node_semaphores: dict[str, threading.Semaphore] = {
+            n.node_id: threading.Semaphore(max(1, int(n.max_shards))) for n in active_nodes
+        }
+
         def _exec_remote_shard(task: tuple[LeasedCudaNode, int, dict[str, Any], list[dict[str, Any]]]) -> dict[str, Any]:
             node, s_idx, _tset, sh_items = task
+            with node_semaphores[node.node_id]:
+                return _exec_remote_shard_bounded(node, s_idx, sh_items)
+
+        def _exec_remote_shard_bounded(node: LeasedCudaNode, s_idx: int, sh_items: list[dict[str, Any]]) -> dict[str, Any]:
             if node.daemon_url:
                 print(
                     f"[FLEET CUDA DAEMON START] {node.node_id} ({node.gpu_name}) <- shard_{s_idx} ({len(sh_items)} sub-segments)",

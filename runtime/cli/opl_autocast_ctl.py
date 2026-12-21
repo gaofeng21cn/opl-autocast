@@ -395,6 +395,7 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
         "qa_score_50": round(measured_qa_score_50, 2),
         "visual_review_v2": {
             "schema": "opl_visual_review_report/v2",
+            "layout_gate_version": str(vr_rep.get("layout_gate_version") or "2026-12-20-v2.2-zero-leak-layout"),
             "anti_ppt_passed": bool(vr_rep.get("anti_ppt_passed")),
             "subscores_10": vr_rep["subscores_10"],
             "mean_intra_shot_motion_l1": vr_rep["measured_telemetry"]["mean_intra_shot_motion_l1"],

@@ -596,24 +596,24 @@ function drawPart(stage: Stage, image: HTMLImageElement, part: PuppetPartRect | 
 
 /**
  * Resolve calibrated cut-paper mouth overlay anchor in head-part pixel coordinates
- * so all host puppet rigs articulate crisp layered paper mouth visemes
- * even during `warm` and `focus` expressions!
+ * so full-body 2D papercut host rigs articulate crisp layered paper mouth visemes
+ * even during `warm` and `focus` expressions.
  */
 function resolveMouthOverlay(rig: PuppetRigSpec, headPartRect: PuppetPartRect): Required<PuppetMouthOverlaySpec> {
   const custom = rig.mouthOverlay;
-  const isDrMie = rig.actorId.includes("dr_mie");
-  // Calibrated directly against dr_mie_papercut_fullbody_v1 (419x469) & anthropologist_papercut_fullbody_v1 (393x430)
+  const widePortraitHead = headPartRect.w >= 410;
+  // Calibrated directly against wide-head (419x469) & compact-head (393x430) full-body papercut host atlases
   const normX = custom?.anchorX !== undefined
     ? (custom.anchorX <= 1.5 ? custom.anchorX : custom.anchorX / headPartRect.w)
-    : (isDrMie ? 0.618 : 0.606);
+    : (widePortraitHead ? 0.618 : 0.606);
   const normY = custom?.anchorY !== undefined
     ? (custom.anchorY <= 1.5 ? custom.anchorY : custom.anchorY / headPartRect.h)
-    : (isDrMie ? 0.778 : 0.785);
+    : (widePortraitHead ? 0.778 : 0.785);
   return {
     anchorX: (normX - headPartRect.pivotX) * headPartRect.w,
     anchorY: (normY - headPartRect.pivotY) * headPartRect.h,
-    radiusX: custom?.radiusX ?? (isDrMie ? 16.5 : 15.5),
-    radiusY: custom?.radiusY ?? (isDrMie ? 11.5 : 11.0),
+    radiusX: custom?.radiusX ?? (widePortraitHead ? 16.5 : 15.5),
+    radiusY: custom?.radiusY ?? (widePortraitHead ? 11.5 : 11.0),
     lipColor: custom?.lipColor ?? "#c76856",
     cavityColor: custom?.cavityColor ?? "#6e2a23",
     tongueColor: custom?.tongueColor ?? "#de7d6b",

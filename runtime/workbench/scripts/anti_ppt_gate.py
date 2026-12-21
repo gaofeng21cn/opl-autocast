@@ -3,13 +3,14 @@
 """Fail-closed Anti-PPT Structural Gate & Authentic 50-Point Visual/Motion Evaluator
 for `opl-autocast` and `med-autocast`.
 
-Eliminates the 6 root causes of slideshow/PPT degeneration:
+Eliminates the 7 root causes of slideshow/PPT & stage-typography degeneration:
 1. Storyboard & silent-read contract (`preproduction/storyboard.json`, `autocast_storyboard/v2`)
 2. Bans `bi % N` 3-column ChecklistCard slot templates (`<= 20%` ChecklistCard cap, 0 consecutive, 0 duplicate labels)
 3. Enforces 2.5D `depth: "theatre"` parallax (`depth: "flat"` capped at `<= 25%`) & real `camera(ctx)` choreography (`>= 70%`)
 4. Bans fake `AUTO_SUBSHOTS` cloned render functions & enforces real multi-apparatus / `actions.ts` physical motion
 5. Enforces dynamic puppet blocking variety (walk-ins, left/right counter-blocking, desk close-ups, and `>= 20%` offstage full-bleed shots)
-6. Computes an authentic, earned 50-point visual & temporal-motion QA report (`qa/visual_review_report.json`) bound to `video_sha256` — abolishing hardcoded `49.8 / 49.9` scores.
+6. Fail-closed stage typography & layout hygiene: bans leaked placeholder strings (`Verified Contrast #`, `Key Mechanism #`, `对照线索·第`, `核心物证·第`), dummy badge codes (`KEY`, `STAR`, `OBS`), internal stage-craft recipe titles (`1:1 剪纸叠化`, `Global Hook:`), unbalanced quotes, and bottom `drawFittedStageNote` overlapping object tags.
+7. Computes an authentic, earned 50-point visual & temporal-motion QA report (`qa/visual_review_report.json`) bound to `video_sha256`.
 """
 from __future__ import annotations
 
@@ -23,10 +24,10 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-# numpy and Pillow are imported lazily inside pixel/video evaluation functions
-# so pure JSON/AST contract checks run cleanly in stdlib-only environments.
+if TYPE_CHECKING:
+    import numpy as np
 
 PHYSICAL_MECHANISM_TOKENS = (
     "drawOpenChronicleCodex",
@@ -39,6 +40,8 @@ PHYSICAL_MECHANISM_TOKENS = (
     "drawCausalDominoWorkbench",
     "drawDetectiveEvidenceBoard",
     "drawKineticDialAndRevealStage",
+    "drawArticulatedRig",
+    "drawComposableAssembly",
     "turnPage",
     "unfoldMap",
     "tearSheet",
@@ -62,12 +65,55 @@ FAKE_SUBSHOT_RE = re.compile(r"AUTO_SUBSHOTS|shots\.find\(\(s\)\s*=>\s*s\.id\s*=
 BESPOKE_CANVAS_CALL_RE = re.compile(r"\b((?:drawBespoke|drawCustom|renderFreeform|drawProcedural)[A-Z]\w*)\s*\(")
 RAW_CANVAS_DRAW_RE = re.compile(r"\b(?:g|ctx)\.(?:bezierCurveTo|quadraticCurveTo|arc|ellipse|clip)\s*\(")
 HEADING_STRING_RE = re.compile(r'\bdrawFittedStageHeading\s*\(\s*c\s*,\s*(?:"([^"]*)"|\'([^\']*)\')')
-STAGE_TEXT_CALL_RE = re.compile(r'\b(?:drawFittedStageHeading|drawAnchoredObjectTag|drawFittedStageNote|drawTopScholarlyNote|drawFittedPillTag|drawFittedChecklistCard)\s*\(\s*c\s*,\s*(?:"([^"]*)"|\'([^\']*)\')(?:\s*,\s*(?:"([^"]*)"|\'([^\']*)\'))?')
+STAGE_TEXT_CALL_RE = re.compile(
+    r'\b(?:drawFittedStageHeading|drawAnchoredObjectTag|drawFittedStageNote|drawTopScholarlyNote|drawFittedPillTag|drawFittedChecklistCard)\s*\(\s*c\s*,\s*(?:"([^"]*)"|\'([^\']*)\')(?:\s*,\s*(?:"([^"]*)"|\'([^\']*)\'))?'
+)
+OBJECT_TAG_PROP_RE = re.compile(
+    r'\b(?:leftTag|rightTag|tagA|tagB|tagPrimary|tagSecondary|tagVessel|tagPort|tagDeep|tagSurface|tagOre|tagCast|tagScript|tagCognate|tagInflow|tagOrgan|tagShield|tagTrigger|clueTag|contextTag|centralTag|surfaceTag|deepTag|tag)\s*:\s*(?:"([^"]*)"|\'([^\']*)\')'
+)
+BADGE_PROP_RE = re.compile(
+    r'\bbadge[A-Za-z]*\s*:\s*(?:"([^"]+)"|\'([^\']+)\')'
+)
+BOTTOM_STAGE_NOTE_RE = re.compile(
+    r"\bdrawFittedStageNote\s*\(\s*c\s*,\s*(?:\"[^\"]*\"|'[^']*'|[^,]+)\s*,\s*[-+]?\d+(?:\.\d+)?\s*,\s*(4[3-9]\d|5\d\d)\b"
+)
+PLACEHOLDER_LEAK_RE = re.compile(
+    r"(?i)\b(?:verified\s+con(?:trast|tact)|key\s+mechanism)\b(?:\s*#\s*\d+)?"
+    r"|对照线索\s*[·:：#]?\s*第?\s*\d+\s*幕?"
+    r"|核心物证\s*[·:：#]?\s*第?\s*\d+\s*幕?"
+    r"|1\s*:\s*1\s*剪纸(?:叠化)?"
+    r"|^(?:global\s+hook|opening\s+hook|closing\s+resonance|closing\s*&\s*episode\s*\d+\s*teaser|episode\s*\d+\s*teaser)\s*:"
+)
+DUMMY_BADGE_RE = re.compile(
+    r"^(?:KEY|STAR|OBS|SEA|PORT|LAYER|TOP|GRID|LOAD|RAW|CAST|TONE|ROOT|BP|MMHG|IN|OUT|GUARD|RISK)$"
+)
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 LETTER_OR_CJK_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]")
 TAG_STRING_RE = re.compile(
     r'\b(?:drawFittedChecklistCard|checklistCard|drawAnchoredObjectTag)\s*\(\s*c\s*,\s*(?:"([^"]+)"|\'([^\']+)\')(?:\s*,\s*(?:"([^"]+)"|\'([^\']+)\'))?'
 )
+
+
+_APOSTROPHE_IN_WORD_RE = re.compile(r"(?<=[A-Za-z0-9])'(?=[A-Za-z0-9])")
+
+
+def _has_unbalanced_quotes(text: str) -> bool:
+    if not text:
+        return False
+    if text.count("“") != text.count("”"):
+        return True
+    if text.count("《") != text.count("》"):
+        return True
+    if text.count("（") != text.count("）"):
+        return True
+    if text.count("(") != text.count(")"):
+        return True
+    if text.count('"') % 2 != 0:
+        return True
+    masked_sq = _APOSTROPHE_IN_WORD_RE.sub("", text)
+    if masked_sq.count("'") % 2 != 0 or masked_sq.startswith("' ") or masked_sq.endswith(" '"):
+        return True
+    return False
 
 
 def sha256_file(path: Path) -> str:
@@ -127,6 +173,7 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
     # 1. Storyboard & Shot Recipe v2 Check
     sb_p = pdir / "preproduction/storyboard.json"
     sb_shots_by_id: dict[str, dict[str, Any]] = {}
+    sb_leaks: list[str] = []
     if not sb_p.is_file():
         violations.append({
             "code": "missing_storyboard_v2",
@@ -150,6 +197,12 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
                 })
             if not s_item.get("camera_mode") or s_item.get("camera_mode") == "static_flat":
                 warnings.append(f"{sid}:static_camera_mode")
+            for txt_val in [s_item.get("heading"), *(s_item.get("object_tags") or [])]:
+                s_txt = str(txt_val or "").strip()
+                if not s_txt:
+                    continue
+                if PLACEHOLDER_LEAK_RE.search(s_txt) or _has_unbalanced_quotes(s_txt):
+                    sb_leaks.append(f"{sid}:{s_txt[:34]}")
         missing_sb_ids = [s["id"] for s in score_shots if s["id"] not in sb_shots_by_id]
         if missing_sb_ids:
             violations.append({
@@ -157,7 +210,7 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
                 "message": f"storyboard.json missing shot recipes for: {missing_sb_ids[:6]}",
             })
 
-    # 1b. Transparent RGBA Cutout Prop Integrity Check (blocks opaque keyframe boards or tri-bg QA test plates)
+    # 1b. Transparent RGBA Cutout Prop Integrity Check
     am_p = pdir / "asset_manifest.json"
     if am_p.is_file():
         try:
@@ -186,7 +239,7 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
         except Exception:
             pass
 
-    # 2. TypeScript Scene Code Anti-PPT Inspection
+    # 2. TypeScript Scene Code Anti-PPT & Layout/Placeholder Inspection
     ts_candidates = [pdir / "src/episodeshots.ts", pdir / "src/shots.ts"]
     ts_files = [p for p in ts_candidates if p.is_file()] or sorted((pdir / "src").glob("*.ts"))
     combined_ts = "\n".join(p.read_text(encoding="utf-8") for p in ts_files)
@@ -204,6 +257,7 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
     consecutive_checklists: list[tuple[str, str]] = []
     mechanisms_used: set[str] = set()
     label_texts_by_shot: list[tuple[str, str]] = []
+    note_tag_overlap_shots: list[str] = []
 
     prev_had_checklist = False
     prev_sid = ""
@@ -225,7 +279,6 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
             if mech in blk:
                 mechanisms_used.add(mech)
 
-        # Unbounded AI creative freedom: recognize distinct bespoke procedural Canvas2D functions & freeform Canvas scenes!
         for bm in BESPOKE_CANVAS_CALL_RE.finditer(blk):
             mechanisms_used.add(f"bespoke:{bm.group(1)}")
         sb_item = sb_shots_by_id.get(sid) or {}
@@ -234,12 +287,29 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
             if RAW_CANVAS_DRAW_RE.search(blk) or BESPOKE_CANVAS_CALL_RE.search(blk):
                 mechanisms_used.add(sb_mech)
 
+        if BOTTOM_STAGE_NOTE_RE.search(blk) and (
+            "drawAnchoredObjectTag" in blk
+            or any(t in blk for t in PHYSICAL_MECHANISM_TOKENS)
+            or bool(BESPOKE_CANVAS_CALL_RE.search(blk))
+        ):
+            note_tag_overlap_shots.append(sid)
+
         for m in TAG_STRING_RE.finditer(blk):
             g1 = m.group(1) or m.group(2) or ""
             g2 = m.group(3) or m.group(4) or ""
             full_lbl = (g2 if len(g2) > len(g1) else g1).strip()
             if len(full_lbl) >= 8:
                 label_texts_by_shot.append((sid, full_lbl))
+        for om in OBJECT_TAG_PROP_RE.finditer(blk):
+            olbl = (om.group(1) if om.group(1) is not None else om.group(2) or "").strip()
+            if len(olbl) >= 8:
+                label_texts_by_shot.append((sid, olbl))
+
+    if note_tag_overlap_shots:
+        violations.append({
+            "code": "overlapping_stage_note_and_tags",
+            "message": f"Bottom drawFittedStageNote (y >= 430) overlaps apparatus object tags in shots: {note_tag_overlap_shots[:5]}",
+        })
 
     denom = max(1, len(shot_blocks) or shot_cnt)
     flat_ratio = len(flat_shots) / denom
@@ -285,7 +355,7 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
             "message": f"Copy-pasted card/tag text across shots: {dup_labels[:4]}",
         })
 
-    # Degenerate punctuation-only headings/tags & pure-English stage CJK leak checks
+    # Placeholder, dummy badge, recipe heading, unbalanced quote & pure-English CJK leak checks
     style_id_str = str((score.get("style") or {}).get("styleId") or "")
     is_pure_en_stage = style_id_str == "papercut_theatre_en"
     if sb_p.is_file():
@@ -297,10 +367,15 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
 
     degenerate_texts: list[str] = []
     cjk_leaks: list[str] = []
+    placeholder_leaks: list[str] = list(sb_leaks)
+
     for hm in HEADING_STRING_RE.finditer(combined_ts):
         h_val = (hm.group(1) if hm.group(1) is not None else hm.group(2) or "").strip()
         if not LETTER_OR_CJK_RE.search(h_val):
             degenerate_texts.append(f"heading:{h_val!r}")
+        if PLACEHOLDER_LEAK_RE.search(h_val) or _has_unbalanced_quotes(h_val):
+            placeholder_leaks.append(f"heading:{h_val[:36]}")
+
     for sm in STAGE_TEXT_CALL_RE.finditer(combined_ts):
         s1 = (sm.group(1) if sm.group(1) is not None else sm.group(2) or "").strip()
         s2 = (sm.group(3) if sm.group(3) is not None else sm.group(4) or "").strip()
@@ -311,15 +386,38 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
                 degenerate_texts.append(sv)
             if is_pure_en_stage and CJK_CHAR_RE.search(sv):
                 cjk_leaks.append(sv[:24])
+            if PLACEHOLDER_LEAK_RE.search(sv) or _has_unbalanced_quotes(sv):
+                placeholder_leaks.append(sv[:36])
+
+    for om in OBJECT_TAG_PROP_RE.finditer(combined_ts):
+        ov = (om.group(1) if om.group(1) is not None else om.group(2) or "").strip()
+        if not ov:
+            continue
+        if is_pure_en_stage and CJK_CHAR_RE.search(ov):
+            cjk_leaks.append(ov[:24])
+        if PLACEHOLDER_LEAK_RE.search(ov) or _has_unbalanced_quotes(ov):
+            placeholder_leaks.append(ov[:36])
+
+    for bm in BADGE_PROP_RE.finditer(combined_ts):
+        bv = (bm.group(1) if bm.group(1) is not None else bm.group(2) or "").strip()
+        if bv and DUMMY_BADGE_RE.match(bv):
+            placeholder_leaks.append(f"badge:{bv}")
+
     if degenerate_texts:
         violations.append({
             "code": "degenerate_stage_heading_or_tag",
-            "message": f"Stage heading/tag lacks readable letters or CJK characters (e.g. stripped subtext bug): {degenerate_texts[:4]}",
+            "message": f"Stage heading/tag lacks readable letters or CJK characters: {degenerate_texts[:4]}",
         })
     if cjk_leaks:
         violations.append({
             "code": "pure_en_stage_cjk_leak",
-            "message": f"Pure-English papercut_theatre_en stage contains CJK text (use cue.subtext / English stage tags): {cjk_leaks[:4]}",
+            "message": f"Pure-English papercut_theatre_en stage contains CJK text: {cjk_leaks[:4]}",
+        })
+    if placeholder_leaks:
+        dedup_leaks = list(dict.fromkeys(placeholder_leaks))
+        violations.append({
+            "code": "placeholder_or_recipe_label_leak",
+            "message": f"Placeholder tag, dummy badge, internal recipe title, or unbalanced quote leaked onto stage: {dedup_leaks[:6]}",
         })
 
     min_mechs = 3 if denom <= 6 else 5
@@ -373,9 +471,10 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
     }
 
 
-def _extract_frame_rgb(video_mp4: Path, t_sec: float, tmp_png: Path) -> Any:
+def _extract_frame_rgb(video_mp4: Path, t_sec: float, tmp_png: Path) -> "np.ndarray":
     import numpy as np
     from PIL import Image
+
     subprocess.run(
         [
             "ffmpeg",
@@ -396,9 +495,10 @@ def _extract_frame_rgb(video_mp4: Path, t_sec: float, tmp_png: Path) -> Any:
     return np.asarray(Image.open(tmp_png).convert("RGB"), dtype=np.float32)
 
 
-def _zone_edge_density(rgb: Any) -> float:
+def _zone_edge_density(rgb: "np.ndarray") -> float:
     """Measure crisp cut-paper structural detail density via Sobel-like gradient magnitude."""
     import numpy as np
+
     gray = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
     gx = np.abs(gray[:, 1:] - gray[:, :-1])
     gy = np.abs(gray[1:, :] - gray[:-1, :])
@@ -478,9 +578,9 @@ def evaluate_rendered_video_50pt(
         left_densities: list[float] = []
         center_densities: list[float] = []
         right_densities: list[float] = []
-        mid_frames_stage: list[Any] = []
+        mid_frames_stage: list[np.ndarray] = []
         blank_strip_violations = 0
-        thumbs: list[Any] = []
+        thumbs: list[Image.Image] = []
 
         try:
             for s_idx in sample_indices:
@@ -500,16 +600,16 @@ def evaluate_rendered_video_50pt(
                 if bot_lum > 165.0 and (bot_lum - apron_lum) > 75.0:
                     blank_strip_violations += 1
 
-                # Stage action window (excluding top heading y<108 and bottom caption apron y>544)
-                st_e = arr_early[112:540, 68:1212, :]
-                st_l = arr_late[112:540, 68:1212, :]
+                # Stage action window (excluding top heading y<84 and bottom caption apron y>544)
+                st_e = arr_early[96:540, 68:1212, :]
+                st_l = arr_late[96:540, 68:1212, :]
                 diff = float(np.mean(np.abs(st_l - st_e)))
                 motion_deltas.append(diff)
                 mid_frames_stage.append(st_l)
 
-                left_densities.append(_zone_edge_density(arr_late[124:516, 76:456, :]))
-                center_densities.append(_zone_edge_density(arr_late[124:516, 456:824, :]))
-                right_densities.append(_zone_edge_density(arr_late[124:516, 824:1204, :]))
+                left_densities.append(_zone_edge_density(arr_late[116:516, 76:456, :]))
+                center_densities.append(_zone_edge_density(arr_late[116:516, 456:824, :]))
+                right_densities.append(_zone_edge_density(arr_late[116:516, 824:1204, :]))
 
                 im_thumb = Image.fromarray(arr_late.astype(np.uint8), "RGB").resize(
                     (640, 360), Image.Resampling.LANCZOS
@@ -546,32 +646,26 @@ def evaluate_rendered_video_50pt(
 
     # 5 Authentic 10-point sub-scores:
     m_info = anti_ppt.get("metrics") or {}
-    # 1) Depth & Camera Choreography (10 pts)
     s_depth_cam = (
         5.0 * (1.0 - min(1.0, float(m_info.get("flat_depth_ratio", 1.0)) / 0.35))
         + 5.0 * min(1.0, float(m_info.get("camera_choreography_ratio", 0.0)) / 0.85)
     )
-    # 2) Intra-Shot Physical Motion & Prop Causality (10 pts)
     s_motion = (
         5.5 * min(1.0, mean_motion / 7.5)
         + 4.5 * min(1.0, active_shot_frac / 0.90)
     )
-    # 3) Stage Zone Balance & Non-Empty Visual Density (10 pts)
     s_stage_balance = (
         5.5 * min(1.0, (mean_center + mean_right) / 0.11)
         + 4.5 * min(1.0, balanced_zones / 0.032)
     )
-    # 4) Inter-Shot Variety & Apparatus Diversity (10 pts)
     mech_target = 4.0 if len(shots) <= 6 else 6.0
     s_variety = (
         5.0 * min(1.0, mean_inter_diff / 22.0)
         + 5.0 * min(1.0, float(m_info.get("distinct_mechanism_count", 0)) / mech_target)
     )
-    # 5) Craft, Apron Contrast & Audio/Timing Binding (10 pts)
     has_mix = (pdir / "audio/mix-receipt.json").is_file() or (pdir / "audio.wav").is_file()
     s_craft = (7.0 if blank_strip_violations == 0 else 0.0) + (3.0 if has_mix else 1.5)
 
-    # Apply structural violation penalty if anti_ppt failed
     penalty = 4.0 * len(anti_ppt.get("violations") or [])
     raw_total = s_depth_cam + s_motion + s_stage_balance + s_variety + s_craft - penalty
     total_50 = round(max(0.0, min(50.0, raw_total)), 2)
@@ -585,6 +679,8 @@ def evaluate_rendered_video_50pt(
 
     report = {
         "schema": "opl_visual_review_report/v2",
+        "layout_gate_version": "2026-12-20-v2.2-zero-leak-layout",
+        "qa_source": qa_source,
         "ok": passed,
         "anti_ppt_passed": anti_ppt["ok"],
         "project": str(pdir),
@@ -599,7 +695,6 @@ def evaluate_rendered_video_50pt(
             "inter_shot_apparatus_variety": round(s_variety, 2),
             "craft_apron_and_audio_sync": round(s_craft, 2),
         },
-        "qa_source": qa_source,
         "measured_telemetry": {
             "sampled_shots": n_sampled,
             "mean_intra_shot_motion_l1": round(mean_motion, 3),

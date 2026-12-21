@@ -19,6 +19,7 @@ Design invariants:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import concurrent.futures as _cf
 import io
 import json
@@ -560,6 +561,11 @@ async def synthesize_shard(request: Request, format: str = Query(default="json")
     job = await request.json()
     if not isinstance(job, dict) or not job.get("beats"):
         raise HTTPException(status_code=400, detail="missing beats")
+    return await asyncio.to_thread(_synthesize_shard_sync, job, format)
+
+
+def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
+    assert POOL is not None
 
     # Safety check before spawning or dispatching onto GPU
     snap = POOL.health_snapshot()

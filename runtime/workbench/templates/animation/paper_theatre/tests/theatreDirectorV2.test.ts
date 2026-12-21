@@ -1,17 +1,37 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+function discoverSiblingNodeDepsDirs(): string[] {
+  const found: string[] = [];
+  const workspaceParent = path.resolve(root, "../../../../../..");
+  const matrixCache = path.join(
+    workspaceParent,
+    "opl-ops-content-matrix/studios/general-science-video/.cache/node-deps",
+  );
+  try {
+    for (const entry of fs.readdirSync(matrixCache)) {
+      found.push(path.join(matrixCache, entry));
+    }
+  } catch {
+    // optional sibling cache
+  }
+  return found;
+}
+
 function dependency(name: string) {
   for (const directory of [
     root,
+    process.env.OPL_AUTOCAST_NODE_DEPS_DIR,
     process.env.MED_AUTOCAST_WORKSPACE_ROOT,
     process.env.MED_AUTOCAST_WORKSPACE_ROOT &&
       path.join(process.env.MED_AUTOCAST_WORKSPACE_ROOT, "templates/animation/paper_theatre"),
+    ...discoverSiblingNodeDepsDirs(),
     ...[1, 2, 3, 4, 5, 6].map((n) => path.resolve(root, ...Array(n).fill(".."))),
   ]) {
     if (!directory) continue;
@@ -70,7 +90,7 @@ test("cameraDirector provides 5 deterministic random-seek-safe choreography curv
   assert.ok(follow(fakeCtx(4.0)).x > follow(fakeCtx(0.5)).x);
 });
 
-test("puppetRig v2 supports Target IK pointing/gaze, stepping walk-on gait, and Dr. Mie layered mouth visemes", async (t) => {
+test("puppetRig v2 supports Target IK pointing/gaze, stepping walk-on gait, and layered mouth visemes", async (t) => {
   const mod = await bundleKitEntry("src/kit/puppetRig.ts");
   if (!mod) {
     t.skip("缺少 esbuild，跳过 puppetRig v2 单测");
@@ -78,10 +98,10 @@ test("puppetRig v2 supports Target IK pointing/gaze, stepping walk-on gait, and 
   }
 
   const rect = (x: number, y: number, w = 120, h = 140) => ({ x, y, w, h, pivotX: 0.5, pivotY: 0.5 });
-  const drMieRig = {
+  const hostRig = {
     version: 1,
-    actorId: "dr_mie_papercut",
-    imageId: "dr_mie_papercut_fullbody_v1",
+    actorId: "host_papercut",
+    imageId: "host_papercut_fullbody_v1",
     logicalWidth: 520,
     logicalHeight: 960,
     origin: [260, 920],
@@ -124,10 +144,9 @@ test("puppetRig v2 supports Target IK pointing/gaze, stepping walk-on gait, and 
     forearmFarVariants: { rest: "arm_far_forearm" },
   };
 
-  // 1) Target IK aims arm high vs low differently
   const highAim = mod.solvePuppetPose(
     1.2,
-    drMieRig,
+    hostRig,
     [{ at: 0, mood: "focus", gesture: "point_card", lookAt: { x: 760, y: 150 }, pointAt: { x: 760, y: 150 } }],
     {
       spanOrBeat: 7.0,
@@ -136,7 +155,7 @@ test("puppetRig v2 supports Target IK pointing/gaze, stepping walk-on gait, and 
   );
   const lowAim = mod.solvePuppetPose(
     1.2,
-    drMieRig,
+    hostRig,
     [{ at: 0, mood: "focus", gesture: "point_card", lookAt: { x: 760, y: 460 }, pointAt: { x: 760, y: 460 } }],
     {
       spanOrBeat: 7.0,
@@ -154,10 +173,9 @@ test("puppetRig v2 supports Target IK pointing/gaze, stepping walk-on gait, and 
     "IK gaze angle must track high vs low stage target",
   );
 
-  // 2) Stepping walk gait produces positive strideLift01 & negative lowerBodyY mid-stride
   const midWalk = mod.solvePuppetPose(
     0.45,
-    drMieRig,
+    hostRig,
     [{ at: 0, mood: "warm", gesture: "open_palm" }],
     {
       spanOrBeat: 7.0,
@@ -167,12 +185,11 @@ test("puppetRig v2 supports Target IK pointing/gaze, stepping walk-on gait, and 
   assert.ok(midWalk.strideLift01 > 0.15, "mid-stride walk should lift lower body");
   assert.ok(midWalk.lowerBodyY < -1.5, "lowerBodyY rises during step arc");
 
-  // 3) Dr. Mie rig (without atlas mouthVisemes) activates drawOverlayViseme while preserving head_warm!
   let sawOverlayOpen = false;
   for (let ts = 0.5; ts <= 2.4; ts += 0.16) {
     const p = mod.solvePuppetPose(
       ts,
-      drMieRig,
+      hostRig,
       [{ at: 0, mood: "warm", gesture: "open_palm" }],
       { spanOrBeat: 7.0, cues: [{ start: 0.2, end: 4.5 }], seed: 23 },
     );
@@ -181,7 +198,61 @@ test("puppetRig v2 supports Target IK pointing/gaze, stepping walk-on gait, and 
       assert.equal(p.headPart, "head_warm", "layered paper mouth viseme must preserve warm eye expression");
     }
   }
-  assert.equal(sawOverlayOpen, true, "Dr. Mie rig must emit active layered paper mouth visemes during speech cues");
+  assert.equal(sawOverlayOpen, true, "full-body host rig must emit active layered paper mouth visemes during speech cues");
+});
+
+test("articulatedRig solves multi-part counter-rotating gears, pendulums, and composable assemblies", async (t) => {
+  const ar = await bundleKitEntry("src/kit/articulatedRig.ts");
+  if (!ar) {
+    t.skip("缺少 esbuild，跳过 articulatedRig 单测");
+    return;
+  }
+  assert.equal(typeof ar.solveArticulatedRig, "function");
+  assert.equal(typeof ar.drawArticulatedRig, "function");
+  assert.equal(typeof ar.drawComposableAssembly, "function");
+
+  const demoRig = {
+    schema: "opl.autocast_assets.articulated_rig.v1",
+    rig_id: "demo_gear_rig_v1",
+    rig_family: "mechanism_rig",
+    atlas_asset_id: "demo_gear_rig_v1",
+    logical_width: 640,
+    logical_height: 640,
+    origin: [320, 320],
+    parts: {
+      frame: { x: 0, y: 0, w: 320, h: 320, pivotX: 0.5, pivotY: 0.5 },
+      drive_gear: { x: 320, y: 0, w: 160, h: 160, pivotX: 0.5, pivotY: 0.5 },
+      driven_gear: { x: 320, y: 160, w: 120, h: 120, pivotX: 0.5, pivotY: 0.5 },
+    },
+    nodes: [
+      { id: "frame", part: "frame", x: 320, y: 320, zIndex: 0 },
+      {
+        id: "drive",
+        parentId: "frame",
+        part: "drive_gear",
+        x: 260,
+        y: 320,
+        zIndex: 1,
+        motion: { kind: "rotate_continuous", speed: 1.0 },
+      },
+      {
+        id: "driven",
+        parentId: "frame",
+        part: "driven_gear",
+        x: 380,
+        y: 320,
+        zIndex: 2,
+        motion: { kind: "rotate_continuous", speed: -1.5 },
+      },
+    ],
+  };
+
+  const s0 = ar.solveArticulatedRig(demoRig, 0);
+  const s2 = ar.solveArticulatedRig(demoRig, 2.0);
+  const s0Repeat = ar.solveArticulatedRig(demoRig, 0);
+  assert.deepEqual(s0, s0Repeat, "solveArticulatedRig must be pure/random-seek deterministic");
+  assert.ok(s2.drive.worldRot > 1.5, "drive gear spins forward");
+  assert.ok(s2.driven.worldRot < -2.5, "driven gear counter-rotates by exact negative speed ratio");
 });
 
 test("theatreDirector bundles cleanly with all 10 physical apparatuses and multi-zone blocking", async (t) => {
