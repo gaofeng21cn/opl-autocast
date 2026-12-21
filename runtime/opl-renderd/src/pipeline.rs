@@ -105,14 +105,25 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
         .unwrap_or_default();
 
     let is_hevc = codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265");
+    let h264_maxrate = std::env::var("OPL_H264_MAXRATE").unwrap_or_else(|_| "2800k".into());
+    let h264_bufsize = std::env::var("OPL_H264_BUFSIZE").unwrap_or_else(|_| "5600k".into());
+    let hevc_maxrate = std::env::var("OPL_HEVC_MAXRATE").unwrap_or_else(|_| "2200k".into());
+    let hevc_bufsize = std::env::var("OPL_HEVC_BUFSIZE").unwrap_or_else(|_| "4400k".into());
+    let gop = std::env::var("OPL_VIDEO_GOP").unwrap_or_else(|_| (fps * 2).max(24).to_string());
     let mut candidates = Vec::new();
     if is_hevc {
         if cfg!(target_os = "macos") && enc_out.contains("hevc_videotoolbox") {
+            let vt_hevc_q = std::env::var("OPL_VT_HEVC_QUALITY")
+                .or_else(|_| std::env::var("OPL_VT_QUALITY"))
+                .unwrap_or_else(|_| "62".into());
             candidates.push(EncoderInfo {
                 name: "hevc_videotoolbox".into(),
                 args: vec![
                     "-c:v".into(), "hevc_videotoolbox".into(),
-                    "-q:v".into(), std::env::var("OPL_VT_QUALITY").unwrap_or_else(|_| "68".into()),
+                    "-q:v".into(), vt_hevc_q.clone(),
+                    "-maxrate".into(), hevc_maxrate.clone(),
+                    "-bufsize".into(), hevc_bufsize.clone(),
+                    "-g".into(), gop.clone(),
                     "-tag:v".into(), "hvc1".into(),
                     "-pix_fmt".into(), "yuv420p".into(),
                     "-color_range".into(), "tv".into(),
@@ -125,9 +136,24 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
                 name: "hevc_videotoolbox".into(),
                 args: vec![
                     "-c:v".into(), "hevc_videotoolbox".into(),
-                    "-b:v".into(), std::env::var("OPL_VT_HEVC_BITRATE").unwrap_or_else(|_| "3800k".into()),
-                    "-maxrate".into(), "6000k".into(),
-                    "-bufsize".into(), "8000k".into(),
+                    "-b:v".into(), std::env::var("OPL_VT_HEVC_BITRATE").unwrap_or_else(|_| "1800k".into()),
+                    "-maxrate".into(), "2400k".into(),
+                    "-bufsize".into(), "4800k".into(),
+                    "-g".into(), gop.clone(),
+                    "-tag:v".into(), "hvc1".into(),
+                    "-pix_fmt".into(), "yuv420p".into(),
+                    "-color_range".into(), "tv".into(),
+                    "-colorspace".into(), "bt709".into(),
+                    "-color_primaries".into(), "bt709".into(),
+                    "-color_trc".into(), "bt709".into(),
+                ],
+            });
+            candidates.push(EncoderInfo {
+                name: "hevc_videotoolbox".into(),
+                args: vec![
+                    "-c:v".into(), "hevc_videotoolbox".into(),
+                    "-q:v".into(), vt_hevc_q,
+                    "-g".into(), gop.clone(),
                     "-tag:v".into(), "hvc1".into(),
                     "-pix_fmt".into(), "yuv420p".into(),
                     "-color_range".into(), "tv".into(),
@@ -138,6 +164,9 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
             });
         }
         if enc_out.contains("hevc_nvenc") {
+            let nv_hevc_cq = std::env::var("OPL_NVENC_HEVC_CQ")
+                .or_else(|_| std::env::var("OPL_NVENC_CQ"))
+                .unwrap_or_else(|_| "23".into());
             candidates.push(EncoderInfo {
                 name: "hevc_nvenc".into(),
                 args: vec![
@@ -145,8 +174,12 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
                     "-preset".into(), std::env::var("OPL_NVENC_PRESET").unwrap_or_else(|_| "p4".into()),
                     "-tune".into(), "hq".into(),
                     "-rc".into(), "vbr".into(),
-                    "-cq".into(), std::env::var("OPL_NVENC_CQ").unwrap_or_else(|_| "21".into()),
+                    "-cq".into(), nv_hevc_cq,
                     "-b:v".into(), "0".into(),
+                    "-maxrate".into(), hevc_maxrate.clone(),
+                    "-bufsize".into(), hevc_bufsize.clone(),
+                    "-g".into(), gop.clone(),
+                    "-spatial-aq".into(), "1".into(),
                     "-tag:v".into(), "hvc1".into(),
                     "-pix_fmt".into(), "yuv420p".into(),
                     "-color_range".into(), "tv".into(),
@@ -161,7 +194,10 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
             args: vec![
                 "-c:v".into(), "libx265".into(),
                 "-preset".into(), "fast".into(),
-                "-crf".into(), "21".into(),
+                "-crf".into(), "23".into(),
+                "-maxrate".into(), hevc_maxrate,
+                "-bufsize".into(), hevc_bufsize,
+                "-g".into(), gop,
                 "-tag:v".into(), "hvc1".into(),
                 "-pix_fmt".into(), "yuv420p".into(),
             ],
@@ -169,11 +205,15 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
     }
 
     if cfg!(target_os = "macos") && enc_out.contains("h264_videotoolbox") {
+        let vt_q = std::env::var("OPL_VT_QUALITY").unwrap_or_else(|_| "60".into());
         candidates.push(EncoderInfo {
             name: "h264_videotoolbox".into(),
             args: vec![
                 "-c:v".into(), "h264_videotoolbox".into(),
-                "-q:v".into(), std::env::var("OPL_VT_QUALITY").unwrap_or_else(|_| "68".into()),
+                "-q:v".into(), vt_q.clone(),
+                "-maxrate".into(), h264_maxrate.clone(),
+                "-bufsize".into(), h264_bufsize.clone(),
+                "-g".into(), gop.clone(),
                 "-profile:v".into(), "high".into(),
                 "-pix_fmt".into(), "yuv420p".into(),
                 "-color_range".into(), "tv".into(),
@@ -186,9 +226,24 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
             name: "h264_videotoolbox".into(),
             args: vec![
                 "-c:v".into(), "h264_videotoolbox".into(),
-                "-b:v".into(), std::env::var("OPL_VT_BITRATE").unwrap_or_else(|_| "5000k".into()),
-                "-maxrate".into(), "8000k".into(),
-                "-bufsize".into(), "10000k".into(),
+                "-b:v".into(), std::env::var("OPL_VT_BITRATE").unwrap_or_else(|_| "2200k".into()),
+                "-maxrate".into(), "3000k".into(),
+                "-bufsize".into(), "6000k".into(),
+                "-g".into(), gop.clone(),
+                "-profile:v".into(), "high".into(),
+                "-pix_fmt".into(), "yuv420p".into(),
+                "-color_range".into(), "tv".into(),
+                "-colorspace".into(), "bt709".into(),
+                "-color_primaries".into(), "bt709".into(),
+                "-color_trc".into(), "bt709".into(),
+            ],
+        });
+        candidates.push(EncoderInfo {
+            name: "h264_videotoolbox".into(),
+            args: vec![
+                "-c:v".into(), "h264_videotoolbox".into(),
+                "-q:v".into(), vt_q,
+                "-g".into(), gop.clone(),
                 "-profile:v".into(), "high".into(),
                 "-pix_fmt".into(), "yuv420p".into(),
                 "-color_range".into(), "tv".into(),
@@ -206,8 +261,12 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
                 "-preset".into(), std::env::var("OPL_NVENC_PRESET").unwrap_or_else(|_| "p4".into()),
                 "-tune".into(), "hq".into(),
                 "-rc".into(), "vbr".into(),
-                "-cq".into(), std::env::var("OPL_NVENC_CQ").unwrap_or_else(|_| "19".into()),
+                "-cq".into(), std::env::var("OPL_NVENC_CQ").unwrap_or_else(|_| "22".into()),
                 "-b:v".into(), "0".into(),
+                "-maxrate".into(), h264_maxrate.clone(),
+                "-bufsize".into(), h264_bufsize.clone(),
+                "-g".into(), gop.clone(),
+                "-spatial-aq".into(), "1".into(),
                 "-profile:v".into(), "high".into(),
                 "-pix_fmt".into(), "yuv420p".into(),
                 "-color_range".into(), "tv".into(),
@@ -223,7 +282,10 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
         args: vec![
             "-c:v".into(), "libx264".into(),
             "-preset".into(), "fast".into(),
-            "-crf".into(), "18".into(),
+            "-crf".into(), "21".into(),
+            "-maxrate".into(), h264_maxrate,
+            "-bufsize".into(), h264_bufsize,
+            "-g".into(), gop,
             "-pix_fmt".into(), "yuv420p".into(),
         ],
     })
