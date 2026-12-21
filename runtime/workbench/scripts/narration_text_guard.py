@@ -23,7 +23,9 @@ ANNOTATION_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 DOUBLE_PUNCT_RE = re.compile(r"([。！？；：，])\s*[。！？；：，]|、、")
 DANGLING_ORDINAL_END_RE = re.compile(r"[：；，。]?\s*第[一二三四五六七八九十两\d]+[。！？]$")
-COND_OPEN_END_RE = re.compile(r"(如果|若|哪怕|一旦|只要|虽然|即使|当)[^。！？]{2,}[。]$")
+COND_OPEN_END_RE = re.compile(
+    r"(?:如果|若|哪怕|一旦|只要|虽然|即使|(?<![把将拿被视充相适正妥应担])当(?!(?:成|作|做|时|前|天|日|年|月|初|场|地|面|众|中|下|即|然)))[^。！？]{2,}[。]$"
+)
 CLAUSE_CONT_START_RE = re.compile(
     r"^(或者|或是|也要|也会|也能|还要|就会|才能|而是|而且|否则|以免)"
 )
@@ -177,8 +179,13 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
         )
 
     if is_visual_surface:
-        for m_vis in XHS_STAGE_INJECTION_VISUAL_RE.finditer(cleaned):
-            ctx = cleaned[max(0, m_vis.start() - 12) : min(len(cleaned), m_vis.end() + 16)].replace("\n", " ").strip()
+        visual_cleaned = re.sub(
+            r'"(?:episode_id|episode|project_id|project_root|slug|source|source_dir)"\s*:\s*"[^"\n]*"',
+            "",
+            cleaned,
+        )
+        for m_vis in XHS_STAGE_INJECTION_VISUAL_RE.finditer(visual_cleaned):
+            ctx = visual_cleaned[max(0, m_vis.start() - 12) : min(len(visual_cleaned), m_vis.end() + 16)].replace("\n", " ").strip()
             _record(
                 "xhs_stage_iv_or_injection_visual",
                 m_vis.group(0),
@@ -734,7 +741,13 @@ def validate_narration_beats(
                 and (next_hard_cont or next_soft_cont or "，" not in raw_text or next_zlen <= 18)
             )
             isolated_de_head = bool(
-                re.search(r"(的|地)[。]$", raw_text)
+                (
+                    re.search(r"(的|地)[。]$", raw_text)
+                    and not re.search(
+                        r"(是|属于|造成|引起|导致|决定|带来|产生|形成|有关|无关|常见|正常|必要|安全|可以|能够|应该)[^，。！？]{0,12}的[。]$",
+                        raw_text,
+                    )
+                )
                 or (re.search(r"^(只有|除了|包括)[^，。！？]{2,14}[。]$", raw_text) and next_zlen <= 32)
             )
             if next_hard_cont or cond_dangling or isolated_de_head:

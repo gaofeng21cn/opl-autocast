@@ -54,7 +54,27 @@ export type ActorTransitionState = {
   envelope: number;
 };
 
-export type CueSpan = { start: number; end: number };
+export type CueSpan = { start: number; end: number; speaker?: string };
+
+export function filterCuesForSpeaker(
+  cues: readonly CueSpan[] | undefined,
+  speakerId?: string,
+): readonly CueSpan[] | undefined {
+  if (!cues?.length || !speakerId) return cues;
+  const hasSpeakerTags = cues.some((c) => Boolean(c.speaker));
+  if (!hasSpeakerTags) return cues;
+  return cues.filter((c) => !c.speaker || c.speaker === speakerId);
+}
+
+export function filterPartnerCues(
+  cues: readonly CueSpan[] | undefined,
+  speakerId?: string,
+): readonly CueSpan[] {
+  if (!cues?.length || !speakerId) return [];
+  const hasSpeakerTags = cues.some((c) => Boolean(c.speaker));
+  if (!hasSpeakerTags) return [];
+  return cues.filter((c) => Boolean(c.speaker) && c.speaker !== speakerId);
+}
 
 export function resolveShotCues(
   cues: readonly CueSpan[] | undefined,
@@ -64,7 +84,11 @@ export function resolveShotCues(
   if (typeof beat === "number") {
     return cues
       .filter((c) => c.end > 0 && c.start < beat)
-      .map((c) => ({ start: Math.max(0, c.start), end: Math.min(beat, c.end) }));
+      .map((c) => ({
+        start: Math.max(0, c.start),
+        end: Math.min(beat, c.end),
+        ...(c.speaker ? { speaker: c.speaker } : {}),
+      }));
   }
   const span = Math.max(0.5, beat.end - beat.start);
   const local: CueSpan[] = [];
@@ -73,6 +97,7 @@ export function resolveShotCues(
       local.push({
         start: Math.max(0, c.start - beat.start),
         end: Math.min(span, c.end - beat.start),
+        ...(c.speaker ? { speaker: c.speaker } : {}),
       });
     }
   }

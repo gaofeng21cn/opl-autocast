@@ -451,3 +451,228 @@ test("solvePuppetPose drives mouthVisemes during active cues while keeping blink
   assert.equal(blinkPose.viseme, "closed");
   assert.equal(blinkPose.headPart, "head_blink");
 });
+
+test("solvePuppetPose strictly isolates visemes by speakerId and activates partner listening nods", async (t) => {
+  const mod = await loadPuppetModule();
+  if (!mod) {
+    t.skip("缺少 esbuild，跳过 puppetRig 打包单测");
+    return;
+  }
+
+  const rigA = makeSampleRig() as any;
+  rigA.actorId = "speaker_a";
+  rigA.parts.head_talk_soft = { x: 240, y: 195, w: 180, h: 190, pivotX: 0.5, pivotY: 0.5 };
+  rigA.parts.head_talk_open = { x: 440, y: 195, w: 180, h: 190, pivotX: 0.5, pivotY: 0.5 };
+  rigA.mouthVisemes = {
+    closed: "head_neutral",
+    softOpen: "head_talk_soft",
+    midOpen: "head_talk_open",
+  };
+
+  const rigB = makeSampleRig() as any;
+  rigB.actorId = "speaker_b";
+  rigB.imageId = "speaker_b_papercut_fullbody_v1";
+
+  const duetCues = [
+    { start: 0.3, end: 2.4, speaker: "speaker_a" },
+    { start: 2.5, end: 4.8, speaker: "speaker_b" },
+  ];
+
+  // During speaker_a's turn (t=0.8..2.0), speaker_a articulates visemes while speaker_b stays strictly closed & listening
+  let aOpened = false;
+  for (let ts = 0.7; ts <= 2.1; ts += 0.16) {
+    const poseA = mod.solvePuppetPose(ts, rigA, [{ at: 0, mood: "warm", gesture: "point_card" }], {
+      spanOrBeat: 8.0,
+      cues: duetCues,
+      speakerId: "speaker_a",
+      seed: 19,
+    });
+    const poseB = mod.solvePuppetPose(ts, rigB, [{ at: 0, mood: "focus", gesture: "rest" }], {
+      spanOrBeat: 8.0,
+      cues: duetCues,
+      speakerId: "speaker_b",
+      seed: 29,
+    });
+    if (poseA.viseme !== "closed") aOpened = true;
+    assert.equal(poseA.isSpeaking, true);
+    assert.equal(poseA.isListening, false);
+    assert.equal(poseB.isSpeaking, false);
+    assert.equal(poseB.isListening, true);
+    assert.equal(poseB.viseme, "closed");
+    assert.equal(poseB.drawOverlayViseme, false);
+  }
+  assert.equal(aOpened, true, "speaker_a should open mouth during own turn");
+
+  // During speaker_b's turn (t=2.8..4.4), speaker_b draws overlay visemes while speaker_a closes mouth & listens
+  let bOpened = false;
+  for (let ts = 2.8; ts <= 4.3; ts += 0.16) {
+    const poseA = mod.solvePuppetPose(ts, rigA, [{ at: 0, mood: "warm", gesture: "rest" }], {
+      spanOrBeat: 8.0,
+      cues: duetCues,
+      speakerId: "speaker_a",
+      seed: 19,
+    });
+    const poseB = mod.solvePuppetPose(ts, rigB, [{ at: 0, mood: "warm", gesture: "remind" }], {
+      spanOrBeat: 8.0,
+      cues: duetCues,
+      speakerId: "speaker_b",
+      seed: 29,
+    });
+    if (poseB.drawOverlayViseme) bOpened = true;
+    assert.equal(poseA.isSpeaking, false);
+    assert.equal(poseA.isListening, true);
+    assert.equal(poseA.viseme, "closed");
+    assert.equal(poseA.headPart, "head_warm");
+    assert.equal(poseB.isSpeaking, true);
+  }
+  assert.equal(bOpened, true, "speaker_b fullbody rig should trigger overlay viseme during own turn");
+});
+
+async function loadActionsModule() {
+  const esbuild = dependency("esbuild");
+  if (!esbuild) return null;
+  const bundle = await esbuild.build({
+    entryPoints: [path.join(root, "src/kit/actions.ts")],
+    bundle: true,
+    write: false,
+    format: "cjs",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    target: "es2022",
+  });
+  const mod = { exports: {} as Record<string, any> };
+  const fn = new Function("exports", "module", bundle.outputFiles[0].text);
+  fn(mod.exports, mod);
+  return mod.exports;
+}
+
+test("wide-head papercut mouth overlay masks full painted smile arc without off-corner black dot", async (t) => {
+  const mod = await loadPuppetModule();
+  if (!mod) {
+    t.skip("缺少 esbuild，跳过 puppetRig 打包单测");
+    return;
+  }
+  const rig = makeSampleRig() as any;
+  rig.actorId = "dr_mie";
+  rig.imageId = "dr_mie_papercut_fullbody_v1";
+  rig.sourceFacesRight = true;
+  rig.parts.head_warm = { x: 12, y: 493, w: 419, h: 469, pivotX: 0.51, pivotY: 0.87 };
+  rig.joints.torso = { x: 280, y: 743, scale: 1 };
+  rig.joints.head = { x: 291.5, y: 382.7, scale: 1 };
+
+  const ellipses: Array<{ tx: number; ty: number; x: number; y: number; rx: number; ry: number; fill: string }> = [];
+  const mock = makeMockStage({ dr_mie_papercut_fullbody_v1: { width: 1380, height: 1237 } });
+  mock.stage.g.fillStyle = "#000";
+  mock.stage.g.fill = () => {};
+  mock.stage.g.clip = () => {};
+  mock.stage.g.ellipse = (x: number, y: number, rx: number, ry: number) => {
+    // Capture ellipse calls inside head-pivot space
+    ellipses.push({ tx: x, ty: y, x, y, rx, ry, fill: String(mock.stage.g.fillStyle) });
+  };
+
+  // Draw at logical width 560 (scale = 1) facing right at origin so head local offsets are 1:1 pixels
+  mod.drawPuppetRig(mock.stage, 0.9, {
+    rig,
+    beats: [{ at: 0, mood: "warm", gesture: "rest", speaking: true }],
+    x: 200,
+    y: 1045,
+    width: 560,
+    spanOrBeat: 8.0,
+    cues: [{ start: 0.2, end: 3.5, speaker: "dr_mie" }],
+    speakerId: "dr_mie",
+    facing: "right",
+    seed: 1,
+  });
+
+  assert.ok(ellipses.length >= 4, "should draw skin mask + lip rim + cavity + tongue crescent");
+  const skinMask = ellipses[0];
+  assert.equal(skinMask.fill.toLowerCase(), "#fcbd87");
+  // Dr. Mie painted smile spans 78px wide (half-width 39px) and 23px tall (half-height 11.5px)
+  assert.ok(skinMask.rx >= 42, `skin mask rx=${skinMask.rx} must cover >= 39px half-width of smile`);
+  assert.ok(skinMask.ry >= 15, `skin mask ry=${skinMask.ry} must cover >= 11.5px half-height of smile`);
+});
+
+test("foldPanel stays within [-w/2, +w/2] when closed, disappears at openness=0, and turnPage crosses spine", async (t) => {
+  const act = await loadActionsModule();
+  if (!act) {
+    t.skip("缺少 esbuild，跳过 actions 打包单测");
+    return;
+  }
+
+  const recordPapers = (run: (stage: any) => void) => {
+    const papers: Array<{ name: string; worldLeft: number; worldRight: number }> = [];
+    let tx = 0;
+    let sx = 1;
+    const stack: Array<{ tx: number; sx: number }> = [];
+    const g: any = {
+      globalAlpha: 1,
+      save: () => stack.push({ tx, sx }),
+      restore: () => {
+        const p = stack.pop();
+        if (p) {
+          tx = p.tx;
+          sx = p.sx;
+        }
+      },
+      translate: (dx: number) => {
+        tx += dx * sx;
+      },
+      scale: ( kx: number) => {
+        sx *= kx;
+      },
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      quadraticCurveTo: () => {},
+      closePath: () => {},
+      stroke: () => {},
+      fill: () => {},
+      createLinearGradient: () => ({ addColorStop: () => {} }),
+    };
+    const stage: any = {
+      g,
+      group: (pose: any, fn: () => void) => {
+        g.save();
+        if (pose.x) g.translate(pose.x, pose.y ?? 0);
+        if (pose.scale !== undefined) g.scale(pose.scale, pose.scale);
+        try {
+          fn();
+        } finally {
+          g.restore();
+        }
+      },
+      paper: (p: any) => {
+        const cx = tx + (p.x ?? 0) * sx;
+        const hw = Math.abs((p.w * sx) / 2);
+        papers.push({ name: p.name, worldLeft: cx - hw, worldRight: cx + hw });
+      },
+    };
+    run(stage);
+    return papers;
+  };
+
+  // 1. Before peeling (t = 0.2 < start = 0.85), fold-flap must match fold-base [330, 950], NEVER overhanging to 1260!
+  const closedPapers = recordPapers((st) =>
+    act.foldPanel(st, 0.2, { start: 0.85, end: 2.15, from: 1, to: 0, x: 640, y: 306, w: 620, h: 320 }),
+  );
+  const closedFlap = closedPapers.find((p) => p.name === "fold-flap")!;
+  assert.ok(closedFlap, "fold-flap should exist when closed");
+  assert.ok(Math.abs(closedFlap.worldLeft - 330) < 1e-3, `expected left=330, got ${closedFlap.worldLeft}`);
+  assert.ok(Math.abs(closedFlap.worldRight - 950) < 1e-3, `expected right=950, got ${closedFlap.worldRight}`);
+
+  // 2. After peeling open to 0 (t = 2.5 > end = 2.15), fold-flap must disappear cleanly (zero leftover vertical strip!)
+  const openedPapers = recordPapers((st) =>
+    act.foldPanel(st, 2.5, { start: 0.85, end: 2.15, from: 1, to: 0, x: 640, y: 306, w: 620, h: 320 }),
+  );
+  assert.equal(openedPapers.find((p) => p.name === "fold-flap"), undefined);
+
+  // 3. turnPage must start on right leaf [640, 940] and end flipped onto left leaf [340, 640]
+  const preTurn = recordPapers((st) =>
+    act.turnPage(st, 0.2, { start: 0.6, end: 1.85, x: 640, y: 308, w: 600, h: 320 }),
+  ).find((p) => p.name === "page-turn")!;
+  const postTurn = recordPapers((st) =>
+    act.turnPage(st, 2.2, { start: 0.6, end: 1.85, x: 640, y: 308, w: 600, h: 320 }),
+  ).find((p) => p.name === "page-turn")!;
+  assert.ok(Math.abs(preTurn.worldLeft - 640) < 1e-3 && Math.abs(preTurn.worldRight - 940) < 1e-3);
+  assert.ok(Math.abs(postTurn.worldLeft - 340) < 1e-3 && Math.abs(postTurn.worldRight - 640) < 1e-3);
+});

@@ -1,6 +1,13 @@
 import type { Stage } from "./stage";
 import type { Beat, Point, ShotContext } from "./types";
-import { actorCadence, recordActorState, resolveShotCues, type CueSpan } from "./actor";
+import {
+  actorCadence,
+  filterCuesForSpeaker,
+  filterPartnerCues,
+  recordActorState,
+  resolveShotCues,
+  type CueSpan,
+} from "./actor";
 import { clamp, mix } from "./motion";
 
 export type PuppetMouthViseme = "closed" | "softOpen" | "midOpen";
@@ -45,6 +52,10 @@ export type PuppetMouthOverlaySpec = {
   anchorY: number;
   radiusX?: number;
   radiusY?: number;
+  maskRadiusX?: number;
+  maskRadiusY?: number;
+  maskOffsetY?: number;
+  skinColor?: string;
   lipColor?: string;
   cavityColor?: string;
   tongueColor?: string;
@@ -123,6 +134,8 @@ export type PuppetSolvedPose = {
   forearmNearPart: string;
   forearmFarPart: string;
   isBlinking: boolean;
+  isSpeaking: boolean;
+  isListening: boolean;
   viseme?: PuppetMouthViseme;
   drawOverlayViseme: boolean;
   lowerBodyX: number;
@@ -391,6 +404,8 @@ export function solvePuppetPose(
   opts: {
     spanOrBeat: number | Pick<Beat, "start" | "end">;
     cues?: readonly CueSpan[];
+    speakerId?: string;
+    listenReaction?: boolean;
     seed?: number;
     tailMargin?: number;
     quantizeFps?: number;
@@ -420,14 +435,46 @@ export function solvePuppetPose(
   const active = sorted[activeIdx];
   const prev = sorted[Math.max(0, activeIdx - 1)];
 
+  const effSpeakerId = opts.speakerId ?? rig.actorId;
+  const ownCues = filterCuesForSpeaker(opts.cues, effSpeakerId);
+  const partnerCues =
+    opts.listenReaction !== false ? filterPartnerCues(opts.cues, effSpeakerId) : [];
+
   const cad = actorCadence(sampleT, opts.spanOrBeat, {
-    cues: opts.cues,
+    cues: ownCues,
     seed: opts.seed ?? 37,
     ampY: 0.9,
     ampRot: 0.0024,
     ampNod: 0.85,
     tailMargin: opts.tailMargin,
   });
+
+  const localOwnCues = resolveShotCues(ownCues, opts.spanOrBeat);
+  const localPartnerCues = resolveShotCues(partnerCues, opts.spanOrBeat);
+  const inOwnCueSpeech = localOwnCues.some(
+    (q) => sampleT >= q.start + 0.04 && sampleT <= q.end - 0.06,
+  );
+  const isSpeaking = active.speaking !== undefined ? active.speaking : inOwnCueSpeech;
+  const isListening =
+    !isSpeaking &&
+    localPartnerCues.some((q) => sampleT >= q.start + 0.06 && sampleT <= q.end + 0.14);
+
+  let listenHeadNod = 0;
+  let listenTorsoDy = 0;
+  if (isListening && env > 0.35) {
+    const dir = rig.sourceFacesRight ? -1 : 1;
+    for (let i = 0; i < localPartnerCues.length; i++) {
+      const pq = localPartnerCues[i];
+      if (pq.end - pq.start < 0.45) continue;
+      const ackAt = Math.max(pq.start + 0.32, pq.end - 0.28);
+      const ackDt = sampleT - ackAt;
+      if (ackDt >= 0 && ackDt <= 0.34) {
+        const pulse = Math.sin(Math.PI * clamp(ackDt / 0.34));
+        listenHeadNod += pulse * 0.012 * (-dir) * env;
+        listenTorsoDy += pulse * 0.65 * env;
+      }
+    }
+  }
 
   const curT = resolveTargets(active, rig, opts.placement);
   const prevT = resolveTargets(prev, rig, opts.placement);
@@ -469,7 +516,8 @@ export function solvePuppetPose(
     lowerBodyRot * 0.45;
   const torsoX =
     mix(prevT.torsoDx + prevT.stanceShift, curT.torsoDx + curT.stanceShift, uTorso) + cad.dx * 0.6;
-  const torsoY = mix(prevT.torsoDy, curT.torsoDy, uTorso) + cad.dy * 0.8 + walkTorsoBob;
+  const torsoY =
+    mix(prevT.torsoDy, curT.torsoDy, uTorso) + cad.dy * 0.8 + walkTorsoBob + listenTorsoDy;
 
   const headRot =
     mix(
@@ -477,7 +525,8 @@ export function solvePuppetPose(
       curT.headRot + curT.gazeAngle + curT.headTilt,
       uHead,
     ) +
-    cad.nod * 0.009 * env;
+    cad.nod * 0.009 * env +
+    listenHeadNod;
 
   const armNearUpperRot =
     mix(prevT.armNearUpperRot, curT.armNearUpperRot, uUpper) +
@@ -516,23 +565,18 @@ export function solvePuppetPose(
   let drawOverlayViseme = false;
 
   if (supportsVisemes) {
-    const localCues = resolveShotCues(opts.cues, opts.spanOrBeat);
-    const inCueSpeech = localCues.some(
-      (q) => sampleT >= q.start + 0.04 && sampleT <= q.end - 0.06,
-    );
-    const isSpeaking = active.speaking !== undefined ? active.speaking : inCueSpeech;
     if (!isBlinking && env > 0.35 && isSpeaking) {
       const cycle: readonly PuppetMouthViseme[] = [
         "softOpen",
         "midOpen",
-        "softOpen",
         "midOpen",
+        "softOpen",
         "closed",
         "softOpen",
         "midOpen",
       ];
       const seedOffset = Math.abs(Math.trunc(opts.seed ?? 37)) % cycle.length;
-      const step = Math.floor(Math.max(0, sampleT) * 6.2) + seedOffset;
+      const step = Math.floor(Math.max(0, sampleT) * 4.6) + seedOffset;
       viseme = cycle[((step % cycle.length) + cycle.length) % cycle.length];
 
       if (viseme !== "closed") {
@@ -553,6 +597,8 @@ export function solvePuppetPose(
     forearmNearPart,
     forearmFarPart,
     isBlinking,
+    isSpeaking,
+    isListening,
     viseme,
     drawOverlayViseme,
     lowerBodyX,
@@ -602,21 +648,27 @@ function drawPart(stage: Stage, image: HTMLImageElement, part: PuppetPartRect | 
 function resolveMouthOverlay(rig: PuppetRigSpec, headPartRect: PuppetPartRect): Required<PuppetMouthOverlaySpec> {
   const custom = rig.mouthOverlay;
   const widePortraitHead = headPartRect.w >= 410;
-  // Calibrated directly against wide-head (419x469) & compact-head (393x430) full-body papercut host atlases
+  // Pixel-calibrated against wide-head (419x469: painted smile x=[236..314], y=[330..353] -> center (277, 342))
+  // and compact-head (393x430) full-body papercut host atlases so the skin-tone mask completely covers
+  // the static painted closed smile without producing an off-corner flickering dot.
   const normX = custom?.anchorX !== undefined
     ? (custom.anchorX <= 1.5 ? custom.anchorX : custom.anchorX / headPartRect.w)
-    : (widePortraitHead ? 0.618 : 0.606);
+    : (widePortraitHead ? 0.661 : 0.606);
   const normY = custom?.anchorY !== undefined
     ? (custom.anchorY <= 1.5 ? custom.anchorY : custom.anchorY / headPartRect.h)
-    : (widePortraitHead ? 0.778 : 0.785);
+    : (widePortraitHead ? 0.731 : 0.742);
   return {
     anchorX: (normX - headPartRect.pivotX) * headPartRect.w,
     anchorY: (normY - headPartRect.pivotY) * headPartRect.h,
-    radiusX: custom?.radiusX ?? (widePortraitHead ? 16.5 : 15.5),
-    radiusY: custom?.radiusY ?? (widePortraitHead ? 11.5 : 11.0),
-    lipColor: custom?.lipColor ?? "#c76856",
-    cavityColor: custom?.cavityColor ?? "#6e2a23",
-    tongueColor: custom?.tongueColor ?? "#de7d6b",
+    radiusX: custom?.radiusX ?? (widePortraitHead ? 17.5 : 15.5),
+    radiusY: custom?.radiusY ?? (widePortraitHead ? 11.5 : 10.5),
+    maskRadiusX: custom?.maskRadiusX ?? (widePortraitHead ? 43.5 : 38.0),
+    maskRadiusY: custom?.maskRadiusY ?? (widePortraitHead ? 16.5 : 15.0),
+    maskOffsetY: custom?.maskOffsetY ?? -1.5,
+    skinColor: custom?.skinColor ?? (widePortraitHead ? "#fcbd87" : "#f4be93"),
+    lipColor: custom?.lipColor ?? "#cc6b58",
+    cavityColor: custom?.cavityColor ?? "#7c3027",
+    tongueColor: custom?.tongueColor ?? "#e48774",
   };
 }
 
@@ -629,9 +681,9 @@ function drawLayeredPaperViseme(
 ) {
   if (!headPartRect || viseme === "closed") return;
   const spec = resolveMouthOverlay(rig, headPartRect);
-  const openScale = viseme === "midOpen" ? 1.0 : 0.64;
-  const rx = spec.radiusX * (viseme === "midOpen" ? 1.02 : 0.84);
-  const ry = Math.max(4.2, spec.radiusY * openScale);
+  const openScale = viseme === "midOpen" ? 1.0 : 0.66;
+  const rx = spec.radiusX * (viseme === "midOpen" ? 1.02 : 0.86);
+  const ry = Math.max(4.6, spec.radiusY * openScale);
 
   const g = stage.g;
   g.save();
@@ -639,36 +691,42 @@ function drawLayeredPaperViseme(
   g.translate(spec.anchorX, spec.anchorY);
   g.shadowColor = "transparent";
 
-  // Soft skin-tone paper patch masking static closed smile line underneath
-  g.fillStyle = "#f4be93";
+  // Full-width skin-tone paper patch cleanly masking the entire painted closed smile arc underneath
+  g.fillStyle = spec.skinColor;
   g.beginPath();
-  g.ellipse(0, -1.5, rx * 1.38, Math.max(8.5, ry * 1.15), -0.04, 0, Math.PI * 2);
+  g.ellipse(
+    0,
+    spec.maskOffsetY,
+    Math.max(spec.maskRadiusX, rx * 1.45),
+    Math.max(spec.maskRadiusY, ry * 1.2),
+    -0.02,
+    0,
+    Math.PI * 2,
+  );
   g.fill();
 
   // Outer warm terracotta cut-paper lip rim
   g.fillStyle = spec.lipColor;
   g.beginPath();
-  g.ellipse(0, 0, rx + 2.2, ry + 2.0, -0.03, 0, Math.PI * 2);
+  g.ellipse(0, 0.8, rx + 2.4, ry + 2.1, -0.02, 0, Math.PI * 2);
   g.fill();
 
-  // Inner dark cardstock mouth cavity
+  // Inner warm-terracotta cardstock mouth cavity
   g.fillStyle = spec.cavityColor;
   g.beginPath();
-  g.ellipse(0, 0.4, rx, ry, -0.03, 0, Math.PI * 2);
+  g.ellipse(0, 1.1, rx, ry, -0.02, 0, Math.PI * 2);
   g.fill();
 
-  // Lower warm coral tongue paper crescent on midOpen
-  if (viseme === "midOpen") {
-    g.save();
-    g.beginPath();
-    g.ellipse(0, 0.4, rx, ry, -0.03, 0, Math.PI * 2);
-    g.clip();
-    g.fillStyle = spec.tongueColor;
-    g.beginPath();
-    g.ellipse(1.5, ry * 0.72, rx * 0.76, ry * 0.62, 0, 0, Math.PI * 2);
-    g.fill();
-    g.restore();
-  }
+  // Lower warm coral tongue paper crescent (visible on both softOpen & midOpen so cavity never reads as a black dot)
+  g.save();
+  g.beginPath();
+  g.ellipse(0, 1.1, rx, ry, -0.02, 0, Math.PI * 2);
+  g.clip();
+  g.fillStyle = spec.tongueColor;
+  g.beginPath();
+  g.ellipse(1.2, 1.1 + ry * 0.68, rx * 0.78, ry * 0.64, 0, 0, Math.PI * 2);
+  g.fill();
+  g.restore();
   g.restore();
 }
 
@@ -693,6 +751,8 @@ export function drawPuppetRig(
     width: number;
     spanOrBeat: number | Pick<Beat, "start" | "end">;
     cues?: readonly CueSpan[];
+    speakerId?: string;
+    listenReaction?: boolean;
     seed?: number;
     facing?: "left" | "right";
     clipBottomY?: number;
@@ -722,6 +782,8 @@ export function drawPuppetRig(
   const solved = solvePuppetPose(t, opts.rig, opts.beats, {
     spanOrBeat: opts.spanOrBeat,
     cues: opts.cues,
+    speakerId: opts.speakerId ?? opts.actorId ?? opts.rig.actorId,
+    listenReaction: opts.listenReaction,
     seed: opts.seed,
     tailMargin: opts.tailMargin,
     quantizeFps: opts.quantizeFps,

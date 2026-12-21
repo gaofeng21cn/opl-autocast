@@ -201,6 +201,39 @@ class SpliceTests(unittest.TestCase):
             expected_total = expected_frame - round(.18 * rate) + round(.70 * rate)
             self.assertEqual(len(joined), expected_total)
 
+    def test_elastic_turn_gaps_and_jcut_crosstalk_overlap_mix_losslessly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t1 = root / "turn1.wav"
+            t2 = root / "turn2.wav"
+            t3 = root / "turn3.wav"
+            s1 = tone(1.0, frequency=180, amplitude=7000)
+            s2 = tone(1.0, frequency=320, amplitude=7000)
+            s3 = tone(1.0, frequency=240, amplitude=7000)
+            write_wav(t1, s1)
+            write_wav(t2, s2)
+            write_wav(t3, s3)
+            out = root / "crosstalk.wav"
+            # Turn 1 -> Turn 2: -80ms J-cut crosstalk overlap; Turn 2 -> Turn 3: +580ms storyteller suspense pause
+            rows = join(
+                [t1, t2, t3],
+                out,
+                gap_ms=260,
+                lead_ms=0,
+                tail_ms=0,
+                gap_before_ms_list=[None, -80, 580],
+            )
+            joined, rate = read_wav(out)
+            ov_frames = round(0.08 * rate)
+            self.assertEqual(rows[0]["placed_start_frame"], 0)
+            self.assertEqual(rows[1]["placed_start_frame"], len(s1) - ov_frames)
+            self.assertAlmostEqual(rows[1]["audible_gap_before_seconds"], -0.08, delta=0.002)
+            self.assertAlmostEqual(rows[2]["audible_gap_before_seconds"], 0.58, delta=0.002)
+            # Overlap window must equal exact additive sum of both speakers without truncating either voice
+            ov_start = rows[1]["placed_start_frame"]
+            for k in range(ov_frames):
+                self.assertEqual(joined[ov_start + k], s1[ov_start + k] + s2[k])
+
 
 if __name__ == "__main__":
     unittest.main()

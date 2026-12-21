@@ -13,6 +13,7 @@ from workbench_config import (
 from media_backend import expand
 from audio_baseline import is_audio_container, level_beat, normalize
 from narration_splice import join
+import one_take_continuity as _otc
 from narration_text_guard import validate_narration_beats
 
 
@@ -749,7 +750,30 @@ def synthesize(
                 return idx_i, (leveled_wav if info_i.get("leveled") else p_i), info_i
             return idx_i, p_i, {"leveled": False, "reason": "non_audio_header", "gain_db": 0.0}
 
-        if len(source_paths) <= 2:
+        otc_telemetry = None
+        use_otc = bool(narration_doc.get("one_take_continuity", True)) and len(source_paths) >= 3 and all(is_audio_container(sp) for sp in source_paths)
+        if use_otc:
+            distinct_spks = {str(b.get("speaker") or "default") for b in records}
+            otc_specs = [
+                {
+                    "id": str(b["id"]),
+                    "speaker": str(b.get("speaker") or "default"),
+                    "text": str(b.get("text") or ""),
+                    "wav_path": sp,
+                    "skip_pace": bool(b["id"] in composite_plans or b.get("skip_pace_equalization")),
+                }
+                for b, sp in zip(records, source_paths)
+            ]
+            otc_out = _otc.equalize_episode_takes(
+                otc_specs,
+                tmp_dir / "otc",
+                target_voiced_cps_by_speaker=narration_doc.get("target_voiced_cps_by_speaker"),
+                dual_speaker_harmonize=bool(narration_doc.get("dual_ip") or len(distinct_spks) >= 2),
+            )
+            join_paths = list(otc_out["wav_paths"])
+            level_infos = [{"leveled": True, "method": "one_take_continuity", "gain_db": 0.0} for _ in join_paths]
+            otc_telemetry = otc_out["telemetry"]
+        elif len(source_paths) <= 2:
             for pair in enumerate(source_paths):
                 _, jp, li = _level_one(pair)
                 join_paths.append(jp)
@@ -761,9 +785,20 @@ def synthesize(
                 join_paths.append(jp)
                 level_infos.append(li)
         raw = tmp_dir / "narration.wav"
-        splice_report = join(join_paths, raw, rate=rate,
-                             gap_ms=round(effective_gap * 1000),
-                             lead_ms=320, tail_ms=700)
+        per_beat_gaps = [
+            int(b["pause_before_ms"]) if b.get("pause_before_ms") is not None else None
+            for b in records
+        ]
+        has_custom_gaps = any(g is not None for g in per_beat_gaps)
+        splice_report = join(
+            join_paths,
+            raw,
+            rate=rate,
+            gap_ms=round(effective_gap * 1000),
+            lead_ms=320,
+            tail_ms=700,
+            gap_before_ms_list=per_beat_gaps if has_custom_gaps else None,
+        )
         for b, row, orig_path, lvl in zip(records, splice_report, source_paths, level_infos):
             b["start"] = row["placed_at"]
             b["end"] = row["placed_end"]
@@ -792,6 +827,10 @@ def synthesize(
             raw_duration = w.getnframes() / w.getframerate()
         normalized = tmp_dir / "narration-normalized.wav"
         normalize(raw, normalized)
+        if use_otc and bool(narration_doc.get("shared_stage_acoustics", True)):
+            stage_info = _otc.apply_shared_stage_acoustics(normalized, normalized)
+            if otc_telemetry is not None:
+                otc_telemetry["shared_stage_acoustics"] = stage_info
         with wave.open(str(normalized), "rb") as w:
             actual_duration = w.getnframes() / w.getframerate()
         if abs(actual_duration - raw_duration) > 1 / rate:
@@ -823,6 +862,8 @@ def synthesize(
         "full_listening": "pending",
         "tone_consistency": "pending",
     }
+    if otc_telemetry is not None:
+        result["one_take_continuity"] = otc_telemetry
     result["splice"] = {
         "schema": "narration_splice/v2",
         "policy": "resample_correctly_preserve_all_source_samples",

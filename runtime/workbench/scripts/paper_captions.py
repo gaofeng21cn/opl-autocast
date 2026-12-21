@@ -181,10 +181,17 @@ def complete_caption_proposal(beats: list[dict], old_cues: list[dict], *, prior_
         expected = caption_text(beat.get('text', ''))
         complete = expected == caption_rows_text(beat.get('text', ''), rows)
         start, end = float(beat['start']), float(beat['end'])
+        spk_fields = {}
+        if beat.get('speaker'):
+            spk_fields['speaker'] = beat['speaker']
+        if beat.get('speaker_label') or beat.get('speakerLabel'):
+            spk_fields['speakerLabel'] = beat.get('speaker_label') or beat.get('speakerLabel')
+        if beat.get('speaker_accent') or beat.get('speakerAccent'):
+            spk_fields['speakerAccent'] = beat.get('speaker_accent') or beat.get('speakerAccent')
         if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
             raise ValueError(f'{bid}: real source take window is invalid; no caption time can be proposed')
         if preserve_timing and complete and _windows_valid(rows, start, end):
-            proposed.extend({**deepcopy(row), 'beat_id': bid} for row in rows)
+            proposed.extend({**spk_fields, **deepcopy(row), 'beat_id': bid} for row in rows)
             changes.append({'beat_id': bid, 'action': 'preserved_complete_current_timing'})
             continue
         if complete and rows:
@@ -196,7 +203,7 @@ def complete_caption_proposal(beats: list[dict], old_cues: list[dict], *, prior_
                 source_end = max(float(q['end']) for q in rows)
             if source_end > source_start and _windows_valid(rows, source_start, source_end):
                 scale = (end - start) / (source_end - source_start)
-                mapped = [{**q, 'start': round(start + (float(q['start']) - source_start) * scale, 6),
+                mapped = [{**spk_fields, **q, 'start': round(start + (float(q['start']) - source_start) * scale, 6),
                            'end': round(start + (float(q['end']) - source_start) * scale, 6), 'beat_id': bid,
                            'timing_source': 'complete_editorial_breaks_mapped_to_current_take'} for q in rows]
                 if _windows_valid(mapped, start, end):
@@ -210,13 +217,23 @@ def complete_caption_proposal(beats: list[dict], old_cues: list[dict], *, prior_
             raise ValueError(f'{bid}: approved caption text is empty')
         position = 0
         for text, length in zip(texts, lengths):
-            proposed.append({'start': round(start + (end - start) * position / total, 6),
+            proposed.append({**spk_fields,
+                             'start': round(start + (end - start) * position / total, 6),
                              'end': round(start + (end - start) * (position + length) / total, 6),
                              'text': text.strip(), 'beat_id': bid,
                              'timing_source': 'approved_text_character_ratio_draft'})
             position += length
         changes.append({'beat_id': bid, 'action': 'redistributed_complete_breaks' if complete else 'rebuilt_missing_text',
                         'previous_differences': text_differences(beat.get('text', ''), caption_rows_text(beat.get('text', ''), rows))})
+    # Resolve intentional J-cut crosstalk audio micro-overlaps (<= 0.25s) at visual midpoint so captions stay non-overlapping
+    for idx in range(len(proposed) - 1):
+        cur_end = float(proposed[idx]['end'])
+        nxt_start = float(proposed[idx + 1]['start'])
+        if 0 < (cur_end - nxt_start) <= 0.25:
+            mid = round(0.5 * (cur_end + nxt_start), 6)
+            if mid > float(proposed[idx]['start']) + 0.05 and float(proposed[idx + 1]['end']) > mid + 0.05:
+                proposed[idx]['end'] = mid
+                proposed[idx + 1]['start'] = mid
     return proposed, {'schema': 'paper_caption_timing/v2', 'changes': changes, 'unassigned_previous_cues': unassigned,
                       'complete_text_check': caption_audit(beats, proposed),
                       'timing_review': 'draft', 'audio_recognition_performed': False,

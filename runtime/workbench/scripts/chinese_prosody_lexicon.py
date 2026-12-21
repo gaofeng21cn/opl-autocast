@@ -58,6 +58,7 @@ DOMAIN_COMPOUND_WORDS: tuple[str, ...] = (
     "三分之一", "三分之二", "四分之一", "四分之三", "五分之一", "十分之一", "二分之一",
     "欧美", "中世纪", "文艺复兴", "工业革命", "启蒙运动", "新石器", "旧石器", "青铜时代", "铁器时代",
     "意为", "称为", "名为", "译为", "定为", "视为", "列为", "分为", "普路同",
+    "晨僵", "听视力", "当时", "以及", "其他",
 )
 
 # Fallback core disyllabic/trisyllabic vocabulary when jieba is unavailable
@@ -85,7 +86,7 @@ LEGIT_FUNCTION_COMPOUNDS = {
 
 # Natural phrase-break tokens for word-safe clause & subtitle splitting
 SAFE_BREAK_BEFORE: tuple[str, ...] = (
-    "从而", "进而", "于是", "因此", "所以", "而且", "并且", "同时", "随后", "此后",
+    "从而", "进而", "于是", "因此", "所以", "而且", "并且", "以及", "同时", "随后", "此后",
     "最终", "终于", "实为", "正是", "恰是", "却是", "则是", "都是", "也是", "成了",
     "变成", "化作", "化为", "揭开", "证实", "证明", "显示", "发现", "不仅", "不但",
     "反而", "甚至", "尤其", "专门", "直接", "竟然", "居然", "依然", "仍然", "早已",
@@ -778,7 +779,9 @@ def split_zh_clause_word_safe(
         rc = cjk_count(right)
         if lc < 4 or rc < 4:
             continue
-        if left[-1] in "，。！？；：、“《（" or right[0] in "，。！？；：、”》）":
+        if left[-1] in "，。！？；：“《（" or right[0] in "，。！？；：、”》）":
+            continue
+        if left.endswith("以及"):
             continue
         if _has_unbalanced_pairs(left) or _has_unbalanced_pairs(right):
             continue

@@ -151,29 +151,40 @@ export function foldPanel(
   stage.group({ x: opts.x, y: opts.y }, () => {
     stage.paper({ x: 0, y: 0, w: opts.w, h: opts.h, color: opts.color, seed: opts.seed ?? 51, name: "fold-base" });
     stage.group({ x: 0, y: 0 }, opts.contents ?? (() => {}));
-    // The flap scales horizontally; a crease line and a soft inner shade sell
-    // the fold without pretending to be a 3D simulation.
-    stage.group({ x: -opts.w / 2, y: 0 }, () => {
-      stage.group({ x: opts.w / 2, y: 0 }, () => {
+    // Left-hinged cover flap: anchored at `x = -opts.w / 2` so `openness = 1` spans
+    // `[-opts.w / 2, +opts.w / 2]` (never overhanging to the right) and `openness -> 0`
+    // peels cleanly off to the left hinge without leaving a residual strip over `contents`.
+    if (p.openness > 0.025) {
+      stage.group({ x: -opts.w / 2, y: 0 }, () => {
         const g = stage.g;
         g.save();
-        g.scale(Math.max(0.02, p.openness), 1);
+        g.scale(p.openness, 1);
         try {
-        stage.paper({ x: opts.w / 2, y: 0, w: opts.w, h: opts.h, color: opts.color, seed: (opts.seed ?? 51) + 7, lift: 3 + p.crease * 5, name: "fold-flap" });
+          stage.paper({
+            x: opts.w / 2,
+            y: 0,
+            w: opts.w,
+            h: opts.h,
+            color: opts.color,
+            seed: (opts.seed ?? 51) + 7,
+            lift: 3 + p.crease * 5,
+            name: "fold-flap",
+          });
         } finally {
           g.restore();
         }
       });
-    });
+    }
     const g = stage.g;
-    if (p.openness > 0.02 && p.openness < 0.98) {
+    if (p.openness > 0.025 && p.openness < 0.98) {
+      const seamX = -opts.w / 2 + opts.w * p.openness;
       g.save();
-      g.globalAlpha *= p.crease * 0.5;
+      g.globalAlpha *= p.crease * 0.55;
       g.strokeStyle = opts.inner ?? "#6b5b45";
-      g.lineWidth = 2;
+      g.lineWidth = 2.2;
       g.beginPath();
-      g.moveTo(-opts.w / 2, 0);
-      g.lineTo(opts.w / 2, 0);
+      g.moveTo(seamX, -opts.h / 2 + 4);
+      g.lineTo(seamX, opts.h / 2 - 4);
       g.stroke();
       g.restore();
     }
@@ -198,33 +209,36 @@ export function turnPage(
   },
 ) {
   const p = pageTurn(t, opts.start, opts.end);
+  const cosFlip = Math.cos(p.progress * Math.PI);
+  const scaleX = cosFlip >= 0 ? Math.max(0.02, cosFlip) : Math.min(-0.02, cosFlip);
   stage.group({ x: opts.x, y: opts.y }, () => {
-    // Under-page stays put.
+    // Under-page on the right leaf stays put and is revealed as the sheet crosses the spine (`x = 0`).
     stage.paper({ x: opts.w / 4, y: 0, w: opts.w / 2, h: opts.h, color: "#f3ecdb", seed: (opts.seed ?? 61) + 2, name: "page-under" });
     const g = stage.g;
-    stage.group({ x: -opts.w / 4, y: 0 }, () => {
-      stage.group({ x: opts.w / 4, y: 0, scale: Math.max(0.02, Math.cos(p.flip * Math.PI * 0.5)) }, () => {
-        stage.paper({ x: opts.w / 4, y: 0, w: opts.w / 2, h: opts.h, color: opts.color, seed: opts.seed ?? 61, lift: 2 + p.corner * 9, name: "page-turn" });
-        opts.face?.(stage);
-      });
-      if (p.corner > 0.05) {
-        g.save();
-        // A soft gradient along the fold reads as a bending sheet. A hard
-        // triangle read as a solid wedge pasted over the page.
-        const grad = g.createLinearGradient(0, -opts.h / 2, opts.w / 2, opts.h / 2);
-        grad.addColorStop(0, `rgba(58,48,37,${0.34 * p.corner})`);
-        grad.addColorStop(0.55, `rgba(58,48,37,${0.12 * p.corner})`);
-        grad.addColorStop(1, "rgba(58,48,37,0)");
-        g.fillStyle = grad;
-        g.beginPath();
-        g.moveTo(0, -opts.h / 2);
-        g.quadraticCurveTo(opts.w * 0.28, 0, opts.w / 2, opts.h * 0.1);
-        g.lineTo(0, opts.h / 2);
-        g.closePath();
-        g.fill();
-        g.restore();
-      }
-    });
+    g.save();
+    g.scale(scaleX, 1);
+    try {
+      stage.paper({ x: opts.w / 4, y: 0, w: opts.w / 2, h: opts.h, color: opts.color, seed: opts.seed ?? 61, lift: 2 + p.corner * 9, name: "page-turn" });
+      opts.face?.(stage);
+    } finally {
+      g.restore();
+    }
+    if (p.corner > 0.05) {
+      g.save();
+      const spanX = (opts.w / 2) * scaleX;
+      const grad = g.createLinearGradient(0, -opts.h / 2, spanX, opts.h / 2);
+      grad.addColorStop(0, `rgba(58,48,37,${0.30 * p.corner})`);
+      grad.addColorStop(0.55, `rgba(58,48,37,${0.10 * p.corner})`);
+      grad.addColorStop(1, "rgba(58,48,37,0)");
+      g.fillStyle = grad;
+      g.beginPath();
+      g.moveTo(0, -opts.h / 2);
+      g.quadraticCurveTo(spanX * 0.56, 0, spanX, opts.h * 0.1);
+      g.lineTo(0, opts.h / 2);
+      g.closePath();
+      g.fill();
+      g.restore();
+    }
   });
   return p;
 }
@@ -487,12 +501,16 @@ export function unfoldMap(
       const open = p.open[i],
         cx = -opts.w / 2 + leaf * (i + 0.5);
       stage.group({ x: cx, y: 0 }, () => {
-        // `open` is 0 when folded shut and 1 when fully unfolded, so the leaf
-        // must widen with progress rather than narrow.
-        stage.group({ x: 0, y: 0, scale: Math.max(0.04, Math.sin(open * Math.PI * 0.5)) }, () => {
+        // Horizontal accordion unfold: scale X only so full panel height `opts.h` never shrinks.
+        const g = stage.g;
+        g.save();
+        g.scale(Math.max(0.04, Math.sin(open * Math.PI * 0.5)), 1);
+        try {
           stage.paper({ x: 0, y: 0, w: leaf, h: opts.h, color: opts.color, seed: (opts.seed ?? 101) + i, lift: 1 + open * 5, name: `map-leaf-${i}` });
           opts.label?.(stage, i, open);
-        });
+        } finally {
+          g.restore();
+        }
       });
     }
   });
@@ -514,4 +532,3 @@ export function handmadePiece(
 // Re-export the small set of materials this module's samples rely on so a shot
 // file can import from one place when it composes several actions.
 export { grain, tape, tornEllipse, phase };
-

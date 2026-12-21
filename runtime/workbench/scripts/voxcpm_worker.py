@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load VoxCPM2 once and synthesize a private local narration job with 4D acoustic continuity locking.
+"""Load VoxCPM2 once and synthesize a private local narration job with 5D acoustic & pace continuity locking.
 
 Supports both one-shot CLI mode (`--job job.json`) and persistent single-process worker mode
 (`--daemon-worker`, newline-delimited JSON protocol over stdin/stdout) used by `voxcpm_daemon.py`.
@@ -22,7 +22,11 @@ from typing import Any, Callable
 import numpy as np
 
 CJK_OR_FULLWIDTH_END_RE = re.compile(r"[\u3400-\u9fff。！？；：，、》”’）」』]$")
-PROMPT_CACHE_LRU_MAX = 8
+_LEADING_STYLE_PAREN_RE = re.compile(r"^\([^)]{1,240}\)")
+_BRACE_ANNOTATION_RE = re.compile(r"\{[^}]*\}")
+_CJK_UNIT_RE = re.compile(r"[\u3400-\u9fff]")
+_WORD_UNIT_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0370-\u052F\u0900-\u097F0-9]+")
+PROMPT_CACHE_LRU_MAX = 12
 
 
 def normalize_continuation_prompt_text(prompt_text: str | None) -> str:
@@ -33,6 +37,17 @@ def normalize_continuation_prompt_text(prompt_text: str | None) -> str:
     if CJK_OR_FULLWIDTH_END_RE.search(val):
         return val
     return val + " "
+
+
+def estimate_spoken_units(text: str | None) -> float:
+    """Estimate spoken syllabic units for generation-time articulation-rate (`voiced_cps`) gating."""
+    cleaned = _LEADING_STYLE_PAREN_RE.sub("", str(text or "").strip())
+    cleaned = _BRACE_ANNOTATION_RE.sub("", cleaned)
+    cjk_n = len(_CJK_UNIT_RE.findall(cleaned))
+    rest = _CJK_UNIT_RE.sub(" ", cleaned)
+    words = _WORD_UNIT_RE.findall(rest)
+    word_units = sum(max(1.0, min(3.2, len(w) / 3.2)) for w in words)
+    return float(cjk_n) + float(word_units)
 
 
 def _configure_cuda_env_before_import() -> None:
@@ -85,7 +100,6 @@ def resolve_should_optimize(device: str, runtime_profile: dict[str, Any], num_be
         return False
     if "optimize" in runtime_profile and runtime_profile["optimize"] is not None:
         return bool(runtime_profile["optimize"])
-    # Cold compile ~48s (cached Inductor hit ~5s) vs eager RTF 0.78 -> compiled RTF 0.34 (breaks even by beat 2).
     return num_beats >= 3
 
 
@@ -126,7 +140,6 @@ def measure_waveform_f0(audio: np.ndarray, sample_rate: int) -> dict[str, float 
     if active_frames.shape[0] < 5:
         return {"voiced_frames": int(active_frames.shape[0]), "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
 
-    # Batched Wiener-Khinchin autocorrelation (exact linear autocorrelation via zero-padded FFT).
     centered = active_frames - np.mean(active_frames, axis=1, keepdims=True)
     n_fft = 1 << (2 * win - 1).bit_length()
     spec = np.fft.rfft(centered, n=n_fft, axis=1)
@@ -171,7 +184,6 @@ def measure_waveform_f0(audio: np.ndarray, sample_rate: int) -> dict[str, float 
     if raw.size < 5:
         return {"voiced_frames": int(raw.size), "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
 
-    # Exact 5-frame median filter with boundary clamping matching legacy behavior.
     med5 = np.empty_like(raw)
     n_raw = raw.size
     for j in range(n_raw):
@@ -190,12 +202,19 @@ def measure_waveform_f0(audio: np.ndarray, sample_rate: int) -> dict[str, float 
     }
 
 
-def measure_waveform_acoustics(audio: np.ndarray, sample_rate: int) -> dict[str, Any]:
-    """Measure F0 contour plus active-speech spectral tilt (2-6 kHz / 0.12-1 kHz) and 16-band timbre profile."""
+def measure_waveform_acoustics(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    spoken_units: float | None = None,
+) -> dict[str, Any]:
+    """Measure F0 contour, active-speech spectral tilt, 16-band timbre profile, and `voiced_cps`."""
     base: dict[str, Any] = dict(measure_waveform_f0(audio, sample_rate))
     base["spectral_tilt_db"] = None
     base["timbre_vec"] = None
     base["active_rms_db"] = None
+    base["voiced_duration_s"] = None
+    base["voiced_cps"] = None
 
     arr = np.asarray(audio, dtype=np.float64)
     if arr.ndim > 1:
@@ -219,8 +238,14 @@ def measure_waveform_acoustics(audio: np.ndarray, sample_rate: int) -> dict[str,
 
     thr = max(0.010, float(np.percentile(rms, 85)) * 0.24)
     active_mask = rms >= thr
-    if int(np.sum(active_mask)) < 4:
+    active_cnt = int(np.sum(active_mask))
+    if active_cnt < 4:
         return base
+
+    voiced_dur_s = active_cnt * (hop / float(sample_rate))
+    base["voiced_duration_s"] = round(voiced_dur_s, 3)
+    if spoken_units is not None and spoken_units >= 2.0 and voiced_dur_s >= 0.20:
+        base["voiced_cps"] = round(float(spoken_units) / voiced_dur_s, 3)
 
     active_rms = float(np.mean(rms[active_mask]))
     base["active_rms_db"] = round(20.0 * math.log10(max(1e-6, active_rms)), 2)
@@ -237,7 +262,6 @@ def measure_waveform_acoustics(audio: np.ndarray, sample_rate: int) -> dict[str,
         e_hi = float(np.mean(psd[hi_mask]))
         if e_lo > 1e-12 and e_hi > e_lo * 1e-7:
             base["spectral_tilt_db"] = round(10.0 * math.log10(e_hi / e_lo), 2)
-            # 16 log-spaced subbands from 110 Hz to min(7200 Hz, Nyquist * 0.92)
             f_hi = min(7200.0, float(sample_rate) * 0.46)
             edges = np.geomspace(110.0, max(1200.0, f_hi), 17)
             band_logs: list[float] = []
@@ -263,7 +287,7 @@ def _timbre_distance(vec_a: list[float] | None, vec_b: list[float] | None) -> fl
 
 
 def resolve_f0_guard_limits(ref_f0_med: float | None, runtime_profile: dict) -> dict[str, float | int]:
-    """Compute speaker-anchored 4D F0 + spectral continuity guard limits from reference pitch and overrides."""
+    """Compute speaker-anchored 5D F0 + spectral + speaking-rate continuity guard limits."""
     anchor = float(ref_f0_med) if (ref_f0_med and ref_f0_med > 0) else 185.0
     return {
         "max_median_hz": float(
@@ -277,6 +301,9 @@ def resolve_f0_guard_limits(ref_f0_med: float | None, runtime_profile: dict) -> 
         "max_adj_jump_semitones": float(runtime_profile.get("f0_max_adj_jump_semitones", 1.9)),
         "max_tilt_jump_db": float(runtime_profile.get("max_tilt_jump_db", 3.8)),
         "max_timbre_dist": float(runtime_profile.get("max_timbre_dist", 0.32)),
+        "max_cps_drift_ratio": float(runtime_profile.get("max_cps_drift_ratio", 0.11)),
+        "target_voiced_cps": float(runtime_profile.get("target_voiced_cps") or 0.0),
+        "pace_guard": int(bool(runtime_profile.get("pace_guard", True))),
         "max_retries": max(0, int(runtime_profile.get("f0_max_retries", 4))),
     }
 
@@ -288,8 +315,9 @@ def score_f0_guard(
     *,
     prev_stats: dict[str, Any] | None = None,
     anchor_stats: dict[str, Any] | None = None,
+    target_cps: float | None = None,
 ) -> tuple[float, list[str]]:
-    """Return `(penalty, reasons)` evaluating global F0 range, anchor drift, AND consecutive-sentence continuity."""
+    """Return `(penalty, reasons)` evaluating F0 range, anchor drift, timbre, AND speaking-rate (`voiced_cps`) continuity."""
     f0_med = stats.get("f0_med")
     f0_p98 = stats.get("f0_p98")
     if f0_med is None or f0_p98 is None:
@@ -303,6 +331,8 @@ def score_f0_guard(
     max_adj_jump = float(limits.get("max_adj_jump_semitones", max_jump))
     max_tilt_jump = float(limits.get("max_tilt_jump_db", 3.8))
     max_timbre_dist = float(limits.get("max_timbre_dist", 0.32))
+    max_cps_drift = float(limits.get("max_cps_drift_ratio", 0.11))
+    pace_guard_on = bool(limits.get("pace_guard", 1))
 
     penalty = 0.0
     reasons: list[str] = []
@@ -345,6 +375,14 @@ def score_f0_guard(
         if tdist is not None and tdist > max_timbre_dist:
             penalty += (tdist - max_timbre_dist) * 85.0
             reasons.append(f"{label}_timbre={tdist:.3f}>{max_timbre_dist:.3f}")
+
+    cur_cps = stats.get("voiced_cps")
+    eff_target_cps = float(target_cps) if (target_cps and target_cps > 0.5) else float(limits.get("target_voiced_cps") or 0.0)
+    if pace_guard_on and cur_cps is not None and cur_cps > 0.5 and eff_target_cps > 0.5:
+        cps_drift = abs(float(cur_cps) - eff_target_cps) / eff_target_cps
+        if cps_drift > max_cps_drift:
+            penalty += (cps_drift - max_cps_drift) * 95.0
+            reasons.append(f"pace_drift={cps_drift * 100.0:.1f}%>{max_cps_drift * 100.0:.1f}%({cur_cps:.2f}vs{eff_target_cps:.2f}cps)")
 
     return round(penalty, 3), reasons
 
@@ -438,10 +476,11 @@ def _lru_get_prompt_bundle(
     prompt_wav: str | None,
     prompt_text: str,
     sf_mod: Any,
+    prompt_only_continuation: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     ref_sig = _file_sig(reference)
     pw_sig = _file_sig(prompt_wav) if (prompt_text and prompt_wav) else None
-    key = (ref_sig, pw_sig, prompt_text if (prompt_text and prompt_wav) else "")
+    key = (ref_sig, pw_sig, prompt_text if (prompt_text and prompt_wav) else "", bool(prompt_only_continuation))
     cached = lru.get(key)
     if cached is not None:
         lru.move_to_end(key)
@@ -453,17 +492,31 @@ def _lru_get_prompt_bundle(
     prompt_anchor_stats: dict[str, Any] | None = None
     if prompt_wav and Path(prompt_wav).is_file() and os.path.abspath(prompt_wav) != os.path.abspath(reference):
         p_audio, p_sr = sf_mod.read(prompt_wav, dtype="float32")
-        prompt_anchor_stats = measure_waveform_acoustics(p_audio, int(p_sr))
-        if prompt_anchor_stats.get("f0_med"):
+        prompt_anchor_stats = measure_waveform_acoustics(
+            p_audio,
+            int(p_sr),
+            spoken_units=estimate_spoken_units(prompt_text) if prompt_text else None,
+        )
+        # Keep true speaker F0 anchor from `reference` when using Two-Stage Style-Anchor (`prompt_only_continuation`),
+        # so an expressive style anchor never shifts the speaker's F0 guard range away from their true voice!
+        if prompt_anchor_stats.get("f0_med") and not prompt_only_continuation:
             ref_f0_med = prompt_anchor_stats["f0_med"]
 
     if prompt_text and prompt_wav:
-        prompt_cache = model.tts_model.build_prompt_cache(
-            prompt_text=prompt_text,
-            prompt_wav_path=prompt_wav,
-            reference_wav_path=reference,
-        )
-        ref_only_prompt_cache = None
+        if prompt_only_continuation:
+            # OpenBMB/VoxCPM #302 / PR #313: Fixed prompt-only seed continuation avoids dual ref+prompt over-conditioning.
+            prompt_cache = model.tts_model.build_prompt_cache(
+                prompt_text=prompt_text,
+                prompt_wav_path=prompt_wav,
+            )
+            ref_only_prompt_cache = model.tts_model.build_prompt_cache(reference_wav_path=reference)
+        else:
+            prompt_cache = model.tts_model.build_prompt_cache(
+                prompt_text=prompt_text,
+                prompt_wav_path=prompt_wav,
+                reference_wav_path=reference,
+            )
+            ref_only_prompt_cache = None
     else:
         prompt_cache = model.tts_model.build_prompt_cache(reference_wav_path=reference)
         ref_only_prompt_cache = prompt_cache
@@ -519,6 +572,7 @@ def synthesize_job_with_model(
     raw_prompt_text = (job.get("prompt_text") or "").strip()
     prompt_text = normalize_continuation_prompt_text(raw_prompt_text)
     prompt_wav = job.get("prompt_wav_path") or (reference if raw_prompt_text else None)
+    prompt_only_cont = bool(runtime_profile.get("prompt_only_continuation", False))
     direction = (job.get("direction") or "").strip() or (
         "Professional science education narration, clear and composed."
     )
@@ -544,6 +598,7 @@ def synthesize_job_with_model(
         prompt_wav=prompt_wav,
         prompt_text=prompt_text,
         sf_mod=sf,
+        prompt_only_continuation=prompt_only_cont,
     )
     prompt_cache = pc_bundle["prompt_cache"]
     ref_only_prompt_cache = pc_bundle["ref_only_prompt_cache"]
@@ -576,15 +631,18 @@ def synthesize_job_with_model(
         emit_fn(ready_evt)
 
     sample_rate = int(model.tts_model.sample_rate)
-    pitch_shift_ratio = float(job.get("pitch_shift_ratio", 1.0))
-    max_attempts = 1 + (int(f0_limits["max_retries"]) if f0_guard_enabled else 0)
+    default_pitch_shift_ratio = float(job.get("pitch_shift_ratio", 1.0))
 
-    lang_accepted_medians: dict[str, list[float]] = {}
-    lang_prev_stats: dict[str, dict[str, Any]] = {}
-    lang_anchor_stats: dict[str, dict[str, Any]] = {}
+    default_spk_key = str(job.get("speaker") or os.path.abspath(reference))
+    spk_accepted_medians: dict[tuple[str, str], list[float]] = {}
+    spk_accepted_cps: dict[tuple[str, str], list[float]] = {}
+    spk_prev_stats: dict[tuple[str, str], dict[str, Any]] = {}
+    spk_anchor_stats: dict[tuple[str, str], dict[str, Any]] = {}
     if prompt_anchor_stats is not None:
-        lang_anchor_stats[job_primary_lang] = prompt_anchor_stats
-    lang_dynamic_caches: dict[str, dict[str, Any]] = {}
+        spk_anchor_stats[(default_spk_key, job_primary_lang)] = prompt_anchor_stats
+        if prompt_anchor_stats.get("voiced_cps"):
+            spk_accepted_cps[(default_spk_key, job_primary_lang)] = [float(prompt_anchor_stats["voiced_cps"])]
+    spk_dynamic_caches: dict[tuple[str, str], dict[str, Any]] = {}
 
     beat_events: list[dict[str, Any]] = []
     total_audio_s = 0.0
@@ -597,53 +655,102 @@ def synthesize_job_with_model(
         model_text = beat.get("model_text", beat.get("text", ""))
         beat_direction = (beat.get("direction") or "").strip() or direction
         beat_lang = str(beat.get("lang") or job_primary_lang).strip().lower().split("-")[0]
+
+        beat_rt = dict(runtime_profile)
+        if isinstance(beat.get("runtime_profile"), dict):
+            beat_rt.update(beat["runtime_profile"])
+        if isinstance(beat.get("f0_limits_override"), dict):
+            beat_rt.update(beat["f0_limits_override"])
+        beat_po_cont = bool(beat_rt.get("prompt_only_continuation", prompt_only_cont))
+
+        beat_ref = str(beat.get("reference") or reference)
+        has_custom_ref = os.path.abspath(beat_ref) != os.path.abspath(reference)
         raw_beat_pt = (
             str(beat["prompt_text"]).strip()
             if "prompt_text" in beat and beat["prompt_text"] is not None
-            else raw_prompt_text
+            else ("" if has_custom_ref else raw_prompt_text)
         )
         beat_prompt_text = normalize_continuation_prompt_text(raw_beat_pt)
+        beat_prompt_wav = (
+            str(beat["prompt_wav_path"])
+            if beat.get("prompt_wav_path")
+            else (beat_ref if raw_beat_pt else (None if has_custom_ref else prompt_wav))
+        )
+
+        if has_custom_ref or beat.get("prompt_wav_path") or ("prompt_text" in beat and beat_prompt_text) or (beat_po_cont != prompt_only_cont):
+            cur_bundle, _ = _lru_get_prompt_bundle(
+                model,
+                lru,
+                reference=beat_ref,
+                prompt_wav=beat_prompt_wav,
+                prompt_text=beat_prompt_text,
+                sf_mod=sf,
+                prompt_only_continuation=beat_po_cont,
+            )
+        else:
+            cur_bundle = pc_bundle
+
+        cur_prompt_cache = cur_bundle["prompt_cache"]
+        cur_ref_only_cache = cur_bundle["ref_only_prompt_cache"]
+        cur_ref_f0_med = cur_bundle["ref_f0_med"]
+        cur_prompt_anchor_stats = cur_bundle["prompt_anchor_stats"]
+
+        spk_key = str(beat.get("speaker") or os.path.abspath(beat_ref))
+        trk_key = (spk_key, beat_lang)
+        if cur_prompt_anchor_stats is not None and trk_key not in spk_anchor_stats:
+            spk_anchor_stats[trk_key] = cur_prompt_anchor_stats
+
+        beat_f0_guard = bool(beat_rt.get("f0_guard", f0_guard_enabled))
+        beat_f0_limits = resolve_f0_guard_limits(cur_ref_f0_med, beat_rt)
+        beat_max_attempts = 1 + (int(beat_f0_limits["max_retries"]) if beat_f0_guard else 0)
+        beat_pitch_shift = float(beat.get("pitch_shift_ratio", default_pitch_shift_ratio))
 
         used_dynamic_anchor = False
         if not beat_prompt_text:
-            if auto_lang_continuation and beat_lang in lang_dynamic_caches:
-                active_prompt_cache = lang_dynamic_caches[beat_lang]
+            if auto_lang_continuation and trk_key in spk_dynamic_caches:
+                active_prompt_cache = spk_dynamic_caches[trk_key]
                 effective_pt_for_target = active_prompt_cache.get("prompt_text", "anchor ")
                 used_dynamic_anchor = True
             else:
-                if ref_only_prompt_cache is None:
+                if cur_ref_only_cache is None:
                     ref_only_bundle, _ = _lru_get_prompt_bundle(
                         model,
                         lru,
-                        reference=reference,
+                        reference=beat_ref,
                         prompt_wav=None,
                         prompt_text="",
                         sf_mod=sf,
                     )
-                    ref_only_prompt_cache = ref_only_bundle["prompt_cache"]
-                    pc_bundle["ref_only_prompt_cache"] = ref_only_prompt_cache
-                active_prompt_cache = ref_only_prompt_cache
+                    cur_ref_only_cache = ref_only_bundle["prompt_cache"]
+                    cur_bundle["ref_only_prompt_cache"] = cur_ref_only_cache
+                active_prompt_cache = cur_ref_only_cache
                 effective_pt_for_target = ""
         else:
-            active_prompt_cache = prompt_cache
+            active_prompt_cache = cur_prompt_cache
             effective_pt_for_target = beat_prompt_text
 
         prompt = build_target_text(model_text, beat_direction, effective_pt_for_target)
-        med_hist = lang_accepted_medians.get(beat_lang) or []
-        anchor_med = float(np.median(med_hist)) if med_hist else ref_f0_med
-        prev_st = lang_prev_stats.get(beat_lang)
-        anc_st = lang_anchor_stats.get(beat_lang)
+        spoken_units = estimate_spoken_units(model_text)
+        med_hist = spk_accepted_medians.get(trk_key) or []
+        anchor_med = float(np.median(med_hist)) if med_hist else cur_ref_f0_med
+        cps_hist = spk_accepted_cps.get(trk_key) or []
+        explicit_target_cps = float(beat_f0_limits.get("target_voiced_cps") or 0.0)
+        eff_target_cps = explicit_target_cps if explicit_target_cps > 0.5 else (float(np.median(cps_hist)) if cps_hist else None)
+        prev_st = spk_prev_stats.get(trk_key)
+        anc_st = spk_anchor_stats.get(trk_key)
 
+        base_cfg = float(beat_rt.get("cfg_value", settings["cfg_value"]))
         best_candidate: tuple[float, np.ndarray, dict[str, Any], list[str], int, Any] | None = None
         attempts_used = 0
-        for attempt in range(max_attempts):
+        for attempt in range(beat_max_attempts):
             attempts_used = attempt + 1
-            attempt_seed = seed + attempt * 997
+            attempt_seed = int(beat.get("seed", seed)) + attempt * 997
             attempt_settings = dict(settings)
-            if attempt >= 1:
-                attempt_settings["cfg_value"] = round(
-                    max(1.55, float(settings["cfg_value"]) - 0.12 * attempt), 3
-                )
+            attempt_settings["cfg_value"] = (
+                base_cfg
+                if attempt == 0
+                else round(max(1.55, base_cfg - 0.10 * attempt), 3)
+            )
             torch.manual_seed(attempt_seed)
             np.random.seed(attempt_seed)
             _mark_cudagraph_step(torch, device)
@@ -656,10 +763,17 @@ def synthesize_job_with_model(
             if not audio.size or not np.isfinite(audio).all() or np.max(np.abs(audio)) < 1e-6:
                 raise ValueError(f"Invalid waveform for {beat['id']}")
 
-            ac_stats = measure_waveform_acoustics(audio, sample_rate)
+            ac_stats = measure_waveform_acoustics(audio, sample_rate, spoken_units=spoken_units)
             penalty, reasons = (
-                score_f0_guard(ac_stats, anchor_med, f0_limits, prev_stats=prev_st, anchor_stats=anc_st)
-                if f0_guard_enabled
+                score_f0_guard(
+                    ac_stats,
+                    anchor_med,
+                    beat_f0_limits,
+                    prev_stats=prev_st,
+                    anchor_stats=anc_st,
+                    target_cps=eff_target_cps,
+                )
+                if beat_f0_guard
                 else (0.0, [])
             )
             if best_candidate is None or penalty < best_candidate[0]:
@@ -675,37 +789,41 @@ def synthesize_job_with_model(
             auto_lang_continuation
             and not beat_prompt_text
             and not used_dynamic_anchor
-            and beat_lang not in lang_dynamic_caches
+            and trk_key not in spk_dynamic_caches
             and best_feat_cpu is not None
-            and ref_only_prompt_cache is not None
+            and cur_ref_only_cache is not None
             and hasattr(model.tts_model, "merge_prompt_cache")
             and 1.6 <= raw_dur_s <= 11.5
             and best_penalty <= 12.0
         ):
-            lang_dynamic_caches[beat_lang] = model.tts_model.merge_prompt_cache(
-                ref_only_prompt_cache,
-                normalize_continuation_prompt_text(prompt),
+            # Strip `(control)` prefix when storing `prompt_text` into dynamic continuation cache (OpenBMB/VoxCPM #302)
+            clean_anchor_txt = normalize_continuation_prompt_text(model_text)
+            spk_dynamic_caches[trk_key] = model.tts_model.merge_prompt_cache(
+                cur_ref_only_cache,
+                clean_anchor_txt,
                 best_feat_cpu,
             )
 
-        if bool(runtime_profile.get("trim_preroll_breath", False)):
+        if bool(beat_rt.get("trim_preroll_breath", False)):
             best_audio = trim_waveform_breath_edges(best_audio, sample_rate)
-            best_ac = measure_waveform_acoustics(best_audio, sample_rate)
+            best_ac = measure_waveform_acoustics(best_audio, sample_rate, spoken_units=spoken_units)
 
         if best_ac.get("f0_med") is not None and best_penalty <= 30.0:
-            lang_accepted_medians.setdefault(beat_lang, []).append(float(best_ac["f0_med"]))
-            lang_prev_stats[beat_lang] = best_ac
-            if beat_lang not in lang_anchor_stats:
-                lang_anchor_stats[beat_lang] = best_ac
+            spk_accepted_medians.setdefault(trk_key, []).append(float(best_ac["f0_med"]))
+            if best_ac.get("voiced_cps") is not None:
+                spk_accepted_cps.setdefault(trk_key, []).append(float(best_ac["voiced_cps"]))
+            spk_prev_stats[trk_key] = best_ac
+            if trk_key not in spk_anchor_stats:
+                spk_anchor_stats[trk_key] = best_ac
 
         output = Path(beat["output"])
         output.parent.mkdir(parents=True, exist_ok=True)
         tmp_out = output.with_name(f".{output.stem}.tmp.{os.getpid()}{output.suffix}")
-        if abs(pitch_shift_ratio - 1.0) > 1e-4:
+        if abs(beat_pitch_shift - 1.0) > 1e-4:
             raw_out = output.with_name(f".{output.stem}.raw{output.suffix}")
             sf.write(raw_out, best_audio, sample_rate, format="WAV")
-            tempo = 1.0 / pitch_shift_ratio
-            filt = f"asetrate={sample_rate}*{pitch_shift_ratio:.8f},aresample={sample_rate},atempo={tempo:.8f}"
+            tempo = 1.0 / beat_pitch_shift
+            filt = f"asetrate={sample_rate}*{beat_pitch_shift:.8f},aresample={sample_rate},atempo={tempo:.8f}"
             subprocess.run(
                 ["ffmpeg", "-y", "-v", "error", "-i", str(raw_out), "-af", filt, "-c:a", "pcm_s16le", str(tmp_out)],
                 check=True,
@@ -727,11 +845,13 @@ def synthesize_job_with_model(
 
         b_evt = {
             "beat": beat["id"],
+            "speaker": beat.get("speaker"),
             "lang": beat_lang,
             "clone_mode": active_prompt_cache.get("mode", "reference"),
             "status": "synthesized",
             "sample_rate": sample_rate,
             "duration_seconds": round(final_dur_s, 3),
+            "voiced_cps": best_ac.get("voiced_cps"),
             "f0_med": best_ac.get("f0_med"),
             "f0_p98": best_ac.get("f0_p98"),
             "spectral_tilt_db": best_ac.get("spectral_tilt_db"),
@@ -785,7 +905,6 @@ def _load_model_for_job(model_root: str, runtime_profile: dict[str, Any], device
 
 def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool) -> None:
     """Serve sequential shard requests over stdin/stdout JSON lines inside one isolated CUDA process."""
-    # Preserve real stdout strictly for JSON-RPC frames; divert library prints/tqdm to stderr.
     proto_out = sys.stdout
     sys.stdout = sys.stderr
 
@@ -885,7 +1004,6 @@ def main() -> None:
         raise SystemExit("--job is required")
     job = json.loads(args.job.read_text(encoding="utf-8"))
     runtime_profile = job.get("runtime_profile", {})
-    # MPS reads these at initialization, so apply them before importing Torch.
     for key in ("low", "high"):
         ratio = runtime_profile.get(f"mps_{key}_watermark_ratio")
         if ratio is not None:

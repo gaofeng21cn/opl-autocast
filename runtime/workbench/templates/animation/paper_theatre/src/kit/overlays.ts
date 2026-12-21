@@ -261,14 +261,16 @@ export function caption(s: Stage, score: Score, t: number) {
   const c = score.cues.find((c) => t >= c.start && t < c.end);
   if (!c) return;
   const g = s.g;
+  // Cinema/documentary subtitle standard: keep `c.speaker` strictly for stage
+  // puppet viseme & listening-gaze isolation; never render RPG speaker name pills.
   const subRaw = typeof c.subtext === "string" ? c.subtext.trim() : "";
   if (subRaw) {
     g.save();
     g.textAlign = "center";
     g.textBaseline = "middle";
     const primaryLine = c.text.replace(/\s*\r?\n\s*/g, " ").trim();
-    const maxWPrimary = Math.max(480, s.width - 136);
-    const maxWSub = Math.max(480, s.width - 116);
+    const maxWPrimary = s.width - 136;
+    const maxWSub = s.width - 116;
     const primaryFam = '"PingFang SC","Noto Sans CJK SC",sans-serif';
     const subFam = '"Avenir Next","Helvetica Neue","PingFang SC",sans-serif';
     const yTop = s.height - 96;
@@ -282,12 +284,12 @@ export function caption(s: Stage, score: Score, t: number) {
 
     const topPx = fitSingleCaptionFont(g, primaryLine, 31, 21, maxWPrimary, 700, primaryFam);
     g.font = `700 ${topPx}px ${primaryFam}`;
+    const mTop = g.measureText(primaryLine);
     g.lineWidth = 5.2;
     g.strokeStyle = dark ? "rgba(10,20,18,.98)" : "rgba(255,253,247,.98)";
     g.fillStyle = dark ? "#fffdf5" : "#081715";
     g.strokeText(primaryLine, s.width / 2, yTop);
     g.fillText(primaryLine, s.width / 2, yTop);
-    const mTop = g.measureText(primaryLine);
 
     const subPx = fitSingleCaptionFont(g, subRaw, 22, 16, maxWSub, 700, subFam);
     g.font = `700 ${subPx}px ${subFam}`;
@@ -325,23 +327,20 @@ export function caption(s: Stage, score: Score, t: number) {
   g.font = '700 38px "PingFang SC",sans-serif';
   g.textAlign = "center";
   g.textBaseline = "middle";
-  const hardMaxW = Math.max(480, s.width - 120);
+  const hardMaxW = s.width - 120;
   const targetW = Math.min(hardMaxW, 820);
   const lines = c.text
     .split(/\r\n|\r|\n/)
     .flatMap((raw) => wrapCaptionLine(g, raw, targetW, hardMaxW));
   const lineHeight = 52;
-  // Keep the last line on the authored caption baseline; extra lines grow
-  // upwards cleanly within the safe bottom band without intruding on FLOOR=562.
   const firstY = s.height - 58 - (lines.length - 1) * lineHeight;
-  // A textured dark paper floor needs a light caption. Sample its current
-  // rendered pixels deterministically instead of adding an opaque color band.
   const dark = _sampleCaptionDarkCached(
     s,
     g,
     "mo",
     lines.map((_, i) => firstY + i * lineHeight),
   );
+  const metrics = lines.map((line) => g.measureText(line));
   g.lineJoin = "round";
   g.lineWidth = 5.8;
   g.strokeStyle = dark ? "rgba(10,20,18,.98)" : "rgba(255,253,247,.98)";
@@ -355,11 +354,10 @@ export function caption(s: Stage, score: Score, t: number) {
   });
   g.shadowColor = "transparent";
   g.shadowBlur = 0;
-  const metrics = lines.map(line => g.measureText(line));
   const blurPad = 4;
-  const pad = g.lineWidth / 2 + blurPad;
-  const left = Math.max(...metrics.map(m => Math.max(m.width/2, m.actualBoundingBoxLeft))) + pad;
-  const right = Math.max(...metrics.map(m => Math.max(m.width/2, m.actualBoundingBoxRight))) + pad;
+  const pad = 5.8 / 2 + blurPad;
+  const left = Math.max(...metrics.map((m) => Math.max(m.width / 2, m.actualBoundingBoxLeft))) + pad;
+  const right = Math.max(...metrics.map((m) => Math.max(m.width / 2, m.actualBoundingBoxRight))) + pad;
   const top = Math.min(firstY-20, ...metrics.map((m, i) => firstY+i*lineHeight-m.actualBoundingBoxAscent-pad));
   const bottom = Math.max(s.height-42, ...metrics.map((m, i) => firstY+i*lineHeight+m.actualBoundingBoxDescent+pad));
   const rect = { x: s.width/2-left, y: top,
@@ -403,12 +401,7 @@ export function drawTopScholarlyNote(
     g.fillStyle = "rgba(28, 36, 43, 0.72)";
     g.strokeStyle = "rgba(255, 243, 216, 0.38)";
     g.lineWidth = 1;
-    g.beginPath();
-    if (typeof g.roundRect === "function") {
-      g.roundRect(x0, y0, pillW, pillH, 13);
-    } else {
-      g.rect(x0, y0, pillW, pillH);
-    }
+    b_roundRect(g, x0, y0, pillW, pillH, 13);
     g.fill();
     g.stroke();
     g.fillStyle = "#fff3d8";
@@ -421,5 +414,21 @@ export function drawTopScholarlyNote(
     (s as any).screen(drawPill);
   } else {
     drawPill();
+  }
+}
+
+function b_roundRect(
+  g: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  g.beginPath();
+  if (typeof g.roundRect === "function") {
+    g.roundRect(x, y, w, h, r);
+  } else {
+    g.rect(x, y, w, h);
   }
 }

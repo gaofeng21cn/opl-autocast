@@ -91,15 +91,24 @@ def effective_gap_frames(
     gap_frames: int,
     next_activity_frames: int,
     prev_trailing_silence_frames: int = 0,
+    *,
+    allow_negative_overlap: bool = False,
+    max_overlap_frames: int = 0,
 ) -> int:
-    """Return silence to insert before a complete next take.
+    """Return frame delta to advance after a complete take before placing the next take.
 
     Both the previous take's trailing silence and the next take's leading
     pre-roll are preserved bit-for-bit. Subtracting both keeps the *audible*
     pause near ``gap_frames`` without creating doubled dead-air pauses or
-    cutting any source samples.
+    cutting any source samples. When ``allow_negative_overlap`` is True (for
+    J-cut crosstalk / tight dialogue snaps), negative deltas are permitted down
+    to ``-(next_activity_frames + prev_trailing_silence_frames + max_overlap_frames)``.
     """
-    return max(0, int(gap_frames) - int(next_activity_frames) - int(prev_trailing_silence_frames))
+    raw_delta = int(gap_frames) - int(next_activity_frames) - int(prev_trailing_silence_frames)
+    if not allow_negative_overlap:
+        return max(0, raw_delta)
+    floor_delta = -int(next_activity_frames) - int(prev_trailing_silence_frames) - max(0, int(max_overlap_frames))
+    return max(floor_delta, raw_delta)
 
 
 def trim_bounds(samples, rate: int, *, head_keep_ms: int = 120, tail_keep_ms: int = 180,
@@ -171,13 +180,15 @@ def _source_rate(path):
 
 
 def join(takes, out_path: Path, rate: int = 24000, gap_ms: int = 260,
-         lead_ms: int = 320, tail_ms: int = 420, total_seconds: float | None = None):
+         lead_ms: int = 320, tail_ms: int = 420, total_seconds: float | None = None,
+         gap_before_ms_list: list[int | None] | None = None):
     """Concatenate correctly decoded takes, preserving the complete voice.
 
-    `gap_ms` is inserted silence between complete source takes; their own
-    silence is preserved as well. `total_seconds` may allocate available time
-    to gaps and padding, but never authorizes deleting or speeding speech.
-    Placement addresses are integer PCM frames, shared by audio and receipts.
+    `gap_ms` is the default audible pause between complete source takes; optional
+    `gap_before_ms_list` overrides individual turn transitions (supporting long
+    storyteller suspense pauses e.g. 600ms, tight crosstalk snaps e.g. 80ms, and
+    J-cut micro-overlaps down to -180ms with additive sample mixing so zero source
+    samples are truncated).
     """
     takes = list(takes)
     chunks = []
@@ -197,7 +208,7 @@ def join(takes, out_path: Path, rate: int = 24000, gap_ms: int = 260,
         ))
 
     speech_total = sum((end - start) for _, start, end, _, _ in payloads) / rate
-    if total_seconds is not None:
+    if total_seconds is not None and gap_before_ms_list is None:
         overhead = lead_ms / 1000.0 + tail_ms / 1000.0
         available = total_seconds - speech_total - overhead
         count = max(1, len(takes) - 1)
@@ -209,13 +220,18 @@ def join(takes, out_path: Path, rate: int = 24000, gap_ms: int = 260,
     # int(seconds * rate) can move later takes one sample earlier than their
     # receipt, and can silently drop one sample from the final tail.
     lead_frames = round(lead_ms * rate / 1000)
-    gap_frames = round(gap_ms * rate / 1000)
+    default_gap_frames = round(gap_ms * rate / 1000)
     tail_frames = round(tail_ms * rate / 1000)
+    max_jcut_overlap_frames = round(0.180 * rate)
+    min_turn_advance_frames = round(0.320 * rate)
     cursor_frames = lead_frames
+    max_end_frame = lead_frames
     for i, (path, (samples, start, end, activity, tail_sil)) in enumerate(zip(takes, payloads)):
         payload = samples[start:end]
         chunks.append((cursor_frames, payload))
         end_frame = cursor_frames + len(payload)
+        if end_frame > max_end_frame:
+            max_end_frame = end_frame
         eff_gap_frames = (cursor_frames - (chunks[-2][0] + len(chunks[-2][1]))) if i else None
         prev_tail_frames = payloads[i - 1][4] if i else 0
         audible_gap_s = (
@@ -223,28 +239,63 @@ def join(takes, out_path: Path, rate: int = 24000, gap_ms: int = 260,
             if eff_gap_frames is not None
             else None
         )
+        req_gap_ms = (
+            gap_before_ms_list[i]
+            if (gap_before_ms_list is not None and i < len(gap_before_ms_list) and gap_before_ms_list[i] is not None)
+            else (gap_ms if i else None)
+        )
         reports.append({**speech_report(path, rate, samples),
                         "placed_start_frame": cursor_frames,
                         "placed_end_frame": end_frame,
                         "leading_activity_frames": activity,
                         "trailing_silence_frames": tail_sil,
                         "trailing_silence_seconds": round(tail_sil / rate, 3),
+                        "requested_gap_before_ms": req_gap_ms,
                         "effective_gap_before_frames": eff_gap_frames,
                         "audible_gap_before_seconds": audible_gap_s,
                         "placed_at": round(cursor_frames / rate, 6),
                         "placed_end": round(end_frame / rate, 6)})
+        prev_start_frame = cursor_frames
         cursor_frames = end_frame
         if i < len(takes) - 1:
-            # Preserve the whole next take, subtracting both previous trailing silence
-            # and next leading pre-roll so the audible pause matches gap_frames.
             next_activity = payloads[i + 1][3]
-            cursor_frames += effective_gap_frames(gap_frames, next_activity, tail_sil)
-    total = cursor_frames + tail_frames
+            custom_next_ms = (
+                gap_before_ms_list[i + 1]
+                if (gap_before_ms_list is not None and (i + 1) < len(gap_before_ms_list))
+                else None
+            )
+            if custom_next_ms is not None:
+                clamped_ms = max(-180, min(3000, int(custom_next_ms)))
+                step_gap_frames = round(clamped_ms * rate / 1000)
+                delta = effective_gap_frames(
+                    step_gap_frames,
+                    next_activity,
+                    tail_sil,
+                    allow_negative_overlap=(clamped_ms < 160),
+                    max_overlap_frames=max_jcut_overlap_frames,
+                )
+                cursor_frames = max(prev_start_frame + min_turn_advance_frames, end_frame + delta)
+            else:
+                cursor_frames += effective_gap_frames(default_gap_frames, next_activity, tail_sil)
+    total = max(cursor_frames, max_end_frame) + tail_frames
     if total_seconds is not None:
         total = max(total, round(total_seconds * rate))
     buffer = array.array("h", [0]) * total
+    highest_written = 0
     for offset, payload in chunks:
-        buffer[offset:offset + len(payload)] = payload
+        plen = len(payload)
+        if offset >= highest_written:
+            buffer[offset:offset + plen] = payload
+        else:
+            ov_end = min(highest_written, offset + plen)
+            ov_len = ov_end - offset
+            for k in range(ov_len):
+                mixed = int(buffer[offset + k]) + int(payload[k])
+                buffer[offset + k] = 32767 if mixed > 32767 else (-32768 if mixed < -32768 else mixed)
+            if ov_len < plen:
+                buffer[ov_end:offset + plen] = payload[ov_len:]
+        if offset + plen > highest_written:
+            highest_written = offset + plen
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(out_path), "wb") as handle:
         handle.setnchannels(1)

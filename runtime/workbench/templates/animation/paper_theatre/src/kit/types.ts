@@ -87,6 +87,9 @@ export type Cue = {
   end: number;
   text: string;
   subtext?: string;
+  speaker?: string;
+  speakerLabel?: string;
+  speakerAccent?: string;
 };
 export type Score = {
   fps: number;

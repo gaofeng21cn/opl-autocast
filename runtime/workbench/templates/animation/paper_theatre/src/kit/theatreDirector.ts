@@ -38,17 +38,36 @@ export type HostBlockingMode =
   | "right_stand"
   | "center_left_inspect"
   | "desk_left"
-  | "desk_right";
+  | "desk_right"
+  | "storyteller_desk"
+  | "standup_mic_left"
+  | "duet_walk_in"
+  | "duet_stand"
+  | "duet_desk";
 
 export type StagePuppetOptions = {
   blocking: HostBlockingMode;
   rig: PuppetRigSpec;
+  speakerId?: string;
+  gavelAt?: number;
   focusTarget?: Point;
   secondaryTarget?: Point;
   moodOpen?: PuppetMood;
   moodPeak?: PuppetMood;
   moodSettle?: PuppetMood;
   warnMode?: boolean;
+  at?: number;
+  seed?: number;
+};
+
+export type DualStagePuppetsOptions = {
+  blocking?: "duet_walk_in" | "duet_stand" | "duet_desk";
+  leftRig: PuppetRigSpec;
+  rightRig: PuppetRigSpec;
+  leftSpeakerId?: string;
+  rightSpeakerId?: string;
+  focusTarget?: Point;
+  secondaryTarget?: Point;
   at?: number;
   seed?: number;
 };
@@ -192,6 +211,27 @@ export function registerShotLayoutFrame(c: ShotContext, blocking: HostBlockingMo
   if (blocking === "offstage" || st.registeredBlockings.has(blocking)) return;
   st.registeredBlockings.add(blocking);
 
+  const pushWorldBox = (wx: number, wy: number, ww: number, wh: number) => {
+    const sr = c.stage.worldRect({ x: wx - ww * 0.5, y: wy - wh * 0.5, w: ww, h: wh });
+    st.puppetRects.push({
+      x1: sr.x,
+      y1: sr.y,
+      x2: sr.x + sr.w,
+      y2: sr.y + sr.h,
+      cx: sr.x + sr.w * 0.5,
+      cy: sr.y + sr.h * 0.5,
+      w: sr.w,
+      h: sr.h,
+    });
+  };
+
+  if (blocking === "duet_walk_in" || blocking === "duet_stand" || blocking === "duet_desk") {
+    const duetW = blocking === "duet_desk" ? 210 : 182;
+    pushWorldBox(176, 338, duetW, 298);
+    pushWorldBox(1104, 338, duetW, 298);
+    return;
+  }
+
   let wx = 196;
   let wy = 334;
   let ww = 176;
@@ -204,11 +244,18 @@ export function registerShotLayoutFrame(c: ShotContext, blocking: HostBlockingMo
       ww = 186;
       wh = 298;
       break;
+    case "standup_mic_left":
+      wx = 204;
+      wy = 334;
+      ww = 204;
+      wh = 300;
+      break;
     case "desk_left":
-      wx = 210;
+    case "storyteller_desk":
+      wx = 212;
       wy = 342;
-      ww = 224;
-      wh = 292;
+      ww = 232;
+      wh = 294;
       break;
     case "center_left_inspect":
       wx = 252;
@@ -230,17 +277,7 @@ export function registerShotLayoutFrame(c: ShotContext, blocking: HostBlockingMo
       wh = 292;
       break;
   }
-  const sr = c.stage.worldRect({ x: wx - ww * 0.5, y: wy - wh * 0.5, w: ww, h: wh });
-  st.puppetRects.push({
-    x1: sr.x,
-    y1: sr.y,
-    x2: sr.x + sr.w,
-    y2: sr.y + sr.h,
-    cx: sr.x + sr.w * 0.5,
-    cy: sr.y + sr.h * 0.5,
-    w: sr.w,
-    h: sr.h,
-  });
+  pushWorldBox(wx, wy, ww, wh);
 }
 
 export function drawAnchoredObjectTag(
@@ -549,9 +586,14 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     color: "rgba(20, 14, 10, 0.22)",
   };
 
-  if (opts.blocking === "desk_left" || opts.blocking === "desk_right") {
+  if (
+    opts.blocking === "desk_left" ||
+    opts.blocking === "desk_right" ||
+    opts.blocking === "storyteller_desk"
+  ) {
     const isRight = opts.blocking === "desk_right";
-    const px = isRight ? 1066 : 210;
+    const isStoryteller = opts.blocking === "storyteller_desk";
+    const px = isRight ? 1066 : isStoryteller ? 214 : 210;
     const podiumY = 426;
     drawPuppetRig(c.stage, localT, {
       rig: opts.rig,
@@ -561,6 +603,7 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
       width: 178,
       spanOrBeat: c.beat,
       cues: c.score?.cues,
+      speakerId: opts.speakerId,
       facing: isRight ? "left" : "right",
       clipBottomY: podiumY + 3,
       quantizeFps: 12,
@@ -572,20 +615,68 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     const g = c.stage.g;
     const prev = c.stage.tracking;
     c.stage.tracking = false;
-    const podiumW = 206;
+    const podiumW = isStoryteller ? 224 : 206;
     g.save();
     g.shadowColor = "rgba(28,18,10,0.28)";
     g.shadowBlur = 8;
     g.shadowOffsetY = 3;
-    roundRectPath(g, px - podiumW / 2, podiumY, podiumW, 14, 4);
-    g.fillStyle = "#c08e5c";
+    roundRectPath(g, px - podiumW / 2, podiumY, podiumW, 15, 4);
+    g.fillStyle = isStoryteller ? "#9b5b36" : "#c08e5c";
     g.fill();
-    g.fillStyle = "#7a5334";
-    g.fillRect(px - podiumW / 2 + 12, podiumY + 14, podiumW - 24, 28);
+    g.fillStyle = isStoryteller ? "#5f341d" : "#7a5334";
+    g.fillRect(px - podiumW / 2 + 12, podiumY + 15, podiumW - 24, 30);
     g.strokeStyle = "#f7e7c8";
     g.lineWidth = 1.8;
-    roundRectPath(g, px - podiumW / 2, podiumY, podiumW, 14, 4);
+    roundRectPath(g, px - podiumW / 2, podiumY, podiumW, 15, 4);
     g.stroke();
+
+    if (isStoryteller) {
+      // Folded bamboo-and-paper storyteller fan resting on left corner of lectern
+      g.save();
+      g.translate(px - 54, podiumY - 3);
+      g.rotate(-0.08);
+      roundRectPath(g, -30, -5, 60, 8, 3);
+      g.fillStyle = "#efe0be";
+      g.fill();
+      g.strokeStyle = "#704a2b";
+      g.lineWidth = 1.3;
+      g.stroke();
+      g.restore();
+
+      // Rosewood Storyteller Gavel (`醒木`) with crisp strike impulse & concentric acoustic ripple
+      const gavelAt = opts.gavelAt ?? 0.35;
+      const gDt = localT - gavelAt;
+      let gavelLift = 0;
+      if (gDt >= -0.22 && gDt < 0) {
+        gavelLift = Math.sin(((gDt + 0.22) / 0.22) * Math.PI * 0.5) * 16;
+      } else if (gDt >= 0 && gDt < 0.16) {
+        gavelLift = (1 - gDt / 0.16) * -1.5;
+      }
+      const gx = px + 56;
+      const gy = podiumY - 8 - gavelLift;
+      g.save();
+      g.shadowColor = "rgba(24,12,6,0.32)";
+      g.shadowBlur = 4 + gavelLift * 0.25;
+      g.shadowOffsetY = 2 + gavelLift * 0.2;
+      roundRectPath(g, gx - 22, gy - 7, 44, 14, 3);
+      g.fillStyle = "#5c2018";
+      g.fill();
+      g.strokeStyle = "#f3d39c";
+      g.lineWidth = 1.4;
+      g.stroke();
+      g.restore();
+
+      if (gDt >= 0 && gDt <= 0.72) {
+        const ripU = clamp(gDt / 0.72, 0, 1);
+        g.save();
+        g.strokeStyle = `rgba(235, 194, 112, ${(1 - ripU) * 0.72})`;
+        g.lineWidth = 2.2 * (1 - ripU * 0.5);
+        g.beginPath();
+        g.arc(gx, podiumY - 8, 18 + ripU * 44, Math.PI * 1.08, Math.PI * 1.92);
+        g.stroke();
+        g.restore();
+      }
+    }
     g.restore();
     c.stage.tracking = prev;
     return;
@@ -605,6 +696,10 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
       break;
     case "left_stand":
       targetX = 196;
+      facing = "right";
+      break;
+    case "standup_mic_left":
+      targetX = 186;
       facing = "right";
       break;
     case "right_walk_in":
@@ -638,10 +733,286 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     width: rigW,
     spanOrBeat: c.beat,
     cues: c.score?.cues,
+    speakerId: opts.speakerId,
     facing,
     quantizeFps: 12,
     seed: opts.seed ?? 37,
     layerShadow,
+    context: c,
+  });
+
+  if (opts.blocking === "standup_mic_left") {
+    const g = c.stage.g;
+    const prev = c.stage.tracking;
+    c.stage.tracking = false;
+    const mx = targetX + 74;
+    const myFoot = floorY + 2;
+    const myTop = 334;
+    contactShadow(c.stage, mx, myFoot, 22, 5, 0.38);
+    g.save();
+    roundRectPath(g, mx - 20, myFoot - 7, 40, 8, 4);
+    g.fillStyle = "#3a3532";
+    g.fill();
+    g.strokeStyle = "#e8d5b0";
+    g.lineWidth = 1.3;
+    g.stroke();
+
+    g.strokeStyle = "#c99b53";
+    g.lineWidth = 4.2;
+    g.beginPath();
+    g.moveTo(mx, myFoot - 7);
+    g.lineTo(mx, myTop + 14);
+    g.stroke();
+
+    g.translate(mx + 2, myTop + 4);
+    g.rotate(-0.22);
+    roundRectPath(g, -9, -15, 18, 26, 8);
+    g.fillStyle = "#d9b066";
+    g.fill();
+    g.strokeStyle = "#fff5dd";
+    g.lineWidth = 1.6;
+    g.stroke();
+    g.restore();
+    c.stage.tracking = prev;
+  }
+}
+
+/**
+ * Dual-host crosstalk / stand-up / dialogue stage director (`actDualStagePuppets`):
+ * - Isolates mouth visemes strictly by `leftSpeakerId` vs `rightSpeakerId`
+ * - Drives turn-aware gestures toward the central apparatus (`focusTarget` / `secondaryTarget`)
+ * - Keeps the listening partner alive with cross-stage `lookAt` gaze tracking and acknowledgment nods
+ */
+export function actDualStagePuppets(c: ShotContext, opts: DualStagePuppetsOptions): void {
+  const mode = opts.blocking ?? "duet_stand";
+  registerShotLayoutFrame(c, mode);
+  const at = opts.at ?? 0;
+  if (c.t < at) return;
+  const localT = Math.max(0, c.t - at);
+
+  const leftId = opts.leftSpeakerId ?? opts.leftRig.actorId;
+  const rightId = opts.rightSpeakerId ?? opts.rightRig.actorId;
+  const focalA = opts.focusTarget ?? { x: 640, y: 304 };
+  const focalB = opts.secondaryTarget ?? { x: 640, y: 316 };
+  const leftFacePt: Point = { x: 204, y: 286 };
+  const rightFacePt: Point = { x: 1076, y: 286 };
+
+  const shotStart = c.beat.start + at;
+  const shotEnd = c.beat.end;
+  const shotCues = (c.score?.cues ?? []).filter(
+    (q) => q.end > shotStart + 0.05 && q.start < shotEnd - 0.05,
+  );
+
+  const leftBeats: PuppetBeat[] = [];
+  const rightBeats: PuppetBeat[] = [];
+
+  // Deduplicate consecutive cues from the same speaker into cohesive dialogue turns
+  const turns: Array<{ speaker: string; relStart: number }> = [];
+  for (const q of shotCues) {
+    const spk = q.speaker ?? leftId;
+    const rel = Math.max(0, q.start - shotStart);
+    if (!turns.length || turns[turns.length - 1].speaker !== spk) {
+      turns.push({ speaker: spk, relStart: rel });
+    }
+  }
+
+  if (!turns.length) {
+    leftBeats.push({
+      at: 0,
+      mood: "warm",
+      gesture: "open_palm",
+      farGesture: "open_assist",
+      lookAt: focalA,
+      stanceShift: 3,
+      event: "duet_left_open",
+    });
+    rightBeats.push({
+      at: 0,
+      mood: "neutral",
+      gesture: "rest",
+      farGesture: "rest_down",
+      lookAt: focalB,
+      stanceShift: -2,
+      event: "duet_right_listen",
+    });
+  } else {
+    turns.forEach((turn, idx) => {
+      const tAt = idx === 0 ? 0 : turn.relStart;
+      const shiftBlink = idx > 0;
+      if (turn.speaker === leftId) {
+        const pointNow = idx % 2 === 0;
+        leftBeats.push({
+          at: tAt,
+          mood: idx % 3 === 1 ? "focus" : "warm",
+          gesture: pointNow ? "point_card" : "open_palm",
+          farGesture: pointNow ? "counter_balance" : "open_assist",
+          lookAt: idx % 3 === 2 ? rightFacePt : focalA,
+          ...(pointNow ? { pointAt: focalA } : {}),
+          stanceShift: 4,
+          blinkOnShift: shiftBlink,
+          event: `duet_left_turn_${idx}`,
+        });
+        rightBeats.push({
+          at: tAt,
+          mood: idx % 2 === 0 ? "neutral" : "focus",
+          gesture: idx % 3 === 1 ? "read_down" : "rest",
+          farGesture: "rest_down",
+          lookAt: idx % 2 === 0 ? leftFacePt : focalA,
+          stanceShift: -2,
+          blinkOnShift: shiftBlink,
+          event: `duet_right_listen_${idx}`,
+        });
+      } else {
+        const remindNow = idx % 2 === 1;
+        rightBeats.push({
+          at: tAt,
+          mood: remindNow ? "focus" : "warm",
+          gesture: remindNow ? "remind" : "point_card",
+          farGesture: remindNow ? "open_assist" : "counter_balance",
+          lookAt: idx % 3 === 2 ? leftFacePt : focalB,
+          pointAt: focalB,
+          stanceShift: 4,
+          blinkOnShift: shiftBlink,
+          event: `duet_right_turn_${idx}`,
+        });
+        leftBeats.push({
+          at: tAt,
+          mood: idx % 2 === 0 ? "warm" : "neutral",
+          gesture: idx % 3 === 2 ? "empathy" : "rest",
+          farGesture: "rest_down",
+          lookAt: idx % 2 === 0 ? rightFacePt : focalB,
+          stanceShift: -2,
+          blinkOnShift: shiftBlink,
+          event: `duet_left_listen_${idx}`,
+        });
+      }
+    });
+  }
+
+  const layerShadow = {
+    blur: 3.5,
+    dx: 1.5,
+    dy: 2.5,
+    color: "rgba(20, 14, 10, 0.22)",
+  };
+  const baseSeed = opts.seed ?? 53;
+
+  if (mode === "duet_desk") {
+    const leftX = 186;
+    const rightX = 1094;
+    const podiumY = 428;
+    drawPuppetRig(c.stage, localT, {
+      rig: opts.leftRig,
+      beats: leftBeats,
+      x: leftX,
+      y: podiumY + 104,
+      width: 168,
+      spanOrBeat: c.beat,
+      cues: c.score?.cues,
+      speakerId: leftId,
+      facing: "right",
+      clipBottomY: podiumY + 3,
+      quantizeFps: 12,
+      seed: baseSeed,
+      layerShadow,
+      actorId: leftId,
+      context: c,
+    });
+    drawPuppetRig(c.stage, localT, {
+      rig: opts.rightRig,
+      beats: rightBeats,
+      x: rightX,
+      y: podiumY + 104,
+      width: 168,
+      spanOrBeat: c.beat,
+      cues: c.score?.cues,
+      speakerId: rightId,
+      facing: "left",
+      clipBottomY: podiumY + 3,
+      quantizeFps: 12,
+      seed: baseSeed + 19,
+      layerShadow,
+      actorId: rightId,
+      context: c,
+    });
+
+    const g = c.stage.g;
+    const prev = c.stage.tracking;
+    c.stage.tracking = false;
+    for (const [px, topFill, bodyFill] of [
+      [leftX, "#b88454", "#734c2f"],
+      [rightX, "#8aa69b", "#46685d"],
+    ] as const) {
+      const pw = 194;
+      g.save();
+      g.shadowColor = "rgba(24,16,8,0.28)";
+      g.shadowBlur = 8;
+      g.shadowOffsetY = 3;
+      roundRectPath(g, px - pw / 2, podiumY, pw, 14, 4);
+      g.fillStyle = topFill;
+      g.fill();
+      g.fillStyle = bodyFill;
+      g.fillRect(px - pw / 2 + 12, podiumY + 14, pw - 24, 28);
+      g.strokeStyle = "#f7e7c8";
+      g.lineWidth = 1.7;
+      roundRectPath(g, px - pw / 2, podiumY, pw, 14, 4);
+      g.stroke();
+      g.restore();
+    }
+    c.stage.tracking = prev;
+    return;
+  }
+
+  const floorY = 466;
+  const leftTargetX = 172;
+  const rightTargetX = 1108;
+  const isWalkIn = mode === "duet_walk_in";
+  const leftWalkFrom = isWalkIn ? 66 : undefined;
+  const rightWalkFrom = isWalkIn ? 1214 : undefined;
+  const rigW = 142;
+
+  const walkU = isWalkIn ? clamp(localT / 1.05, 0, 1) : 1;
+  const easeU = 0.5 - 0.5 * Math.cos(walkU * Math.PI);
+  const lShadowX = leftWalkFrom !== undefined ? mix(leftWalkFrom, leftTargetX, easeU) : leftTargetX;
+  const rShadowX = rightWalkFrom !== undefined ? mix(rightWalkFrom, rightTargetX, easeU) : rightTargetX;
+  contactShadow(c.stage, lShadowX + 4, floorY, rigW * 0.36, 9, 0.35);
+  contactShadow(c.stage, rShadowX - 4, floorY, rigW * 0.36, 9, 0.35);
+
+  drawPuppetRig(c.stage, localT, {
+    rig: opts.leftRig,
+    beats: leftBeats,
+    x: leftTargetX,
+    y: floorY,
+    walkFromX: leftWalkFrom,
+    walkDuration: 1.05,
+    width: rigW,
+    spanOrBeat: c.beat,
+    cues: c.score?.cues,
+    speakerId: leftId,
+    facing: "right",
+    quantizeFps: 12,
+    seed: baseSeed,
+    layerShadow,
+    actorId: leftId,
+    context: c,
+  });
+
+  drawPuppetRig(c.stage, localT, {
+    rig: opts.rightRig,
+    beats: rightBeats,
+    x: rightTargetX,
+    y: floorY,
+    walkFromX: rightWalkFrom,
+    walkDuration: 1.05,
+    width: rigW,
+    spanOrBeat: c.beat,
+    cues: c.score?.cues,
+    speakerId: rightId,
+    facing: "left",
+    quantizeFps: 12,
+    seed: baseSeed + 19,
+    layerShadow,
+    actorId: rightId,
     context: c,
   });
 }
@@ -729,12 +1100,12 @@ export function drawOpenChronicleCodex(
     shadow: true,
   });
 
-  if (tp.flip > 0.48) {
+  if (tp.progress > 0.42) {
     placePhysicalCutout(c, opts.rightAsset, rightPt.x, rightPt.y, w * 0.34, {
       maxH: h * 0.62,
-      at: turnAt + 0.55,
-      fromDx: 18,
-      fromDy: -18,
+      at: turnAt + 0.45,
+      fromDx: 16,
+      fromDy: -16,
       shadow: true,
     });
   }
@@ -1121,12 +1492,12 @@ export function drawPeelingStrataCutaway(
     });
   });
 
-  // Fold-open cover layer (`actions.ts` foldPanel: `from: 1` shut -> `to: 0.08` folded aside!)
+  // Fold-open cover layer (`actions.ts` foldPanel: `from: 1` shut -> `to: 0` cleanly peeled off to the left hinge!)
   const fp = foldPanel(c.stage, c.t, {
     start: peelAt,
     end: peelAt + 1.3,
     from: 1,
-    to: 0.08,
+    to: 0,
     x: cx,
     y: cy,
     w,
@@ -1135,13 +1506,13 @@ export function drawPeelingStrataCutaway(
     inner: "#8c7250",
     seed: 811,
     contents: () => {
-      // Deep hidden artifact/organ revealed inside!
+      // Deep hidden artifact/organ revealed cleanly at center with zero overlapping flap strip!
       const im = c.stage.images[opts.deepAsset];
       if (im) {
         const sc = Math.min((w * 0.48) / im.width, (h * 0.72) / im.height);
         c.stage.image(opts.deepAsset, {
-          x: 34,
-          y: -6,
+          x: 0,
+          y: -8,
           w: im.width * sc,
           lift: 4,
         });
@@ -1149,10 +1520,19 @@ export function drawPeelingStrataCutaway(
     },
   });
 
-  // Surface myth/symptom emblem visible before flap folds open
-  if (fp.openness > 0.35) {
-    c.stage.group({ x: cx, y: cy, opacity: clamp((fp.openness - 0.35) / 0.5, 0, 1) }, () => {
-      placePhysicalCutout(c, opts.surfaceAsset, 0, -10, 210, { maxH: 196, shadow: false });
+  // Surface myth/symptom emblem rides physically with the peeling cover flap as it opens toward the left hinge
+  if (fp.openness > 0.28) {
+    const flapCenterX = cx - w * 0.5 * (1 - fp.openness);
+    const flapAlpha = clamp((fp.openness - 0.28) / 0.42, 0, 1);
+    c.stage.group({ x: flapCenterX, y: cy, opacity: flapAlpha }, () => {
+      const g = c.stage.g;
+      g.save();
+      g.scale(fp.openness, 1);
+      try {
+        placePhysicalCutout(c, opts.surfaceAsset, 0, -10, 210, { maxH: 196, shadow: false });
+      } finally {
+        g.restore();
+      }
     });
   }
 
