@@ -25,3 +25,9 @@ uuid = { version = "1.16", features = ["v4"] }
 pollster = { version = "0.4", optional = true }
 vello = { version = "0.5", optional = true }
 wgpu = { version = "24.0", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
