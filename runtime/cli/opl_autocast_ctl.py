@@ -32,6 +32,7 @@ def sha256_file(p: Path) -> str:
 
 
 def atomic_write_json(target: Path, payload: Any) -> None:
+    import errno
     target.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
@@ -41,10 +42,64 @@ def atomic_write_json(target: Path, payload: Any) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o644)
-        os.replace(tmp, target)
+        try:
+            os.replace(tmp, target)
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                raise
+            # macOS smbfs raises EBUSY (Errno 16) on rename-over-existing when SMB lease is cached;
+            # unlink-then-replace or direct in-place write+fsync cleanly updates the file on NAS.
+            try:
+                target.unlink(missing_ok=True)
+                os.replace(tmp, target)
+            except OSError:
+                with target.open("wb") as tfh:
+                    tfh.write(raw)
+                    tfh.flush()
+                    os.fsync(tfh.fileno())
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
+
+
+def safe_smb_copy2(src: Path, dst: Path, retries: int = 4) -> None:
+    """Copy `src` to `dst` resiliently against macOS smbfs EBUSY (Errno 16) lease contention."""
+    import errno
+    import time
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    last_exc: OSError | None = None
+    for attempt in range(retries):
+        try:
+            shutil.copy2(src, tmp)
+            try:
+                os.replace(tmp, dst)
+                return
+            except OSError as exc:
+                if exc.errno != errno.EBUSY:
+                    raise
+                dst.unlink(missing_ok=True)
+                os.replace(tmp, dst)
+                return
+        except OSError as exc:
+            last_exc = exc
+            tmp.unlink(missing_ok=True)
+            if exc.errno == errno.EBUSY:
+                try:
+                    with src.open("rb") as sfh, dst.open("wb") as dfh:
+                        shutil.copyfileobj(sfh, dfh, length=1024 * 1024)
+                        dfh.flush()
+                        os.fsync(dfh.fileno())
+                    return
+                except OSError as stream_exc:
+                    last_exc = stream_exc
+            if attempt + 1 < retries:
+                time.sleep(0.45 * (attempt + 1))
+    if tmp.exists():
+        tmp.unlink(missing_ok=True)
+    if last_exc is not None:
+        raise last_exc
 
 
 def resolve_companion_assets_root() -> Path | None:
@@ -356,7 +411,7 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
             raise FileNotFoundError(f"Missing required delivery artifact: {sp}")
         dp = dst_dir / fn
         if sp.resolve() != dp.resolve():
-            shutil.copy2(sp, dp)
+            safe_smb_copy2(sp, dp)
         digest = sha256_file(dp)
         if sp.resolve() != dp.resolve() and digest != sha256_file(sp):
             raise RuntimeError(f"Vault copy SHA-256 readback mismatch for {fn}")
