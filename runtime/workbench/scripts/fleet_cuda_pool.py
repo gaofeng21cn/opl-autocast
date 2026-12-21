@@ -888,7 +888,7 @@ def acquire_cuda_pool(
                             skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
                             continue
                         d_wmax = max(1, int(fast_d_snap.get("workers_max") or 2))
-                        slot_cap = max(2, d_wmax + 1)
+                        slot_cap = d_wmax
                         dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
                         if dslot_fh is None:
                             skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
@@ -926,7 +926,7 @@ def acquire_cuda_pool(
                                 owner_task=f"{owner_prefix}-{uuid.uuid4().hex[:8]}",
                                 ttl_seconds=ttl_seconds,
                                 woken=False,
-                                max_shards=min(2, d_wmax) if is_24gb else 1,
+                                max_shards=1,
                                 weight=eff_weight,
                                 keepawake_pid=None,
                                 daemon_url=fast_d_url,
@@ -1428,13 +1428,21 @@ def dispatch_episode_buckets_across_pool(
 
         def _exec_remote_shard_bounded(node: LeasedCudaNode, s_idx: int, sh_items: list[dict[str, Any]]) -> dict[str, Any]:
             if node.daemon_url:
-                print(
-                    f"[FLEET CUDA DAEMON START] {node.node_id} ({node.gpu_name}) <- shard_{s_idx} ({len(sh_items)} sub-segments)",
-                    flush=True,
-                )
-                d_res = _try_daemon_shard(node, s_idx, daemon_payloads[s_idx])
-                if d_res is not None:
-                    return d_res
+                for _d_att in range(1, 4):
+                    print(
+                        f"[FLEET CUDA DAEMON START] {node.node_id} ({node.gpu_name}) <- shard_{s_idx} ({len(sh_items)} sub-segments, att={_d_att})",
+                        flush=True,
+                    )
+                    d_res = _try_daemon_shard(node, s_idx, daemon_payloads[s_idx])
+                    if d_res is not None:
+                        return d_res
+                    if _d_att < 3:
+                        time.sleep(2.0 * _d_att)
+                if str(node.lease_id).startswith("daemon-slot-"):
+                    # Never spawn unguarded raw SSH `voxcpm_worker.py --job` on top of voxcpm-daemon workers (causes 16-proc VRAM swap thrash)!
+                    raise RuntimeError(
+                        f"voxcpm-daemon HTTP failed after 3 attempts on {node.node_id} ({node.daemon_url}); refusing unguarded SSH --job fallback"
+                    )
 
             _ssh_run(node.ssh_alias, f"mkdir -p {remote_dir}", timeout=15)
             job_file = tmp_stage / f"job_shard_{node.node_id}_{s_idx}.json"
