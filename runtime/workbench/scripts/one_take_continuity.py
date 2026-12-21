@@ -27,8 +27,15 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import soundfile as sf
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional DSP runtime dependency
+    np = None  # type: ignore[assignment]
+
+try:
+    import soundfile as sf
+except ImportError:  # pragma: no cover - optional DSP runtime dependency
+    sf = None  # type: ignore[assignment]
 
 try:
     from scipy.signal import butter, fftconvolve, firwin2, sosfiltfilt

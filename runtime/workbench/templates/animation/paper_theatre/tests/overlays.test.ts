@@ -86,16 +86,16 @@ test("brandMark adapts width for Latin titles and captions render selective two-
   assert.ok(rectLatin.x + rectLatin.w <= 226, `Latin brandMark right edge ${rectLatin.x + rectLatin.w} must clear stage heading zone (<=226)`);
 
   papers.length = 0;
-  const rectTa = brandMark(fakeStage, { text: "旅行中的人类学家", ink: "#254a48", accent: "#b55243", paper: "#f5eddc", enabled: true } as any);
+  const rectTa = brandMark(fakeStage, { text: "科普观察频道", ink: "#254a48", accent: "#b55243", paper: "#f5eddc", enabled: true } as any);
   assert.ok(papers[0].w <= 158, `Full account brandMark width ${papers[0].w} must stay <=158`);
   assert.ok(rectTa.x + rectTa.w <= 226, `Full account brandMark right edge ${rectTa.x + rectTa.w} must clear stage heading`);
 
   papers.length = 0;
-  const rectDual = brandMark(fakeStage, { text: "旅行中的人类学家 × Dr.咩", ink: "#254a48", accent: "#b55243", paper: "#f5eddc", enabled: true } as any);
+  const rectDual = brandMark(fakeStage, { text: "科普观察频道 × Dr.咩", ink: "#254a48", accent: "#b55243", paper: "#f5eddc", enabled: true } as any);
   assert.ok(papers[0].w > 158 && papers[0].w <= 214, `Co-brand width ${papers[0].w} must adapt cleanly within (158, 214]`);
   assert.ok(rectDual.x + rectDual.w <= 226, `Co-brand right edge ${rectDual.x + rectDual.w} must clear stage heading zone (<=226)`);
 
-  const mieBounds = wordBoundaries("今天特邀Dr.咩和旅行中的人类学家一起联合会诊");
+  const mieBounds = wordBoundaries("今天特邀Dr.咩和科普观察频道一起联合会诊");
   assert.equal(mieBounds.has(6), false, "Dr.咩 must never break after Dr.");
   assert.equal(mieBounds.has(7), false, "Dr.咩 must never break before 咩");
 

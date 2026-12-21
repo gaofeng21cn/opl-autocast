@@ -43,7 +43,7 @@ NUMERAL_QUANTIFIER_RE = re.compile(
 
 # Domain compounds guaranteed to stay intact as single lexical tokens even without external terms files
 DOMAIN_COMPOUND_WORDS: tuple[str, ...] = (
-    "旅行中的人类学家", "Dr.咩",
+    "Dr.咩",
     "古罗马", "罗马人", "罗马帝国", "古希腊", "希腊人", "古埃及", "埃及人", "美索不达米亚", "巴比伦",
     "亚述人", "苏美尔", "苏美尔人", "腓尼基", "腓尼基人", "波斯帝国", "拜占庭", "奥斯曼", "亚得里亚海",
     "地中海", "爱琴海", "北大西洋", "大西洋", "太平洋", "印度洋", "红海", "黑海", "波罗的海",
