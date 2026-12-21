@@ -3,9 +3,12 @@ import type { Brand, Rect, Score } from "./types";
 export function brandMark(s: Stage, brand: Brand): Rect {
   const g = s.g;
   const isLatin = /[A-Za-z]/.test(brand.text) && !/[\u4e00-\u9fff]/.test(brand.text);
-  const maxBadgeW = isLatin ? 212 : 156;
-  const padX = isLatin ? 22 : 20;
-  let fontSize = isLatin ? (brand.text.length >= 18 ? 13 : 15) : (brand.text.length >= 7 ? 15 : 18);
+  const isWideCoBrand = brand.text.length >= 11 && !isLatin;
+  const maxBadgeW = isWideCoBrand ? 214 : (isLatin ? 212 : 158);
+  const padX = isWideCoBrand ? 18 : (isLatin ? 22 : 20);
+  let fontSize = isLatin
+    ? (brand.text.length >= 18 ? 13 : 15)
+    : (isWideCoBrand ? 14.5 : (brand.text.length >= 7 ? 15 : 18));
   g.save();
   g.font = `700 ${fontSize}px "PingFang SC","Noto Sans CJK SC",sans-serif`;
   let mainW = g.measureText(brand.text).width;
@@ -18,7 +21,7 @@ export function brandMark(s: Stage, brand: Brand): Rect {
 
   const w = Math.min(maxBadgeW, Math.max(97, Math.ceil(mainW + padX)));
   const h = isLatin ? 38 : 40;
-  const cx = Math.round(brand.text.length >= 7 ? 14 + w / 2 : 69);
+  const cx = Math.round(brand.text.length >= 7 ? 12 + w / 2 : 69);
   const cy = isLatin ? 38 : (brand.text.length >= 7 ? 42 : 44);
 
   s.group({ x: cx, y: cy, rotation: -0.025 }, () => {
@@ -43,7 +46,7 @@ export function brandMark(s: Stage, brand: Brand): Rect {
   return { x: cx - w / 2, y: cy - h / 2, w, h, name: "brand" };
 }
 export function imprint(s: Stage, brand: Brand, x: number, y: number) {
-  const rx = Math.max(47, Math.min(76, Math.ceil(brand.text.length * 8.5 + 14)));
+  const rx = Math.max(47, Math.min(118, Math.ceil(brand.text.length * 8.2 + 16)));
   s.group({ x, y, rotation: -0.08 }, () => {
     const g = s.g;
     g.strokeStyle = brand.paper;
@@ -51,12 +54,19 @@ export function imprint(s: Stage, brand: Brand, x: number, y: number) {
     g.beginPath();
     g.ellipse(0, 0, rx, 26, 0, 0, Math.PI * 2);
     g.stroke();
-    s.text(brand.text, 0, -1, brand.text.length > 5 ? 15 : 20, brand.paper);
+    s.text(
+      brand.text,
+      0,
+      -1,
+      brand.text.length >= 11 ? 13.5 : (brand.text.length > 5 ? 15 : 20),
+      brand.paper,
+    );
   });
 }
 const HANGING_END = new Set(["的", "了", "和", "与", "或", "在", "把", "让", "是", "并", "仍", "才", "不", "很", "更", "就", "得", "地", "被", "给"]);
 const HANGING_START = new Set(["的", "了", "着", "过", "吗", "呢", "啊", "呀", "而"]);
 export const PROTECTED_ZH_TERMS: string[] = [
+  "旅行中的人类学家 × Dr.咩", "旅行中的人类学家", "Dr.咩",
   "骨盆韧带", "耻骨联合", "盆底肌", "骨盆", "盆底", "耻骨", "维生素D", "维生素",
   "免疫球蛋白", "抗组胺药", "肾上腺素", "处方药",
   "克诺索斯", "普罗米修斯", "吉尔伽美什", "奥林匹斯", "圣托里尼", "波托西", "马尼拉",
@@ -133,8 +143,8 @@ export function wordBoundaries(raw: string): Set<number> {
   } else {
     for (let i = 1; i < raw.length; i++) bounds.add(i);
   }
-  // Keep ASCII/numeric tokens and critical medical terms intact even across segmenter boundaries
-  for (const m of raw.matchAll(/[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*/g)) {
+  // Keep ASCII/numeric tokens, Dr.咩, and critical proper nouns intact even across segmenter boundaries
+  for (const m of raw.matchAll(/Dr\.?\s*咩|[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*/gi)) {
     const st = m.index ?? 0;
     const en = st + m[0].length;
     for (let pos = st + 1; pos < en; pos++) bounds.delete(pos);

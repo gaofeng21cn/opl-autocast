@@ -27,6 +27,7 @@ ANNOTATION_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 QUOTE_OR_BOOK_RE = re.compile(r"《[^》]{1,20}》|“[^”]{1,18}”|‘[^’]{1,18}’|「[^」]{1,18}」|『[^』]{1,18}』")
+DR_MIE_HONORIFIC_RE = re.compile(r"(?i)Dr\.?\s*咩")
 MIDDLE_DOT_CHAR_RE = re.compile(r"·")
 
 # Expanded Chinese numeral + quantifier / fraction / historical-span compound matcher
@@ -42,6 +43,7 @@ NUMERAL_QUANTIFIER_RE = re.compile(
 
 # Domain compounds guaranteed to stay intact as single lexical tokens even without external terms files
 DOMAIN_COMPOUND_WORDS: tuple[str, ...] = (
+    "旅行中的人类学家", "Dr.咩",
     "古罗马", "罗马人", "罗马帝国", "古希腊", "希腊人", "古埃及", "埃及人", "美索不达米亚", "巴比伦",
     "亚述人", "苏美尔", "苏美尔人", "腓尼基", "腓尼基人", "波斯帝国", "拜占庭", "奥斯曼", "亚得里亚海",
     "地中海", "爱琴海", "北大西洋", "大西洋", "太平洋", "印度洋", "红海", "黑海", "波罗的海",
@@ -453,8 +455,8 @@ def iter_protected_word_spans(
     extra_terms = [t.strip() for t in (protected_terms or []) if t and len(t.strip()) >= 2]
     extra_cjk_set = {t for t in extra_terms if CJK_RUN_RE.fullmatch(t)}
 
-    # 1. Structural spans: book titles / short quotes & numeral+quantifiers
-    for pat in (QUOTE_OR_BOOK_RE, NUMERAL_QUANTIFIER_RE):
+    # 1. Structural spans: book titles / short quotes, Dr.咩 honorific, & numeral+quantifiers
+    for pat in (QUOTE_OR_BOOK_RE, DR_MIE_HONORIFIC_RE, NUMERAL_QUANTIFIER_RE):
         for m in pat.finditer(plain_text):
             if m.end() - m.start() >= 2:
                 spans.append((m.start(), m.end(), m.group(0)))
@@ -665,7 +667,7 @@ def detect_cross_cue_word_splits(
             continue  # Two-tier bilingual block
         for l_i in range(len(lines) - 1):
             la, lb = lines[l_i], lines[l_i + 1]
-            if not (la and lb and CJK_CHAR_RE.match(la[-1]) and CJK_CHAR_RE.match(lb[0])):
+            if not (la and lb and (CJK_CHAR_RE.match(la[-1]) or la.lower().endswith(("dr", "dr."))) and CJK_CHAR_RE.match(lb[0])):
                 continue
             if _source_has_hard_stop_between(source_plain, la, lb):
                 continue
@@ -696,7 +698,7 @@ def detect_cross_cue_word_splits(
         i_b, lb = primary_lines[idx + 1]
         if i_b != i_a + 1:
             continue
-        if not (la and lb and CJK_CHAR_RE.match(la[-1]) and CJK_CHAR_RE.match(lb[0])):
+        if not (la and lb and (CJK_CHAR_RE.match(la[-1]) or la.lower().endswith(("dr", "dr."))) and CJK_CHAR_RE.match(lb[0])):
             continue
         if _source_has_hard_stop_between(source_plain, la, lb):
             continue

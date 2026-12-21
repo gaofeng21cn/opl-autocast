@@ -146,6 +146,8 @@ def voxcpm_text(value):
 
     validate_annotations(value)
     converted = ANNOTATION.sub(replace, value)
+    # Canonical brand pronunciation: editorial/subtitle text stays "Dr.咩", VoxCPM2 speaks "Doctor 咩"
+    converted = re.sub(r"(?i)(?<![A-Za-z])Dr\.?\s*咩", "Doctor 咩", converted)
     # Preserve Latin contractions/elisions (don’t -> don't, l’osteria -> l'osteria) before stripping wrappers
     converted = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])[’‘](?=[A-Za-zÀ-ÖØ-öø-ÿ])", "'", converted)
     # Strip non-spoken orthographic quote/book-title wrappers so VoxCPM2 never stalls on 《...》 or “...”

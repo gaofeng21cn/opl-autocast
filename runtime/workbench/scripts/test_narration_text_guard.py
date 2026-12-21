@@ -555,6 +555,40 @@ class NarrationTextGuardTests(unittest.TestCase):
         clean_rep = validate_narration_beats(clean_beats, normalize=False, language="en")
         self.assertEqual(clean_rep["errors"], [])
 
+    def test_canonical_dr_mie_doctor_pronunciation_and_blocks_mie_yisheng(self):
+        import chinese_prosody_lexicon as cpl
+        import render_narration as rn
+
+        # 1. "Dr.咩" passes narration_text_guard cleanly without <...|...> markup
+        ok_beats = [
+            {
+                "id": "B01",
+                "text": "今天特邀Dr.咩和旅行中的人类学家一起联合会诊。",
+                "cues": ["今天特邀Dr.咩", "和旅行中的人类学家一起联合会诊"],
+            }
+        ]
+        rep_ok = validate_narration_beats(ok_beats, normalize=False)
+        self.assertEqual(rep_ok["errors"], [])
+
+        # 2. voxcpm_text expands "Dr.咩" -> "Doctor 咩" for spoken audio while editorial text stays "Dr.咩"
+        self.assertEqual(
+            rn.voxcpm_text("今天特邀Dr.咩和旅行中的人类学家一起<会诊|HUI4 ZHEN3>。"),
+            "今天特邀Doctor 咩和旅行中的人类学家一起{hui4}{zhen3}。",
+        )
+
+        # 3. chinese_prosody_lexicon protects "Dr.咩" and "旅行中的人类学家" from cross-cue chops
+        bad_split = cpl.detect_cross_cue_word_splits(["今天特邀Dr.", "咩一起来拆解"])
+        self.assertTrue(any("Dr.咩" in v["word"] for v in bad_split))
+        bad_ta_split = cpl.detect_cross_cue_word_splits(["跟着旅行中的", "人类学家看田野"])
+        self.assertTrue(any("旅行中的人类学家" in v["word"] for v in bad_ta_split))
+
+        # 4. "咩医生" is strictly blocked in both narration text and subtitle metadata
+        bad_mie = validate_narration_beats(
+            [{"id": "B01", "text": "大家好我是咩医生，今天聊聊血铅。"}],
+            normalize=False,
+        )
+        self.assertTrue(any(e["code"] == "forbidden_mie_yisheng" for e in bad_mie["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()
