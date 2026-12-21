@@ -350,7 +350,14 @@ pub async fn run_render_job(
     let cfg_tmp = cfg.output.with_extension(format!("stream.{}.json", uuid::Uuid::new_v4().simple()));
 
     let workers = cfg.skia_workers.unwrap_or_else(|| {
-        std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4)
+        std::env::var("OPL_SKIA_WORKERS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .map(|n| n.min(16))
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4)
+            })
     });
     let stream_cfg = serde_json::json!({
         "project_root": cfg.project_root,

@@ -58,10 +58,29 @@ def _encode_wav_to_flac_bytes(wav_path: pathlib.Path) -> bytes:
     sf.write(buf, data, sr, format="FLAC", subtype="PCM_16")
     return buf.getvalue()
 
-APP = FastAPI(title="opl-voxcpm-daemon", version="1.1.0")
+APP = FastAPI(title="opl-voxcpm-daemon", version="1.2.0")
+_GPU_TELEMETRY_LOCK = threading.Lock()
+_GPU_TELEMETRY_CACHE: dict[str, Any] = {"ts": 0.0, "owned": frozenset(), "data": None}
 
 
-def _query_gpu_telemetry(owned_pids: set[int]) -> dict[str, Any]:
+def _is_wsl2_dxg() -> bool:
+    if pathlib.Path("/dev/dxg").exists():
+        return True
+    try:
+        return "microsoft" in os.uname().release.lower()
+    except AttributeError:
+        return False
+
+
+def _query_gpu_telemetry(owned_pids: set[int], *, min_interval_sec: float = 25.0) -> dict[str, Any]:
+    now_m = time.monotonic()
+    owned_key = frozenset(owned_pids)
+    with _GPU_TELEMETRY_LOCK:
+        cached = _GPU_TELEMETRY_CACHE.get("data")
+        age = now_m - float(_GPU_TELEMETRY_CACHE.get("ts") or 0.0)
+        eff_ttl = min_interval_sec if owned_pids else max(min_interval_sec, 45.0)
+        if isinstance(cached, dict) and age < eff_ttl and _GPU_TELEMETRY_CACHE.get("owned") == owned_key:
+            return dict(cached)
     info: dict[str, Any] = {
         "gpu_name": None,
         "temp_c": 0,
@@ -115,6 +134,10 @@ def _query_gpu_telemetry(owned_pids: set[int]) -> dict[str, Any]:
         info["foreign_vram_mib"] = foreign_mib
     except Exception:
         info["foreign_vram_mib"] = max(0, info["used_vram_mib"] - info["worker_vram_mib"])
+    with _GPU_TELEMETRY_LOCK:
+        _GPU_TELEMETRY_CACHE["ts"] = time.monotonic()
+        _GPU_TELEMETRY_CACHE["owned"] = owned_key
+        _GPU_TELEMETRY_CACHE["data"] = dict(info)
     return info
 
 
@@ -346,6 +369,11 @@ class WorkerPool:
         env.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
         env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(cache_dir))
         env.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+        env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
+        env.setdefault("OMP_NUM_THREADS", "4")
+        env.setdefault("MKL_NUM_THREADS", "4")
+        if _is_wsl2_dxg():
+            env.setdefault("TORCHINDUCTOR_CUDAGRAPHS", "0")
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         env.setdefault("PYTHONUNBUFFERED", "1")
 
@@ -656,8 +684,10 @@ def main() -> None:
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=18940)
     ap.add_argument("--runtime-root", type=pathlib.Path, default=pathlib.Path.home() / "ai/voxcpm-remote")
-    ap.add_argument("--workers", type=int, default=int(os.environ.get("OPL_VOXCPM_WORKERS", "2")))
-    ap.add_argument("--optimize", type=int, default=int(os.environ.get("OPL_VOXCPM_OPTIMIZE", "1")))
+    default_w = "1" if _is_wsl2_dxg() else "2"
+    default_opt = "1"
+    ap.add_argument("--workers", type=int, default=int(os.environ.get("OPL_VOXCPM_WORKERS", default_w)))
+    ap.add_argument("--optimize", type=int, default=int(os.environ.get("OPL_VOXCPM_OPTIMIZE", default_opt)))
     ap.add_argument("--idle-unload-sec", type=float, default=float(os.environ.get("OPL_VOXCPM_IDLE_UNLOAD_SEC", "180")))
     ap.add_argument("--max-temp-c", type=int, default=82)
     ap.add_argument("--yield-foreign-vram-mib", type=int, default=4096)
@@ -666,12 +696,19 @@ def main() -> None:
     ap.add_argument("--runs-max-gib", type=float, default=float(os.environ.get("OPL_VOXCPM_RUNS_MAX_GIB", "4.0")))
     args = ap.parse_args()
 
+    eff_workers = args.workers
+    eff_opt = bool(args.optimize)
+    if _is_wsl2_dxg():
+        if eff_workers > 1 and os.environ.get("OPL_VOXCPM_ALLOW_MULTI_WORKER_WSL", "0").strip() != "1":
+            print(f"[voxcpm-daemon] WSL2 /dev/dxg detected: clamping workers {eff_workers} -> 1 to prevent WDDM FECS multi-context deadlock", flush=True)
+            eff_workers = 1
+
     rt_root = args.runtime_root.resolve()
     POOL = WorkerPool(
         runtime_root=rt_root,
         model_root=rt_root / "models/VoxCPM2",
-        max_workers=args.workers,
-        optimize=bool(args.optimize),
+        max_workers=eff_workers,
+        optimize=eff_opt,
         idle_unload_sec=args.idle_unload_sec,
         max_temp_c=args.max_temp_c,
         yield_foreign_vram_mib=args.yield_foreign_vram_mib,

@@ -50,8 +50,23 @@ def estimate_spoken_units(text: str | None) -> float:
     return float(cjk_n) + float(word_units)
 
 
+def _is_wsl2_dxg() -> bool:
+    """Detect Windows WSL2 paravirtualized /dev/dxg WDDM GPU runtime."""
+    if Path("/dev/dxg").exists():
+        return True
+    try:
+        return "microsoft" in os.uname().release.lower()
+    except AttributeError:
+        return False
+
+
 def _configure_cuda_env_before_import() -> None:
-    """Enable persistent TorchInductor FX graph cache & Triton fusion before importing torch."""
+    """Enable persistent TorchInductor FX graph cache & Triton fusion before importing torch.
+
+    Strictly forces `TORCHINDUCTOR_COMPILE_THREADS=1` (prevents `os.fork()` compile-worker pool
+    from inheriting open `/dev/dxg` WDDM descriptors) and disables CUDA Graphs on WSL2 `/dev/dxg`
+    to prevent WDDM FECS (`nvlddmkm` Event ID 13 `0x2`) deadlocks alongside concurrent NVENC.
+    """
     cache_dir = Path(os.environ.get("TORCHINDUCTOR_CACHE_DIR") or (Path.home() / ".cache/opl_voxcpm_inductor"))
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -61,6 +76,11 @@ def _configure_cuda_env_before_import() -> None:
     os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
     os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(cache_dir))
     os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "4")
+    os.environ.setdefault("MKL_NUM_THREADS", "4")
+    if _is_wsl2_dxg():
+        os.environ.setdefault("TORCHINDUCTOR_CUDAGRAPHS", "0")
 
 
 def _configure_cuda_runtime_flags(torch_mod: Any) -> None:
@@ -76,6 +96,25 @@ def _configure_cuda_runtime_flags(torch_mod: Any) -> None:
         torch_mod.backends.cudnn.benchmark = True
     except Exception:
         pass
+    try:
+        import torch._inductor.config as _icfg  # type: ignore
+        _icfg.compile_threads = 1
+        if _is_wsl2_dxg():
+            _icfg.triton.cudagraphs = False
+            _icfg.triton.cudagraph_trees = False
+    except Exception:
+        pass
+    if _is_wsl2_dxg() and not getattr(torch_mod.compile, "_opl_wsl_safe_wrapped", False):
+        _orig_compile = torch_mod.compile
+
+        def _wsl_safe_compile(model: Any = None, *args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("mode") in ("reduce-overhead", "max-autotune"):
+                kwargs = dict(kwargs)
+                kwargs["mode"] = "default"
+            return _orig_compile(model, *args, **kwargs)
+
+        _wsl_safe_compile._opl_wsl_safe_wrapped = True  # type: ignore[attr-defined]
+        torch_mod.compile = _wsl_safe_compile
 
 
 def _has_c_compiler() -> bool:
@@ -920,6 +959,8 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool) -
     if device.startswith("cuda"):
         _configure_cuda_runtime_flags(torch)
     use_opt = bool(optimize_flag and device.startswith("cuda") and _has_c_compiler())
+    if use_opt and _is_wsl2_dxg():
+        print("[voxcpm_worker] INFO: WSL2 /dev/dxg active; running Triton mode=default (zero CUDA Graphs, zero fork pool)", file=sys.stderr, flush=True)
     if optimize_flag and device.startswith("cuda") and not use_opt:
         print("[voxcpm_worker] WARN: no C compiler (gcc/cc/clang) found; daemon worker running eager", file=sys.stderr, flush=True)
     t0 = time.perf_counter()
@@ -971,7 +1012,7 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool) -
                     prompt_cache_lru=lru,
                     emit_fn=None,
                     load_seconds=0.0,
-                    optimized=bool(optimize_flag and device.startswith("cuda")),
+                    optimized=use_opt,
                 )
                 send({"event": "done", "req_id": req_id, "receipt": receipt})
             except Exception as exc:
