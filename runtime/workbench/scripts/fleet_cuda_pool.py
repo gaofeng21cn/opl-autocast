@@ -1539,7 +1539,8 @@ def dispatch_episode_buckets_across_pool(
                 resp = conn.getresponse()
                 raw = resp.read()
                 if resp.status != 200 or not raw:
-                    print(f"[FLEET CUDA DAEMON FALLBACK] {node.node_id} shard_{s_idx} status={resp.status}; falling back to SSH", flush=True)
+                    err_snip = raw[:200].decode("utf-8", errors="replace").strip().replace("\n", " ") if raw else ""
+                    print(f"[FLEET CUDA DAEMON FALLBACK] {node.node_id} shard_{s_idx} status={resp.status} detail={err_snip!r}; falling back to SSH", flush=True)
                     return None
                 flac_members: list[tuple[str, bytes]] = []
                 with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
