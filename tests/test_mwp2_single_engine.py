@@ -228,6 +228,14 @@ class TestMwp2SingleEngine(unittest.TestCase):
                 self.assertEqual(len(seen_calls), 2)
                 self.assertEqual(seen_calls[0]["max_generate_length"], 2000)
                 self.assertEqual(len(out[0][0]), 4)
+                fake_sf = types.ModuleType("soundfile")
+                fake_sf.write = lambda dst, _data, _sr, format="WAV": dst.write(b"WAV1") if hasattr(dst, "write") else Path(dst).write_bytes(b"WAV1")
+                with mock.patch.dict(sys.modules, {"soundfile": fake_sf}):
+                    merged = be.merge_prompt_cache(pc, "续接锚点文本", out[0][1])
+                self.assertIsNotNone(merged)
+                self.assertEqual(merged["mode"], "combined")
+                self.assertEqual(merged["prompt_text"], "续接锚点文本")
+                self.assertEqual(merged["prompt_latents"], b"lat:WAV1")
                 be.close()
                 be.close()
                 self.assertEqual(stopped["count"], 1)
@@ -304,6 +312,16 @@ class TestMwp2SingleEngine(unittest.TestCase):
             self.assertEqual(calls[-1]["prompt_text"], "锚点")
             self.assertEqual(len(out[0][0]), 3)
             self.assertGreaterEqual(cleared["count"], 2)
+            fake_sf = types.ModuleType("soundfile")
+            fake_sf.write = lambda dst, _data, _sr, format="WAV": Path(dst).write_bytes(b"WAV2")
+            with mock.patch.dict(sys.modules, {"soundfile": fake_sf}):
+                merged = be.merge_prompt_cache(pc_ref, "MLX锚点", out[0][1])
+            self.assertIsNotNone(merged)
+            self.assertEqual(merged["mode"], "combined")
+            self.assertTrue(Path(merged["prompt_wav_path"]).is_file())
+            tmp_anchor = Path(merged["prompt_wav_path"])
+            be.close()
+            self.assertFalse(tmp_anchor.exists())
         # Verify torch=None safety in voxcpm_worker._sync_device when optional numpy/runtime deps are installed
         if vw is not None:
             vw._sync_device(None, "mps")

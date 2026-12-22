@@ -16,9 +16,11 @@ from __future__ import annotations
 import asyncio
 import atexit
 import importlib.util
+import io
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Protocol
 
@@ -399,7 +401,23 @@ class NanoVllmTTSBackend:
         }
 
     def merge_prompt_cache(self, base_cache: dict[str, Any], prompt_text: str, pred_feat_cpu: Any) -> dict[str, Any] | None:
-        return None
+        clean_pt = (prompt_text or "").strip()
+        if not clean_pt or not isinstance(pred_feat_cpu, dict) or "_wav_f32" not in pred_feat_cpu:
+            return None
+        if not hasattr(self._server, "encode_latents"):
+            return None
+        import soundfile as sf  # type: ignore
+
+        buf = io.BytesIO()
+        sf.write(buf, pred_feat_cpu["_wav_f32"], int(pred_feat_cpu.get("_sr") or self.sample_rate), format="WAV")
+        prompt_latents = self._server.encode_latents(buf.getvalue(), "wav")
+        ref_latents = base_cache.get("ref_audio_latents")
+        return {
+            "mode": "combined" if ref_latents is not None else "continuation",
+            "ref_audio_latents": ref_latents,
+            "prompt_latents": prompt_latents,
+            "prompt_text": clean_pt,
+        }
 
     def generate_candidates_batch(
         self,
@@ -443,7 +461,7 @@ class NanoVllmTTSBackend:
                 )
 
             wavs = loop.run_until_complete(_collect_all())
-            return [(w, None) for w in wavs]
+            return [(w, {"_wav_f32": w, "_sr": self.sample_rate}) for w in wavs]
 
         out: list[tuple[np.ndarray, Any]] = []
         for s_val, cfg_val in zip(candidate_seeds, candidate_cfgs):
@@ -458,7 +476,8 @@ class NanoVllmTTSBackend:
                     seed=int(s_val),
                 )
             )
-            out.append((_concat_float32_chunks(chunks), None))
+            wav = _concat_float32_chunks(chunks)
+            out.append((wav, {"_wav_f32": wav, "_sr": self.sample_rate}))
         return out
 
 
@@ -484,6 +503,20 @@ class MlxAudioTTSBackend:
             self.optimized = False
         self.sample_rate = int(getattr(self._model, "sample_rate", 48000))
         self.load_seconds = time.perf_counter() - t0
+        self._tmp_anchor_files: list[str] = []
+        self._closed = False
+        atexit.register(self.close)
+
+    def close(self) -> None:
+        if getattr(self, "_closed", True):
+            return
+        self._closed = True
+        for p in getattr(self, "_tmp_anchor_files", []):
+            try:
+                Path(p).unlink(missing_ok=True)
+            except Exception:
+                pass
+        self._tmp_anchor_files = []
 
     def build_prompt_cache(
         self,
@@ -508,7 +541,33 @@ class MlxAudioTTSBackend:
         }
 
     def merge_prompt_cache(self, base_cache: dict[str, Any], prompt_text: str, pred_feat_cpu: Any) -> dict[str, Any] | None:
-        return None
+        clean_pt = (prompt_text or "").strip()
+        if not clean_pt or not isinstance(pred_feat_cpu, dict) or "_wav_f32" not in pred_feat_cpu:
+            return None
+        import soundfile as sf  # type: ignore
+
+        fd, tmp_path = tempfile.mkstemp(prefix="opl_mlx_anchor_", suffix=".wav")
+        os.close(fd)
+        try:
+            sf.write(tmp_path, pred_feat_cpu["_wav_f32"], int(pred_feat_cpu.get("_sr") or self.sample_rate), format="WAV")
+        except Exception:
+            Path(tmp_path).unlink(missing_ok=True)
+            raise
+        self._tmp_anchor_files.append(tmp_path)
+        # Bound temp anchor cache to avoid unbounded disk accumulation across long daemon lifetimes.
+        while len(self._tmp_anchor_files) > 16:
+            old_p = self._tmp_anchor_files.pop(0)
+            try:
+                Path(old_p).unlink(missing_ok=True)
+            except Exception:
+                pass
+        ref_path = base_cache.get("reference_wav_path")
+        return {
+            "mode": "combined" if ref_path else "continuation",
+            "reference_wav_path": ref_path,
+            "prompt_wav_path": tmp_path,
+            "prompt_text": clean_pt,
+        }
 
     def generate_candidates_batch(
         self,
@@ -556,7 +615,8 @@ class MlxAudioTTSBackend:
                 if raw_aud is None:
                     continue
                 chunks.append(raw_aud)
-            out.append((_concat_float32_chunks(chunks), None))
+            wav = _concat_float32_chunks(chunks)
+            out.append((wav, {"_wav_f32": wav, "_sr": self.sample_rate}))
             if hasattr(mx, "clear_cache"):
                 mx.clear_cache()
         return out
