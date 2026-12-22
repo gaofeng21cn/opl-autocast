@@ -1,6 +1,6 @@
 [project]
 name = "opl-autocast-helpers"
-version = "0.4.0"
+version = "0.5.0"
 description = "OPL AutoCast standalone general-science & humanities 2.5D papercut animation runtime and helpers"
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6,<7"]
