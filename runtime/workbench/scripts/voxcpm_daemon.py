@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Persistent lazy-loading VoxCPM2 HTTP daemon with multi-worker CUDA/MPS isolation,
-self-describing runtime manifest SHA-256 verification, and auto VRAM/MPS yield.
+self-describing runtime manifest SHA-256 verification, isolated non-blocking `/healthz`
+lightweight thread, controlled LAN/Tailscale IP guard, and auto VRAM/MPS yield.
 
 Design invariants:
 - The FastAPI parent process holds ZERO GPU/MPS model memory.
 - Up to `--workers N` isolated `voxcpm_worker.py --daemon-worker` subprocesses spawn lazily on demand,
   each owning its own compiled graphs and 8-entry `prompt_cache` LRU (0.00s reference reload).
-- `/healthz` dynamically computes `runtime_files_sha256` + aggregate `runtime_manifest_sha256`
-  across `WORKER_RUNTIME_FILES` (`voxcpm_worker.py`, `voxcpm_daemon.py`, `_opl_audio_codec.py`,
-  `one_take_continuity.py`, `chinese_prosody_lexicon.py`) plus host CPU/RAM/GPU/gaming telemetry,
-  enabling lock-free code-drift auto-sync and zero-SSH health probing from `autocast_factory_guardian`.
+- `/healthz` is isolated onto a dedicated lightweight background refresh thread (`voxcpm-healthz-light`)
+  with ZERO shared lock with inference or model loading, and served directly at the raw ASGI top layer
+  in `< 1ms` without touching FastAPI's worker threadpool or spawning `nvidia-smi` on the request path.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import asyncio
 import concurrent.futures as _cf
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import pathlib
@@ -53,6 +54,26 @@ WORKER_RUNTIME_FILES: tuple[str, ...] = (
     "narration_text_guard.py",
 )
 
+_TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def is_trusted_lan_client_ip(host_str: str | None) -> bool:
+    if not host_str:
+        return True
+    if host_str in ("testclient", "localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host_str.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback or addr.is_private or addr.is_link_local:
+        return True
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_NET:
+        return True
+    return False
+
 
 def _encode_wav_to_flac_bytes(wav_path: pathlib.Path) -> bytes:
     if _audio_codec is not None:
@@ -65,7 +86,7 @@ def _encode_wav_to_flac_bytes(wav_path: pathlib.Path) -> bytes:
     return buf.getvalue()
 
 
-APP = FastAPI(title="opl-voxcpm-daemon", version="1.3.0")
+APP = FastAPI(title="opl-voxcpm-daemon", version="1.4.0")
 _GPU_TELEMETRY_LOCK = threading.Lock()
 _GPU_TELEMETRY_CACHE: dict[str, Any] = {"ts": 0.0, "owned": frozenset(), "data": None}
 _HOST_VITALS_LOCK = threading.Lock()
@@ -296,7 +317,7 @@ def _query_gpu_telemetry(device: str, owned_pids: set[int], *, min_interval_sec:
             ],
             capture_output=True,
             text=True,
-            timeout=4,
+            timeout=3,
             check=False,
         )
         if r.returncode == 0 and r.stdout.strip():
@@ -318,7 +339,7 @@ def _query_gpu_telemetry(device: str, owned_pids: set[int], *, min_interval_sec:
             ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
-            timeout=4,
+            timeout=3,
             check=False,
         )
         worker_mib = 0
@@ -443,6 +464,7 @@ class WorkerPool:
         reject_foreign_vram_mib: int,
         runs_ttl_hours: float = 24.0,
         runs_max_gib: float = 4.0,
+        healthz_refresh_sec: float = 3.0,
     ) -> None:
         self.runtime_root = runtime_root
         self.model_root = model_root
@@ -462,6 +484,7 @@ class WorkerPool:
         self.reject_foreign_vram_mib = int(reject_foreign_vram_mib)
         self.runs_ttl_hours = float(runs_ttl_hours)
         self.runs_max_gib = float(runs_max_gib)
+        self.healthz_refresh_sec = max(0.5, float(healthz_refresh_sec))
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -472,8 +495,75 @@ class WorkerPool:
         self._last_gc_at = 0.0
         self._last_gc_report: dict[str, Any] = {"reclaimed_mib": 0.0, "removed_dirs": 0}
         self._stop = threading.Event()
+
+        # Lock-free atomic state tuple: (workers_loaded, workers_busy, worker_pids_tuple, last_activity_mono)
+        # Read directly by `/healthz` with ZERO shared lock with `_lock` or `WorkerSlot.io_lock`.
+        self._atomic_slot_state: tuple[int, int, tuple[int, ...], float] = (0, 0, (), self._last_activity)
+        self._cached_telemetry_base: dict[str, Any] = self._sample_telemetry_unlocked(())
+
+        self._healthz_thread = threading.Thread(
+            target=self._healthz_light_loop,
+            name="voxcpm-healthz-light",
+            daemon=True,
+        )
         self._watchdog = threading.Thread(target=self._watchdog_loop, name="voxcpm-watchdog", daemon=True)
+        self._healthz_thread.start()
         self._watchdog.start()
+
+    def _publish_atomic_slot_state_locked(self) -> None:
+        alive_slots = [s for s in self._slots if s.alive()]
+        loaded = len(alive_slots)
+        busy = sum(1 for s in alive_slots if s.busy)
+        pids = tuple(sorted(s.pid for s in alive_slots))
+        self._atomic_slot_state = (loaded, busy, pids, self._last_activity)
+
+    def _sample_telemetry_unlocked(self, owned_pids: tuple[int, ...]) -> dict[str, Any]:
+        gpu = _query_gpu_telemetry(self.device, set(owned_pids))
+        vitals = _query_host_vitals()
+        files_sha, anchors_sha, manifest_sha = _compute_runtime_manifest(self.runtime_root)
+        return {
+            "ok": True,
+            "version": "1.4.0",
+            "host": socket.gethostname(),
+            "device": self.device,
+            "workers_max": self.max_workers,
+            "optimize": self.optimize,
+            "idle_unload_sec": self.idle_unload_sec,
+            "formats": ["json", "tar", "tar-flac"],
+            "healthz_isolated_thread": True,
+            "runtime_manifest_sha256": manifest_sha,
+            "runtime_files_sha256": files_sha,
+            "anchors_sha256": anchors_sha,
+            "runs_gc": {
+                "ttl_hours": self.runs_ttl_hours,
+                "max_gib": self.runs_max_gib,
+                **self._last_gc_report,
+            },
+            **vitals,
+            **gpu,
+        }
+
+    def _healthz_light_loop(self) -> None:
+        while not self._stop.wait(self.healthz_refresh_sec):
+            try:
+                _loaded, _busy, pids, _last_act = self._atomic_slot_state
+                self._cached_telemetry_base = self._sample_telemetry_unlocked(pids)
+            except Exception as exc:
+                print(f"[voxcpm-daemon healthz-light] warn: {exc!r}", flush=True)
+
+    def health_snapshot_nonblocking(self) -> dict[str, Any]:
+        """Zero-lock O(1) healthz snapshot combining live atomic slot counters with background telemetry."""
+        loaded, busy, pids, last_act = self._atomic_slot_state
+        idle_s = max(0.0, time.monotonic() - last_act)
+        snap = dict(self._cached_telemetry_base)
+        snap["workers_loaded"] = loaded
+        snap["workers_busy"] = busy
+        snap["worker_pids"] = list(pids)
+        snap["idle_seconds"] = round(idle_s, 1)
+        return snap
+
+    def health_snapshot(self) -> dict[str, Any]:
+        return self.health_snapshot_nonblocking()
 
     def mark_run_dirs_active(self, dirs: set[str]) -> None:
         if not dirs:
@@ -574,6 +664,7 @@ class WorkerPool:
 
     def _prune_dead_locked(self) -> None:
         self._slots = [s for s in self._slots if s.alive()]
+        self._publish_atomic_slot_state_locked()
 
     def _spawn_worker_locked(self) -> WorkerSlot:
         env = dict(os.environ)
@@ -628,8 +719,7 @@ class WorkerPool:
             bufsize=1,
         )
         log_fh.close()
-        slot = WorkerSlot(slot_id, proc)
-        return slot
+        return WorkerSlot(slot_id, proc)
 
     def _wait_ready(self, slot: WorkerSlot, timeout: float = 180.0) -> None:
         res_q: queue.Queue[str | None] = queue.Queue(maxsize=1)
@@ -667,12 +757,14 @@ class WorkerPool:
                     if not s.busy:
                         s.busy = True
                         self._last_activity = time.monotonic()
+                        self._publish_atomic_slot_state_locked()
                         return s, False
                 if len(self._slots) < self.max_workers:
                     spawn_slot = self._spawn_worker_locked()
                     spawn_slot.busy = True
                     self._slots.append(spawn_slot)
                     self._last_activity = time.monotonic()
+                    self._publish_atomic_slot_state_locked()
                     break
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -686,6 +778,7 @@ class WorkerPool:
         except Exception:
             with self._cond:
                 self._slots = [s for s in self._slots if s is not spawn_slot]
+                self._publish_atomic_slot_state_locked()
                 self._cond.notify_all()
             raise
 
@@ -699,6 +792,7 @@ class WorkerPool:
                 slot.busy = False
                 slot.last_used = time.monotonic()
             self._last_activity = time.monotonic()
+            self._publish_atomic_slot_state_locked()
             self._cond.notify_all()
 
     def unload(self, *, force: bool = False) -> dict[str, Any]:
@@ -712,45 +806,11 @@ class WorkerPool:
                 else:
                     keep.append(s)
             self._slots = keep
+            self._publish_atomic_slot_state_locked()
             self._cond.notify_all()
         for s in to_kill:
             s.terminate()
         return {"unloaded": len(to_kill), "killed_pids": [s.pid for s in to_kill], "remaining": len(self._slots)}
-
-    def health_snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            self._prune_dead_locked()
-            owned = self._owned_pids_locked()
-            loaded = len(self._slots)
-            busy = sum(1 for s in self._slots if s.busy)
-            idle_s = max(0.0, time.monotonic() - self._last_activity)
-        gpu = _query_gpu_telemetry(self.device, owned)
-        vitals = _query_host_vitals()
-        files_sha, anchors_sha, manifest_sha = _compute_runtime_manifest(self.runtime_root)
-        return {
-            "ok": True,
-            "version": "1.3.0",
-            "host": socket.gethostname(),
-            "device": self.device,
-            "workers_max": self.max_workers,
-            "workers_loaded": loaded,
-            "workers_busy": busy,
-            "worker_pids": sorted(owned),
-            "optimize": self.optimize,
-            "idle_seconds": round(idle_s, 1),
-            "idle_unload_sec": self.idle_unload_sec,
-            "formats": ["json", "tar", "tar-flac"],
-            "runtime_manifest_sha256": manifest_sha,
-            "runtime_files_sha256": files_sha,
-            "anchors_sha256": anchors_sha,
-            "runs_gc": {
-                "ttl_hours": self.runs_ttl_hours,
-                "max_gib": self.runs_max_gib,
-                **self._last_gc_report,
-            },
-            **vitals,
-            **gpu,
-        }
 
     def _watchdog_loop(self) -> None:
         start_mono = time.monotonic()
@@ -793,12 +853,13 @@ class WorkerPool:
 
 
 POOL: WorkerPool | None = None
+LAN_ONLY: bool = os.environ.get("OPL_VOXCPM_LAN_ONLY", "1").strip() != "0"
 
 
 @APP.get("/healthz")
-def healthz() -> JSONResponse:
+async def healthz() -> JSONResponse:
     assert POOL is not None
-    return JSONResponse(POOL.health_snapshot())
+    return JSONResponse(POOL.health_snapshot_nonblocking())
 
 
 @APP.post("/unload")
@@ -826,7 +887,7 @@ async def synthesize_shard(request: Request, format: str = Query(default="json")
 def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
     assert POOL is not None
 
-    snap = POOL.health_snapshot()
+    snap = POOL.health_snapshot_nonblocking()
     if POOL.device == "cuda":
         if int(snap.get("temp_c") or 0) >= POOL.max_temp_c:
             raise HTTPException(status_code=503, detail=f"gpu_temp_high({snap['temp_c']}C)")
@@ -836,7 +897,6 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
     job["device"] = POOL.device
     job["runtime_root"] = str(POOL.runtime_root)
     job["model_root"] = str(POOL.model_root)
-    # If reference / prompt_wav_path points to `/home/.../voxcpm-remote/<name>` on an MPS host, map to local runtime_root/<name> if present
     for w_field in ("reference", "prompt_wav_path"):
         raw_p = str(job.get(w_field) or "").strip()
         if raw_p and not pathlib.Path(raw_p).is_file():
@@ -857,7 +917,6 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
         out_raw = str(b_copy.get("output") or "").strip()
         if out_raw:
             out_p = pathlib.Path(out_raw)
-            # Ensure output lands inside POOL.runtime_root / runs/<wave>/<file> even on macOS MPS hosts
             if not str(out_p).startswith(str(POOL.runtime_root)):
                 wave_name = out_p.parent.name or "default_run"
                 out_p = POOL.runtime_root / "runs" / wave_name / out_p.name
@@ -931,8 +990,61 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
         POOL.release_slot(slot, failed=failed)
 
 
+class _IsolatedHealthzAndLanGuardASGI:
+    """Raw ASGI top-layer interceptor enforcing controlled LAN/Tailscale IP allowlist
+    and answering `GET /healthz` directly from lock-free atomic snapshot without entering
+    FastAPI routing or anyio worker threadpools."""
+
+    def __init__(self, inner_app: Any) -> None:
+        self.inner_app = inner_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            client = scope.get("client")
+            client_host = client[0] if isinstance(client, (tuple, list)) and client else None
+            if LAN_ONLY and not is_trusted_lan_client_ip(client_host):
+                body = b'{"ok":false,"error":"forbidden_ip"}\n'
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 403,
+                        "headers": [
+                            (b"content-type", b"application/json; charset=utf-8"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+
+            if scope.get("path") == "/healthz" and scope.get("method") in ("GET", "HEAD") and POOL is not None:
+                payload_bytes = json.dumps(POOL.health_snapshot_nonblocking(), ensure_ascii=False).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": [
+                            (b"content-type", b"application/json; charset=utf-8"),
+                            (b"cache-control", b"no-store"),
+                            (b"content-length", str(len(payload_bytes)).encode("ascii")),
+                        ],
+                    }
+                )
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": b"" if scope.get("method") == "HEAD" else payload_bytes,
+                    }
+                )
+                return
+        await self.inner_app(scope, receive, send)
+
+
+ASGI_APP = _IsolatedHealthzAndLanGuardASGI(APP)
+
+
 def main() -> None:
-    global POOL
+    global POOL, LAN_ONLY
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=18940)
@@ -952,7 +1064,11 @@ def main() -> None:
     ap.add_argument("--reject-foreign-vram-mib", type=int, default=6144)
     ap.add_argument("--runs-ttl-hours", type=float, default=float(os.environ.get("OPL_VOXCPM_RUNS_TTL_HOURS", "24")))
     ap.add_argument("--runs-max-gib", type=float, default=float(os.environ.get("OPL_VOXCPM_RUNS_MAX_GIB", "4.0")))
+    ap.add_argument("--allow-public-bind", action="store_true", help="Disable LAN/Tailscale source IP allowlist")
     args = ap.parse_args()
+
+    if args.allow_public_bind:
+        LAN_ONLY = False
 
     eff_device = _detect_default_device() if args.device == "auto" else args.device
     eff_workers = args.workers
@@ -990,7 +1106,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, _on_term)
 
     try:
-        uvicorn.run(APP, host=args.host, port=args.port, log_level="warning")
+        uvicorn.run(ASGI_APP, host=args.host, port=args.port, log_level="warning")
     finally:
         if POOL is not None:
             POOL.shutdown()

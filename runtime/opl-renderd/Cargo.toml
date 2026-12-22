@@ -1,8 +1,21 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
 [package]
 name = "opl-renderd"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "High-throughput AutoCast rendering daemon with zero-decode inline 50-pt visual QA and hardware H.264 muxing"
+default-run = "opl-renderd"
+description = "High-throughput AutoCast rendering daemon and zero-copy read-only media artifact gateway (opl-artifactd)"
+
+[[bin]]
+name = "opl-renderd"
+path = "src/main.rs"
+
+[[bin]]
+name = "opl-artifactd"
+path = "src/bin/opl-artifactd.rs"
 
 [features]
 default = []
@@ -11,7 +24,9 @@ native-vello = ["dep:vello", "dep:wgpu", "dep:pollster"]
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
+bytes = "1.12"
 flate2 = "1.1"
+futures-core = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 ruzstd = "0.8"
 serde = { version = "1.0", features = ["derive"] }
