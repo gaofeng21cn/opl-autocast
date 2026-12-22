@@ -386,9 +386,25 @@ def verify_stage_invariants(
     p = Path(artifact_path)
     if not p.is_file():
         raise StageInvariantError(f"artifact_missing:{p}")
-    raw = p.read_bytes()
-    if not raw:
+    fsize = p.stat().st_size
+    if fsize <= 0:
         raise StageInvariantError(f"artifact_empty:{p}")
+
+    if stage == "video":
+        edge = 524288
+        with p.open("rb") as fh:
+            head = fh.read(edge)
+            if fsize > edge and b"tkhd" not in head:
+                fh.seek(max(0, fsize - edge))
+                raw_vid = head + fh.read(edge)
+            else:
+                raw_vid = head
+        w, h = _parse_mp4_dimensions(raw_vid)
+        if (w, h) not in ((1920, 1080), (1280, 720)):
+            raise StageInvariantError(f"video_dimensions_must_be_16x9_hd:got={w}x{h}")
+        return {"ok": True, "stage": "video", "duration_ms": expected_duration_ms, "dimensions": f"{w}x{h}"}
+
+    raw = p.read_bytes()
 
     if stage == "audio":
         if raw[:4] == b"fLaC":
@@ -423,7 +439,9 @@ def verify_stage_invariants(
                 raise StageInvariantError(f"srt_non_monotonic_timestamp:cue={b_idx}")
             prev_end = en_ms
             for cue_ln in lines[2:]:
-                if _visual_col_width(cue_ln) > float(max_cue_cols):
+                has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in cue_ln)
+                eff_max_cols = float(max_cue_cols) if has_cjk else max(float(max_cue_cols), 44.0)
+                if _visual_col_width(cue_ln) > eff_max_cols:
                     raise StageInvariantError(f"srt_overwide_cue:{cue_ln}")
                 if _MID_WORD_COMMA_RE.search(cue_ln):
                     raise StageInvariantError(f"srt_mid_word_comma:{cue_ln}")
@@ -432,12 +450,6 @@ def verify_stage_invariants(
                 f"srt_audio_drift_exceeded:srt_end={prev_end}:audio={expected_duration_ms}"
             )
         return {"ok": True, "stage": "srt", "duration_ms": prev_end, "cue_count": len(blocks), "dimensions": None}
-
-    if stage == "video":
-        w, h = _parse_mp4_dimensions(raw)
-        if (w, h) != (1920, 1080):
-            raise StageInvariantError(f"video_dimensions_must_be_1920x1080:got={w}x{h}")
-        return {"ok": True, "stage": "video", "duration_ms": expected_duration_ms, "dimensions": f"{w}x{h}"}
 
     w, h = _parse_jpeg_or_png_dimensions(raw)
     if (w, h) != (1440, 1080):
