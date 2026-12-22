@@ -346,6 +346,17 @@ def _node_confirmed_unleased_gpu(node_id: str) -> bool:
 def _try_acquire_local_gpu_coexec_lock(node_id: str) -> Any | None:
     LOCAL_GPU_COEXEC_LOCK_DIR.mkdir(parents=True, exist_ok=True)
     safe_n = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in node_id)
+    for _idx in range(4):
+        _dp = LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}_dslot_{_idx}.lock"
+        if _dp.is_file():
+            _dfh = _dp.open("r", encoding="utf-8")
+            try:
+                fcntl.flock(_dfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(_dfh.fileno(), fcntl.LOCK_UN)
+            except BlockingIOError:
+                return None
+            finally:
+                _dfh.close()
     fh = (LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}.lock").open("w", encoding="utf-8")
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -973,7 +984,7 @@ def acquire_cuda_pool(
                 # Lock-Free Per-Slot Persistent Daemon Fast-Path (<5ms HTTP healthz, zero SSH inventory/lease bubble):
                 # Activates when live voxcpm_daemon v1.1+ reports real GPU/MPS telemetry (`total_vram_mib` present).
                 if is_mps_spill or not (has_lan_screen and not lan_awake):
-                    fast_d_url, fast_d_snap = _probe_voxcpm_daemon(node_id, route, timeout=0.6 if is_mps_spill else 1.0)
+                    fast_d_url, fast_d_snap = _probe_voxcpm_daemon(node_id, route, timeout=0.8 if is_mps_spill else 3.5)
                     if fast_d_url and isinstance(fast_d_snap, dict) and "total_vram_mib" in fast_d_snap:
                         if is_mps_spill and float(fast_d_snap.get("cpu_load1") or 0.0) >= 12.0:
                             skip_reasons.append(f"{node_id}:mps_yield_high_cpu_load")
