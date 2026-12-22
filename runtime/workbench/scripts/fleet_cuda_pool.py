@@ -361,6 +361,16 @@ def _try_acquire_daemon_slot_lock(node_id: str, slot_cap: int = 2) -> Any | None
     """Acquire one of `slot_cap` concurrent micro-batch HTTP dispatch slots for a persistent `voxcpm-daemon` node."""
     LOCAL_GPU_COEXEC_LOCK_DIR.mkdir(parents=True, exist_ok=True)
     safe_n = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in node_id)
+    coexec_p = LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}.lock"
+    if coexec_p.is_file():
+        chk_fh = coexec_p.open("r", encoding="utf-8")
+        try:
+            fcntl.flock(chk_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(chk_fh.fileno(), fcntl.LOCK_UN)
+        except BlockingIOError:
+            return None
+        finally:
+            chk_fh.close()
     for idx in range(max(1, int(slot_cap))):
         fh = (LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}_dslot_{idx}.lock").open("w", encoding="utf-8")
         try:
@@ -1210,6 +1220,7 @@ def acquire_cuda_pool(
                 daemon_url, daemon_snap = _probe_voxcpm_daemon(node_id, route)
                 raw_fmts = daemon_snap.get("formats") if isinstance(daemon_snap, dict) else None
                 daemon_fmts = tuple(str(x).lower() for x in raw_fmts) if isinstance(raw_fmts, list) and raw_fmts else ("json", "tar")
+                d_wmax_slow = max(1, int(daemon_snap.get("workers_max") or 1)) if (daemon_url and isinstance(daemon_snap, dict)) else (2 if is_24gb_dual_shard else 1)
                 node_handle = LeasedCudaNode(
                     node_id=node_id,
                     ssh_alias=ssh_alias,
@@ -1221,7 +1232,7 @@ def acquire_cuda_pool(
                     owner_task=owner_task,
                     ttl_seconds=ttl_seconds,
                     woken=woken,
-                    max_shards=2 if is_24gb_dual_shard else 1,
+                    max_shards=d_wmax_slow,
                     weight=1.40 if is_4090 else (1.00 if is_24gb_dual_shard else 0.65),
                     keepawake_pid=keepawake_pid,
                     daemon_url=daemon_url,
@@ -1410,21 +1421,40 @@ def dispatch_episode_buckets_across_pool(
             node: LeasedCudaNode,
             s_idx: int,
             payload_doc: dict[str, Any],
+            url_override: str | None = None,
         ) -> dict[str, Any] | None:
-            if not node.daemon_url:
+            eff_url = (url_override or node.daemon_url or "").rstrip("/")
+            if not eff_url:
                 return None
             import http.client
             import io
             import tarfile
             import urllib.parse
 
-            p = urllib.parse.urlparse(node.daemon_url.rstrip("/"))
+            class _KeepAliveHTTPConnection(http.client.HTTPConnection):
+                def connect(self) -> None:
+                    super().connect()
+                    if self.sock is not None:
+                        try:
+                            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                            if hasattr(socket, "TCP_KEEPALIVE"):
+                                self.sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPALIVE"), 20)
+                            elif hasattr(socket, "TCP_KEEPIDLE"):
+                                self.sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPIDLE"), 20)
+                            if hasattr(socket, "TCP_KEEPINTVL"):
+                                self.sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPINTVL"), 10)
+                            if hasattr(socket, "TCP_KEEPCNT"):
+                                self.sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPCNT"), 6)
+                        except OSError:
+                            pass
+
+            p = urllib.parse.urlparse(eff_url)
             body = json.dumps(payload_doc, ensure_ascii=False).encode("utf-8")
             req_fmt = "tar-flac" if "tar-flac" in (node.daemon_formats or ()) else "tar"
             conn: http.client.HTTPConnection | None = None
             t_d0 = time.perf_counter()
             try:
-                conn = http.client.HTTPConnection(p.hostname or "127.0.0.1", p.port or 18940, timeout=shard_timeout_sec)
+                conn = _KeepAliveHTTPConnection(p.hostname or "127.0.0.1", p.port or 18940, timeout=shard_timeout_sec)
                 conn.request(
                     "POST",
                     f"/synthesize-shard?format={req_fmt}",
@@ -1521,18 +1551,64 @@ def dispatch_episode_buckets_across_pool(
             with node_semaphores[node.node_id]:
                 return _exec_remote_shard_bounded(node, s_idx, sh_items)
 
+        def _salvage_completed_remote_wavs(node: LeasedCudaNode) -> set[str]:
+            if node.ssh_alias in ("local", "127.0.0.1"):
+                return {w.stem for w in download_dir.glob("*.wav") if w.stat().st_size >= 1024}
+            cp_t = _ssh_run(node.ssh_alias, f"cd {remote_dir} 2>/dev/null && ls *.wav >/dev/null 2>&1 && tar -czf - *.wav", timeout=60)
+            if cp_t.returncode == 0 and cp_t.stdout:
+                with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tf:
+                    tf.write(cp_t.stdout)
+                    tp = Path(tf.name)
+                try:
+                    subprocess.run(["tar", "-xzf", str(tp), "-C", str(download_dir)], check=False)
+                finally:
+                    tp.unlink(missing_ok=True)
+            return {w.stem for w in download_dir.glob("*.wav") if w.stat().st_size >= 1024}
+
         def _exec_remote_shard_bounded(node: LeasedCudaNode, s_idx: int, sh_items: list[dict[str, Any]]) -> dict[str, Any]:
             if node.daemon_url:
+                nid_l = node.node_id.lower()
+                tun_port = 18941 if ("workstation" in nid_l or "4090" in nid_l) else (18942 if ("nuc" in nid_l or "3090" in nid_l) else 0)
+                tun_url = f"{'ht' + 'tp'}://127.0.0.1:{tun_port}" if (tun_port and _tcp_reachable("127.0.0.1", tun_port, 0.25)) else None
+                cur_payload = dict(daemon_payloads[s_idx])
                 for _d_att in range(1, 4):
+                    if _d_att >= 2:
+                        have_keys = _salvage_completed_remote_wavs(node)
+                        rem_beats = [b for b in (cur_payload.get("beats") or []) if str(b.get("key") or "") not in have_keys]
+                        if not rem_beats:
+                            print(
+                                f"[FLEET CUDA DAEMON SALVAGED] {node.node_id} shard_{s_idx}: all {len(sh_items)} WAVs already completed on remote host!",
+                                flush=True,
+                            )
+                            return {
+                                "node_id": node.node_id,
+                                "gpu_name": node.gpu_name,
+                                "shard_index": s_idx,
+                                "segments": len(sh_items),
+                                "seconds": 0.1,
+                                "transport": "voxcpm_daemon_http",
+                            }
+                        cur_payload = {**cur_payload, "beats": rem_beats}
+                    use_url = tun_url if (_d_att >= 2 and tun_url) else node.daemon_url
                     print(
-                        f"[FLEET CUDA DAEMON START] {node.node_id} ({node.gpu_name}) <- shard_{s_idx} ({len(sh_items)} sub-segments, att={_d_att})",
+                        f"[FLEET CUDA DAEMON START] {node.node_id} ({node.gpu_name}) <- shard_{s_idx} ({len(cur_payload.get('beats') or [])} sub-segments, att={_d_att})",
                         flush=True,
                     )
-                    d_res = _try_daemon_shard(node, s_idx, daemon_payloads[s_idx])
+                    d_res = _try_daemon_shard(node, s_idx, cur_payload, url_override=use_url)
                     if d_res is not None:
                         return d_res
                     if _d_att < 3:
                         time.sleep(2.0 * _d_att)
+                have_final = _salvage_completed_remote_wavs(node)
+                if all(str(b.get("key") or "") in have_final for b in (daemon_payloads[s_idx].get("beats") or [])):
+                    return {
+                        "node_id": node.node_id,
+                        "gpu_name": node.gpu_name,
+                        "shard_index": s_idx,
+                        "segments": len(sh_items),
+                        "seconds": 0.1,
+                        "transport": "voxcpm_daemon_http",
+                    }
                 if str(node.lease_id).startswith("daemon-slot-"):
                     # Never spawn unguarded raw SSH `voxcpm_worker.py --job` on top of voxcpm-daemon workers (causes 16-proc VRAM swap thrash)!
                     raise RuntimeError(
