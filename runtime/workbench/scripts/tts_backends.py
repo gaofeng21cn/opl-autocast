@@ -494,8 +494,8 @@ class MlxAudioTTSBackend:
         self._model = load_model(eff_model_root)
         self.model_root = eff_model_root
         self.device = "mps"
-        compile_env = os.environ.get("OPL_MLX_COMPILE", "1").strip().lower()
-        use_compile = compile_env not in ("0", "false", "no", "off")
+        compile_env = os.environ.get("OPL_MLX_COMPILE", "0").strip().lower()
+        use_compile = compile_env in ("1", "true", "yes", "on")
         if use_compile and hasattr(self._model, "compile_model"):
             self._model.compile_model()
             self.optimized = True
@@ -655,9 +655,9 @@ def select_best_candidate_from_waves(
 
     while cursor < total_cap:
         # For continuous-batching backends (`nano_vllm` / `vllm_omni`) or explicit `parallel_first_wave`,
-        # run full `eff_width` immediately; on `pytorch_legacy`, probe candidate 0 first so 90%+ clean beats
-        # exit immediately in 1 step, and if `penalty > 0`, batch the remaining retry candidates together!
-        if cursor == 0 and backend.backend_id == "pytorch_legacy" and eff_width > 1 and base_settings.get("eager_parallel_wave0") is not True:
+        # run full `eff_width` immediately; on sequential backends (`pytorch_legacy` / `mlx`), probe candidate 0
+        # first so clean beats exit immediately in 1 step, and if `penalty > 0`, run the retry wave!
+        if cursor == 0 and backend.backend_id in ("pytorch_legacy", "mlx") and eff_width > 1 and base_settings.get("eager_parallel_wave0") is not True:
             wave_len = 1
         else:
             wave_len = min(eff_width, total_cap - cursor)

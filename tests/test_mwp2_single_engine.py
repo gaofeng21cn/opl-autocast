@@ -280,6 +280,21 @@ class TestMwp2SingleEngine(unittest.TestCase):
                 "mlx_audio.tts": fake_tts,
                 "mlx_audio.tts.utils": fake_utils,
             },
+        ), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPL_MLX_COMPILE", None)
+            be_default = tb.MlxAudioTTSBackend("/tmp/voxcpm2")
+            self.assertEqual(compiled["count"], 0)
+            be_default.close()
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "mlx": fake_mlx_pkg,
+                "mlx.core": fake_mlx_core,
+                "mlx_audio": fake_pkg,
+                "mlx_audio.tts": fake_tts,
+                "mlx_audio.tts.utils": fake_utils,
+            },
         ), mock.patch.dict(os.environ, {"OPL_MLX_COMPILE": "1"}, clear=False):
             be = tb.MlxAudioTTSBackend("/tmp/voxcpm2")
             self.assertEqual(be.sample_rate, 48000)
@@ -322,6 +337,25 @@ class TestMwp2SingleEngine(unittest.TestCase):
             tmp_anchor = Path(merged["prompt_wav_path"])
             be.close()
             self.assertFalse(tmp_anchor.exists())
+
+            # Sequential MLX backend probes candidate 0 first so penalty == 0.0 exits in 1 call
+            seq_be = _FakeBatchBackend([0.0, 5.0, 5.0])
+            seq_be.backend_id = "mlx"
+            best_pen, _aud, _ac, _reas, attempts, _feat, waves = tb.select_best_candidate_from_waves(
+                backend=seq_be,
+                target_text="MLX单候选早停测试",
+                prompt_cache={"mode": "reference"},
+                base_seed=1601,
+                base_cfg=2.0,
+                max_attempts=4,
+                batch_width=3,
+                base_settings={"inference_timesteps": 10},
+                eval_fn=lambda _a: (0.0, {"f0_med": 182.0}, []),
+            )
+            self.assertEqual(best_pen, 0.0)
+            self.assertEqual(attempts, 1)
+            self.assertEqual(waves, 1)
+            self.assertEqual(len(seq_be.batch_calls[0]), 1)
         # Verify torch=None safety in voxcpm_worker._sync_device when optional numpy/runtime deps are installed
         if vw is not None:
             vw._sync_device(None, "mps")
