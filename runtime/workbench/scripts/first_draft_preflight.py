@@ -572,7 +572,9 @@ def preflight(project: Path, manifest_ref: Path | None = None,
     naturalness = _naturalness_brief(project)
     guardrail_lint = inspect_visual_guardrails(project)
     anti_ppt_report = None
+    verbatim_violations: list[dict[str, Any]] = []
     score_file = project / "score.json"
+    sc_data: dict[str, Any] | None = None
     if score_file.is_file():
         try:
             sc_data = json.loads(score_file.read_text(encoding="utf-8"))
@@ -582,6 +584,24 @@ def preflight(project: Path, manifest_ref: Path | None = None,
                 anti_ppt_report = anti_ppt_gate.audit_project_anti_ppt(project)
         except Exception as exc:
             anti_ppt_report = {"ok": False, "violations": [{"code": "anti_ppt_preflight_error", "message": str(exc)}]}
+    nar_cand = next(
+        (project / rel_n for rel_n in ("preproduction/narration.json", "narration.json") if (project / rel_n).is_file()),
+        None,
+    )
+    if nar_cand is not None:
+        try:
+            from chinese_prosody_lexicon import audit_timed_cues_and_srt_verbatim
+            srt_cand = next(
+                (project / rel_s for rel_s in ("subtitles.srt", "audio/subtitles.srt") if (project / rel_s).is_file()),
+                None,
+            )
+            verbatim_violations = audit_timed_cues_and_srt_verbatim(
+                json.loads(nar_cand.read_text(encoding="utf-8")),
+                cues=(sc_data or {}).get("cues") if isinstance(sc_data, dict) else None,
+                srt_text=srt_cand.read_text(encoding="utf-8", errors="ignore") if srt_cand else None,
+            )
+        except Exception as exc:
+            verbatim_violations = [{"code": "verbatim_preflight_error", "message": str(exc)}]
     parser = None
     if scan_interactions and (project / "package.json").is_file():
         from shared_node_deps import dependency_fingerprint, shared_cache_root
@@ -604,6 +624,8 @@ def preflight(project: Path, manifest_ref: Path | None = None,
         debts.append("visual_guardrail_lint_hits")
     if anti_ppt_report is not None and not anti_ppt_report.get("ok", True):
         debts.append("anti_ppt_storyboard_v2_blocked")
+    if verbatim_violations:
+        debts.append("subtitles_not_verbatim_with_narration")
     if brief["status"] == "missing":
         debts.append("asset_manifest_missing")
     if brief.get("human_scale_pending"):
@@ -630,12 +652,14 @@ def preflight(project: Path, manifest_ref: Path | None = None,
             or ((brief.get("scale_contract") or {}).get("enforcement_required")
                 and not (brief.get("scale_contract") or {}).get("ready"))
             or (anti_ppt_report is not None and not anti_ppt_report.get("ok", True))
+            or bool(verbatim_violations)
             else "candidate"
         ),
         "manifest": brief,
         "naturalness": naturalness,
         "guardrail_lint": guardrail_lint,
         "anti_ppt_storyboard_v2": anti_ppt_report,
+        "verbatim_subtitles": {"ok": len(verbatim_violations) == 0, "violations": verbatim_violations},
         "interaction_source": interactions,
         "quality_debt": sorted(set(debts)),
         "required_next_checks": [

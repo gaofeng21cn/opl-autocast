@@ -39,8 +39,10 @@ def is_bilingual_two_tier_block(lines: list[str]) -> bool:
         return False
     has_cjk_top = bool(CJK_CHAR_RE.search(lines[0]))
     has_cjk_sub = bool(CJK_CHAR_RE.search(lines[1]))
-    has_latin_sub = bool(re.search(r"[A-Za-zÀ-ÖØ-öø-ÿ]", lines[1]))
-    return has_cjk_top and not has_cjk_sub and has_latin_sub
+    has_foreign_sub = bool(
+        re.search(r"[A-Za-z\u00C0-\u024F\u0370-\u1FFF\u3040-\u30FF\uAC00-\uD7AF]", lines[1])
+    )
+    return has_cjk_top and not has_cjk_sub and has_foreign_sub
 
 
 def parse_srt_blocks(srt_text: str) -> list[dict[str, Any]]:

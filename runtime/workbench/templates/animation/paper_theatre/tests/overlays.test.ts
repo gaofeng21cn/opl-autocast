@@ -113,4 +113,22 @@ test("brandMark adapts width for Latin titles and captions render selective two-
   assert.equal(texts.length, 2, "Foreign segment with subtext must render two-tier bilingual caption");
   assert.equal(texts[0].text, "最正式的是正餐厅，而家常小馆最地道");
   assert.equal(texts[1].text, "Il ristorante, la trattoria, e l'osteria.");
+
+  texts.length = 0;
+  const badgedCues = [
+    {
+      start: 7,
+      end: 11,
+      lang: "pt",
+      langBadge: "葡萄牙语 · Português",
+      text: "船长（capitão）乘帆船带着面包（pão）与肥皂（sabão）远渡重洋",
+      subtext: "O capitão levou pão e sabão nas caravelas pelos oceanos.",
+    },
+  ];
+  const badgedRect = caption(fakeStage, { cues: badgedCues } as any, 8.5);
+  assert.equal(texts.length, 3, "Code-switched cue with langBadge must render micro-badge + two-tier bilingual lines");
+  assert.equal(texts[0].text, "葡萄牙语 · Português");
+  assert.equal(texts[1].text, "船长（capitão）乘帆船带着面包（pão）与肥皂（sabão）远渡重洋");
+  assert.equal(texts[2].text, "O capitão levou pão e sabão nas caravelas pelos oceanos.");
+  assert.ok(badgedRect && badgedRect.y >= 570 && badgedRect.y + badgedRect.h <= 718, `Badged caption rect ${JSON.stringify(badgedRect)} must fit strictly inside walnut apron (570..720)`);
 });

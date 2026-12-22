@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -1191,6 +1192,8 @@ def detect_cross_cue_word_splits(
             and CJK_CHAR_RE.match(lb_clean[0])
         ):
             continue
+        if la_clean == lb_clean:
+            continue
         if _source_has_hard_stop_between(source_plain, la_clean, lb_clean):
             continue
 
@@ -1598,6 +1601,290 @@ def split_zh_cues_word_safe(
     return _split_single_unpunctuated_cue(line, protected_terms, max_units)
 
 
+LATIN_VERBATIM_LANGS: frozenset[str] = frozenset({
+    "en", "en-us", "en-gb",
+    "fr", "fr-fr", "de", "de-de", "es", "es-es", "it", "it-it",
+    "pt", "pt-br", "pt-pt", "nl", "id", "ms", "tl", "sv", "no", "nb", "nn",
+    "da", "pl", "tr", "ro", "cs", "hu", "fi", "et", "lv", "lt", "sw", "vi",
+    "la", "eu", "ca", "gl", "af", "is", "cy", "ga", "mt", "sq", "hr", "sl",
+})
+_NON_LATIN_FOREIGN_SCRIPT_RE = re.compile(
+    r"[\u0370-\u03ff\u0400-\u04ff\u0590-\u06ff\u0900-\u0dff\u0e00-\u109f\u10a0-\u10ff\u1200-\u137f\u3040-\u30ff\uac00-\ud7af]"
+)
+_SPECIAL_LATIN_FOLD_MAP = str.maketrans({
+    "ß": "ss", "ẞ": "ss",
+    "æ": "ae", "Æ": "ae",
+    "œ": "oe", "Œ": "oe",
+    "ø": "o", "Ø": "o",
+    "ł": "l", "Ł": "l",
+    "đ": "d", "Đ": "d",
+    "ħ": "h", "Ħ": "h",
+    "þ": "th", "Þ": "th",
+    "ð": "d", "Ð": "d",
+    "ı": "i", "İ": "i",
+})
+
+# Museum-placard endonym micro-badge registry covering all 30 official VoxCPM2 languages + scholarly aliases:
+# lang_code -> (zh_display_name, native_endonym, iso_label)
+LANGUAGE_BADGE_REGISTRY: dict[str, tuple[str, str, str]] = {
+    "ar": ("阿拉伯语", "العربية", "AR"),
+    "da": ("丹麦语", "Dansk", "DA"),
+    "de": ("德语", "Deutsch", "DE"),
+    "de-de": ("德语", "Deutsch", "DE"),
+    "el": ("希腊语", "Ελληνικά", "EL"),
+    "grc": ("古希腊语", "Ἑλληνική", "GRC"),
+    "en": ("英语", "English", "EN"),
+    "en-us": ("英语", "English", "EN"),
+    "en-gb": ("英语", "English", "EN"),
+    "es": ("西班牙语", "Español", "ES"),
+    "es-es": ("西班牙语", "Español", "ES"),
+    "fi": ("芬兰语", "Suomi", "FI"),
+    "fr": ("法语", "Français", "FR"),
+    "fr-fr": ("法语", "Français", "FR"),
+    "he": ("希伯来语", "עברית", "HE"),
+    "hi": ("印地语", "हिन्दी", "HI"),
+    "id": ("印尼语", "Bahasa Indonesia", "ID"),
+    "it": ("意大利语", "Italiano", "IT"),
+    "it-it": ("意大利语", "Italiano", "IT"),
+    "ja": ("日语", "日本語", "JA"),
+    "km": ("高棉语", "ភាសាខ្មែរ", "KM"),
+    "ko": ("韩语", "한국어", "KO"),
+    "lo": ("老挝语", "ພາສາລາວ", "LO"),
+    "ms": ("马来语", "Bahasa Melayu", "MS"),
+    "my": ("缅甸语", "မြန်မာ", "MY"),
+    "nl": ("荷兰语", "Nederlands", "NL"),
+    "no": ("挪威语", "Norsk", "NO"),
+    "nb": ("挪威语", "Norsk", "NO"),
+    "nn": ("挪威语", "Norsk", "NO"),
+    "pl": ("波兰语", "Polski", "PL"),
+    "pt": ("葡萄牙语", "Português", "PT"),
+    "pt-pt": ("葡萄牙语", "Português", "PT"),
+    "pt-br": ("葡萄牙语", "Português", "PT"),
+    "ru": ("俄语", "Русский", "RU"),
+    "sv": ("瑞典语", "Svenska", "SV"),
+    "sw": ("斯瓦希里语", "Kiswahili", "SW"),
+    "th": ("泰语", "ไทย", "TH"),
+    "tl": ("他加禄语", "Tagalog", "TL"),
+    "fil": ("他加禄语", "Tagalog", "TL"),
+    "tr": ("土耳其语", "Türkçe", "TR"),
+    "vi": ("越南语", "Tiếng Việt", "VI"),
+    "yue": ("粤语", "粵語", "YUE"),
+    "zh-yue": ("粤语", "粵語", "YUE"),
+    "cantonese": ("粤语", "粵語", "YUE"),
+    "la": ("拉丁语", "Latina", "LA"),
+    "sa": ("梵语", "संस्कृतम्", "SA"),
+    "fa": ("波斯语", "فارسی", "FA"),
+}
+
+# Closed whitelist of legacy inline subtitle language prefixes (`"xxx语："` / `"xx文："`),
+# avoiding false positives on ordinary nouns such as `"收官寄语："`, `"口哨语"`, `"论文："`, `"馆藏译文："`.
+KNOWN_INLINE_LANG_PREFIX_NAMES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "阿拉伯语", "丹麦语", "德语", "希腊语", "现代希腊语", "古希腊语",
+            "英语", "英文", "西班牙语", "西语", "芬兰语", "法语", "法文",
+            "希伯来语", "印地语", "印尼语", "印度尼西亚语", "意大利语", "意语",
+            "日语", "日文", "高棉语", "韩语", "韩文", "朝鲜语", "老挝语",
+            "马来语", "缅甸语", "缅语", "荷兰语", "挪威语", "波兰语",
+            "葡萄牙语", "葡语", "俄语", "俄文", "瑞典语", "斯瓦希里语",
+            "泰语", "泰文", "他加禄语", "塔加洛语", "土耳其语", "越南语",
+            "拉丁语", "梵语", "波斯语", "粤语",
+        },
+        key=lambda s: (-len(s), s),
+    )
+)
+KNOWN_INLINE_LANG_ORPHAN_SET: frozenset[str] = frozenset(KNOWN_INLINE_LANG_PREFIX_NAMES)
+KNOWN_INLINE_LANG_PREFIX_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(name) for name in KNOWN_INLINE_LANG_PREFIX_NAMES) + r")\s*[：:]\s*"
+)
+
+
+def resolve_language_badge(seg_lang: str, doc_default_lang: str = "zh") -> str:
+    """Return `"中文名 · Endonym"` badge for code-switched foreign segments in mixed-language episodes, else `""`."""
+    s = (seg_lang or "").strip().lower()
+    d = (doc_default_lang or "zh").strip().lower()
+    if not s or (s.startswith("zh") and s != "zh-yue"):
+        return ""
+    if d in ("en", "en-us", "en-gb") and s in ("en", "en-us", "en-gb"):
+        return ""
+    if d in ("yue", "zh-yue", "cantonese") and s in ("yue", "zh-yue", "cantonese"):
+        return ""
+    entry = LANGUAGE_BADGE_REGISTRY.get(s) or LANGUAGE_BADGE_REGISTRY.get(s.split("-")[0])
+    if not entry:
+        return ""
+    zh_name, endonym, _iso = entry
+    return f"{zh_name} · {endonym}"
+
+
+def _is_chinese_or_yue_unit(lang_code: str, raw_text: str = "", *, has_explicit_unit_lang: bool = False) -> bool:
+    """Classify whether a narration beat/segment is Chinese/Cantonese (preventing Japanese Kanji `lang='ja'` misrouting)."""
+    l = (lang_code or "").strip().lower()
+    prim = l.split("-")[0] if l else ""
+    if prim in ("zh", "cmn", "yue", "cantonese"):
+        return True
+    if has_explicit_unit_lang and prim:
+        return False
+    if re.search(r"[\u3040-\u30ff\uac00-\ud7af]", raw_text or ""):
+        return False
+    return cjk_count(raw_text or "") > 0
+
+
+def unwrap_full_sentence_outer_quotes(text: str) -> str:
+    """Unwrap full-line outer wrapping quotes (`“...”` or `"..."`) without touching internal term quotes (`“茶”与“丝”`)."""
+    s = (text or "").strip()
+    if len(s) < 5:
+        return s
+    if s[0] == "“" and s[-1] == "”":
+        depth = 0
+        closed_early = False
+        for idx, ch in enumerate(s):
+            if ch == "“":
+                depth += 1
+            elif ch == "”":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    closed_early = True
+                    break
+        if not closed_early and depth == 0:
+            inner = s[1:-1].strip()
+            if inner.endswith("。"):
+                inner = inner[:-1].strip()
+            if inner:
+                return inner
+    elif s[0] == '"' and s[-1] == '"' and s.count('"') == 2:
+        inner = s[1:-1].strip()
+        if inner.endswith("。"):
+            inner = inner[:-1].strip()
+        if inner:
+            return inner
+    return s
+
+
+def strip_inline_language_prefix(text: str, *, unwrap_outer_quotes: bool = True) -> str:
+    """Remove clunky leading `"xxx语："` prefix and optional full-sentence outer quotes from a subtitle translation line."""
+    s = (text or "").strip()
+    if not s:
+        return s
+    stripped = KNOWN_INLINE_LANG_PREFIX_RE.sub("", s).strip()
+    if unwrap_outer_quotes:
+        stripped = unwrap_full_sentence_outer_quotes(stripped)
+    return stripped or s
+
+
+def fold_zh_verbatim_key(text: str) -> str:
+    """Fold Chinese spoken/subtitle text to an order-preserving alphanumeric+CJK key (ignoring punctuation & `<词|拼音>`)."""
+    plain = strip_annotations(text or "")
+    return re.sub(
+        r"[\s，。！？；：、“”‘’「」『』《》（）()\[\]【】—…·,.!?;:'\"\-]+",
+        "",
+        plain,
+    ).lower()
+
+
+def is_zh_cues_verbatim(spoken_text: str, cues_or_caption: list[str] | str) -> bool:
+    """Return True iff Chinese `cues` (or `caption_text`) contain 100% of `spoken_text` characters/words verbatim."""
+    joined = (
+        "".join(str(x) for x in cues_or_caption)
+        if isinstance(cues_or_caption, list)
+        else str(cues_or_caption or "")
+    )
+    return fold_zh_verbatim_key(spoken_text) == fold_zh_verbatim_key(joined)
+
+
+def fold_latin_tokens(text: str, *, strip_trailing_citation: bool = False) -> str:
+    """Fold Latin-script spoken/subtext to a canonical ASCII alphanumeric stream for verbatim comparison."""
+    s = strip_annotations(text or "").strip()
+    if strip_trailing_citation:
+        s = re.sub(r"\s*\([^()\n]{1,50}\)\s*[.!?…]*$", "", s)
+    s = s.translate(_SPECIAL_LATIN_FOLD_MAP)
+    s = "".join(ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", "", s.lower())
+
+
+def is_latin_subtext_verbatim(spoken_text: str, subtexts: list[str] | str) -> bool:
+    """Return True iff Latin-script `subtext` matches `spoken_text` word-for-word (allowing trailing `(Source)` citation)."""
+    plain_sp = strip_annotations(spoken_text or "").strip()
+    if not plain_sp or _NON_LATIN_FOREIGN_SCRIPT_RE.search(plain_sp) or cjk_count(plain_sp) > 0:
+        return True
+    if not re.search(r"[A-Za-z]", plain_sp):
+        return True
+    joined = (
+        " ".join(str(x).strip() for x in subtexts if str(x).strip())
+        if isinstance(subtexts, list)
+        else str(subtexts or "").strip()
+    )
+    f_sp = fold_latin_tokens(plain_sp)
+    if not f_sp:
+        return True
+    if f_sp == fold_latin_tokens(joined):
+        return True
+    if "(" not in plain_sp and f_sp == fold_latin_tokens(joined, strip_trailing_citation=True):
+        return True
+    return False
+
+
+def _split_quote_aware_zh_sentences(line: str) -> list[str]:
+    """Split Chinese sentences at `[。！？；：]` or `——` only when outside paired quotes/brackets."""
+    parts: list[str] = []
+    buf: list[str] = []
+    q_curly = 0
+    q_single = 0
+    q_book = 0
+    q_cjk_b = 0
+    q_paren = 0
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == "“":
+            q_curly += 1
+        elif ch == "”" and q_curly > 0:
+            q_curly -= 1
+        elif ch == "‘":
+            q_single += 1
+        elif ch == "’" and q_single > 0:
+            q_single -= 1
+        elif ch in "《「『":
+            if ch == "《":
+                q_book += 1
+            else:
+                q_cjk_b += 1
+        elif ch in "》」』":
+            if ch == "》" and q_book > 0:
+                q_book -= 1
+            elif ch in "」』" and q_cjk_b > 0:
+                q_cjk_b -= 1
+        elif ch in "（(":
+            q_paren += 1
+        elif ch in "）)" and q_paren > 0:
+            q_paren -= 1
+
+        outside = q_curly == 0 and q_single == 0 and q_book == 0 and q_cjk_b == 0 and q_paren == 0
+        if outside and ch in "。！？；：":
+            while i + 1 < n and line[i + 1] in "。！？；：”’」』》）)":
+                i += 1
+                if line[i] in "”’」』》）)":
+                    buf.append(line[i])
+            seg = "".join(buf).strip(" ，；：")
+            if seg:
+                parts.append(seg)
+            buf = []
+        elif outside and line[i : i + 2] == "——":
+            while i + 1 < n and line[i + 1] == "—":
+                i += 1
+            seg = "".join(buf).strip(" ，；：—")
+            if seg:
+                parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip(" ，；：")
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def heal_zh_cues_list(
     cues: list[str],
     protected_terms: list[str] | None = None,
@@ -1605,33 +1892,50 @@ def heal_zh_cues_list(
     source_text: str | None = None,
     min_cues: int = 1,
     max_units: float = 20.8,
+    enforce_verbatim: bool = True,
 ) -> list[str]:
-    """Repair cross-cue word/clitic splits, mid-cue comma stubs, and line-length overflows in a Chinese cue list."""
+    """Repair non-verbatim paraphrasing, cross-cue word/clitic splits, mid-cue comma stubs, and line-length overflows."""
     cleaned = [re.sub(r"^——+\s*", "", str(c).strip()) for c in cues if str(c).strip()]
     cleaned = [c for c in cleaned if c]
-    if not cleaned:
+    if not cleaned and not (source_text and enforce_verbatim):
         return cleaned
 
-    has_splits = bool(detect_cross_cue_word_splits(cleaned, protected_terms, source_text=source_text))
+    verbatim_ok = True
+    if source_text and enforce_verbatim:
+        verbatim_ok = is_zh_cues_verbatim(source_text, cleaned)
+
+    has_splits = bool(detect_cross_cue_word_splits(cleaned, protected_terms, source_text=source_text)) if cleaned else False
     has_overflow = any(display_char_units(c) > max_units + 0.5 for c in cleaned)
     has_orphan_dash = any(str(c).strip().startswith("——") for c in cues if str(c).strip())
-    if not has_splits and not has_overflow and not has_orphan_dash and len(cleaned) >= min_cues:
+    if verbatim_ok and cleaned and not has_splits and not has_overflow and not has_orphan_dash and len(cleaned) >= min_cues:
         return cleaned
 
     if source_text:
-        src_cjk = "".join(CJK_CHAR_RE.findall(strip_annotations(source_text)))
+        src_plain = re.sub(r"[。]+(?=[”’」』]?$)", "", strip_annotations(source_text).strip())
+        src_cjk = "".join(CJK_CHAR_RE.findall(src_plain))
         cue_cjk = "".join(CJK_CHAR_RE.findall("".join(cleaned)))
-        if src_cjk and src_cjk == cue_cjk:
-            rebuilt = split_zh_cues_word_safe(
-                strip_annotations(source_text).rstrip("。"),
-                protected_terms,
-                max_units=max_units,
-            )
+        if src_cjk and (src_cjk == cue_cjk or enforce_verbatim):
+            eff_max_u = min(max_units, 20.4) if not verbatim_ok else max_units
+            q_sents = _split_quote_aware_zh_sentences(src_plain)
+            if len(q_sents) >= 2 and all(not _has_unbalanced_pairs(p) for p in q_sents):
+                rebuilt: list[str] = []
+                for qs in q_sents:
+                    rebuilt.extend(split_zh_cues_word_safe(qs, protected_terms, max_units=eff_max_u))
+            else:
+                rebuilt = split_zh_cues_word_safe(src_plain.rstrip("。"), protected_terms, max_units=eff_max_u)
             if len(rebuilt) < min_cues and len(rebuilt) == 1:
                 half_u = max(9.5, display_char_units(rebuilt[0]) * 0.58)
                 rebuilt = split_zh_cues_word_safe(rebuilt[0], protected_terms, max_units=half_u)
-            if rebuilt and not detect_cross_cue_word_splits(rebuilt, protected_terms, source_text=source_text):
+            if rebuilt and (enforce_verbatim or not detect_cross_cue_word_splits(rebuilt, protected_terms, source_text=source_text)):
+                if any(display_char_units(x) > max_units + 0.5 for x in rebuilt):
+                    rebuilt2: list[str] = []
+                    for item_r in rebuilt:
+                        rebuilt2.extend(split_zh_cues_word_safe(item_r, protected_terms, max_units=min(max_units, 20.2)))
+                    rebuilt = rebuilt2
                 return rebuilt
+
+    if not cleaned:
+        return cleaned
 
     merged: list[str] = [cleaned[0]]
     for nxt in cleaned[1:]:
@@ -1773,8 +2077,16 @@ def split_latin_subtext_two(en_text: str) -> tuple[str, str]:
     """Split a Latin/foreign secondary subtitle line into two balanced halves at punctuation or word spaces."""
     en = re.sub(r"\s+", " ", (en_text or "").strip())
     words = en.split(" ")
-    if len(words) < 4:
+    if len(words) <= 1:
         return en, en
+    if len(words) == 2:
+        return words[0], words[1]
+    if len(words) == 3:
+        la1, lb1 = f"{words[0]} {words[1]}", words[2]
+        la2, lb2 = words[0], f"{words[1]} {words[2]}"
+        if abs(display_char_units(la1) - display_char_units(lb1)) <= abs(display_char_units(la2) - display_char_units(lb2)):
+            return la1, lb1
+        return la2, lb2
     mid_char = len(en) / 2.0
     best_cut: tuple[str, str] | None = None
     best_score = -1e9
@@ -1904,20 +2216,388 @@ def normalize_timed_cues_within_limits(
     return out
 
 
+_LATIN_WEAK_BREAK_TAIL_WORDS: frozenset[str] = frozenset({
+    "the", "a", "an", "of", "to", "in", "on", "at", "by", "for", "with", "from", "into",
+    "its", "his", "her", "their", "our", "your", "my", "this", "that", "these", "those",
+    "no", "not", "dr.", "st.", "mr.", "ms.", "no.", "c.", "ca.", "vs.", "vs",
+    "le", "la", "les", "un", "une", "de", "du", "des", "au", "aux", "et", "ou",
+    "der", "die", "das", "ein", "eine", "und", "im", "in", "von", "zu", "mit",
+    "el", "los", "las", "del", "al", "en", "con", "por", "para",
+})
+_LATIN_CLAUSE_HEAD_WORDS: frozenset[str] = frozenset({
+    "and", "but", "while", "where", "which", "that", "yet", "so", "for", "or", "as",
+    "when", "until", "before", "after", "because", "although", "though", "whereas",
+    "from", "into", "with", "by", "to", "across", "through", "under", "over", "between",
+    "creating", "giving", "turning", "making", "leaving", "proving", "alerting", "allowing",
+    "revealing", "forcing", "transforming", "carrying", "linking",
+})
+
+
+def split_latin_verbatim_chunks(
+    spoken_latin: str,
+    target_weights: list[float] | None = None,
+    *,
+    max_units: float = 51.5,
+) -> list[str]:
+    """Partition `spoken_latin` into `K = len(target_weights)` 100% verbatim word-boundary chunks via DP."""
+    clean = re.sub(r"\s+", " ", strip_annotations(spoken_latin or "").strip())
+    if not clean:
+        return []
+    words_raw = clean.split(" ")
+    words: list[str] = []
+    for wr in words_raw:
+        if "—" in wr and len(wr) > 3 and not wr.startswith("—") and not wr.endswith("—"):
+            sub_p = wr.split("—")
+            for si, sp in enumerate(sub_p):
+                if si < len(sub_p) - 1:
+                    words.append(sp + "—")
+                elif sp:
+                    words.append(sp)
+        else:
+            words.append(wr)
+
+    n = len(words)
+    tot_u = display_char_units(" ".join(words))
+    if not target_weights:
+        k = max(1, int((tot_u + max_units - 2.0) // max(12.0, max_units - 2.5)))
+        weights = [1.0] * k
+    else:
+        weights = [max(1.0, float(w)) for w in target_weights]
+        k = len(weights)
+
+    k = max(1, min(k, n))
+    if k == 1:
+        return [" ".join(words)]
+
+    w_sum = sum(weights)
+    prefix_u = [0.0] * (n + 1)
+    for i, w in enumerate(words):
+        prefix_u[i + 1] = prefix_u[i] + display_char_units(w) + (0.55 if i > 0 else 0.0)
+    total_pref = max(1.0, prefix_u[n])
+
+    def _slice_units(i: int, j: int) -> float:
+        return display_char_units(" ".join(words[i:j]))
+
+    def _break_bonus(cut_idx: int) -> float:
+        if cut_idx <= 0 or cut_idx >= n:
+            return 0.0
+        prev_w = words[cut_idx - 1]
+        next_w = words[cut_idx]
+        prev_low = prev_w.lower().strip("(\"'[")
+        next_low = next_w.lower().strip("(\"'[")
+        bonus = 0.0
+        if prev_w.endswith((".", "!", "?", ";", ":", "—", '."', '!"', '?"')):
+            bonus += 34.0
+        elif prev_w.endswith((",", "--", ',"', "),")):
+            bonus += 24.0
+        elif next_low in _LATIN_CLAUSE_HEAD_WORDS:
+            bonus += 14.0
+        if prev_low in _LATIN_WEAK_BREAK_TAIL_WORDS:
+            bonus -= 85.0
+        return bonus
+
+    neg_inf = -1e12
+    dp = [[neg_inf] * (n + 1) for _ in range(k + 1)]
+    parent = [[0] * (n + 1) for _ in range(k + 1)]
+    dp[0][0] = 0.0
+
+    cum_w = 0.0
+    for c in range(1, k + 1):
+        cum_w += weights[c - 1]
+        target_cum_u = total_pref * (cum_w / w_sum)
+        target_seg_u = total_pref * (weights[c - 1] / w_sum)
+        i_min = c
+        i_max = n - (k - c)
+        for i in range(i_min, i_max + 1):
+            b_bonus = _break_bonus(i) if c < k else 0.0
+            pos_pen = -0.95 * abs(prefix_u[i] - target_cum_u) if c < k else 0.0
+            best_sc = neg_inf
+            best_p = c - 1
+            for p in range(c - 1, i):
+                if dp[c - 1][p] <= neg_inf * 0.5:
+                    continue
+                seg_u = _slice_units(p, i)
+                over = max(0.0, seg_u - max_units)
+                over_pen = (-130.0 - 4.5 * (over ** 2)) if over > 0.0 else 0.0
+                short_pen = -35.0 if (i - p == 1 and seg_u < 5.0 and n >= k * 2) else 0.0
+                len_pen = -0.45 * abs(seg_u - target_seg_u)
+                sc = dp[c - 1][p] + b_bonus + pos_pen + over_pen + short_pen + len_pen
+                if sc > best_sc:
+                    best_sc = sc
+                    best_p = p
+            dp[c][i] = best_sc
+            parent[c][i] = best_p
+
+    cuts = [n]
+    cur = n
+    for c in range(k, 0, -1):
+        cur = parent[c][cur]
+        cuts.append(cur)
+    cuts.reverse()
+    return [" ".join(words[cuts[idx] : cuts[idx + 1]]) for idx in range(k)]
+
+
+def build_verbatim_bilingual_cues(
+    spoken_latin: str,
+    existing_cues: list[dict[str, Any]] | None = None,
+    protected_terms: list[str] | None = None,
+    *,
+    caption_text: str = "",
+    old_subtext: str = "",
+    bi_primary_max_units: float = 35.0,
+    bi_secondary_max_units: float = 51.5,
+    preserve_trailing_citation: bool = True,
+) -> list[dict[str, Any]]:
+    """Construct 100% verbatim two-tier bilingual cue dicts (`[{"text": zh, "subtext": latin}, ...]`) within Std 2.5 widths."""
+    plain_sp = re.sub(r"\s+", " ", strip_annotations(spoken_latin or "").strip())
+    raw_items: list[dict[str, Any]] = []
+    if isinstance(existing_cues, list) and existing_cues:
+        raw_items = [dict(x) for x in existing_cues if isinstance(x, dict) and str(x.get("text") or "").strip()]
+    elif caption_text.strip():
+        raw_items = [{"text": caption_text.strip(), "subtext": old_subtext.strip()}]
+
+    if not raw_items:
+        chunks = split_latin_verbatim_chunks(plain_sp, None, max_units=bi_secondary_max_units)
+        return [{"text": "", "subtext": ch} for ch in chunks]
+
+    trailing_cit = ""
+    if preserve_trailing_citation and "(" not in plain_sp:
+        last_old_sub = str(raw_items[-1].get("subtext") or old_subtext or "").strip()
+        m_cit = re.search(r"(\s*\([^()\n]{2,42}\))\s*$", last_old_sub)
+        if m_cit:
+            trailing_cit = m_cit.group(1)
+
+    zh_lines: list[str] = []
+    weights: list[float] = []
+    for it in raw_items:
+        raw_z = str(it.get("text") or "").strip()
+        healed_z = heal_zh_spoken_text(raw_z, protected_terms, max_cjk=34) if cjk_count(raw_z) > 0 else raw_z
+        zh_lines.append(healed_z)
+        w_hint = str(it.get("weight_en") or "").strip()
+        weights.append(
+            max(4.0, float(len(w_hint)) if w_hint else max(6.0, display_char_units(healed_z) * 1.85))
+        )
+
+    en_slices = split_latin_verbatim_chunks(plain_sp, weights, max_units=bi_secondary_max_units)
+    while len(zh_lines) > len(en_slices) and len(zh_lines) >= 2:
+        merged_tail = f"{zh_lines[-2]}，{zh_lines[-1]}"
+        zh_lines = [*zh_lines[:-2], merged_tail]
+
+    if trailing_cit and en_slices:
+        if display_char_units(en_slices[-1] + trailing_cit) <= bi_secondary_max_units:
+            en_slices[-1] = en_slices[-1] + trailing_cit
+
+    fake_timed = [
+        {
+            "start": float(i * 4.0),
+            "end": float((i + 1) * 4.0),
+            "text": zl,
+            "subtext": el,
+        }
+        for i, (zl, el) in enumerate(zip(zh_lines, en_slices))
+    ]
+    normed = normalize_timed_cues_within_limits(
+        fake_timed,
+        protected_terms,
+        bi_primary_max_units=bi_primary_max_units,
+        bi_secondary_max_units=bi_secondary_max_units,
+    )
+    return [{"text": str(it["text"]).strip(), "subtext": str(it.get("subtext") or "").strip()} for it in normed]
+
+
+def is_alphabetic_subtext_verbatim(spoken_text: str, subtexts: list[str] | str, *, lang: str = "") -> bool:
+    """Check word-for-word verbatim match for Latin/Cyrillic/Greek segments (unless romanized with `·`)."""
+    plain_sp = strip_annotations(spoken_text or "").strip()
+    if not plain_sp or cjk_count(plain_sp) > 0:
+        return True
+    if not re.search(r"[\u0370-\u03ff\u0400-\u04ff]", plain_sp):
+        return is_latin_subtext_verbatim(spoken_text, subtexts)
+    joined = (
+        " ".join(str(x).strip() for x in subtexts if str(x).strip())
+        if isinstance(subtexts, list)
+        else str(subtexts or "").strip()
+    )
+    if not re.search(r"[\u0370-\u03ff\u0400-\u04ff]", joined):
+        return True
+
+    def _fold_alpha(s: str, strip_cit: bool = False) -> str:
+        t = strip_annotations(s or "").strip()
+        if strip_cit:
+            t = re.sub(r"\s*\([^()\n]{1,50}\)\s*[.!?…]*$", "", t)
+        return "".join(ch for ch in unicodedata.normalize("NFKC", t.lower()) if ch.isalnum())
+
+    f_sp = _fold_alpha(plain_sp)
+    if not f_sp:
+        return True
+    if f_sp == _fold_alpha(joined):
+        return True
+    if "(" not in plain_sp and f_sp == _fold_alpha(joined, strip_cit=True):
+        return True
+    return False
+
+
 def _polish_bilingual_segment_captions(
     seg: dict[str, Any],
     protected_terms: list[str] | None = None,
     *,
-    bi_primary_max_units: float = 35.2,
-    bi_secondary_max_units: float = 53.0,
+    spoken_text: str | None = None,
+    lang: str = "",
+    doc_default_lang: str = "zh",
+    enforce_verbatim: bool = True,
+    bi_primary_max_units: float = 35.0,
+    bi_secondary_max_units: float = 51.5,
 ) -> bool:
-    """Heal mid-word commas and auto-split overlong bilingual caption lines inside `seg['bilingual_cues']` or `caption_text`/`subtext`."""
+    """Enforce 100% verbatim Latin/Cyrillic/Greek `subtext`, strip clunky `"xxx语："` prefixes, heal orphan cues, restore diacritics, and populate `lang_badge`."""
     changed = False
-    if isinstance(seg.get("bilingual_cues"), list) and seg["bilingual_cues"]:
+    allow_non_verb = bool(seg.get("allow_non_verbatim_cues"))
+    eff_spoken = strip_annotations(str(spoken_text if spoken_text is not None else (seg.get("text") or ""))).strip()
+    s_lang_base = (lang or str(seg.get("lang") or "")).strip().lower()
+    has_cyr_grk = bool(re.search(r"[\u0370-\u03ff\u0400-\u04ff]", eff_spoken))
+    is_pure_latin_spoken = (
+        bool(eff_spoken)
+        and cjk_count(eff_spoken) == 0
+        and not _NON_LATIN_FOREIGN_SCRIPT_RE.search(eff_spoken)
+        and not has_cyr_grk
+        and bool(re.search(r"[A-Za-z]", eff_spoken))
+    )
+    check_foreign_verb = (
+        enforce_verbatim
+        and not allow_non_verb
+        and bool(eff_spoken)
+        and cjk_count(eff_spoken) == 0
+        and (
+            (
+                (s_lang_base in LATIN_VERBATIM_LANGS or not _NON_LATIN_FOREIGN_SCRIPT_RE.search(eff_spoken))
+                and bool(re.search(r"[A-Za-z]", eff_spoken))
+            )
+            or has_cyr_grk
+        )
+    )
+
+    badge_val = resolve_language_badge(s_lang_base, doc_default_lang)
+    if badge_val:
+        if seg.get("lang_badge") != badge_val:
+            seg["lang_badge"] = badge_val
+            changed = True
+    elif "lang_badge" in seg:
+        seg.pop("lang_badge", None)
+        changed = True
+
+    def _sub_is_verbatim(cands: list[str] | str) -> bool:
+        if has_cyr_grk:
+            return is_alphabetic_subtext_verbatim(eff_spoken, cands, lang=s_lang_base)
+        return is_latin_subtext_verbatim(eff_spoken, cands)
+
+    # Always sanitize `caption_text` (and restore authentic diacritics on `subtext` when Latin verbatim) even if `bilingual_cues` coexists
+    if isinstance(seg.get("caption_text"), str) and seg["caption_text"].strip():
+        clean_cap = strip_inline_language_prefix(str(seg["caption_text"]), unwrap_outer_quotes=True)
+        if clean_cap and clean_cap != seg["caption_text"]:
+            seg["caption_text"] = clean_cap
+            changed = True
+    if is_pure_latin_spoken and isinstance(seg.get("subtext"), str) and seg["subtext"].strip():
+        norm_spoken = re.sub(r"\s+", " ", eff_spoken)
+        if "(" not in seg["subtext"] and _sub_is_verbatim(seg["subtext"]) and seg["subtext"].strip() != norm_spoken:
+            seg["subtext"] = norm_spoken
+            changed = True
+
+    bi_key = (
+        "bilingual_cues"
+        if isinstance(seg.get("bilingual_cues"), list) and seg["bilingual_cues"]
+        else ("cues_spec" if isinstance(seg.get("cues_spec"), list) and seg["cues_spec"] else None)
+    )
+
+    if bi_key is not None:
+        orig_list = seg[bi_key]
+        cur_list = [dict(bc) for bc in orig_list if isinstance(bc, dict)]
+
+        # 1. Heal orphan 1-word language-name Cue 1 (`[{"text": "葡萄牙语", ...}, {"text": "“船长……”", ...}]`)
+        if (
+            len(cur_list) >= 2
+            and str(cur_list[0].get("text") or "").strip().rstrip("：:") in KNOWN_INLINE_LANG_ORPHAN_SET
+        ):
+            rem_zh = "，".join(
+                strip_inline_language_prefix(str(bc.get("text") or ""), unwrap_outer_quotes=True).rstrip("。")
+                for bc in cur_list[1:]
+                if str(bc.get("text") or "").strip()
+            ).strip()
+            joined_sub = re.sub(
+                r"\s+",
+                " ",
+                " ".join(str(bc.get("subtext") or "").strip() for bc in cur_list if str(bc.get("subtext") or "").strip()),
+            ).strip()
+            if is_pure_latin_spoken and (check_foreign_verb or _sub_is_verbatim(joined_sub)):
+                cur_list = build_verbatim_bilingual_cues(
+                    eff_spoken,
+                    None,
+                    protected_terms,
+                    caption_text=rem_zh,
+                    old_subtext=joined_sub,
+                    bi_primary_max_units=bi_primary_max_units,
+                    bi_secondary_max_units=bi_secondary_max_units,
+                )
+            else:
+                normed_orphan = normalize_timed_cues_within_limits(
+                    [{"start": 0.0, "end": 8.0, "text": rem_zh, "subtext": joined_sub}],
+                    protected_terms,
+                    bi_primary_max_units=bi_primary_max_units,
+                    bi_secondary_max_units=bi_secondary_max_units,
+                )
+                cur_list = [
+                    {"text": str(it["text"]).strip(), "subtext": str(it.get("subtext") or "").strip()}
+                    for it in normed_orphan
+                ]
+            changed = True
+
+        # 2. Strip any leading `"xxx语："` prefix and full-sentence outer quotes on each cue's Chinese line
+        for bc in cur_list:
+            raw_t = str(bc.get("text") or "").strip()
+            clean_t = strip_inline_language_prefix(raw_t, unwrap_outer_quotes=True)
+            if clean_t != raw_t:
+                bc["text"] = clean_t
+                changed = True
+
+        # 2b. Unwrap full-sentence outer quotes split across the first and last cue (`"“前半句"` + `"后半句。”"`)
+        if len(cur_list) >= 2:
+            t_first = str(cur_list[0].get("text") or "").strip()
+            t_last = str(cur_list[-1].get("text") or "").strip()
+            mid_no_quotes = all(
+                "“" not in str(m.get("text") or "") and "”" not in str(m.get("text") or "")
+                for m in cur_list[1:-1]
+            )
+            if (
+                mid_no_quotes
+                and t_first.startswith("“")
+                and "”" not in t_first
+                and t_last.endswith("”")
+                and "“" not in t_last
+            ):
+                cur_list[0]["text"] = t_first[1:].lstrip()
+                cur_list[-1]["text"] = t_last[:-1].rstrip().rstrip("。")
+                changed = True
+
+        # 3. Enforce verbatim foreign subtext AND restore authentic Latin diacritics (`capitão`, `¿Cómo está?`)
+        cur_subs = [str(bc.get("subtext") or "").strip() for bc in cur_list]
+        norm_spoken = re.sub(r"\s+", " ", eff_spoken)
+        joined_cur_no_cit = re.sub(r"\s*\([^()\n]{2,42}\)\s*$", "", " ".join(s for s in cur_subs if s)) if "(" not in norm_spoken else " ".join(s for s in cur_subs if s)
+        needs_diacritic_restore = (
+            is_pure_latin_spoken
+            and _sub_is_verbatim(cur_subs)
+            and (joined_cur_no_cit != norm_spoken)
+        )
+        if (check_foreign_verb and not _sub_is_verbatim(cur_subs)) or needs_diacritic_restore:
+            rebuilt_bcs = build_verbatim_bilingual_cues(
+                eff_spoken,
+                cur_list,
+                protected_terms,
+                bi_primary_max_units=bi_primary_max_units,
+                bi_secondary_max_units=bi_secondary_max_units,
+            )
+            if rebuilt_bcs != orig_list:
+                seg[bi_key] = rebuilt_bcs
+                return True
+
         fake_timed: list[dict[str, Any]] = []
-        for i, bc in enumerate(seg["bilingual_cues"]):
-            if not isinstance(bc, dict):
-                continue
+        for i, bc in enumerate(cur_list):
             raw_zh = str(bc.get("text") or "").strip()
             healed_zh = heal_zh_spoken_text(raw_zh, protected_terms, max_cjk=34) if cjk_count(raw_zh) > 0 else raw_zh
             if healed_zh != raw_zh:
@@ -1938,18 +2618,41 @@ def _polish_bilingual_segment_captions(
             bi_secondary_max_units=bi_secondary_max_units,
         )
         cleaned_bcs = [{k: v for k, v in item.items() if k not in ("start", "end")} for item in normed]
-        if cleaned_bcs != seg["bilingual_cues"]:
-            seg["bilingual_cues"] = cleaned_bcs
+        if cleaned_bcs != orig_list:
+            seg[bi_key] = cleaned_bcs
             changed = True
         return changed
 
     if seg.get("caption_text") and seg.get("subtext"):
-        raw_zh = str(seg["caption_text"]).strip()
+        raw_zh = strip_inline_language_prefix(str(seg["caption_text"]), unwrap_outer_quotes=True)
         raw_sub = str(seg["subtext"]).strip()
         healed_zh = heal_zh_spoken_text(raw_zh, protected_terms, max_cjk=34) if cjk_count(raw_zh) > 0 else raw_zh
-        if healed_zh != raw_zh:
+        if healed_zh != seg["caption_text"]:
             seg["caption_text"] = healed_zh
             changed = True
+        norm_spoken = re.sub(r"\s+", " ", eff_spoken)
+        raw_sub_no_cit = re.sub(r"\s*\([^()\n]{2,42}\)\s*$", "", raw_sub) if "(" not in norm_spoken else raw_sub
+        needs_diacritic_single = (
+            is_pure_latin_spoken
+            and _sub_is_verbatim(raw_sub)
+            and (raw_sub_no_cit != norm_spoken)
+        )
+        if (check_foreign_verb and not _sub_is_verbatim(raw_sub)) or needs_diacritic_single:
+            rebuilt_bcs = build_verbatim_bilingual_cues(
+                eff_spoken,
+                None,
+                protected_terms,
+                caption_text=healed_zh,
+                old_subtext=raw_sub,
+                bi_primary_max_units=bi_primary_max_units,
+                bi_secondary_max_units=bi_secondary_max_units,
+            )
+            if len(rebuilt_bcs) == 1:
+                seg["caption_text"] = rebuilt_bcs[0]["text"]
+                seg["subtext"] = rebuilt_bcs[0]["subtext"]
+            else:
+                seg["bilingual_cues"] = rebuilt_bcs
+            return True
         if display_char_units(healed_zh) > bi_primary_max_units or display_char_units(raw_sub) > bi_secondary_max_units:
             normed = normalize_timed_cues_within_limits(
                 [{"start": 0.0, "end": 8.0, "text": healed_zh, "subtext": raw_sub}],
@@ -1969,11 +2672,17 @@ def polish_narration_doc(
     *,
     auto_polyphones: bool = True,
     auto_typos: bool = True,
+    enforce_verbatim: bool = True,
+    preserve_spoken_text: bool = False,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """First-draft enhancer: heal typos, mid-word/clitic commas, cross-cue splits, bilingual wraps, and Tier-1 `<词|PINYIN>`."""
+    """First-draft enhancer: heal typos, mid-word/clitic commas, cross-cue splits, verbatim subtitles, and Tier-1 `<词|PINYIN>`."""
     out = copy.deepcopy(doc)
     default_lang = str(out.get("language") or "zh").strip().lower()
     is_default_yue = default_lang in ("yue", "zh-yue", "cantonese")
+    doc_allow_non_verb = bool(out.get("allow_non_verbatim_cues"))
+    if preserve_spoken_text:
+        auto_polyphones = False
+        auto_typos = False
     stats = {
         "healed_text_units": 0,
         "healed_cue_lists": 0,
@@ -1990,6 +2699,7 @@ def polish_narration_doc(
                     stats["typos_fixed"] += n_tf
 
     for beat in out.get("beats") or []:
+        beat_allow_non_verb = doc_allow_non_verb or bool(beat.get("allow_non_verbatim_cues"))
         if auto_typos:
             for bf in ("title", "goal", "caption_text"):
                 if isinstance(beat.get(bf), str) and beat[bf]:
@@ -2003,6 +2713,7 @@ def polish_narration_doc(
             for seg in segs:
                 s_lang = str(seg.get("lang") or beat.get("lang") or default_lang).strip().lower()
                 s_is_yue = s_lang in ("yue", "zh-yue", "cantonese") or (is_default_yue and s_lang == default_lang)
+                seg_allow_non_verb = beat_allow_non_verb or bool(seg.get("allow_non_verbatim_cues")) or s_is_yue
                 s_orig = str(seg.get("text") or "").strip()
                 s_raw = s_orig
                 s_tts = str(seg.get("tts_text", s_raw)).strip()
@@ -2013,16 +2724,24 @@ def polish_narration_doc(
                     if isinstance(seg.get("caption_text"), str) and seg["caption_text"]:
                         seg["caption_text"], n_sc = heal_common_typos(seg["caption_text"])
                         stats["typos_fixed"] += n_sc
-                if s_lang.startswith("zh") or s_is_yue or cjk_count(s_raw) > 0:
-                    healed_text = heal_zh_spoken_text(s_raw, protected_terms)
-                    if healed_text != s_orig:
-                        stats["healed_text_units"] += 1
-                    new_tts = _reconcile_tts_with_healed_text(s_raw, s_tts, healed_text)
-                    if auto_polyphones and not s_is_yue:
-                        new_tts, n_inj = annotate_unambiguous_polyphones(new_tts)
-                        stats["polyphones_injected"] += n_inj
-                    seg["text"] = healed_text
-                    seg["tts_text"] = new_tts
+                    if isinstance(seg.get("bilingual_cues"), list):
+                        for bc_it in seg["bilingual_cues"]:
+                            if isinstance(bc_it, dict) and isinstance(bc_it.get("text"), str) and bc_it["text"]:
+                                bc_it["text"], n_bct = heal_common_typos(bc_it["text"])
+                                stats["typos_fixed"] += n_bct
+                if _is_chinese_or_yue_unit(s_lang, s_raw, has_explicit_unit_lang=bool(seg.get("lang"))):
+                    if preserve_spoken_text:
+                        healed_text = s_orig
+                    else:
+                        healed_text = heal_zh_spoken_text(s_raw, protected_terms)
+                        if healed_text != s_orig:
+                            stats["healed_text_units"] += 1
+                        new_tts = _reconcile_tts_with_healed_text(s_raw, s_tts, healed_text)
+                        if auto_polyphones and not s_is_yue:
+                            new_tts, n_inj = annotate_unambiguous_polyphones(new_tts)
+                            stats["polyphones_injected"] += n_inj
+                        seg["text"] = healed_text
+                        seg["tts_text"] = new_tts
                     if isinstance(seg.get("cues"), list) and seg["cues"]:
                         old_cues = [str(x) for x in seg["cues"]]
                         cue_in = [heal_common_typos(c)[0] if auto_typos else c for c in old_cues]
@@ -2031,23 +2750,51 @@ def polish_narration_doc(
                             protected_terms,
                             source_text=healed_text,
                             min_cues=min(2, len(old_cues)),
+                            enforce_verbatim=enforce_verbatim and not seg_allow_non_verb,
                         )
                         if new_cues != old_cues:
                             seg["cues"] = new_cues
                             stats["healed_cue_lists"] += 1
-                else:
-                    if _polish_bilingual_segment_captions(seg, protected_terms):
+                    elif (
+                        enforce_verbatim
+                        and not seg_allow_non_verb
+                        and isinstance(seg.get("caption_text"), str)
+                        and seg["caption_text"].strip()
+                        and not seg.get("subtext")
+                        and not is_zh_cues_verbatim(healed_text, seg["caption_text"])
+                    ):
+                        rebuilt_zh_cues = heal_zh_cues_list(
+                            [seg["caption_text"]],
+                            protected_terms,
+                            source_text=healed_text,
+                            min_cues=1,
+                            enforce_verbatim=True,
+                        )
+                        seg["cues"] = rebuilt_zh_cues
+                        seg["caption_text"] = "，".join(rebuilt_zh_cues)
                         stats["healed_cue_lists"] += 1
-            beat["text"] = " ".join(str(s.get("text", "")).strip() for s in segs if str(s.get("text", "")).strip())
-            beat["tts_text"] = " ".join(
-                str(s.get("tts_text", s.get("text", ""))).strip()
-                for s in segs
-                if str(s.get("text", "")).strip()
-            )
+                else:
+                    if _polish_bilingual_segment_captions(
+                        seg,
+                        protected_terms,
+                        spoken_text=s_raw,
+                        lang=s_lang,
+                        doc_default_lang=default_lang,
+                        enforce_verbatim=enforce_verbatim and not seg_allow_non_verb,
+                    ):
+                        stats["healed_cue_lists"] += 1
+            if not preserve_spoken_text:
+                beat["text"] = " ".join(str(s.get("text", "")).strip() for s in segs if str(s.get("text", "")).strip())
+                beat["tts_text"] = " ".join(
+                    str(s.get("tts_text", s.get("text", ""))).strip()
+                    for s in segs
+                    if str(s.get("text", "")).strip()
+                )
             continue
 
         b_lang = str(beat.get("lang") or default_lang).strip().lower()
         b_is_yue = b_lang in ("yue", "zh-yue", "cantonese") or (is_default_yue and b_lang == default_lang)
+        b_allow_non_verb = beat_allow_non_verb or b_is_yue
         b_orig = str(beat.get("text") or "").strip()
         b_raw = b_orig
         b_tts = str(beat.get("tts_text", b_raw)).strip()
@@ -2055,16 +2802,25 @@ def polish_narration_doc(
             b_raw, n_br = heal_common_typos(b_raw)
             b_tts, _ = heal_common_typos(b_tts)
             stats["typos_fixed"] += n_br
-        if b_lang.startswith("zh") or b_is_yue or cjk_count(b_raw) > 0:
-            healed_text = heal_zh_spoken_text(b_raw, protected_terms)
-            if healed_text != b_orig:
-                stats["healed_text_units"] += 1
-            new_tts = _reconcile_tts_with_healed_text(b_raw, b_tts, healed_text)
-            if auto_polyphones and not b_is_yue:
-                new_tts, n_inj = annotate_unambiguous_polyphones(new_tts)
-                stats["polyphones_injected"] += n_inj
-            beat["text"] = healed_text
-            beat["tts_text"] = new_tts
+            for spec_key in ("cues_spec", "bilingual_cues"):
+                if isinstance(beat.get(spec_key), list):
+                    for cs_it in beat[spec_key]:
+                        if isinstance(cs_it, dict) and isinstance(cs_it.get("text"), str) and cs_it["text"]:
+                            cs_it["text"], n_cst = heal_common_typos(cs_it["text"])
+                            stats["typos_fixed"] += n_cst
+        if _is_chinese_or_yue_unit(b_lang, b_raw, has_explicit_unit_lang=bool(beat.get("lang") or out.get("language"))):
+            if preserve_spoken_text:
+                healed_text = b_orig
+            else:
+                healed_text = heal_zh_spoken_text(b_raw, protected_terms)
+                if healed_text != b_orig:
+                    stats["healed_text_units"] += 1
+                new_tts = _reconcile_tts_with_healed_text(b_raw, b_tts, healed_text)
+                if auto_polyphones and not b_is_yue:
+                    new_tts, n_inj = annotate_unambiguous_polyphones(new_tts)
+                    stats["polyphones_injected"] += n_inj
+                beat["text"] = healed_text
+                beat["tts_text"] = new_tts
             if isinstance(beat.get("cues"), list) and beat["cues"]:
                 old_cues = [str(x) for x in beat["cues"]]
                 cue_in = [heal_common_typos(c)[0] if auto_typos else c for c in old_cues]
@@ -2073,12 +2829,639 @@ def polish_narration_doc(
                     protected_terms,
                     source_text=healed_text,
                     min_cues=min(2, len(old_cues)),
+                    enforce_verbatim=enforce_verbatim and not b_allow_non_verb,
                 )
                 if new_cues != old_cues:
                     beat["cues"] = new_cues
                     stats["healed_cue_lists"] += 1
+            elif (
+                enforce_verbatim
+                and not b_allow_non_verb
+                and isinstance(beat.get("caption_text"), str)
+                and beat["caption_text"].strip()
+                and not beat.get("subtext")
+                and not is_zh_cues_verbatim(healed_text, beat["caption_text"])
+            ):
+                rebuilt_b_cues = heal_zh_cues_list(
+                    [beat["caption_text"]],
+                    protected_terms,
+                    source_text=healed_text,
+                    min_cues=1,
+                    enforce_verbatim=True,
+                )
+                beat["cues"] = rebuilt_b_cues
+                beat["caption_text"] = "，".join(rebuilt_b_cues)
+                stats["healed_cue_lists"] += 1
+        else:
+            for spec_key in ("cues_spec", "bilingual_cues"):
+                if isinstance(beat.get(spec_key), list) and beat[spec_key]:
+                    temp_seg = {"text": b_raw, "lang": b_lang, "bilingual_cues": copy.deepcopy(beat[spec_key])}
+                    if b_allow_non_verb:
+                        temp_seg["allow_non_verbatim_cues"] = True
+                    if _polish_bilingual_segment_captions(
+                        temp_seg,
+                        protected_terms,
+                        spoken_text=b_raw,
+                        lang=b_lang,
+                        doc_default_lang=default_lang,
+                        enforce_verbatim=enforce_verbatim and not b_allow_non_verb,
+                    ):
+                        beat[spec_key] = temp_seg["bilingual_cues"]
+                        if temp_seg.get("lang_badge"):
+                            beat["lang_badge"] = temp_seg["lang_badge"]
+                        stats["healed_cue_lists"] += 1
 
     return out, stats
+
+
+def format_bilingual_srt(cues: list[dict[str, Any]]) -> str:
+    """Format timed cue dicts (`start`, `end`, `text`, optional `subtext`) into canonical UTF-8 SRT."""
+    def _ts(sec: float) -> str:
+        ms_total = max(0, int(round(float(sec) * 1000.0)))
+        h, rem = divmod(ms_total, 3_600_000)
+        m, rem = divmod(rem, 60_000)
+        s, ms = divmod(rem, 1000)
+        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+    blocks: list[str] = []
+    prev_end = 0.0
+    for idx, c in enumerate(cues, 1):
+        st = max(prev_end, float(c.get("start", 0.0)))
+        en = max(st + 0.08, float(c.get("end", st + 1.0)))
+        prev_end = en
+        top = str(c.get("text") or "").strip()
+        sub = str(c.get("subtext") or "").strip()
+        body = f"{top}\n{sub}" if (top and sub) else (top or sub or "·")
+        blocks.append(f"{idx}\n{_ts(st)} --> {_ts(en)}\n{body}")
+    return ("\n\n".join(blocks) + "\n") if blocks else ""
+
+
+def _parse_srt_blocks_for_audit(srt_text: str) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for blk in re.split(r"\r?\n\s*\r?\n", (srt_text or "").strip()):
+        lines = [ln.strip() for ln in blk.strip().splitlines() if ln.strip()]
+        if len(lines) < 3:
+            continue
+        ts_idx = 1 if "-->" in lines[1] else (0 if "-->" in lines[0] else -1)
+        if ts_idx < 0 or ts_idx + 1 >= len(lines):
+            continue
+        payload = lines[ts_idx + 1 :]
+        if len(payload) >= 2:
+            out.append({"text": payload[0], "subtext": " ".join(payload[1:])})
+        else:
+            out.append({"text": " ".join(payload), "subtext": ""})
+    return out
+
+
+def audit_timed_cues_and_srt_verbatim(
+    nar_doc: dict[str, Any],
+    *,
+    cues: list[dict[str, Any]] | None = None,
+    srt_text: str | None = None,
+) -> list[dict[str, Any]]:
+    """Fail-closed verbatim audit comparing compiled `score.json['cues']` and `subtitles.srt` against `narration.json` spoken `text`."""
+    if not isinstance(nar_doc, dict) or not isinstance(nar_doc.get("beats"), list) or not nar_doc["beats"]:
+        return []
+    if bool(nar_doc.get("allow_non_verbatim_cues")):
+        return []
+    default_lang = str(nar_doc.get("language") or "zh").strip().lower()
+    if default_lang in ("yue", "zh-yue", "cantonese"):
+        return []
+
+    zh_spoken_parts: list[str] = []
+    alpha_foreign_parts: list[tuple[str, str, str]] = []
+
+    for b_idx, beat in enumerate(nar_doc.get("beats") or []):
+        if not isinstance(beat, dict) or bool(beat.get("allow_non_verbatim_cues")):
+            continue
+        bid = str(beat.get("id") or f"B{b_idx + 1:02d}")
+        segs = beat.get("segments")
+        if isinstance(segs, list) and segs:
+            for s_idx, seg in enumerate(segs):
+                if not isinstance(seg, dict) or bool(seg.get("allow_non_verbatim_cues")):
+                    continue
+                sid = f"{bid}.{seg.get('id') or f's{s_idx + 1}'}"
+                slang = str(seg.get("lang") or beat.get("lang") or default_lang).strip().lower()
+                if slang in ("yue", "zh-yue", "cantonese"):
+                    continue
+                stxt = strip_annotations(str(seg.get("text") or "")).strip()
+                if not stxt:
+                    continue
+                if _is_chinese_or_yue_unit(slang, stxt, has_explicit_unit_lang=bool(seg.get("lang"))):
+                    zh_spoken_parts.append(stxt)
+                else:
+                    has_cyr_grk = bool(re.search(r"[\u0370-\u03ff\u0400-\u04ff]", stxt))
+                    has_lat = (slang in LATIN_VERBATIM_LANGS or not _NON_LATIN_FOREIGN_SCRIPT_RE.search(stxt)) and bool(
+                        re.search(r"[A-Za-z]", stxt)
+                    )
+                    if has_lat or has_cyr_grk:
+                        alpha_foreign_parts.append((sid, slang, stxt))
+        else:
+            blang = str(beat.get("lang") or default_lang).strip().lower()
+            if blang in ("yue", "zh-yue", "cantonese"):
+                continue
+            btxt = strip_annotations(str(beat.get("text") or "")).strip()
+            if not btxt:
+                continue
+            if _is_chinese_or_yue_unit(blang, btxt, has_explicit_unit_lang=bool(beat.get("lang") or nar_doc.get("language"))):
+                zh_spoken_parts.append(btxt)
+            else:
+                has_cyr_grk = bool(re.search(r"[\u0370-\u03ff\u0400-\u04ff]", btxt))
+                has_lat = (blang in LATIN_VERBATIM_LANGS or not _NON_LATIN_FOREIGN_SCRIPT_RE.search(btxt)) and bool(
+                    re.search(r"[A-Za-z]", btxt)
+                )
+                if has_lat or has_cyr_grk:
+                    alpha_foreign_parts.append((bid, blang, btxt))
+
+    def _check_surface(surface_label: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not items:
+            return []
+        errs: list[dict[str, Any]] = []
+        mono_zh_lines: list[str] = []
+        bi_sub_lines: list[str] = []
+        mono_foreign_lines: list[str] = []
+        all_mono_lines: list[str] = []
+        for it in items:
+            t_main = str(it.get("text") or "").strip()
+            t_sub = str(it.get("subtext") or "").strip()
+            if t_sub:
+                bi_sub_lines.append(t_sub)
+            elif t_main:
+                all_mono_lines.append(t_main)
+                if cjk_count(t_main) > 0:
+                    mono_zh_lines.append(t_main)
+                else:
+                    mono_foreign_lines.append(t_main)
+
+        if zh_spoken_parts:
+            full_zh_spoken = "".join(zh_spoken_parts)
+            if not is_zh_cues_verbatim(full_zh_spoken, mono_zh_lines) and not is_zh_cues_verbatim(full_zh_spoken, all_mono_lines):
+                errs.append({
+                    "surface": surface_label,
+                    "code": "compiled_zh_cues_not_verbatim",
+                    "snippet": "".join(mono_zh_lines)[:80],
+                    "matched": "non_verbatim_zh_cues",
+                    "message": f"[{surface_label}] 编译后的中文字幕与 narration.json 配音正文非 100% 逐字一致（禁止改写、浓缩或漏句）",
+                })
+
+        if alpha_foreign_parts:
+            foreign_stream_lines = bi_sub_lines if bi_sub_lines else mono_foreign_lines
+            joined_foreign_surface = " ".join(foreign_stream_lines)
+            if not zh_spoken_parts and all(
+                not re.search(r"[\u0370-\u03ff\u0400-\u04ff]", sp) for _, _, sp in alpha_foreign_parts
+            ):
+                full_en_spoken = " ".join(sp for _, _, sp in alpha_foreign_parts)
+                if not is_latin_subtext_verbatim(full_en_spoken, foreign_stream_lines):
+                    errs.append({
+                        "surface": surface_label,
+                        "code": "compiled_foreign_subtext_not_verbatim",
+                        "snippet": joined_foreign_surface[:90],
+                        "matched": "non_verbatim_foreign_subtext",
+                        "message": f"[{surface_label}] 编译后的外语字幕与 narration.json 外语配音正文非 100% 逐词一致（禁止缩写、省略或截断）",
+                    })
+            else:
+                norm_lat_stream = fold_latin_tokens(joined_foreign_surface)
+                norm_alpha_stream = "".join(
+                    ch for ch in unicodedata.normalize("NFKC", joined_foreign_surface.lower()) if ch.isalnum()
+                )
+                for uid, ulang, uspoken in alpha_foreign_parts:
+                    if re.search(r"[\u0370-\u03ff\u0400-\u04ff]", uspoken):
+                        if not re.search(r"[\u0370-\u03ff\u0400-\u04ff]", joined_foreign_surface):
+                            continue
+                        f_u = "".join(ch for ch in unicodedata.normalize("NFKC", uspoken.lower()) if ch.isalnum())
+                        if f_u and f_u not in norm_alpha_stream:
+                            errs.append({
+                                "surface": surface_label,
+                                "code": "compiled_foreign_subtext_not_verbatim",
+                                "snippet": f"{uid}: {uspoken[:64]}",
+                                "matched": uid,
+                                "message": f"[{surface_label}] {uid} ({ulang}) 外语副字幕与配音正文非逐词一致",
+                            })
+                            break
+                    else:
+                        f_u = fold_latin_tokens(uspoken)
+                        if f_u and f_u not in norm_lat_stream:
+                            errs.append({
+                                "surface": surface_label,
+                                "code": "compiled_foreign_subtext_not_verbatim",
+                                "snippet": f"{uid}: {uspoken[:64]}",
+                                "matched": uid,
+                                "message": f"[{surface_label}] {uid} ({ulang}) 外语副字幕与配音正文非逐词一致",
+                            })
+                            break
+        return errs
+
+    violations: list[dict[str, Any]] = []
+    if cues is not None:
+        violations.extend(_check_surface("score.json#cues", cues))
+    if srt_text is not None and srt_text.strip():
+        violations.extend(_check_surface("subtitles.srt", _parse_srt_blocks_for_audit(srt_text)))
+    return violations
+
+
+def has_code_switched_foreign_segments(nar_doc: dict[str, Any]) -> bool:
+    """Return True iff `nar_doc` contains at least one code-switched foreign segment eligible for a `Micro-Badge v2`."""
+    if not isinstance(nar_doc, dict):
+        return False
+    default_lang = str(nar_doc.get("language") or "zh").strip().lower() or "zh"
+    for beat in nar_doc.get("beats") or []:
+        if not isinstance(beat, dict):
+            continue
+        segs = beat.get("segments")
+        if isinstance(segs, list) and segs:
+            for seg in segs:
+                if isinstance(seg, dict):
+                    sl = str(seg.get("lang") or beat.get("lang") or default_lang).strip().lower()
+                    if resolve_language_badge(sl, default_lang):
+                        return True
+        else:
+            bl = str(beat.get("lang") or default_lang).strip().lower()
+            if resolve_language_badge(bl, default_lang):
+                return True
+    return False
+
+
+def audit_subtitle_typography_v2(
+    nar_doc: dict[str, Any],
+    *,
+    cues: list[dict[str, Any]] | None = None,
+    srt_text: str | None = None,
+    bundle_doc: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Audit `Std 2.6` (`subtitle_engine >= 2.6.0`) multilingual typography & Micro-Badge v2 compliance:
+    1. Zero legacy inline `"xxx语："` prefixes on primary Chinese lines (`legacy_inline_language_prefix`);
+    2. Zero orphan 1-word language-name Cue 1 splits (`orphan_language_name_cue`);
+    3. Authentic native Latin diacritics preserved vs spoken `narration.json` (`stripped_native_diacritics`);
+    4. Code-switched foreign cues carry `Cue.langBadge` (`missing_cue_lang_badge`) and sealed Vault bundles carry
+       `subtitle_micro_badge_v2: true` / `subtitle_engine >= 2.6.0` (`missing_rendered_micro_badge_v2`).
+    """
+    if not isinstance(nar_doc, dict) or not isinstance(nar_doc.get("beats"), list) or not nar_doc["beats"]:
+        return []
+    default_lang = str(nar_doc.get("language") or "zh").strip().lower() or "zh"
+    has_foreign_badge_seg = has_code_switched_foreign_segments(nar_doc)
+
+    required_diacritic_tokens: list[tuple[str, str]] = []
+    for b_idx, beat in enumerate(nar_doc.get("beats") or []):
+        if not isinstance(beat, dict) or bool(beat.get("allow_non_verbatim_cues")):
+            continue
+        bid = str(beat.get("id") or f"B{b_idx + 1:02d}")
+        units = beat.get("segments") if isinstance(beat.get("segments"), list) and beat["segments"] else [beat]
+        for u_idx, unit in enumerate(units):
+            if not isinstance(unit, dict) or bool(unit.get("allow_non_verbatim_cues")):
+                continue
+            ulang = str(unit.get("lang") or beat.get("lang") or default_lang).strip().lower()
+            if not resolve_language_badge(ulang, default_lang):
+                continue
+            utxt = re.sub(r"\s+", " ", strip_annotations(str(unit.get("text") or "")).strip())
+            if not utxt or cjk_count(utxt) > 0 or _NON_LATIN_FOREIGN_SCRIPT_RE.search(utxt):
+                continue
+            if re.search(r"[\u0370-\u03ff\u0400-\u04ff]", utxt) or not re.search(r"[A-Za-z]", utxt):
+                continue
+            uid = f"{bid}.s{u_idx + 1}"
+            for tok in utxt.split(" "):
+                tok_clean = tok.strip(".,!?;:\"'()[]")
+                if any(ord(ch) > 127 and ch.isalpha() and not ("\u4e00" <= ch <= "\u9fff") for ch in tok_clean):
+                    required_diacritic_tokens.append((uid, tok_clean))
+
+    def _audit_items(surface_label: str, items: list[dict[str, Any]], *, check_cue_badge_field: bool) -> list[dict[str, Any]]:
+        if not items:
+            return []
+        errs: list[dict[str, Any]] = []
+        for idx_i, it in enumerate(items):
+            t_main = str(it.get("text") or "").strip()
+            if t_main and KNOWN_INLINE_LANG_PREFIX_RE.match(t_main):
+                errs.append({
+                    "surface": surface_label,
+                    "code": "legacy_inline_language_prefix",
+                    "snippet": t_main[:80],
+                    "matched": f"cue_{idx_i + 1}",
+                    "message": f"[{surface_label}] 残留旧版行内“xxx语：”前缀，需升级为 Micro-Badge v2 原语种微铭牌",
+                })
+                break
+        for idx_i, it in enumerate(items):
+            t_main = str(it.get("text") or "").strip()
+            t_sub = str(it.get("subtext") or "").strip()
+            if t_main and not t_sub and t_main.rstrip("：:") in KNOWN_INLINE_LANG_ORPHAN_SET:
+                errs.append({
+                    "surface": surface_label,
+                    "code": "orphan_language_name_cue",
+                    "snippet": t_main,
+                    "matched": f"cue_{idx_i + 1}",
+                    "message": f"[{surface_label}] 存在孤立语种名称单字卡“{t_main}”，需合并并挂载 Micro-Badge v2",
+                })
+                break
+        if required_diacritic_tokens:
+            joined_surface = " ".join(
+                f"{str(it.get('text') or '').strip()} {str(it.get('subtext') or '').strip()}" for it in items
+            )
+            for uid, dtok in required_diacritic_tokens:
+                if dtok not in joined_surface:
+                    errs.append({
+                        "surface": surface_label,
+                        "code": "stripped_native_diacritics",
+                        "snippet": f"{uid}: {dtok}",
+                        "matched": dtok,
+                        "message": f"[{surface_label}] 外语原声变音符“{dtok}”在字幕中被退化剥离，需按原语种正字法还原",
+                    })
+                    break
+        if check_cue_badge_field and has_foreign_badge_seg:
+            bi_items = [it for it in items if str(it.get("subtext") or "").strip()]
+            if bi_items and not any(str(it.get("langBadge") or "").strip() for it in bi_items):
+                errs.append({
+                    "surface": surface_label,
+                    "code": "missing_cue_lang_badge",
+                    "snippet": str(bi_items[0].get("subtext") or "")[:64],
+                    "matched": "langBadge",
+                    "message": f"[{surface_label}] 多语混排外语双语卡缺少 Cue.langBadge 微铭牌元数据",
+                })
+        return errs
+
+    violations: list[dict[str, Any]] = []
+    if cues is not None:
+        violations.extend(_audit_items("score.json#cues", cues, check_cue_badge_field=True))
+    if srt_text is not None and srt_text.strip():
+        violations.extend(_audit_items("subtitles.srt", _parse_srt_blocks_for_audit(srt_text), check_cue_badge_field=False))
+    if isinstance(bundle_doc, dict) and has_foreign_badge_seg:
+        sub_eng_v = str(
+            ((bundle_doc.get("sub_engines") or {}).get("subtitle_engine"))
+            or ((bundle_doc.get("edition_axes") or {}).get("subtitle_typography"))
+            or ""
+        )
+        stamped_v2 = bool(bundle_doc.get("subtitle_micro_badge_v2")) or sub_eng_v.startswith("2.6")
+        if not stamped_v2:
+            violations.append({
+                "surface": "bundle.json",
+                "code": "missing_rendered_micro_badge_v2",
+                "snippet": "subtitle_micro_badge_v2=false",
+                "matched": "subtitle_engine<2.6.0",
+                "message": "[bundle.json] 多语剧集成片尚未渲染烧录 Micro-Badge v2 原语种微铭牌（subtitle_engine < 2.6.0）",
+            })
+    return violations
+
+
+def _extract_unit_cue_specs(
+    unit: dict[str, Any],
+    default_lang: str,
+    protected_terms: list[str] | None = None,
+    *,
+    doc_default_lang: str | None = None,
+) -> list[dict[str, str]]:
+    """Extract normalized `[{'text': ..., 'subtext': ..., 'lang'?: ..., 'langBadge'?: ...}]` specs for one polished beat or segment."""
+    u_lang = str(unit.get("lang") or default_lang).strip().lower()
+    eff_doc_lang = (doc_default_lang or default_lang or "zh").strip().lower()
+    badge = str(unit.get("lang_badge") or resolve_language_badge(u_lang, eff_doc_lang)).strip()
+    raw_txt = strip_annotations(str(unit.get("text") or "")).strip()
+
+    def _decorate(text_v: str, sub_v: str) -> dict[str, str]:
+        row: dict[str, str] = {"text": text_v, "subtext": sub_v}
+        if u_lang and not u_lang.startswith("zh"):
+            row["lang"] = u_lang
+        if badge and sub_v:
+            row["langBadge"] = badge
+        return row
+
+    for bk in ("bilingual_cues", "cues_spec"):
+        if isinstance(unit.get(bk), list) and unit[bk]:
+            return [
+                _decorate(
+                    str(bc.get("text") or "").strip(),
+                    str(bc.get("subtext") or "").strip(),
+                )
+                for bc in unit[bk]
+                if isinstance(bc, dict) and (str(bc.get("text") or "").strip() or str(bc.get("subtext") or "").strip())
+            ]
+    if unit.get("caption_text") and unit.get("subtext"):
+        return [_decorate(str(unit["caption_text"]).strip(), str(unit["subtext"]).strip())]
+    if isinstance(unit.get("cues"), list) and unit["cues"]:
+        return [{"text": str(c).strip(), "subtext": ""} for c in unit["cues"] if str(c).strip()]
+    if _is_chinese_or_yue_unit(u_lang, raw_txt, has_explicit_unit_lang=bool(unit.get("lang"))):
+        lines = split_zh_cues_word_safe(raw_txt.rstrip("。"), protected_terms, max_units=20.4)
+        return [{"text": ln, "subtext": ""} for ln in lines if ln]
+    chunks = split_latin_verbatim_chunks(raw_txt, None, max_units=42.0)
+    return [_decorate(ch, "") for ch in chunks if ch]
+
+
+def project_verbatim_cues_onto_timings(
+    nar_doc: dict[str, Any],
+    *,
+    existing_cues: list[dict[str, Any]] | None = None,
+    narration_beats_doc: dict[str, Any] | None = None,
+    total_duration: float | None = None,
+    protected_terms: list[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Heal `nar_doc` (`preserve_spoken_text=True`) and project 100% verbatim cues onto exact `[t0, t1]` windows (`0.000s` drift)."""
+    healed_nar, _ = polish_narration_doc(
+        nar_doc,
+        protected_terms=protected_terms,
+        preserve_spoken_text=True,
+        enforce_verbatim=True,
+    )
+    default_lang = str(healed_nar.get("language") or "zh").strip().lower()
+    beats_src = healed_nar.get("beats") or []
+    nb_beats = (narration_beats_doc or {}).get("beats") if isinstance(narration_beats_doc, dict) else None
+    ex_cues = list(existing_cues or [])
+
+    if total_duration is None:
+        if isinstance(narration_beats_doc, dict) and narration_beats_doc.get("duration"):
+            total_duration = float(narration_beats_doc["duration"])
+        elif ex_cues:
+            total_duration = max(float(c.get("end", 0.0)) for c in ex_cues)
+        else:
+            total_duration = max(1.0, len(beats_src) * 6.0)
+    tot_dur = round(float(total_duration), 3)
+
+    ex_by_bid: dict[str, list[dict[str, Any]]] = {}
+    for c in ex_cues:
+        cbid = str(c.get("beat_id") or "").strip()
+        if cbid:
+            ex_by_bid.setdefault(cbid, []).append(c)
+
+    projected: list[dict[str, Any]] = []
+
+    def _emit_specs_in_window(
+        specs: list[dict[str, str]],
+        t0: float,
+        t1: float,
+        bid: str,
+        timing_source: str,
+    ) -> None:
+        if not specs:
+            return
+        span = max(0.16, t1 - t0)
+        weights = [
+            max(
+                1.0,
+                display_char_units(sp["subtext"]) if sp.get("subtext") else display_char_units(sp["text"]),
+            )
+            for sp in specs
+        ]
+        w_sum = sum(weights) or 1.0
+        acc = 0.0
+        for idx_s, (sp, w) in enumerate(zip(specs, weights)):
+            cs = round(t0 + span * (acc / w_sum), 3)
+            acc += w
+            ce = round(t1, 3) if idx_s == len(specs) - 1 else round(max(cs + 0.10, t0 + span * (acc / w_sum)), 3)
+            item: dict[str, Any] = {
+                "start": cs,
+                "end": min(tot_dur, max(cs + 0.08, ce)),
+                "text": sp["text"],
+                "beat_id": bid,
+                "timing_source": timing_source,
+            }
+            if sp.get("subtext"):
+                item["subtext"] = sp["subtext"]
+            if sp.get("lang"):
+                item["lang"] = sp["lang"]
+            if sp.get("langBadge"):
+                item["langBadge"] = sp["langBadge"]
+            projected.append(item)
+
+    if isinstance(nb_beats, list) and len(nb_beats) == len(beats_src):
+        for b_idx, (b_src, b_rec) in enumerate(zip(beats_src, nb_beats)):
+            bid = str(b_rec.get("id") or b_src.get("id") or f"B{b_idx + 1:02d}")
+            src_segs = b_src.get("segments")
+            rec_segs = b_rec.get("segment_timings")
+            if isinstance(src_segs, list) and src_segs and isinstance(rec_segs, list) and len(src_segs) == len(rec_segs):
+                for s_src, s_rec in zip(src_segs, rec_segs):
+                    specs = _extract_unit_cue_specs(
+                        s_src, str(b_src.get("lang") or default_lang), protected_terms, doc_default_lang=default_lang
+                    )
+                    _emit_specs_in_window(specs, float(s_rec["start"]), float(s_rec["end"]), bid, "voxcpm_segment_exact")
+            elif isinstance(src_segs, list) and src_segs:
+                bt0, bt1 = float(b_rec["start"]), float(b_rec["end"])
+                b_dur = max(0.20, bt1 - bt0)
+                seg_specs = [
+                    _extract_unit_cue_specs(
+                        s, str(b_src.get("lang") or default_lang), protected_terms, doc_default_lang=default_lang
+                    )
+                    for s in src_segs
+                ]
+                s_weights = [
+                    max(2.0, display_char_units(strip_annotations(str(s.get("text") or ""))))
+                    for s in src_segs
+                ]
+                sw_sum = sum(s_weights) or 1.0
+                s_acc = 0.0
+                for si, (sp_list, sw) in enumerate(zip(seg_specs, s_weights)):
+                    st0 = bt0 + b_dur * (s_acc / sw_sum)
+                    s_acc += sw
+                    st1 = bt1 if si == len(seg_specs) - 1 else (bt0 + b_dur * (s_acc / sw_sum))
+                    _emit_specs_in_window(sp_list, st0, st1, bid, "voxcpm_beat_proportional")
+            else:
+                specs = _extract_unit_cue_specs(b_src, default_lang, protected_terms, doc_default_lang=default_lang)
+                _emit_specs_in_window(specs, float(b_rec["start"]), float(b_rec["end"]), bid, "voxcpm_beat_exact")
+    elif ex_by_bid and all(str(b.get("id") or f"B{i + 1:02d}") in ex_by_bid for i, b in enumerate(beats_src)):
+        for b_idx, b_src in enumerate(beats_src):
+            bid = str(b_src.get("id") or f"B{b_idx + 1:02d}")
+            b_old_cues = ex_by_bid[bid]
+            bt0 = float(b_old_cues[0]["start"])
+            bt1 = float(b_old_cues[-1]["end"])
+            src_segs = b_src.get("segments")
+            if isinstance(src_segs, list) and src_segs:
+                seg_is_foreign = [
+                    not _is_chinese_or_yue_unit(
+                        str(s.get("lang") or default_lang),
+                        str(s.get("text") or ""),
+                        has_explicit_unit_lang=bool(s.get("lang")),
+                    )
+                    for s in src_segs
+                ]
+                cue_runs: list[tuple[bool, float, float]] = []
+                for oc in b_old_cues:
+                    c_for = bool(str(oc.get("subtext") or "").strip()) or cjk_count(str(oc.get("text") or "")) == 0
+                    if cue_runs and cue_runs[-1][0] == c_for:
+                        cue_runs[-1] = (c_for, cue_runs[-1][1], float(oc["end"]))
+                    else:
+                        cue_runs.append((c_for, float(oc["start"]), float(oc["end"])))
+                if len(cue_runs) == len(src_segs) and [r[0] for r in cue_runs] == seg_is_foreign:
+                    for s_src, (_cf, st0, st1) in zip(src_segs, cue_runs):
+                        specs = _extract_unit_cue_specs(
+                            s_src, str(b_src.get("lang") or default_lang), protected_terms, doc_default_lang=default_lang
+                        )
+                        _emit_specs_in_window(specs, st0, st1, bid, "existing_segment_window")
+                    continue
+                b_dur = max(0.20, bt1 - bt0)
+                seg_specs = [
+                    _extract_unit_cue_specs(
+                        s, str(b_src.get("lang") or default_lang), protected_terms, doc_default_lang=default_lang
+                    )
+                    for s in src_segs
+                ]
+                s_weights = [max(2.0, display_char_units(strip_annotations(str(s.get("text") or "")))) for s in src_segs]
+                sw_sum = sum(s_weights) or 1.0
+                s_acc = 0.0
+                for si, (sp_list, sw) in enumerate(zip(seg_specs, s_weights)):
+                    st0 = bt0 + b_dur * (s_acc / sw_sum)
+                    s_acc += sw
+                    st1 = bt1 if si == len(seg_specs) - 1 else (bt0 + b_dur * (s_acc / sw_sum))
+                    _emit_specs_in_window(sp_list, st0, st1, bid, "existing_beat_window")
+            else:
+                specs = _extract_unit_cue_specs(b_src, default_lang, protected_terms, doc_default_lang=default_lang)
+                if len(specs) == len(b_old_cues):
+                    for sp, oc in zip(specs, b_old_cues):
+                        item = {
+                            "start": round(float(oc["start"]), 3),
+                            "end": round(float(oc["end"]), 3),
+                            "text": sp["text"],
+                            "beat_id": bid,
+                            "timing_source": str(oc.get("timing_source") or "existing_cue_exact"),
+                        }
+                        if sp.get("subtext"):
+                            item["subtext"] = sp["subtext"]
+                        if sp.get("lang"):
+                            item["lang"] = sp["lang"]
+                        if sp.get("langBadge"):
+                            item["langBadge"] = sp["langBadge"]
+                        projected.append(item)
+                else:
+                    _emit_specs_in_window(specs, bt0, bt1, bid, "existing_beat_window")
+    else:
+        outer_t0 = float(ex_cues[0]["start"]) if ex_cues else 0.0
+        outer_t1 = float(ex_cues[-1]["end"]) if ex_cues else tot_dur
+        outer_span = max(0.5, outer_t1 - outer_t0)
+        b_weights = [
+            max(2.0, display_char_units(strip_annotations(str(b.get("text") or ""))))
+            for b in beats_src
+        ]
+        bw_sum = sum(b_weights) or 1.0
+        b_acc = 0.0
+        for b_idx, (b_src, bw) in enumerate(zip(beats_src, b_weights)):
+            bid = str(b_src.get("id") or f"B{b_idx + 1:02d}")
+            bt0 = outer_t0 + outer_span * (b_acc / bw_sum)
+            b_acc += bw
+            bt1 = outer_t1 if b_idx == len(beats_src) - 1 else (outer_t0 + outer_span * (b_acc / bw_sum))
+            src_segs = b_src.get("segments")
+            if isinstance(src_segs, list) and src_segs:
+                all_specs: list[dict[str, str]] = []
+                for s_src in src_segs:
+                    all_specs.extend(
+                        _extract_unit_cue_specs(
+                            s_src, str(b_src.get("lang") or default_lang), protected_terms, doc_default_lang=default_lang
+                        )
+                    )
+                _emit_specs_in_window(all_specs, bt0, bt1, bid, "episode_window_proportional")
+            else:
+                specs = _extract_unit_cue_specs(b_src, default_lang, protected_terms, doc_default_lang=default_lang)
+                _emit_specs_in_window(specs, bt0, bt1, bid, "episode_window_proportional")
+
+    projected = normalize_timed_cues_within_limits(
+        projected,
+        protected_terms,
+        mono_max_units=20.8,
+        bi_primary_max_units=35.0,
+        bi_secondary_max_units=51.5,
+    )
+    for idx in range(1, len(projected)):
+        if float(projected[idx]["start"]) < float(projected[idx - 1]["end"]):
+            mid = round(float(projected[idx]["start"]), 3)
+            projected[idx - 1]["end"] = max(round(float(projected[idx - 1]["start"]) + 0.06, 3), mid)
+            if float(projected[idx]["start"]) < float(projected[idx - 1]["end"]):
+                projected[idx]["start"] = float(projected[idx - 1]["end"])
+                projected[idx]["end"] = max(round(float(projected[idx]["start"]) + 0.08, 3), float(projected[idx]["end"]))
+    if projected and tot_dur > 0:
+        projected[-1]["end"] = round(min(tot_dur, max(float(projected[-1]["start"]) + 0.08, float(projected[-1]["end"]))), 3)
+
+    return healed_nar, projected
 
 
 def _atomic_write_json(target: Path, payload: Any) -> None:
@@ -2104,6 +3487,7 @@ def main() -> int:
     ap.add_argument("--in-place", action="store_true", help="Atomically update narration.json in place")
     ap.add_argument("--output", type=Path, default=None, help="Optional output path")
     ap.add_argument("--no-auto-polyphones", action="store_true", help="Disable Tier-1 <word|PINYIN> auto-injection")
+    ap.add_argument("--preserve-spoken-text", action="store_true", help="Lock spoken text/tts_text while healing cues/subtext to 100%% verbatim")
     args = ap.parse_args()
 
     terms: list[str] = list(args.term)
@@ -2117,6 +3501,7 @@ def main() -> int:
         doc,
         protected_terms=terms,
         auto_polyphones=not args.no_auto_polyphones,
+        preserve_spoken_text=args.preserve_spoken_text,
     )
     dst = args.narration.resolve() if args.in_place else (args.output.resolve() if args.output else None)
     if dst is not None:

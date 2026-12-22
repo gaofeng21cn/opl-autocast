@@ -279,20 +279,52 @@ export function caption(s: Stage, score: Score, t: number) {
     g.textAlign = "center";
     g.textBaseline = "middle";
     const primaryLine = c.text.replace(/\s*\r?\n\s*/g, " ").trim();
+    const badgeRaw = typeof c.langBadge === "string" ? c.langBadge.trim() : "";
+    const hasBadge = badgeRaw.length > 0;
     const maxWPrimary = s.width - 136;
     const maxWSub = s.width - 116;
     const primaryFam = '"PingFang SC","Noto Sans CJK SC",sans-serif';
-    const subFam = '"Avenir Next","Helvetica Neue","PingFang SC",sans-serif';
-    const yTop = s.height - 96;
-    const ySub = s.height - 50;
+    const subFam = '"Avenir Next","Helvetica Neue","PingFang SC","Noto Sans",sans-serif';
+    const badgeFam = '"Avenir Next","PingFang SC","Noto Sans CJK SC","Noto Sans",sans-serif';
+    const yBadge = s.height - 131;
+    const yTop = hasBadge ? s.height - 91 : s.height - 96;
+    const ySub = hasBadge ? s.height - 46 : s.height - 50;
 
     const dark = _sampleCaptionDarkCached(s, g, "bi", [yTop, ySub]);
+
+    let badgeHalfW = 0;
+    let badgeTopY = Infinity;
+    if (hasBadge) {
+      g.save();
+      g.shadowColor = "transparent";
+      g.shadowBlur = 0;
+      g.font = `600 13.5px ${badgeFam}`;
+      const mBadge = g.measureText(badgeRaw);
+      const padX = 11;
+      const pillH = 22;
+      const pillW = Math.ceil(mBadge.width) + padX * 2;
+      const x0 = Math.round(s.width / 2 - pillW / 2);
+      const y0 = Math.round(yBadge - pillH / 2);
+      g.fillStyle = dark ? "rgba(245, 223, 168, 0.14)" : "rgba(28, 56, 51, 0.10)";
+      g.strokeStyle = dark ? "rgba(245, 223, 168, 0.42)" : "rgba(28, 56, 51, 0.35)";
+      g.lineWidth = 1;
+      b_roundRect(g, x0, y0, pillW, pillH, 11);
+      g.fill();
+      g.stroke();
+      g.fillStyle = dark ? "#ebd297" : "#254a48";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText(badgeRaw, s.width / 2, yBadge + 0.5);
+      g.restore();
+      badgeHalfW = pillW / 2;
+      badgeTopY = y0;
+    }
 
     g.lineJoin = "round";
     g.shadowColor = dark ? "rgba(0,0,0,.44)" : "rgba(255,253,247,.90)";
     g.shadowBlur = 2;
 
-    const topPx = fitSingleCaptionFont(g, primaryLine, 31, 21, maxWPrimary, 700, primaryFam);
+    const topPx = fitSingleCaptionFont(g, primaryLine, hasBadge ? 30 : 31, 21, maxWPrimary, 700, primaryFam);
     g.font = `700 ${topPx}px ${primaryFam}`;
     const mTop = g.measureText(primaryLine);
     g.lineWidth = 5.2;
@@ -314,21 +346,27 @@ export function caption(s: Stage, score: Score, t: number) {
     g.shadowBlur = 0;
     const pad = 5.2 / 2 + 5;
     const left = Math.max(
+      badgeHalfW,
       Math.max(mTop.width / 2, mTop.actualBoundingBoxLeft),
       Math.max(mSub.width / 2, mSub.actualBoundingBoxLeft),
     ) + pad;
     const right = Math.max(
+      badgeHalfW,
       Math.max(mTop.width / 2, mTop.actualBoundingBoxRight),
       Math.max(mSub.width / 2, mSub.actualBoundingBoxRight),
     ) + pad;
-    const top = Math.min(yTop - Math.ceil(topPx * 0.62) - pad, yTop - mTop.actualBoundingBoxAscent - pad);
+    const top = Math.min(
+      badgeTopY,
+      yTop - Math.ceil(topPx * 0.62) - pad,
+      yTop - mTop.actualBoundingBoxAscent - pad,
+    );
     const bottom = Math.max(ySub + Math.ceil(subPx * 0.56) + pad, ySub + mSub.actualBoundingBoxDescent + pad);
     const rect = {
       x: s.width / 2 - left,
       y: top,
       w: left + right,
       h: bottom - top,
-      name: `${primaryLine}\n${subRaw}`,
+      name: hasBadge ? `[${badgeRaw}] ${primaryLine}\n${subRaw}` : `${primaryLine}\n${subRaw}`,
     };
     g.restore();
     return rect;

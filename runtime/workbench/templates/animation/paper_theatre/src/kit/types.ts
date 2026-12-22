@@ -87,6 +87,8 @@ export type Cue = {
   end: number;
   text: string;
   subtext?: string;
+  lang?: string;
+  langBadge?: string;
   speaker?: string;
   speakerLabel?: string;
   speakerAccent?: string;

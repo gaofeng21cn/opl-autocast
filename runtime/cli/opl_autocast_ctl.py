@@ -225,8 +225,17 @@ def cmd_audit_episode(args: argparse.Namespace) -> int:
 
     sys.path.insert(0, str(WORKBENCH_ROOT / "scripts"))
     import anti_ppt_gate as _apg
+    import chinese_prosody_lexicon as _cpl
 
     anti_ppt_rep = _apg.audit_project_anti_ppt(proj)
+    verbatim_violations: list[dict[str, Any]] = []
+    nar_cand = next((proj / r for r in ("preproduction/narration.json", "narration.json") if (proj / r).is_file()), None)
+    if nar_cand is not None:
+        srt_p = next((proj / r for r in ("subtitles.srt", "audio/subtitles.srt") if (proj / r).is_file()), None)
+        srt_txt = srt_p.read_text(encoding="utf-8", errors="ignore") if srt_p else None
+        verbatim_violations = _cpl.audit_timed_cues_and_srt_verbatim(
+            load_json(nar_cand), cues=cues, srt_text=srt_txt
+        )
 
     spans = [round(float(s["end"]) - float(s["start"]), 2) for s in shots]
     overlong_shots = [s["id"] for s, sp in zip(shots, spans) if sp >= 13.0]
@@ -235,6 +244,7 @@ def cmd_audit_episode(args: argparse.Namespace) -> int:
         and len(cues) >= len(shots)
         and not overlong_shots
         and dur >= lo_s
+        and not verbatim_violations
         and (anti_ppt_rep["ok"] or getattr(args, "allow_legacy_ppt", False))
     )
     report = {
@@ -249,6 +259,8 @@ def cmd_audit_episode(args: argparse.Namespace) -> int:
         "max_shot_span": max(spans) if spans else 0.0,
         "overlong_shots_ge_13s": overlong_shots,
         "cue_count": len(cues),
+        "verbatim_subtitles_ok": len(verbatim_violations) == 0,
+        "verbatim_violations": verbatim_violations,
         "anti_ppt": anti_ppt_rep,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -281,6 +293,8 @@ def cmd_polish_narration(args: argparse.Namespace) -> int:
         cmd.extend(["--output", str(args.output.resolve())])
     if args.no_auto_polyphones:
         cmd.append("--no-auto-polyphones")
+    if getattr(args, "preserve_spoken_text", False):
+        cmd.append("--preserve-spoken-text")
     cp = subprocess.run(cmd, text=True)
     return cp.returncode
 
@@ -525,6 +539,7 @@ def main() -> int:
     p_pol.add_argument("--in-place", action="store_true")
     p_pol.add_argument("--output", type=Path, default=None)
     p_pol.add_argument("--no-auto-polyphones", action="store_true")
+    p_pol.add_argument("--preserve-spoken-text", action="store_true")
     p_pol.set_defaults(func=cmd_polish_narration)
 
     p_zs = sub.add_parser("audit-zero-split")

@@ -103,6 +103,13 @@ def _visual_col_width(text: str) -> float:
     return cols
 
 
+_ANNOTATION_STRIP_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
+
+
+def _strip_tts_annotations(s: str) -> str:
+    return _ANNOTATION_STRIP_RE.sub(lambda m: m.group(1), s or "")
+
+
 def _normalize_segments(episode_spec: dict[str, Any]) -> list[dict[str, Any]]:
     raw_segs = (
         episode_spec.get("segments")
@@ -111,6 +118,9 @@ def _normalize_segments(episode_spec: dict[str, Any]) -> list[dict[str, Any]]:
         or episode_spec.get("shots")
         or []
     )
+    ep_lang = str(episode_spec.get("language") or "zh").strip().lower()
+    ep_is_yue = ep_lang in ("yue", "zh-yue", "cantonese")
+    ep_allow_non_verb = bool(episode_spec.get("allow_non_verbatim_cues")) or ep_is_yue
     out: list[dict[str, Any]] = []
     if isinstance(raw_segs, list) and raw_segs:
         for idx, seg in enumerate(raw_segs):
@@ -122,12 +132,32 @@ def _normalize_segments(episode_spec: dict[str, Any]) -> list[dict[str, Any]]:
                     or seg.get("line")
                     or ""
                 ).strip()
-                subtitle = str(
+                spoken_clean = _strip_tts_annotations(spoken).strip()
+                raw_sub = str(
                     seg.get("subtitle_text")
                     or seg.get("caption")
                     or seg.get("display_text")
-                    or spoken
+                    or spoken_clean
                 ).strip()
+                raw_sub_clean = _strip_tts_annotations(raw_sub).strip()
+                seg_lang = str(seg.get("lang") or ep_lang).strip().lower()
+                seg_allow_non_verb = (
+                    ep_allow_non_verb
+                    or bool(seg.get("allow_non_verbatim_cues"))
+                    or bool(seg.get("is_bilingual_translation"))
+                    or seg_lang in ("yue", "zh-yue", "cantonese")
+                )
+                if not seg_allow_non_verb and spoken_clean:
+                    sp_has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in spoken_clean)
+                    sb_has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in raw_sub_clean)
+                    # Same-language segment: replace abbreviated summary subtitles (<65% length) with verbatim spoken text,
+                    # while preserving explicit full-length subtitle_text so homophone Early Cutoff works cleanly.
+                    if sp_has_cjk == sb_has_cjk and (not raw_sub_clean or len(raw_sub_clean) < len(spoken_clean) * 0.65):
+                        subtitle = spoken_clean
+                    else:
+                        subtitle = raw_sub_clean or spoken_clean
+                else:
+                    subtitle = raw_sub_clean or spoken_clean
                 out.append(
                     {
                         "index": idx,
@@ -138,15 +168,17 @@ def _normalize_segments(episode_spec: dict[str, Any]) -> list[dict[str, Any]]:
                     }
                 )
             elif isinstance(seg, str) and seg.strip():
-                s = seg.strip()
-                out.append({"index": idx, "spoken_text": s, "subtitle_text": s, "pause_ms": 180, "duration_ms": None})
+                s = _strip_tts_annotations(seg.strip())
+                out.append({"index": idx, "spoken_text": seg.strip(), "subtitle_text": s, "pause_ms": 180, "duration_ms": None})
     if not out:
-        fallback = str(
-            episode_spec.get("script_text")
-            or episode_spec.get("title")
-            or episode_spec.get("item_id")
-            or "episode"
-        ).strip()
+        fallback = _strip_tts_annotations(
+            str(
+                episode_spec.get("script_text")
+                or episode_spec.get("title")
+                or episode_spec.get("item_id")
+                or "episode"
+            ).strip()
+        )
         out.append({"index": 0, "spoken_text": fallback, "subtitle_text": fallback, "pause_ms": 180, "duration_ms": None})
     return out
 
@@ -496,9 +528,18 @@ def verify_stage_invariants(
             if en_ms <= st_ms or st_ms < prev_end:
                 raise StageInvariantError(f"srt_non_monotonic_timestamp:cue={b_idx}")
             prev_end = en_ms
-            for cue_ln in lines[2:]:
+            cue_lines = lines[2:]
+            is_bi_two_tier = (
+                len(cue_lines) == 2
+                and any("\u4e00" <= ch <= "\u9fff" for ch in cue_lines[0])
+                and not any("\u4e00" <= ch <= "\u9fff" for ch in cue_lines[1])
+            )
+            for c_li, cue_ln in enumerate(cue_lines):
                 has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in cue_ln)
-                eff_max_cols = float(max_cue_cols) if has_cjk else max(float(max_cue_cols), 44.0)
+                if is_bi_two_tier:
+                    eff_max_cols = 36.0 if c_li == 0 else 54.0
+                else:
+                    eff_max_cols = float(max_cue_cols) if has_cjk else max(float(max_cue_cols), 44.0)
                 if _visual_col_width(cue_ln) > eff_max_cols:
                     raise StageInvariantError(f"srt_overwide_cue:{cue_ln}")
                 if _MID_WORD_COMMA_RE.search(cue_ln):
@@ -716,6 +757,17 @@ def _wrap_cue_lines(text: str, max_cols: int = 20) -> list[str]:
     if cur.strip():
         lines.append(cur.strip())
     return lines
+
+
+def _synthesize_deterministic_srt(cues: list[str], duration_ms: int) -> bytes:
+    n = max(1, len(cues))
+    per_ms = max(200, int(duration_ms) // n)
+    segs = [
+        {"index": i, "spoken_text": str(c), "subtitle_text": str(c), "pause_ms": 0, "duration_ms": per_ms}
+        for i, c in enumerate(cues or [" "])
+    ]
+    align_doc = emit_audio_alignment_doc(segs, max(400, int(duration_ms)))
+    return build_srt_from_alignment(align_doc)
 
 
 def _synthesize_deterministic_flac(duration_ms: int, digest_seed: str) -> bytes:

@@ -14,7 +14,7 @@ description: Coordinate VoxCPM2 18-language narration with 4D cross-sentence voi
    - 自动基于 `jieba`（`HMM=False`）清除词中错逗点（如 `自，己`、`的，` 裂口），按词界重切超长句，自动将超长双语字幕对拆分为 `<= 35.2 / 53.0` 宽度单元的 `bilingual_cues`，并在 `tts_text` 注入/规范化 220+ 高危多音字与轻声标签（如 `<龟兹|QIU1 CI2>`、`<作坊|ZUO1 FANG5>`、`<拓片|TA4 PIAN4>`）。
 2. **Step 2 — 零警告严格静态准入（`audit-narration --strict-warnings`）**：
    - 运行：`opl_autocast_ctl.py audit-narration --narration preproduction/narration.json --strict-warnings`
-   - 必须满足 `errors == []` 且 `warnings == []`：零未标高危多音字、零词中逗号、零英文 CMU `{...}` 花括号（`VoxCPM2` 原生 `{...}` 仅支持小写带调汉语拼音）、零“请听原声”第三方报幕套话、零平台风控违禁词。
+   - 必须满足 `errors == []` 且 `warnings == []`：**零非逐字同源字幕（`cues_not_verbatim_with_text` / `subtext_not_verbatim_with_text` == 0，中文 `cues` 与外语下行 `subtext` 必须 100% 逐字逐词忠实于配音 `text`，长句拆多条、绝不缩写改写）**、零未标高危多音字、零词中逗号、零英文 CMU `{...}` 花括号（`VoxCPM2` 原生 `{...}` 仅支持小写带调汉语拼音）、零“请听原声”第三方报幕套话、零平台风控违禁词。
 3. **Step 3 — 同语种 `ref_continuation` 锚定 + 整集连续多卡合成 + 4D 跨句连续性护栏**：
    - **纯外语剧集（`papercut_theatre_en`）**：绑定作者同声纹英文锚点 `voice_anchor_en_v1.wav` 与英文 `prompt_text`（自动剥离中文 `prompt_text`；`voxcpm_worker.py` 自动补齐拉丁 `prompt_text` 尾部空格 `" "` 防止词首粘连吞音）。
    - **多语混用外语子段**：自动启用 `auto_lang_continuation`，以同语种首句合格 `merge_prompt_cache` 锁定后续同语种句段共鸣与语速。

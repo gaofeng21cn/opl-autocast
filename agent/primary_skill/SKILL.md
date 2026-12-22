@@ -12,7 +12,8 @@ description: Universal general-science, humanities, mythology, and engineering 2
 1. **自由时长叙事与前置戏剧分镜契约（`autocast_storyboard/v2`）**：
    - 通过 [duration_profiles.json](../../contracts/duration_profiles.json) 原生支持 `short_explainer`（40–75s）、`narrative_chapter`（95–240s）与 `deep_documentary`（240–900s），单镜跨度控制在 `6.5–12.8s`（`< 13.0s` 硬上限）。
    - 编写 TypeScript 镜头前必须产出 `preproduction/storyboard.json`（含逐镜 `silent_read` 去字静音可见物理事件、`visual_mechanism`、`camera_mode` 与 `host_blocking`），以 10 套物理纸艺机关（`theatreDirector.ts`）为下限、自由程序化 Canvas2D 机关（`freeform_canvas:*`）为无上限探索空间，由 `anti_ppt_gate.py` 闭环拦截三栏 PPT 退化并计算实测 50 分制动态视觉报告（`qa/visual_review_report.json`）。
-2. **初稿文稿词法自愈与 220+ 多音字硬门禁（TTS 合成前必跑两步）**：
+2. **初稿文稿词法自愈、同语种字幕 100% 逐字同源与 220+ 多音字硬门禁（TTS 合成前必跑两步）**：
+   - **同语种配音字幕 100% 逐字逐词同源铁律**：编写 `narration.json` 时严禁手写与配音 `text` 措辞不一致的“摘要式/改写式字幕”！中文配音段 `cues` 必须 100% 逐字等于 `strip_annotations(text)`，英文及拉丁/西里尔/希腊外语配音段下行 `subtext` 必须 100% 逐词等于外语配音 `text`（长句一律拆成多条顺序字幕，严禁删字缩写或 `...` 截断；锁定音频的历史工程通过 `polish-narration --preserve-spoken-text` / `project_verbatim_cues_onto_timings` 零漂移重投影）。
    - **Step 1 自动润色自愈**：初稿写出后立即执行 `opl_autocast_ctl.py polish-narration --narration preproduction/narration.json --terms subtitle_terms.yaml --in-place`（底层 `chinese_prosody_lexicon.py`），自动基于 `jieba`（`HMM=False`）+ 领域复合词表（含 `意为/称为/名为/译为` 等跨字边界保护）清除词中误插逗点（如 `自，己`、`的，` 裂口），按词界重切超长从句，自动折行超长中英双语字幕对（`<= 35.2 / 53.0` 宽度单元），并在 `tts_text` 中自动注入/纠偏 220+ 高危多音字与轻声标签（如 `<龟兹|QIU1 CI2>`、`<拓片|TA4 PIAN4>`、`<作坊|ZUO1 FANG5>`、`<契约|QI4 YUE1>`、`<档案|DANG4 AN4>`），同时保持屏幕 `text` 与 `cues` 纯净无注音标记。
    - **Step 2 零警告严格准入**：合成前必须通过 `opl_autocast_ctl.py audit-narration --narration preproduction/narration.json --strict-warnings`（**0 errors, 0 warnings**），同时拦截未标注高危多音字、词中破词逗号、第三方录音报幕套话（`请听原声` / `先听某语`，强制第一人称多语主讲人语码切换）、裸英文缩写及平台风控违禁措辞。
 3. **四维跨句声线连续性与多语种同声纹锚定（根治英文/外语跨句变声与吞词）**：

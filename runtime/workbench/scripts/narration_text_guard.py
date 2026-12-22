@@ -13,11 +13,18 @@ from pathlib import Path
 from typing import Any
 
 from chinese_prosody_lexicon import (
+    KNOWN_INLINE_LANG_ORPHAN_SET,
+    KNOWN_INLINE_LANG_PREFIX_RE,
+    LATIN_VERBATIM_LANGS,
     POLYPHONE_LEXICON,
+    audit_timed_cues_and_srt_verbatim,
     detect_common_typos,
     detect_cross_cue_word_splits,
     detect_mid_word_punctuation_splits,
     find_unannotated_high_risk_polyphones,
+    is_alphabetic_subtext_verbatim,
+    is_latin_subtext_verbatim,
+    is_zh_cues_verbatim,
 )
 
 ANNOTATION_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
@@ -291,7 +298,7 @@ def audit_delivery_compliance(
     publish_dir: Path | None = None,
     project_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Audit all delivery copy, SRT subtitles, storyboard, manifest, and stage OCR source files before vault emission."""
+    """Audit all delivery copy, SRT subtitles, verbatim narration alignment, storyboard, manifest, and stage OCR source files before vault emission."""
     violations: list[dict[str, Any]] = []
     surfaces_checked: list[str] = []
 
@@ -330,6 +337,34 @@ def audit_delivery_compliance(
                 violations.extend(
                     audit_platform_compliance_text(jp.read_text(encoding="utf-8", errors="ignore"), surface=rel)
                 )
+
+        nar_p = next(
+            (project_dir / rel_n for rel_n in ("preproduction/narration.json", "narration.json") if (project_dir / rel_n).is_file()),
+            None,
+        )
+        if nar_p is not None:
+            try:
+                nar_doc = json.loads(nar_p.read_text(encoding="utf-8"))
+                sc_cues = None
+                if (project_dir / "score.json").is_file():
+                    sc_cues = json.loads((project_dir / "score.json").read_text(encoding="utf-8")).get("cues")
+                srt_cand = None
+                for sp in (
+                    [publish_dir / "subtitles.srt", publish_dir / "字幕.srt"] if (publish_dir and publish_dir.is_dir()) else []
+                ) + [project_dir / "subtitles.srt", project_dir / "audio/subtitles.srt"]:
+                    if sp.is_file():
+                        srt_cand = sp.read_text(encoding="utf-8", errors="ignore")
+                        break
+                surfaces_checked.append("verbatim_narration_alignment")
+                violations.extend(audit_timed_cues_and_srt_verbatim(nar_doc, cues=sc_cues, srt_text=srt_cand))
+            except Exception as exc:
+                violations.append({
+                    "surface": "verbatim_narration_alignment",
+                    "code": "verbatim_audit_error",
+                    "snippet": str(nar_p),
+                    "matched": "verbatim_audit_error",
+                    "message": f"逐字字幕对齐审计读取异常: {exc}",
+                })
 
     return {
         "schema": "platform_compliance_audit/v1",
@@ -640,15 +675,57 @@ def validate_narration_beats(
                         })
                         break
                 if not s_lang.startswith("zh") and not s_is_yue:
+                    pref_candidates = [
+                        str(seg.get("caption_text") or "").strip(),
+                        *(str(x.get("text") or "").strip() for x in (seg.get("bilingual_cues") or []) if isinstance(x, dict)),
+                        *(str(x.get("text") or "").strip() for x in (seg.get("cues_spec") or []) if isinstance(x, dict)),
+                    ]
+                    for pc in pref_candidates:
+                        if not pc:
+                            continue
+                        m_pref = KNOWN_INLINE_LANG_PREFIX_RE.match(pc)
+                        is_orphan_lang = pc.rstrip("：:") in KNOWN_INLINE_LANG_ORPHAN_SET
+                        if m_pref or is_orphan_lang:
+                            warnings.append({
+                                "beat": s_id,
+                                "code": "inline_language_prefix_in_caption",
+                                "snippet": pc[:48],
+                                "message": (
+                                    f"{s_id} 外语字幕行首含冗余语种前缀或孤立语种卡 {pc[:24]!r}；"
+                                    "请改用 lang_badge 博物馆自称微章（运行 polish-narration 可自动剥离并补齐）"
+                                ),
+                            })
+                            break
+                seg_allow_non_verb = bool(beat.get("allow_non_verbatim_cues") or seg.get("allow_non_verbatim_cues") or s_is_yue)
+                if not s_lang.startswith("zh") and not s_is_yue:
                     for comp_err in audit_platform_compliance_text(s_raw, surface=s_id):
                         errors.append({"beat": s_id, **comp_err})
                     _validate_foreign_unit(
                         s_id, s_raw, s_tts, normalize=normalize, errors=errors, warnings=warnings
                     )
+                    if not seg_allow_non_verb and (s_lang in LATIN_VERBATIM_LANGS or zh_len(s_raw) == 0):
+                        sub_cands: list[str] = []
+                        if isinstance(seg.get("bilingual_cues"), list) and seg["bilingual_cues"]:
+                            sub_cands = [str(x.get("subtext") or "") for x in seg["bilingual_cues"] if isinstance(x, dict)]
+                        elif isinstance(seg.get("cues_spec"), list) and seg["cues_spec"]:
+                            sub_cands = [str(x.get("subtext") or "") for x in seg["cues_spec"] if isinstance(x, dict)]
+                        elif seg.get("subtext"):
+                            sub_cands = [str(seg["subtext"])]
+                        if sub_cands and not is_alphabetic_subtext_verbatim(s_raw, sub_cands, lang=s_lang):
+                            errors.append({
+                                "beat": s_id,
+                                "code": "subtext_not_verbatim_with_text",
+                                "snippet": " ".join(sub_cands)[:72],
+                                "message": f"{s_id} 外语副字幕 subtext 与配音正文 text 非逐字一致（禁止缩写、改写或截断配音原词）",
+                            })
                 else:
                     sub_unit: dict[str, Any] = {"id": s_id, "text": s_raw, "tts_text": s_tts}
+                    if seg_allow_non_verb:
+                        sub_unit["allow_non_verbatim_cues"] = True
                     if isinstance(seg.get("cues"), list):
                         sub_unit["cues"] = seg["cues"]
+                    elif seg.get("caption_text") and not seg.get("subtext"):
+                        sub_unit["caption_text"] = seg["caption_text"]
                     sub_rep = validate_narration_beats(
                         [sub_unit],
                         normalize=normalize,
@@ -706,6 +783,19 @@ def validate_narration_beats(
             _validate_foreign_unit(
                 bid, raw_text, tts, normalize=normalize, errors=errors, warnings=warnings
             )
+            if not bool(beat.get("allow_non_verbatim_cues")):
+                b_subs: list[str] = []
+                for sk in ("cues_spec", "bilingual_cues"):
+                    if isinstance(beat.get(sk), list) and beat[sk]:
+                        b_subs = [str(x.get("subtext") or "") for x in beat[sk] if isinstance(x, dict)]
+                        break
+                if b_subs and not is_latin_subtext_verbatim(raw_text, b_subs):
+                    errors.append({
+                        "beat": bid,
+                        "code": "subtext_not_verbatim_with_text",
+                        "snippet": " ".join(b_subs)[:72],
+                        "message": f"{bid} 外语副字幕 subtext 与配音正文 text 非逐字一致（禁止缩写、改写或截断配音原词）",
+                    })
             continue
 
         zlen = zh_len(raw_text)
@@ -763,10 +853,18 @@ def validate_narration_beats(
                 "message": f"{bid} 词内误插逗号劈裂完整词汇“{mws['word']}”（{mws['snippet']!r}），会导致配音半词断气；请移除词内逗号或在完整词语边界断句",
             })
 
-        # 2c-3. Block cross-cue word splits inside beat/segment `cues` before SRT generation
+        # 2c-3. Block cross-cue word splits & non-verbatim paraphrasing inside beat/segment `cues`
         if isinstance(beat.get("cues"), list) and beat["cues"]:
+            cue_strs = [str(c) for c in beat["cues"]]
+            if not b_is_yue and not bool(beat.get("allow_non_verbatim_cues")) and not is_zh_cues_verbatim(raw_text, cue_strs):
+                errors.append({
+                    "beat": bid,
+                    "code": "cues_not_verbatim_with_text",
+                    "snippet": " / ".join(cue_strs)[:72],
+                    "message": f"{bid} 中文字幕 cues 与配音正文 text 非逐字一致（禁止摘要改写或删减半句，须与配音 100% 逐字对齐）",
+                })
             for cs in detect_cross_cue_word_splits(
-                [str(c) for c in beat["cues"]], protected_terms, source_text=raw_text
+                cue_strs, protected_terms, source_text=raw_text
             )[:3]:
                 errors.append({
                     "beat": bid,
@@ -775,6 +873,19 @@ def validate_narration_beats(
                     "snippet": cs["snippet"],
                     "message": f"{bid} 字幕跨行劈裂词汇“{cs['word']}”（{cs['snippet']!r}）；请按完整词界切分字幕",
                 })
+        elif (
+            not b_is_yue
+            and not bool(beat.get("allow_non_verbatim_cues"))
+            and beat.get("caption_text")
+            and not beat.get("subtext")
+            and not is_zh_cues_verbatim(raw_text, str(beat["caption_text"]))
+        ):
+            errors.append({
+                "beat": bid,
+                "code": "cues_not_verbatim_with_text",
+                "snippet": str(beat["caption_text"])[:72],
+                "message": f"{bid} 中文字幕 caption_text 与配音正文 text 非逐字一致",
+            })
 
         # 2d. Block known wrong-tone pinyin annotations across clinical & humanities polyphone lexicon
         for m_ann in ANNOTATION_RE.finditer(tts):

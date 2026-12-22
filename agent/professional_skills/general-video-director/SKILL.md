@@ -32,6 +32,7 @@ description: Design theatrical 2.5D papercut storyboards (`autocast_storyboard/v
 - 严禁 `bi % 3` 机械套用“左纸偶 + 中小图 + 右两张大 ChecklistCard”三栏幻灯片（`ChecklistCard` 全片占比 `<= 20%`，严禁相邻两镜连续出现，严禁跨镜复制卡片文字）。
 - 需要命名局部结构或史料锚点时，使用紧贴物体的短签 `drawAnchoredObjectTag`（宽 `<= 336px` + 指向道具实体部位的引线），在 `?clean=1` 纯净审片模式下自动退隐。
 - 严禁用 `AUTO_SUBSHOTS` + `shots.find(...)` 克隆同一个 `render(c)` 伪造分镜切分；长句拆镜必须赋予前后两镜截然不同的景别、机位或机关推进阶段。
+- **同语种配音与字幕 100% 逐字逐词同源（严禁把字幕写成摘要稿）**：在 `narration.json` 中，中文配音段的 `cues` 必须与 `strip_annotations(text)` 100% 逐字一致，外语配音段的下行 `subtext` 必须与外语配音 `text` 100% 逐词一致（严禁改写句式、省略半句、缩写短语或 `...` 截词；超长句必须拆分为多条连续字幕顺序滚动）。
 
 - 制作总则：[production-policy.md](../../policies/production-policy.md)
 - 剪纸技法与 API 手册：[02_立体剪纸剧场代码动画技法.md](../../../runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md)

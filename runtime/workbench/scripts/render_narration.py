@@ -845,9 +845,11 @@ def synthesize(
                     rel_timings.append({
                         "sub_id": sub["sub_id"],
                         "lang": sub["lang"],
+                        "lang_badge": sub.get("lang_badge"),
                         "text": sub["text"],
                         "subtext": sub.get("subtext"),
                         "caption_text": sub.get("caption_text"),
+                        "bilingual_cues": sub.get("bilingual_cues"),
                         "rel_start": s_row["placed_at"],
                         "rel_end": s_row["placed_end"],
                     })
