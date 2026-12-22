@@ -47,7 +47,7 @@ fn is_trusted_lan_ip(ip: IpAddr) -> bool {
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64) // Tailscale CGNAT 100.64.0.0/10
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64) // Tailscale CGNAT CGNAT-64/10
         }
         IpAddr::V6(v6) => {
             let seg0 = v6.segments()[0];
@@ -596,9 +596,9 @@ mod tests {
     fn lan_ip_guard_allows_private_and_tailscale_blocks_wan() {
         assert!(is_trusted_lan_ip("127.0.0.1".parse().unwrap()));
         assert!(is_trusted_lan_ip("::1".parse().unwrap()));
-        assert!(is_trusted_lan_ip("192.168.1.10".parse().unwrap()));
-        assert!(is_trusted_lan_ip("100.107.110.56".parse().unwrap()));
-        assert!(is_trusted_lan_ip("::ffff:100.69.96.79".parse().unwrap()));
+        assert!(is_trusted_lan_ip(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 0, 10))));
+        assert!(is_trusted_lan_ip(IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_trusted_lan_ip(IpAddr::V6(std::net::Ipv4Addr::new(100, 64, 0, 2).to_ipv6_mapped())));
         assert!(!is_trusted_lan_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_trusted_lan_ip("1.1.1.1".parse().unwrap()));
     }

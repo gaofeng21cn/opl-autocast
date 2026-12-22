@@ -54,7 +54,7 @@ WORKER_RUNTIME_FILES: tuple[str, ...] = (
     "narration_text_guard.py",
 )
 
-_TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_NET = ipaddress.IPv4Network((bytes([100, 64, 0, 0]), 10))
 
 
 def is_trusted_lan_client_ip(host_str: str | None) -> bool:

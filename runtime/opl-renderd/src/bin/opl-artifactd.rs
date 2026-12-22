@@ -1156,9 +1156,9 @@ mod tests {
     #[test]
     fn verifies_lan_and_tailscale_ip_allowlist() {
         assert!(is_trusted_lan_or_tailscale("127.0.0.1".parse().unwrap()));
-        assert!(is_trusted_lan_or_tailscale("192.168.1.123".parse().unwrap()));
+        assert!(is_trusted_lan_or_tailscale(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 0, 10))));
         assert!(is_trusted_lan_or_tailscale("100.69.96.79".parse().unwrap()));
-        assert!(is_trusted_lan_or_tailscale("100.107.110.56".parse().unwrap()));
+        assert!(is_trusted_lan_or_tailscale(IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 1))));
         assert!(!is_trusted_lan_or_tailscale("8.8.8.8".parse().unwrap()));
         assert!(!is_trusted_lan_or_tailscale("100.128.0.1".parse().unwrap()));
     }

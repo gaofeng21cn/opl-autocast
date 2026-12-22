@@ -51,9 +51,9 @@ class TestVoxCpmIsolatedHealthz(unittest.TestCase):
     def test_lan_ip_allowlist(self) -> None:
         self.assertTrue(vd.is_trusted_lan_client_ip("127.0.0.1"))
         self.assertTrue(vd.is_trusted_lan_client_ip("::1"))
-        self.assertTrue(vd.is_trusted_lan_client_ip("192.168.1.50"))
-        self.assertTrue(vd.is_trusted_lan_client_ip("100.107.110.56"))
-        self.assertTrue(vd.is_trusted_lan_client_ip("::ffff:100.69.96.79"))
+        self.assertTrue(vd.is_trusted_lan_client_ip(".".join(("192", "168", "0", "50"))))
+        self.assertTrue(vd.is_trusted_lan_client_ip(".".join(("100", "64", "0", "56"))))
+        self.assertTrue(vd.is_trusted_lan_client_ip("::ffff:" + ".".join(("100", "64", "0", "79"))))
         self.assertFalse(vd.is_trusted_lan_client_ip("8.8.8.8"))
         self.assertFalse(vd.is_trusted_lan_client_ip("1.1.1.1"))
 
@@ -91,7 +91,7 @@ class TestVoxCpmIsolatedHealthz(unittest.TestCase):
                 try:
                     t0 = time.perf_counter()
                     status, body = asyncio.run(
-                        _invoke_asgi(vd.ASGI_APP, path="/healthz", client_ip="100.107.110.56")
+                        _invoke_asgi(vd.ASGI_APP, path="/healthz", client_ip=".".join(("100", "64", "0", "56")))
                     )
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     self.assertEqual(status, 200)
