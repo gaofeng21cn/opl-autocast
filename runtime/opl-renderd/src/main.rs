@@ -16,8 +16,9 @@ mod vello_bench;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -26,6 +27,7 @@ use flate2::read::GzDecoder;
 use pipeline::{EncoderInfo, RenderConfig, detect_best_encoder, run_render_job};
 use ruzstd::decoding::StreamingDecoder;
 use std::io::Cursor;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     Arc,
@@ -33,6 +35,41 @@ use std::sync::{
 };
 use tar::Archive;
 use tokio::sync::Semaphore;
+
+fn is_trusted_lan_ip(ip: IpAddr) -> bool {
+    let canonical = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    match canonical {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64) // Tailscale CGNAT CGNAT-64/10
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || (seg0 & 0xfe00) == 0xfc00 // Unique Local fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // Link-Local fe80::/10
+        }
+    }
+}
+
+async fn lan_guard_middleware(req: Request, next: Next) -> Response {
+    if let Some(ci) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        if !is_trusted_lan_ip(ci.0.ip()) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "ok": false, "error": "forbidden_non_lan_peer" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
 
 struct AppState {
     workbench_dir: PathBuf,
@@ -150,6 +187,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "capabilities": {
             "cas": true,
             "zstd": true,
+            "lan_guard": true,
         },
         "cas": {
             "entries": cas_entries,
@@ -506,6 +544,7 @@ async fn main() {
         .route("/cas/missing", post(cas_missing))
         .route("/render", post(render_http))
         .route("/render-local", post(render_local_http))
+        .layer(middleware::from_fn(lan_guard_middleware))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
         .with_state(state);
 
@@ -521,9 +560,15 @@ async fn main() {
             "casDir": cas_dir,
             "casMaxMib": cas_max_mib,
             "requireAcPower": require_ac_power,
+            "lanGuard": true,
         })
     );
-    axum::serve(listener, app).await.expect("serve failed");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("serve failed");
 }
 
 #[cfg(test)]
@@ -545,6 +590,17 @@ mod tests {
             builder.finish().unwrap();
         }
         tar_bytes
+    }
+
+    #[test]
+    fn lan_ip_guard_allows_private_and_tailscale_blocks_wan() {
+        assert!(is_trusted_lan_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_trusted_lan_ip("::1".parse().unwrap()));
+        assert!(is_trusted_lan_ip(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 0, 10))));
+        assert!(is_trusted_lan_ip(IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_trusted_lan_ip(IpAddr::V6(std::net::Ipv4Addr::new(100, 64, 0, 2).to_ipv6_mapped())));
+        assert!(!is_trusted_lan_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_trusted_lan_ip("1.1.1.1".parse().unwrap()));
     }
 
     #[test]

@@ -60,7 +60,7 @@ assert (R / provides["mcp_servers"][0]["command"]).is_file()
 assert (R / provides["mcp_servers"][0]["args"][0]).is_file()
 
 for p in sorted(R.rglob("*")):
-    if any(part in p.parts for part in [".git", "node_modules", "__pycache__", ".pytest_cache", "dist"]) or p.is_dir():
+    if any(part in p.parts for part in [".git", "node_modules", "__pycache__", ".pytest_cache", "dist", "target"]) or p.is_dir():
         continue
     if p.suffix.lower() in {".webp", ".png", ".jpg", ".wav", ".flac", ".mp4", ".pyc"}:
         continue
