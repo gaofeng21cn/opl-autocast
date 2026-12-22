@@ -136,9 +136,17 @@ async function handleJobSocket(sock, cfg) {
     finishReject(err instanceof Error ? err : new Error(String(err)));
   }
 
-  sock.on('error', failJob);
+  sock.on('error', (err) => {
+    if (nextToWrite >= frames) {
+      finishResolve();
+    } else {
+      failJob(err);
+    }
+  });
   sock.on('close', () => {
-    if (nextToWrite < frames && !aborted) {
+    if (nextToWrite >= frames) {
+      finishResolve();
+    } else if (!aborted) {
       failJob(new Error('client_socket_closed_early'));
     }
   });
@@ -181,7 +189,10 @@ async function handleJobSocket(sock, cfg) {
         dispatch();
       }
       if (!aborted && nextToWrite >= frames) {
-        sock.end(() => finishResolve());
+        try {
+          sock.end();
+        } catch {}
+        finishResolve();
       } else {
         dispatch();
       }
@@ -189,6 +200,9 @@ async function handleJobSocket(sock, cfg) {
       failJob(e);
     } finally {
       writing = false;
+      if (!aborted && nextToWrite < frames && buffered.has(nextToWrite)) {
+        void drainFrames();
+      }
     }
   }
 
