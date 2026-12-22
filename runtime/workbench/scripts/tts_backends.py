@@ -90,7 +90,8 @@ def _concat_float32_chunks(chunks: list[Any]) -> Any:
 
 def probe_tts_backends(python_exe: str | Path | None = None) -> dict[str, Any]:
     """Truthfully detect installed optional TTS backend wheels in the target Python runtime."""
-    if python_exe and Path(python_exe).resolve() != Path(sys.executable).resolve():
+    # Compare abspath (NOT resolve()) because uv/venv interpreters symlink to the same base CPython binary.
+    if python_exe and os.path.abspath(str(python_exe)) != os.path.abspath(sys.executable):
         import json
         import subprocess
 
