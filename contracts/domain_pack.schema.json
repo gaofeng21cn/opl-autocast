@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OPL AutoCast DomainPack Schema",
+  "description": "Declarative domain specialization plugin for the unified opl-autocast engine.",
+  "type": "object",
+  "required": ["schema", "id", "package_id", "presenter", "sound_palette", "asset_library"],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "opl.autocast.domain_pack.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*$"
+    },
+    "package_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*$"
+    },
+    "display_name": {
+      "type": "object",
+      "properties": {
+        "zh-CN": { "type": "string" },
+        "en-US": { "type": "string" }
+      }
+    },
+    "presenter": {
+      "type": "object",
+      "required": ["actor_id", "desk_image_id", "fullbody_image_id"],
+      "properties": {
+        "actor_id": { "type": "string" },
+        "display_name": { "type": "string" },
+        "desk_image_id": { "type": "string" },
+        "fullbody_image_id": { "type": "string" },
+        "role_aliases": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "sound_palette": {
+      "type": "object",
+      "required": ["preferred_voice_profile", "reference_audio"],
+      "properties": {
+        "preferred_voice_profile": { "type": "string" },
+        "reference_audio": { "type": "string" },
+        "cfg_value": { "type": "number" },
+        "loudness_lufs": { "type": "number" },
+        "gap_seconds": { "type": "number" }
+      }
+    },
+    "asset_library": {
+      "type": "object",
+      "required": ["package_id", "catalog_format"],
+      "properties": {
+        "package_id": { "type": "string" },
+        "catalog_format": {
+          "type": "string",
+          "enum": ["json", "jsonl", "auto"]
+        },
+        "env_var": { "type": "string" },
+        "repository": { "type": "string" },
+        "taxonomy_path": { "type": "string" }
+      }
+    },
+    "cover_theme": {
+      "type": "object",
+      "properties": {
+        "palette_family": {
+          "type": "string",
+          "enum": ["editorial", "clinical"]
+        },
+        "default_signature": { "type": "string" },
+        "bilingual_signature": { "type": "string" }
+      }
+    },
+    "compliance_pack_path": {
+      "type": "string"
+    },
+    "miniapp": {
+      "type": "object",
+      "properties": {
+        "workspace_namespace": { "type": "string" },
+        "data_schema": { "type": "string" },
+        "note_schema": { "type": "string" }
+      }
+    }
+  },
+  "additionalProperties": true
+}

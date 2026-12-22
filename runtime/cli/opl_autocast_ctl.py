@@ -570,8 +570,151 @@ def main() -> int:
     p_em.add_argument("--skip-compliance-gate", action="store_true", help="Bypass platform moderation & OCR compliance gate")
     p_em.set_defaults(func=cmd_emit_vault_bundle)
 
+    p_cd = sub.add_parser("compile-digest", help="Contract A: compile Early Cutoff per-stage effective digests")
+    p_cd.add_argument("--spec", type=Path, required=True, help="Path to episode_spec JSON")
+    p_cd.add_argument("--stage", choices=("audio", "srt", "video", "cover"), default=None)
+    p_cd.add_argument("--domain-pack", default="", help="Domain pack ID or path to domain_pack.json")
+    p_cd.set_defaults(func=cmd_compile_digest)
+
+    p_ms = sub.add_parser("materialize-stage", help="Contract A: materialize one stage (audio|srt|video|cover)")
+    p_ms.add_argument("--stage", choices=("audio", "srt", "video", "cover"), default=None)
+    p_ms.add_argument("--request", type=Path, default=None, help="Path to StageRequest JSON")
+    p_ms.add_argument("--spec", type=Path, default=None, help="Path to episode_spec JSON")
+    p_ms.add_argument("--work-dir", type=Path, default=None)
+    p_ms.add_argument("--domain-pack", default="")
+    p_ms.add_argument("--upstream-audio", type=Path, default=None)
+    p_ms.add_argument("--upstream-srt", type=Path, default=None)
+    p_ms.set_defaults(func=cmd_materialize_stage)
+
+    p_vs = sub.add_parser("verify-stage", help="Contract A: fail-closed stage invariant check")
+    p_vs.add_argument("--stage", choices=("audio", "srt", "video", "cover"), required=True)
+    p_vs.add_argument("--artifact", type=Path, required=True)
+    p_vs.add_argument("--expected-duration-ms", type=int, default=None)
+    p_vs.set_defaults(func=cmd_verify_stage)
+
+    p_cc = sub.add_parser("compose-cover", help="Compose 1440x1080 4:3 editorial cover parameterized by DomainPack")
+    p_cc.add_argument("--series-id", required=True)
+    p_cc.add_argument("--episode-id", required=True)
+    p_cc.add_argument("--series-title", default="")
+    p_cc.add_argument("--number", type=int, default=1)
+    p_cc.add_argument("--xhs-title", required=True)
+    p_cc.add_argument("--full-title", default="")
+    p_cc.add_argument("--output", type=Path, required=True)
+    p_cc.add_argument("--domain-pack", default="")
+    p_cc.set_defaults(func=cmd_compose_cover)
+
+    p_sm = sub.add_parser("run-season-manifest", help="Compile or materialize a declarative season manifest JSON")
+    p_sm.add_argument("--manifest", type=Path, required=True)
+    p_sm.add_argument("--work-root", type=Path, default=None)
+    p_sm.add_argument("--digest-only", action="store_true")
+    p_sm.set_defaults(func=cmd_run_season_manifest)
+
     args = ap.parse_args()
     return int(args.func(args))
+
+
+def _load_v3_primitives() -> Any:
+    scripts_dir = str(WORKBENCH_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import v3_stage_primitives as _v3p
+    return _v3p
+
+
+def cmd_compile_digest(args: argparse.Namespace) -> int:
+    _v3p = _load_v3_primitives()
+    spec = load_json(args.spec.resolve())
+    dp = args.domain_pack.strip() or None
+    res = _v3p.compile_effective_digest(spec, stage=args.stage, domain_pack=dp)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_materialize_stage(args: argparse.Namespace) -> int:
+    _v3p = _load_v3_primitives()
+    dp = args.domain_pack.strip() or None
+    if args.request:
+        req = load_json(args.request.resolve())
+        res = _v3p.materialize_stage(req, domain_pack=dp)
+    else:
+        if not args.stage or not args.spec or not args.work_dir:
+            raise ValueError("Provide either --request <json> or (--stage, --spec, --work-dir)")
+        spec = load_json(args.spec.resolve())
+        up: dict[str, Path] = {}
+        if args.upstream_audio:
+            up["audio"] = args.upstream_audio.resolve()
+        if args.upstream_srt:
+            up["srt"] = args.upstream_srt.resolve()
+        res = _v3p.materialize_stage(args.stage, spec, args.work_dir.resolve(), upstream_artifacts=up, domain_pack=dp)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_verify_stage(args: argparse.Namespace) -> int:
+    _v3p = _load_v3_primitives()
+    res = _v3p.verify_stage_invariants(
+        args.stage,
+        args.artifact.resolve(),
+        expected_duration_ms=args.expected_duration_ms,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_compose_cover(args: argparse.Namespace) -> int:
+    scripts_dir = str(WORKBENCH_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import compose_episode_cover as _cec
+    res = _cec.compose_episode_cover(
+        series_id=args.series_id,
+        episode_id=args.episode_id,
+        series_title=args.series_title or args.series_id,
+        ep_num=args.number,
+        xhs_title=args.xhs_title,
+        full_title=args.full_title or args.xhs_title,
+        out_jpg=args.output.resolve(),
+        domain_pack=args.domain_pack.strip() or None,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_run_season_manifest(args: argparse.Namespace) -> int:
+    _v3p = _load_v3_primitives()
+    manifest_doc = load_json(args.manifest.resolve())
+    dp = manifest_doc.get("domain_pack_id") or None
+    episodes = manifest_doc.get("episodes") or []
+    results: list[dict[str, Any]] = []
+    for ep in episodes:
+        spec = dict(ep)
+        spec.setdefault("series_id", manifest_doc.get("series_id", "season_s01"))
+        spec.setdefault("series_display_name", manifest_doc.get("series_display_name", ""))
+        spec.setdefault("owner_account_id", manifest_doc.get("owner_account_id", "standalone"))
+        if args.digest_only or args.work_root is None:
+            dig = _v3p.compile_effective_digest(spec, domain_pack=dp)
+            results.append({"item_id": spec.get("item_id"), "digests": dig["stage_digests"], "compliance_ok": dig["compliance_ok"]})
+        else:
+            ep_root = args.work_root.resolve() / str(spec.get("item_id") or f"ep_{len(results)+1:02d}")
+            r_aud = _v3p.materialize_stage("audio", spec, ep_root / "audio", domain_pack=dp)
+            r_srt = _v3p.materialize_stage("srt", spec, ep_root / "srt", upstream_artifacts={"audio": r_aud["output_path"]}, domain_pack=dp)
+            r_vid = _v3p.materialize_stage("video", spec, ep_root / "video", upstream_artifacts={"audio": r_aud["output_path"], "srt": r_srt["output_path"]}, domain_pack=dp)
+            r_cov = _v3p.materialize_stage("cover", spec, ep_root / "cover", domain_pack=dp)
+            results.append({
+                "item_id": spec.get("item_id"),
+                "audio": r_aud["output_path"],
+                "srt": r_srt["output_path"],
+                "video": r_vid["output_path"],
+                "cover": r_cov["output_path"],
+            })
+    print(json.dumps({
+        "ok": True,
+        "schema": manifest_doc.get("schema", "opl.season_manifest.v1"),
+        "series_id": manifest_doc.get("series_id"),
+        "episode_count": len(results),
+        "episodes": results,
+    }, ensure_ascii=False, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
