@@ -1536,18 +1536,43 @@ def dispatch_episode_buckets_across_pool(
                         pass
 
         daemon_payloads: dict[int, dict[str, Any]] = {}
+        local_mps_anchor_root = Path.home() / "ai/voxcpm-remote"
+        local_mps_rt_root = Path.home() / "ai/voxcpm-test"
+        local_mps_model_root = local_mps_rt_root / "models/VoxCPM2"
         for node, s_idx, tmpl_set, sh_items in shard_tasks:
-            patched_items = [{**it, "output": f"{remote_dir}/{it['key']}.wav"} for it in sh_items]
-            remote_settings: dict[str, Any] = {
-                **tmpl_set,
-                "device": "cuda",
-                "runtime_root": REMOTE_VOXCPM_ROOT,
-                "model_root": REMOTE_MODEL_ROOT,
-                "reference": remote_wav_mapper(tmpl_set.get("reference"))
-                or f"{REMOTE_VOXCPM_ROOT}/voice_reference_prosody_v2.wav",
-            }
-            if tmpl_set.get("prompt_wav_path"):
-                remote_settings["prompt_wav_path"] = remote_wav_mapper(tmpl_set["prompt_wav_path"])
+            is_mps_node = node.ssh_alias in ("local", "127.0.0.1") or "mps" in node.gpu_name.lower()
+            out_base = f"/tmp/opl_voxcpm_mps_runs/{wave_slug}" if is_mps_node else remote_dir
+            patched_items = [{**it, "output": f"{out_base}/{it['key']}.wav"} for it in sh_items]
+            if is_mps_node:
+                raw_ref = tmpl_set.get("reference")
+                local_ref = (
+                    str(Path(raw_ref))
+                    if (raw_ref and Path(str(raw_ref)).is_file())
+                    else str(local_mps_anchor_root / Path(str(raw_ref or "voice_reference_prosody_v2.wav")).name)
+                )
+                remote_settings: dict[str, Any] = {
+                    **tmpl_set,
+                    "device": "mps",
+                    "runtime_root": str(local_mps_rt_root),
+                    "model_root": str(local_mps_model_root),
+                    "reference": local_ref,
+                }
+                if tmpl_set.get("prompt_wav_path"):
+                    raw_pw = str(tmpl_set["prompt_wav_path"])
+                    remote_settings["prompt_wav_path"] = (
+                        raw_pw if Path(raw_pw).is_file() else str(local_mps_anchor_root / Path(raw_pw).name)
+                    )
+            else:
+                remote_settings = {
+                    **tmpl_set,
+                    "device": "cuda",
+                    "runtime_root": REMOTE_VOXCPM_ROOT,
+                    "model_root": REMOTE_MODEL_ROOT,
+                    "reference": remote_wav_mapper(tmpl_set.get("reference"))
+                    or f"{REMOTE_VOXCPM_ROOT}/voice_reference_prosody_v2.wav",
+                }
+                if tmpl_set.get("prompt_wav_path"):
+                    remote_settings["prompt_wav_path"] = remote_wav_mapper(tmpl_set["prompt_wav_path"])
             payload_doc = {**remote_settings, "beats": patched_items}
             daemon_payloads[s_idx] = payload_doc
             job_file = tmp_stage / f"job_shard_{node.node_id}_{s_idx}.json"
