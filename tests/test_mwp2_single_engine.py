@@ -356,6 +356,18 @@ class TestMwp2SingleEngine(unittest.TestCase):
             self.assertEqual(attempts, 1)
             self.assertEqual(waves, 1)
             self.assertEqual(len(seq_be.batch_calls[0]), 1)
+
+    def test_probe_tts_backends_distinguishes_symlinked_venv_python(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_venv_py = Path(td) / "python"
+            os.symlink(sys.executable, fake_venv_py)
+            fake_out = json.dumps({m: (m in ("nanovllm_voxcpm", "flash_attn")) for m in tb._PROBE_MODULES})
+            fake_cp = subprocess.CompletedProcess(args=[str(fake_venv_py)], returncode=0, stdout=fake_out, stderr="")
+            with mock.patch.object(subprocess, "run", return_value=fake_cp) as m_run:
+                res = tb.probe_tts_backends(fake_venv_py)
+            self.assertEqual(m_run.call_count, 1)
+            self.assertEqual(res["available_backends"], ["nano_vllm"])
+            self.assertTrue(res["capabilities"]["nano_vllm"]["ready"])
         # Verify torch=None safety in voxcpm_worker._sync_device when optional numpy/runtime deps are installed
         if vw is not None:
             vw._sync_device(None, "mps")
