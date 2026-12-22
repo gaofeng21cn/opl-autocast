@@ -425,7 +425,9 @@ def apply_fir_filter(audio: np.ndarray, fir: np.ndarray) -> np.ndarray:
     return np.convolve(audio, fir, mode="same")
 
 
-_VOCATIVE_DR_MIE_HEAD_RE = re.compile(r"(?i)^[诶哎喂嗨噢哦呀嗯哈嘿，,、\s]{0,6}Dr\.?\s*咩(?:\s*Pro)?")
+_VOCATIVE_DR_MIE_HEAD_RE = re.compile(
+    r"(?i)^(?P<prefix>[诶哎喂嗨噢哦呀嗯哈嘿，,、\s]{0,6}|(?:大家好[，,、\s]*)?(?:我是|欢迎来到|今天|但|这里是)\s*)(?:Dr\.?|Doctor)\s*咩(?:\s*Pro)?"
+)
 
 
 def coalesce_vocative_honorific_pause(
@@ -436,22 +438,27 @@ def coalesce_vocative_honorific_pause(
     max_allowed_gap_ms: float = 26.0,
     target_gap_ms: float = 12.0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Compact any stochastic intra-name gap (>26ms) between 'doctor' and '咩' in vocative openings (`Dr.咩，...`)."""
+    """Compact any stochastic intra-name gap (>26ms) between 'doctor' and '咩' in vocative/greeting openings (`Dr.咩，...`, `我是Dr.咩...`, `欢迎来到Dr.咩Pro...`)."""
     arr = np.asarray(audio, dtype=np.float64).reshape(-1)
     clean_txt = _BRACE_NOTE_RE.sub("", str(text or "")).strip()
-    if arr.size < int(0.45 * sr) or sr <= 0 or not _VOCATIVE_DR_MIE_HEAD_RE.match(clean_txt):
+    m_head = _VOCATIVE_DR_MIE_HEAD_RE.match(clean_txt)
+    if arr.size < int(0.45 * sr) or sr <= 0 or m_head is None:
         return arr, {"coalesced": False}
 
-    # Analyze fine-grained speech islands (min_pause_ms=28) across the opening 1.25s of the utterance
-    scan_end = min(arr.size, int(round(1.35 * sr)))
+    prefix_cjk = len(_CJK_CHAR_RE.findall(m_head.group("prefix") or ""))
+    extra_s = max(0, prefix_cjk - 1) * 0.22 if prefix_cjk > 1 else 0.0
+    scan_end = min(arr.size, int(round((1.38 + extra_s + (0.20 if prefix_cjk >= 2 else 0.0)) * sr)))
     sub = arr[:scan_end]
     islands = segment_speech_and_pause_islands(sub, sr, min_pause_ms=26, rel_db_below_speech=21.0)
     speech_idxs = [i for i, (k, _st, _en) in enumerate(islands) if k == "speech"]
     if len(speech_idxs) < 2:
         return arr, {"coalesced": False}
 
-    # Check consecutive speech-pause-speech triples inside the opening honorific window (<0.95s after voice onset)
+    # Check consecutive speech-pause-speech triples inside the opening honorific window
     onset_sample = islands[speech_idxs[0]][1]
+    rel_lo = 0.18 + (max(0, prefix_cjk - 1) * 0.12 if prefix_cjk >= 2 else 0.0)
+    rel_hi = 0.74 + (prefix_cjk * 0.22 if prefix_cjk >= 2 else 0.0)
+    dur_a_hi = 0.70 + (prefix_cjk * 0.22 if prefix_cjk >= 2 else 0.0)
     for pos_i in range(len(speech_idxs) - 1):
         idx_a = speech_idxs[pos_i]
         idx_b = speech_idxs[pos_i + 1]
@@ -464,8 +471,8 @@ def coalesce_vocative_honorific_pause(
         dur_a_s = (en_a - st_a) / float(sr)
         dur_b_s = (en_b - st_b) / float(sr)
         gap_ms = ((en_p - st_p) / float(sr)) * 1000.0
-        # "doctor" (or "诶，doctor") spans ~0.22-0.68s before "咩" (>=0.10s), with any spurious internal gap 28..240ms
-        if 0.20 <= rel_gap_start_s <= 0.72 and 0.18 <= dur_a_s <= 0.68 and dur_b_s >= 0.10 and max_allowed_gap_ms < gap_ms <= 250.0:
+        # "doctor" (or greeting + "doctor") spans before "咩" (>=0.10s), with any spurious internal gap 27..250ms
+        if rel_lo <= rel_gap_start_s <= rel_hi and 0.16 <= dur_a_s <= dur_a_hi and dur_b_s >= 0.10 and max_allowed_gap_ms < gap_ms <= 250.0:
             keep_samples = max(4, int(round((target_gap_ms / 1000.0) * sr)))
             half_keep = keep_samples // 2
             left_part = arr[: st_p + half_keep]

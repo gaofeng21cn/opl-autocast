@@ -675,14 +675,50 @@ def synthesize(
             for b in jobs:
                 b["output"] = str(Path(staging.name) / (b["key"] + ".wav"))
             if spec["definition"] == "voxcpm_2":
-                with tempfile.TemporaryDirectory(prefix="mac-narration-") as tmp:
-                    job = Path(tmp) / "job.json"
-                    save(job, {**settings, "beats": jobs})
-                    subprocess.run(
-                        [python, str(Path(__file__).with_name("voxcpm_worker.py")), "--job", str(job)],
-                        cwd=settings["runtime_root"],
-                        check=True,
-                    )
+                used_local_daemon = False
+                if os.environ.get("OPL_DISABLE_LOCAL_VOXCPM_DAEMON", "0").strip() != "1":
+                    import http.client as _hclient
+                    _lconn = None
+                    try:
+                        _lport = int(os.environ.get("OPL_LOCAL_VOXCPM_PORT", "18940") or "18940")
+                        _lconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=1.0)
+                        _lconn.request("GET", "/healthz")
+                        _lresp = _lconn.getresponse()
+                        _lh = json.loads(_lresp.read().decode("utf-8")) if _lresp.status == 200 else {}
+                        _lconn.close()
+                        _lconn = None
+                        if _lh.get("ok"):
+                            _body = json.dumps({**settings, "beats": jobs}, ensure_ascii=False).encode("utf-8")
+                            _lconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=3600.0)
+                            _lconn.request(
+                                "POST",
+                                "/synthesize-shard?format=json",
+                                body=_body,
+                                headers={"Content-Type": "application/json", "Content-Length": str(len(_body))},
+                            )
+                            _sresp = _lconn.getresponse()
+                            _sraw = _sresp.read()
+                            if _sresp.status == 200:
+                                _sdoc = json.loads(_sraw.decode("utf-8"))
+                                if _sdoc.get("ok") and all(Path(b["output"]).is_file() for b in jobs):
+                                    used_local_daemon = True
+                    except Exception:
+                        used_local_daemon = False
+                    finally:
+                        if _lconn is not None:
+                            try:
+                                _lconn.close()
+                            except Exception:
+                                pass
+                if not used_local_daemon:
+                    with tempfile.TemporaryDirectory(prefix="mac-narration-") as tmp:
+                        job = Path(tmp) / "job.json"
+                        save(job, {**settings, "beats": jobs})
+                        subprocess.run(
+                            [python, str(Path(__file__).with_name("voxcpm_worker.py")), "--job", str(job)],
+                            cwd=settings["runtime_root"],
+                            check=True,
+                        )
             else:
                 import asyncio
                 from render_edge_tts import synthesize as edge
