@@ -850,11 +850,20 @@ def _discover_cuda_candidates(nodes_meta: dict[str, Any], allow_wake: bool) -> t
                 prio = int(((meta.get("scheduling") or {}).get("priority")) or 500)
                 by_id[nid] = {"node_id": nid, "score": prio}
 
-    # Enroll warm Apple Silicon MPS persistent `voxcpm_daemon` spillover slots (WS-M5 64GB + WS-M4MAX 128GB)
+    # Enroll warm Apple Silicon MPS persistent `voxcpm_daemon` spillover slots dynamically from registry/env
     if os.environ.get("OPL_VOXCPM_ENABLE_MPS_SPILLOVER", "1").strip() != "0":
-        for mps_id, mps_score in (("gaofeng-mbp-m4max", 190), ("gaofeng-mini", 180)):
+        for nid, meta in nodes_meta.items():
+            if not isinstance(meta, dict) or not meta.get("approved") or nid in by_id:
+                continue
+            labels = {str(x).lower() for x in (meta.get("labels") or [])}
+            sched_pref = {str(x).lower() for x in ((meta.get("scheduling") or {}).get("preferred_for") or [])}
+            if "mps" in labels or "apple-silicon" in labels or "macos" in labels or "apple-gui" in sched_pref:
+                prio = min(195, int(((meta.get("scheduling") or {}).get("priority")) or 180))
+                by_id[nid] = {"node_id": nid, "score": prio, "mps_spillover": True}
+        env_mps = [x.strip() for x in os.environ.get("OPL_MPS_SPILLOVER_NODES", "local-mps").split(",") if x.strip()]
+        for mps_id in env_mps:
             if mps_id not in by_id:
-                by_id[mps_id] = {"node_id": mps_id, "score": mps_score, "mps_spillover": True}
+                by_id[mps_id] = {"node_id": mps_id, "score": 180, "mps_spillover": True}
 
     ordered = sorted(by_id.values(), key=lambda c: (-int(c.get("score") or 500), str(c.get("node_id") or "")))
     return ordered, sel_err
@@ -919,11 +928,8 @@ def acquire_cuda_pool(
                     # use MPS daemon strictly when CUDA slots are full/sleeping or when 3+ slots are requested.
                     continue
                 route = dict(routes_map.get(node_id) or {})
-                if is_mps_spill and node_id == "gaofeng-mini" and not route:
-                    route = {"local": True, "voxcpm_daemon_url": "http://127.0.0.1:18940"}
-                elif is_mps_spill and node_id == "gaofeng-mbp-m4max" and not route.get("lan_host"):
-                    route.setdefault("lan_host", "192.168.1.188")
-                    route.setdefault("lan_ssh", "gaofeng-mbp-m4max-lan")
+                if is_mps_spill and not route and node_id in ("local", "local-mps"):
+                    route = {"local": True, "voxcpm_daemon_url": os.environ.get("OPL_LOCAL_VOXCPM_URL", "http://127.0.0.1:18940")}
                 meta = nodes_meta.get(node_id) or {}
                 lan_ssh_cfg = str(route.get("lan_ssh") or "").strip()
 

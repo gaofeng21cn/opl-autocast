@@ -33,6 +33,7 @@ QUOTE_OR_BOOK_RE = re.compile(
     r"《[^》]{1,24}》|“[^”，。！？；：]{1,7}”|‘[^’，。！？；：]{1,7}’|「[^」，。！？；：]{1,7}」|『[^』，。！？；：]{1,7}』"
 )
 DR_MIE_HONORIFIC_RE = re.compile(r"(?i)Dr\.?\s*咩(?:\s*Pro)?")
+PERSONA_ROLE_COMPOUND_RE = re.compile(r"[\u4e00-\u9fff]{2}中的[\u4e00-\u9fff]{1,3}(?:学家|学者|医生|医师)")
 MIDDLE_DOT_CHAR_RE = re.compile(r"·")
 REDUPLICATED_IDIOM_RE = re.compile(
     r"([\u4e00-\u9fff])\1(?!\1)([\u4e00-\u9fff])\2"
@@ -62,7 +63,7 @@ NUMERIC_RANGE_RE = re.compile(
 
 # Domain compounds & syntactic verb-preposition / copula clusters guaranteed to stay intact
 DOMAIN_COMPOUND_WORDS: tuple[str, ...] = (
-    "旅行中的人类学家", "Dr.咩Pro", "Dr.咩",
+    "Dr.咩Pro", "Dr.咩",
     "古罗马", "罗马人", "罗马帝国", "古希腊", "希腊人", "古埃及", "埃及人", "美索不达米亚", "巴比伦",
     "亚述人", "苏美尔", "苏美尔人", "腓尼基", "腓尼基人", "波斯帝国", "拜占庭", "奥斯曼", "亚得里亚海",
     "地中海", "爱琴海", "北大西洋", "大西洋", "太平洋", "印度洋", "红海", "黑海", "波罗的海",
@@ -859,7 +860,7 @@ def iter_protected_word_spans(
     extra_cjk_set = {t for t in extra_terms if CJK_RUN_RE.fullmatch(t)}
 
     # 1. Structural spans: book titles / short quotes, Dr.咩 honorific, reduplicated idioms, numeral+quantifiers, & numeric ranges
-    for pat in (QUOTE_OR_BOOK_RE, DR_MIE_HONORIFIC_RE, REDUPLICATED_IDIOM_RE, NUMERAL_QUANTIFIER_RE, NUMERIC_RANGE_RE):
+    for pat in (QUOTE_OR_BOOK_RE, DR_MIE_HONORIFIC_RE, PERSONA_ROLE_COMPOUND_RE, REDUPLICATED_IDIOM_RE, NUMERAL_QUANTIFIER_RE, NUMERIC_RANGE_RE):
         for m in pat.finditer(plain_text):
             if m.end() - m.start() >= 2:
                 spans.append((m.start(), m.end(), m.group(0)))
@@ -956,7 +957,7 @@ def _boundary_leaves_dangling_chars(
     cut_offset: int | None = None,
 ) -> bool:
     """Distinguish true word splits (`自|己`, `发|明`, `公|厕`, `古罗|马`) from cross-clause overlaps (`契约|一三五一年`, `铜唱片|刻满`)."""
-    if word in explicit_set:
+    if word in explicit_set or PERSONA_ROLE_COMPOUND_RE.fullmatch(word):
         return True
     left_tail_m = re.search(r"[\u4e00-\u9fff]{1,12}$", left_str)
     right_head_m = re.match(r"[\u4e00-\u9fff]{1,12}", right_str)
@@ -1216,6 +1217,22 @@ def detect_cross_cue_word_splits(
                     "snippet": f"{la_clean[-7:]}/{lb_clean[:6]}",
                 })
                 continue
+
+        joined = la_clean + lb_clean
+        cut = len(la_clean)
+        hit_persona = next(
+            (surface for st, en, surface in iter_protected_word_spans(joined, protected_terms)
+             if st < cut < en and PERSONA_ROLE_COMPOUND_RE.fullmatch(surface)),
+            None,
+        )
+        if hit_persona:
+            violations.append({
+                "kind": "cross_cue_word_split",
+                "cue_pair": [i_a, i_b],
+                "word": hit_persona,
+                "snippet": f"{la_clean[-6:]}/{lb_clean[:6]}",
+            })
+            continue
 
         # 2b. Detached grammatical enclitic at start of next cue (`...最庄严` / `的诸圣节...`)
         enc = starts_with_bare_enclitic(lb_clean)
