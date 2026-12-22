@@ -9,12 +9,15 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "runtime" / "workbench" / "scripts"
@@ -26,6 +29,11 @@ import compose_episode_cover as cec
 import domain_pack as dp
 import tts_backends as tb
 import v3_stage_primitives as v3p
+
+try:
+    import voxcpm_worker as vw
+except ModuleNotFoundError:
+    vw = None  # type: ignore
 
 
 class _FakeBatchBackend:
@@ -140,6 +148,165 @@ class TestMwp2SingleEngine(unittest.TestCase):
         self.assertEqual(waves, 1, "Continuous batching backend must evaluate wave in 1 batched call")
         self.assertEqual(attempts, 3)
         self.assertEqual(len(fake_be.batch_calls[0]), 4)
+
+    def test_auto_backend_canary_default_and_accelerate_flag(self) -> None:
+        both_probe = {
+            "available_backends": ["pytorch_legacy", "nano_vllm", "mlx"],
+            "capabilities": {
+                "pytorch_legacy": {"ready": True},
+                "nano_vllm": {"ready": True, "missing_wheels": []},
+                "mlx": {"ready": True, "missing_wheels": []},
+            },
+        }
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPL_TTS_AUTO_ACCELERATE", None)
+            self.assertEqual(tb.resolve_effective_tts_backend("auto", device="cuda", probe=both_probe), ("auto", "pytorch_legacy", None))
+            self.assertEqual(tb.resolve_effective_tts_backend("auto", device="mps", probe=both_probe), ("auto", "pytorch_legacy", None))
+            self.assertEqual(tb.resolve_effective_tts_backend("nano_vllm", device="cuda", probe=both_probe), ("nano_vllm", "nano_vllm", None))
+            self.assertEqual(tb.resolve_effective_tts_backend("mlx", device="mps", probe=both_probe), ("mlx", "mlx", None))
+        with mock.patch.dict(os.environ, {"OPL_TTS_AUTO_ACCELERATE": "1"}, clear=False):
+            self.assertEqual(tb.resolve_effective_tts_backend("auto", device="cuda", probe=both_probe), ("auto", "nano_vllm", None))
+            self.assertEqual(tb.resolve_effective_tts_backend("auto", device="mps", probe=both_probe), ("auto", "mlx", None))
+
+    def test_nanovllm_backend_real_api_batching_and_close(self) -> None:
+        import asyncio
+
+        stopped = {"count": 0}
+        seen_calls: list[dict] = []
+
+        class _FakePool:
+            async def generate(self, **kwargs):
+                seen_calls.append(kwargs)
+                yield [0.1, 0.2]
+                yield [0.3, 0.4]
+
+        class _FakeServer:
+            def __init__(self, init_kwargs):
+                self.init_kwargs = init_kwargs
+                self.loop = asyncio.new_event_loop()
+                self.server_pool = _FakePool()
+
+            def get_model_info(self):
+                return {"sample_rate": 48000, "output_sample_rate": 48000}
+
+            def encode_latents(self, raw_bytes, wav_format):
+                assert wav_format == "wav"
+                return b"lat:" + raw_bytes[:4]
+
+            def stop(self):
+                stopped["count"] += 1
+                self.loop.close()
+
+        class _FakeVoxCPM:
+            @staticmethod
+            def from_pretrained(**kwargs):
+                return _FakeServer(kwargs)
+
+        fake_mod = types.ModuleType("nanovllm_voxcpm")
+        fake_mod.VoxCPM = _FakeVoxCPM
+
+        with tempfile.TemporaryDirectory() as td:
+            ref_wav = Path(td) / "ref.wav"
+            ref_wav.write_bytes(b"RIFF1234")
+            with mock.patch.dict(sys.modules, {"nanovllm_voxcpm": fake_mod}):
+                be = tb.NanoVllmTTSBackend("/tmp/m", device="cuda:1", inference_timesteps=8)
+                self.assertEqual(be.sample_rate, 48000)
+                self.assertEqual(be._server.init_kwargs["devices"], [1])
+                # Unpaired prompt_text without prompt_wav must clear prompt_text
+                pc = be.build_prompt_cache(reference_wav_path=str(ref_wav), prompt_text="孤立文本")
+                self.assertEqual(pc["mode"], "reference")
+                self.assertEqual(pc["prompt_text"], "")
+                self.assertIsNone(pc["prompt_latents"])
+                out = be.generate_candidates_batch(
+                    target_text="测试文本",
+                    prompt_cache=pc,
+                    candidate_seeds=[11, 22],
+                    candidate_cfgs=[2.0, 1.9],
+                    base_settings={"max_len": 4096},
+                )
+                self.assertEqual(len(out), 2)
+                self.assertEqual(len(seen_calls), 2)
+                self.assertEqual(seen_calls[0]["max_generate_length"], 2000)
+                self.assertEqual(len(out[0][0]), 4)
+                be.close()
+                be.close()
+                self.assertEqual(stopped["count"], 1)
+
+    def test_mlx_backend_real_api_modes_and_generator_unpack(self) -> None:
+        calls: list[dict] = []
+        compiled = {"count": 0}
+        cleared = {"count": 0}
+
+        class _GenRes:
+            def __init__(self, arr):
+                self.audio = arr
+
+        class _FakeMlxModel:
+            sample_rate = 48000
+
+            def compile_model(self):
+                compiled["count"] += 1
+
+            def generate(self, **kwargs):
+                calls.append(kwargs)
+                yield _GenRes([0.2, -0.2, 0.4])
+
+        fake_mlx_core = types.ModuleType("mlx.core")
+        fake_mlx_core.random = types.SimpleNamespace(seed=lambda _s: None)
+        fake_mlx_core.clear_cache = lambda: cleared.__setitem__("count", cleared["count"] + 1)
+        fake_mlx_pkg = types.ModuleType("mlx")
+        fake_mlx_pkg.core = fake_mlx_core
+        fake_utils = types.ModuleType("mlx_audio.tts.utils")
+        fake_utils.load_model = lambda _p: _FakeMlxModel()
+        fake_tts = types.ModuleType("mlx_audio.tts")
+        fake_tts.utils = fake_utils
+        fake_pkg = types.ModuleType("mlx_audio")
+        fake_pkg.tts = fake_tts
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "mlx": fake_mlx_pkg,
+                "mlx.core": fake_mlx_core,
+                "mlx_audio": fake_pkg,
+                "mlx_audio.tts": fake_tts,
+                "mlx_audio.tts.utils": fake_utils,
+            },
+        ), mock.patch.dict(os.environ, {"OPL_MLX_COMPILE": "1"}, clear=False):
+            be = tb.MlxAudioTTSBackend("/tmp/voxcpm2")
+            self.assertEqual(be.sample_rate, 48000)
+            self.assertEqual(compiled["count"], 1)
+            pc_ref = be.build_prompt_cache(reference_wav_path="/a/ref.wav", prompt_text="缺音频")
+            self.assertEqual(pc_ref["mode"], "reference")
+            self.assertIsNone(pc_ref["prompt_wav_path"])
+            be.generate_candidates_batch(
+                target_text="你好世界",
+                prompt_cache=pc_ref,
+                candidate_seeds=[1],
+                candidate_cfgs=[2.0],
+                base_settings={"inference_timesteps": 12, "max_len": 4096},
+            )
+            self.assertEqual(calls[-1]["ref_audio"], "/a/ref.wav")
+            self.assertIsNone(calls[-1]["prompt_audio"])
+            self.assertIsNone(calls[-1]["prompt_text"])
+            self.assertEqual(calls[-1]["inference_timesteps"], 12)
+            self.assertEqual(calls[-1]["max_tokens"], 2000)
+            pc_comb = be.build_prompt_cache(reference_wav_path="/a/ref.wav", prompt_wav_path="/a/p.wav", prompt_text="锚点 ")
+            self.assertEqual(pc_comb["mode"], "combined")
+            out = be.generate_candidates_batch(
+                target_text="第二句",
+                prompt_cache=pc_comb,
+                candidate_seeds=[2],
+                candidate_cfgs=[2.0],
+                base_settings={"inference_timesteps": 10},
+            )
+            self.assertEqual(calls[-1]["prompt_audio"], "/a/p.wav")
+            self.assertEqual(calls[-1]["prompt_text"], "锚点")
+            self.assertEqual(len(out[0][0]), 3)
+            self.assertGreaterEqual(cleared["count"], 2)
+        # Verify torch=None safety in voxcpm_worker._sync_device when optional numpy/runtime deps are installed
+        if vw is not None:
+            vw._sync_device(None, "mps")
 
     def test_contract_a_cli_season_manifest_execution(self) -> None:
         with tempfile.TemporaryDirectory() as td:

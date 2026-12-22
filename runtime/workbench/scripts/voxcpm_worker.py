@@ -572,6 +572,8 @@ def _lru_get_prompt_bundle(
 
 
 def _sync_device(torch_mod: Any, device: str) -> None:
+    if torch_mod is None:
+        return
     if device.startswith("cuda") and torch_mod.cuda.is_available():
         torch_mod.cuda.synchronize()
     elif device.startswith("mps") and hasattr(torch_mod, "mps") and torch_mod.backends.mps.is_available():
@@ -598,7 +600,10 @@ def synthesize_job_with_model(
 ) -> dict[str, Any]:
     """Synthesize all beats in `job` using an already-loaded VoxCPM2 model & bounded prompt_cache LRU."""
     import soundfile as sf
-    import torch
+    try:
+        import torch  # type: ignore
+    except ModuleNotFoundError:
+        torch = None  # type: ignore
 
     started_job = time.perf_counter()
     runtime_profile = job.get("runtime_profile", {})
@@ -926,7 +931,11 @@ def _load_backend_for_job(
     if fallback_reason:
         print(f"[voxcpm_worker] INFO: {fallback_reason}", file=sys.stderr, flush=True)
     if eff_b == "nano_vllm":
-        b_nv = _tts_backends.NanoVllmTTSBackend(model_root, device=device)
+        b_nv = _tts_backends.NanoVllmTTSBackend(
+            model_root,
+            device=device,
+            inference_timesteps=int(runtime_profile.get("inference_timesteps", 10)),
+        )
         return b_nv, True, b_nv.load_seconds, fallback_reason
     if eff_b == "mlx":
         b_mlx = _tts_backends.MlxAudioTTSBackend(model_root)
@@ -989,49 +998,53 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool, r
         "load_seconds": round(load_s, 3),
     })
 
-    for line in sys.stdin:
-        raw = line.strip()
-        if not raw:
-            continue
-        try:
-            req = json.loads(raw)
-        except Exception as exc:
-            send({"event": "error", "error": f"bad_json: {exc}"})
-            continue
-        cmd = req.get("cmd")
-        if cmd == "shutdown":
-            send({"event": "bye"})
-            break
-        if cmd == "ping":
-            send({"event": "pong", "pid": os.getpid(), "tts_backend": backend.backend_id, "cache_entries": len(lru)})
-            continue
-        if cmd == "clear_cache":
-            lru.clear()
-            send({"event": "cleared"})
-            continue
-        if cmd == "synthesize":
-            req_id = req.get("req_id")
-            job = req.get("job") or {}
+    try:
+        for line in sys.stdin:
+            raw = line.strip()
+            if not raw:
+                continue
             try:
-                receipt = synthesize_job_with_model(
-                    backend,
-                    job,
-                    device=device,
-                    prompt_cache_lru=lru,
-                    emit_fn=None,
-                    load_seconds=0.0,
-                    optimized=use_opt,
-                )
-                send({"event": "done", "req_id": req_id, "receipt": receipt})
+                req = json.loads(raw)
             except Exception as exc:
-                import traceback
-                send({
-                    "event": "done",
-                    "req_id": req_id,
-                    "receipt": {"ok": False, "error": repr(exc), "traceback": traceback.format_exc()[-1500:]},
-                })
-        else:
-            send({"event": "error", "error": f"unknown_cmd: {cmd}"})
+                send({"event": "error", "error": f"bad_json: {exc}"})
+                continue
+            cmd = req.get("cmd")
+            if cmd == "shutdown":
+                send({"event": "bye"})
+                break
+            if cmd == "ping":
+                send({"event": "pong", "pid": os.getpid(), "tts_backend": backend.backend_id, "cache_entries": len(lru)})
+                continue
+            if cmd == "clear_cache":
+                lru.clear()
+                send({"event": "cleared"})
+                continue
+            if cmd == "synthesize":
+                req_id = req.get("req_id")
+                job = req.get("job") or {}
+                try:
+                    receipt = synthesize_job_with_model(
+                        backend,
+                        job,
+                        device=device,
+                        prompt_cache_lru=lru,
+                        emit_fn=None,
+                        load_seconds=0.0,
+                        optimized=use_opt,
+                    )
+                    send({"event": "done", "req_id": req_id, "receipt": receipt})
+                except Exception as exc:
+                    import traceback
+                    send({
+                        "event": "done",
+                        "req_id": req_id,
+                        "receipt": {"ok": False, "error": repr(exc), "traceback": traceback.format_exc()[-1500:]},
+                    })
+            else:
+                send({"event": "error", "error": f"unknown_cmd: {cmd}"})
+    finally:
+        if hasattr(backend, "close"):
+            backend.close()
 
 
 def main() -> None:
@@ -1059,11 +1072,18 @@ def main() -> None:
         if ratio is not None:
             os.environ[f"PYTORCH_MPS_{key.upper()}_WATERMARK_RATIO"] = str(float(ratio))
 
-    import torch
+    try:
+        import torch  # type: ignore
+    except ModuleNotFoundError:
+        torch = None  # type: ignore
 
-    device = job.get("device") or (
-        "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-    )
+    if job.get("device"):
+        device = str(job["device"])
+    elif torch is not None:
+        device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+    else:
+        device = "mps" if sys.platform == "darwin" else "cpu"
+
     backend, used_opt, load_s, _fb = _load_backend_for_job(
         job["model_root"],
         runtime_profile,
@@ -1071,15 +1091,19 @@ def main() -> None:
         len(job.get("beats") or []),
         requested_backend=str(job.get("tts_backend") or args.backend),
     )
-    synthesize_job_with_model(
-        backend,
-        job,
-        device=device,
-        prompt_cache_lru=OrderedDict(),
-        emit_fn=lambda evt: print(json.dumps(evt, ensure_ascii=False), flush=True),
-        load_seconds=load_s,
-        optimized=used_opt,
-    )
+    try:
+        synthesize_job_with_model(
+            backend,
+            job,
+            device=device,
+            prompt_cache_lru=OrderedDict(),
+            emit_fn=lambda evt: print(json.dumps(evt, ensure_ascii=False), flush=True),
+            load_seconds=load_s,
+            optimized=used_opt,
+        )
+    finally:
+        if hasattr(backend, "close"):
+            backend.close()
 
 
 if __name__ == "__main__":
