@@ -45,51 +45,113 @@ EXTERNAL_RECORDING_CLICHE_RE = re.compile(
     r"|听当地[^，。！？；：]{0,12}(?:语|文))"
 )
 
-# Platform moderation & video-OCR compliance rules (Xiaohongshu Rule 195 / tag_id 79546356 / 违禁医疗医美)
-XHS_INHALANT_SLANG_RE = re.compile(r"笑气")
-XHS_CONTROLLED_SUBSTANCE_RE = re.compile(
-    r"一氧化二氮|氧化亚氮|乙醚|氯仿|吗啡|鸦片|阿片|古柯碱|可卡因|海洛因|冰毒|大麻|"
-    r"致幻剂|迷幻蘑菇|死藤水|佩奥特|麦角酸|麻沸散|通仙散|蒙汗药|曼陀罗"
+# Platform moderation & video-OCR compliance rules — loaded from shared declarative SSOT
+# `compliance_packs/xiaohongshu_rule195.json` (shared 1:1 with `app/rednote-steward`).
+import functools as _functools
+import os as _os
+
+_DEFAULT_COMPLIANCE_PACK_CANDIDATES: tuple[Path, ...] = (
+    Path(__file__).resolve().parents[3] / "compliance_packs/xiaohongshu_rule195.json",
+    Path(__file__).resolve().parent / "xiaohongshu_rule195.json",
 )
-XHS_RECREATIONAL_ABUSE_RE = re.compile(
-    r"杂耍派对|杂耍秀|狂欢夜|街头派对|致幻派对|娱乐玩具|吸一袋|吸一口|"
-    r"吸完[^，。！？；：\n]{0,12}(?:狂笑|大笑|撞破)|嗨翻"
-)
-XHS_MED_SUPERLATIVE_RE = re.compile(
-    r"救命神药|包治百病|药到病除|根治百病|一针见效|永不复发|神效奇方|祖传秘方|灵丹妙药|百分之百治愈|100%治愈"
-)
-XHS_DEBUNK_PREFIX_RE = re.compile(
-    r"(?:不是|并非|绝非|没有|不存在|别信|勿信|切勿|不要信|不信|别冲着|别被|别买|"
-    r"警惕|远离|拒绝|所谓|号称|宣称|吹嘘|鼓吹|夸大宣传|虚假宣传|三无|迷信|骗局|不能|无法|难保|哪有|世上无|从无)"
-    r"[^。！？；：\n]{0,16}$"
-)
-XHS_DEBUNK_SUFFIX_RE = re.compile(
-    r"^[^，。！？；：\n]{0,8}(?:虚假宣传|夸大宣传|骗局|迷信|幌子|噱头|谣言|陷阱)"
-)
-XHS_GRAPHIC_GORE_RE = re.compile(
-    r"清醒锯腿|活生生锯断|活生生锯开|嘴咬血刀|血流如注|血肉横飞|开膛破肚|像屠宰场|如同屠宰场"
-)
-XHS_VIOLENT_MANIPULATION_RE = re.compile(
-    r"(?:高速|猛力|大力)?暴力(?:旋颈)?(?:推拿|正骨|复位|按摩|扳脖子|掰脖子|扭脖子)"
-    r"|(?:猛|大力|使劲|乱|暴力)?(?:掰|扳)脖子"
-    r"|把脖子(?:掰|扳|扭)得咔哒响"
-    r"|(?i:\bhigh-velocity\s+(?:neck|cervical)\s+manipulation\b)"
-    r"|(?i:\bforceful\s+(?:high-velocity\s+)?neck\s+(?:cracking|manipulation)\b)"
-    r"|(?i:\bforce-crack(?:ing)?\s+(?:your\s+)?neck\b)"
-    r"|(?i:\bneck\s+cracking\b)"
-)
-XHS_STREET_IV_INFUSION_RE = re.compile(
-    r"(?:输|打|挂|排队输)(?:点)?(?:活血|通血管|疏通血管|冲血管)(?:通血管)?(?:针|液|水)"
-    r"|活血通血管针|通血管针|美白针|水光针|溶脂针|童颜针|少女针"
-    r"|(?i:\bvessel-flushing\s+iv\s+drips?\b)"
-    r"|(?i:\bflushing\s+blood\s+vessels\s+with\s+iv\b)"
-)
-XHS_STAGE_INJECTION_VISUAL_RE = re.compile(
-    r"(?i:\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|thiamine[_\s-]+bag|infusion[_\s-]+bag"
-    r"|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b)"
-    r"|(?i:iv_hydration_[a-z0-9_]+|iv_bag_[a-z0-9_]+|syringe_[a-z0-9_]+)"
-    r"|输液袋|吊瓶|注射器|针管"
-)
+
+
+def _py_re_flags(js_flags: str) -> int:
+    fl = 0
+    if "i" in (js_flags or ""):
+        fl |= re.IGNORECASE
+    if "m" in (js_flags or ""):
+        fl |= re.MULTILINE
+    if "s" in (js_flags or ""):
+        fl |= re.DOTALL
+    return fl
+
+
+def resolve_shared_compliance_pack_path(explicit_path: Path | str | None = None) -> Path | None:
+    if explicit_path:
+        p = Path(explicit_path).expanduser().resolve()
+        if p.is_file():
+            return p
+    env_p = _os.environ.get("OPL_COMPLIANCE_PACK_PATH", "").strip()
+    if env_p:
+        p = Path(env_p).expanduser().resolve()
+        if p.is_file():
+            return p
+    for cand in _DEFAULT_COMPLIANCE_PACK_CANDIDATES:
+        if cand.is_file():
+            return cand
+    return None
+
+
+@_functools.lru_cache(maxsize=4)
+def _load_compiled_compliance_pack_cached(resolved_path_str: str, mtime_ns: int) -> dict[str, Any]:
+    raw = json.loads(Path(resolved_path_str).read_text(encoding="utf-8"))
+    shared = raw.get("shared_rule195_rules") or {}
+    inh = shared.get("inhalant_slang") or {}
+    ctrl = shared.get("controlled_substance") or {}
+    rec = shared.get("recreational_abuse") or {}
+    sup = shared.get("medical_superlative") or {}
+    vis = shared.get("visual_surface_rule") or {}
+    direct_by_code = {str(item.get("code") or ""): item for item in (shared.get("direct_rules") or []) if isinstance(item, dict)}
+    gore = direct_by_code.get("graphic_surgical_gore") or {}
+    manip = direct_by_code.get("high_risk_cervical_manipulation") or {}
+    iv_inf = direct_by_code.get("unregulated_iv_or_cosmetic_injection") or {}
+    return {
+        "pack_id": str(raw.get("pack_id") or "xiaohongshu_rule195"),
+        "version": str(raw.get("version") or ""),
+        "source_path": resolved_path_str,
+        "inhalant_re": re.compile(inh.get("pattern") or r"笑气", _py_re_flags(inh.get("flags", ""))),
+        "controlled_re": re.compile(ctrl.get("pattern") or r"一氧化二氮|氧化亚氮|乙醚|氯仿|吗啡|鸦片|阿片|古柯碱|可卡因|海洛因|冰毒|大麻|致幻剂|迷幻蘑菇|死藤水|佩奥特|麦角酸|麻沸散|通仙散|蒙汗药|曼陀罗", _py_re_flags(ctrl.get("flags", ""))),
+        "recreational_re": re.compile(rec.get("pattern") or r"杂耍派对|杂耍秀|狂欢夜|街头派对|致幻派对|娱乐玩具|吸一袋|吸一口|吸完[^，。！？；：\n]{0,12}(?:狂笑|大笑|撞破)|嗨翻", _py_re_flags(rec.get("flags", ""))),
+        "superlative_re": re.compile(sup.get("pattern") or r"救命神药|包治百病|药到病除|根治百病|一针见效|永不复发|神效奇方|祖传秘方|灵丹妙药|百分之百治愈|100%治愈", _py_re_flags(sup.get("flags", ""))),
+        "debunk_prefix_re": re.compile(sup.get("debunk_prefix_pattern") or r"(?:不是|并非|绝非|没有|不存在|别信|勿信|切勿|不要信|不信|别冲着|别被|别买|警惕|远离|拒绝|所谓|号称|宣称|吹嘘|鼓吹|夸大宣传|虚假宣传|三无|迷信|骗局|不能|无法|难保|哪有|世上无|从无)[^。！？；：\n]{0,18}$"),
+        "debunk_suffix_re": re.compile(sup.get("debunk_suffix_pattern") or r"^[^，。！？；：\n]{0,10}(?:虚假宣传|夸大宣传|骗局|迷信|幌子|噱头|谣言|陷阱)"),
+        "gore_re": re.compile(gore.get("pattern") or r"清醒锯腿|活生生锯断|活生生锯开|嘴咬血刀|血流如注|血肉横飞|开膛破肚|像屠宰场|如同屠宰场", _py_re_flags(gore.get("flags", ""))),
+        "manip_re": re.compile(manip.get("pattern") or r"(?:高速|猛力|大力)?暴力(?:旋颈)?(?:推拿|正骨|复位|按摩|扳脖子|掰脖子|扭脖子)|(?:猛|大力|使劲|乱|暴力)?(?:掰|扳)脖子|把脖子(?:掰|扳|扭)得咔哒响|(?i:\bhigh-velocity\s+(?:neck|cervical)\s+manipulation\b)|(?i:\bforceful\s+(?:high-velocity\s+)?neck\s+(?:cracking|manipulation)\b)|(?i:\bforce-crack(?:ing)?\s+(?:your\s+)?neck\b)|(?i:\bneck\s+cracking\b)", _py_re_flags(manip.get("flags", "i"))),
+        "iv_re": re.compile(iv_inf.get("pattern") or r"(?:输|打|挂|排队输)(?:点)?(?:活血|通血管|疏通血管|冲血管)(?:通血管)?(?:针|液|水)|活血通血管针|通血管针|美白针|水光针|溶脂针|童颜针|少女针|(?i:\bvessel-flushing\s+iv\s+drips?\b)|(?i:\bflushing\s+blood\s+vessels\s+with\s+iv\b)", _py_re_flags(iv_inf.get("flags", "i"))),
+        "visual_iv_re": re.compile(vis.get("pattern") or r"(?i:\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|thiamine[_\s-]+bag|infusion[_\s-]+bag|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b)|(?i:iv_hydration_[a-z0-9_]+|iv_bag_[a-z0-9_]+|syringe_[a-z0-9_]+)|输液袋|吊瓶|注射器|针管", _py_re_flags(vis.get("flags", "i"))),
+        "custom_extra_rules": [
+            (str(r.get("code") or "xhs_custom_rule"), re.compile(str(r["pattern"]), _py_re_flags(r.get("flags", ""))), str(r.get("message") or "违反共享合规规则"))
+            for r in (shared.get("direct_rules") or [])
+            if isinstance(r, dict) and r.get("pattern") and r.get("code") not in {"graphic_surgical_gore", "high_risk_cervical_manipulation", "unregulated_iv_or_cosmetic_injection"}
+        ],
+    }
+
+
+def load_shared_compliance_rules(pack_path: Path | str | None = None) -> dict[str, Any]:
+    resolved = resolve_shared_compliance_pack_path(pack_path)
+    if resolved is not None:
+        st = resolved.stat()
+        return _load_compiled_compliance_pack_cached(str(resolved), st.st_mtime_ns)
+    return {
+        "pack_id": "builtin_fallback",
+        "version": "fallback",
+        "source_path": "",
+        "inhalant_re": re.compile(r"笑气"),
+        "controlled_re": re.compile(r"一氧化二氮|氧化亚氮|乙醚|氯仿|吗啡|鸦片|阿片|古柯碱|可卡因|海洛因|冰毒|大麻|致幻剂|迷幻蘑菇|死藤水|佩奥特|麦角酸|麻沸散|通仙散|蒙汗药|曼陀罗"),
+        "recreational_re": re.compile(r"杂耍派对|杂耍秀|狂欢夜|街头派对|致幻派对|娱乐玩具|吸一袋|吸一口|吸完[^，。！？；：\n]{0,12}(?:狂笑|大笑|撞破)|嗨翻"),
+        "superlative_re": re.compile(r"救命神药|包治百病|药到病除|根治百病|一针见效|永不复发|神效奇方|祖传秘方|灵丹妙药|百分之百治愈|100%治愈"),
+        "debunk_prefix_re": re.compile(r"(?:不是|并非|绝非|没有|不存在|别信|勿信|切勿|不要信|不信|别冲着|别被|别买|警惕|远离|拒绝|所谓|号称|宣称|吹嘘|鼓吹|夸大宣传|虚假宣传|三无|迷信|骗局|不能|无法|难保|哪有|世上无|从无)[^。！？；：\n]{0,16}$"),
+        "debunk_suffix_re": re.compile(r"^[^，。！？；：\n]{0,8}(?:虚假宣传|夸大宣传|骗局|迷信|幌子|噱头|谣言|陷阱)"),
+        "gore_re": re.compile(r"清醒锯腿|活生生锯断|活生生锯开|嘴咬血刀|血流如注|血肉横飞|开膛破肚|像屠宰场|如同屠宰场"),
+        "manip_re": re.compile(r"(?:高速|猛力|大力)?暴力(?:旋颈)?(?:推拿|正骨|复位|按摩|扳脖子|掰脖子|扭脖子)|(?:猛|大力|使劲|乱|暴力)?(?:掰|扳)脖子|把脖子(?:掰|扳|扭)得咔哒响|(?i:\bhigh-velocity\s+(?:neck|cervical)\s+manipulation\b)|(?i:\bforceful\s+(?:high-velocity\s+)?neck\s+(?:cracking|manipulation)\b)|(?i:\bforce-crack(?:ing)?\s+(?:your\s+)?neck\b)|(?i:\bneck\s+cracking\b)"),
+        "iv_re": re.compile(r"(?:输|打|挂|排队输)(?:点)?(?:活血|通血管|疏通血管|冲血管)(?:通血管)?(?:针|液|水)|活血通血管针|通血管针|美白针|水光针|溶脂针|童颜针|少女针|(?i:\bvessel-flushing\s+iv\s+drips?\b)|(?i:\bflushing\s+blood\s+vessels\s+with\s+iv\b)"),
+        "visual_iv_re": re.compile(r"(?i:\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|thiamine[_\s-]+bag|infusion[_\s-]+bag|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b)|(?i:iv_hydration_[a-z0-9_]+|iv_bag_[a-z0-9_]+|syringe_[a-z0-9_]+)|输液袋|吊瓶|注射器|针管"),
+        "custom_extra_rules": [],
+    }
+
+
+_BOOT_RULES = load_shared_compliance_rules()
+XHS_INHALANT_SLANG_RE = _BOOT_RULES["inhalant_re"]
+XHS_CONTROLLED_SUBSTANCE_RE = _BOOT_RULES["controlled_re"]
+XHS_RECREATIONAL_ABUSE_RE = _BOOT_RULES["recreational_re"]
+XHS_MED_SUPERLATIVE_RE = _BOOT_RULES["superlative_re"]
+XHS_DEBUNK_PREFIX_RE = _BOOT_RULES["debunk_prefix_re"]
+XHS_DEBUNK_SUFFIX_RE = _BOOT_RULES["debunk_suffix_re"]
+XHS_GRAPHIC_GORE_RE = _BOOT_RULES["gore_re"]
+XHS_VIOLENT_MANIPULATION_RE = _BOOT_RULES["manip_re"]
+XHS_STREET_IV_INFUSION_RE = _BOOT_RULES["iv_re"]
+XHS_STAGE_INJECTION_VISUAL_RE = _BOOT_RULES["visual_iv_re"]
 XHS_VISUAL_SURFACE_HINT_RE = re.compile(
     r"(?i:(?:^|/)(?:src|storyboard|asset_manifest|stage_tag|episodeshots|shots)\b|\.(?:ts|tsx)$)"
 )
@@ -100,10 +162,16 @@ XHS_HAZARD_OR_INJECTION_ASSET_RE = re.compile(
 )
 
 
-def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[dict[str, Any]]:
-    """Scan copy, narration, subtitles, or stage TypeScript/JSON OCR strings for platform moderation triggers."""
+def audit_platform_compliance_text(
+    text: str,
+    *,
+    surface: str = "text",
+    pack_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Scan copy, narration, subtitles, or stage TypeScript/JSON OCR strings using shared compliance_packs SSOT."""
     if not text:
         return []
+    rules = load_shared_compliance_rules(pack_path)
     cleaned = ANNOTATION_RE.sub(lambda m: m.group(1), text)
     violations: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
@@ -121,7 +189,7 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
                 "message": message,
             })
 
-    for m_inh in XHS_INHALANT_SLANG_RE.finditer(cleaned):
+    for m_inh in rules["inhalant_re"].finditer(cleaned):
         ctx = cleaned[max(0, m_inh.start() - 10) : min(len(cleaned), m_inh.end() + 12)].replace("\n", " ").strip()
         _record(
             "xhs_recreational_inhalant_term",
@@ -131,8 +199,8 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
         )
 
     for clause in re.split(r"[。！？\n]+", cleaned):
-        m_chem = XHS_CONTROLLED_SUBSTANCE_RE.search(clause)
-        m_party = XHS_RECREATIONAL_ABUSE_RE.search(clause)
+        m_chem = rules["controlled_re"].search(clause)
+        m_party = rules["recreational_re"].search(clause)
         if m_chem and m_party:
             snip = clause.strip()[:60]
             _record(
@@ -142,10 +210,10 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
                 matched=m_chem.group(0),
             )
 
-    for m_sup in XHS_MED_SUPERLATIVE_RE.finditer(cleaned):
+    for m_sup in rules["superlative_re"].finditer(cleaned):
         prefix = cleaned[max(0, m_sup.start() - 22) : m_sup.start()]
         suffix = cleaned[m_sup.end() : min(len(cleaned), m_sup.end() + 14)]
-        if not XHS_DEBUNK_PREFIX_RE.search(prefix) and not XHS_DEBUNK_SUFFIX_RE.search(suffix):
+        if not rules["debunk_prefix_re"].search(prefix) and not rules["debunk_suffix_re"].search(suffix):
             ctx = cleaned[max(0, m_sup.start() - 10) : min(len(cleaned), m_sup.end() + 10)].replace("\n", " ").strip()
             _record(
                 "xhs_medical_superlative_claim",
@@ -154,7 +222,7 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
                 matched=m_sup.group(0),
             )
 
-    for m_gore in XHS_GRAPHIC_GORE_RE.finditer(cleaned):
+    for m_gore in rules["gore_re"].finditer(cleaned):
         ctx = cleaned[max(0, m_gore.start() - 8) : min(len(cleaned), m_gore.end() + 8)].replace("\n", " ").strip()
         _record(
             "xhs_graphic_gore_phrasing",
@@ -163,7 +231,7 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
             matched=m_gore.group(0),
         )
 
-    for m_manip in XHS_VIOLENT_MANIPULATION_RE.finditer(cleaned):
+    for m_manip in rules["manip_re"].finditer(cleaned):
         ctx = cleaned[max(0, m_manip.start() - 10) : min(len(cleaned), m_manip.end() + 14)].replace("\n", " ").strip()
         _record(
             "xhs_high_risk_manipulation_phrasing",
@@ -172,7 +240,7 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
             matched=m_manip.group(0),
         )
 
-    for m_iv in XHS_STREET_IV_INFUSION_RE.finditer(cleaned):
+    for m_iv in rules["iv_re"].finditer(cleaned):
         ctx = cleaned[max(0, m_iv.start() - 10) : min(len(cleaned), m_iv.end() + 12)].replace("\n", " ").strip()
         _record(
             "xhs_street_iv_infusion_claim",
@@ -187,7 +255,7 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
             "",
             cleaned,
         )
-        for m_vis in XHS_STAGE_INJECTION_VISUAL_RE.finditer(visual_cleaned):
+        for m_vis in rules["visual_iv_re"].finditer(visual_cleaned):
             ctx = visual_cleaned[max(0, m_vis.start() - 12) : min(len(visual_cleaned), m_vis.end() + 16)].replace("\n", " ").strip()
             _record(
                 "xhs_stage_iv_or_injection_visual",
@@ -210,6 +278,11 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text") -> list[
                             f"[{surface}] 左右对比组件为高危病理/禁忌/输液道具 `{asset_id}` 赋予了绿色对勾推荐印记（`{side}Mode: 'check'`），抽帧审核会误判为推荐违规医疗操作；高危道具必须使用 `'warn'`",
                             matched=asset_id,
                         )
+
+    for extra_code, extra_re, extra_msg in rules.get("custom_extra_rules") or ():
+        for m_ex in extra_re.finditer(cleaned):
+            ctx = cleaned[max(0, m_ex.start() - 10) : min(len(cleaned), m_ex.end() + 10)].replace("\n", " ").strip()
+            _record(extra_code, m_ex.group(0), f"[{surface}] {extra_msg}（{ctx!r}）", matched=m_ex.group(0))
 
     return violations
 

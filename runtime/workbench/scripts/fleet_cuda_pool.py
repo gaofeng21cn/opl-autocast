@@ -322,10 +322,55 @@ def _collect_live_remote_inventory(ssh_alias: str) -> dict[str, Any] | None:
         return None
 
 
+def _resolve_lease_snapshot_path() -> Path:
+    explicit = os.environ.get("OPL_FLEET_LEASE_SNAPSHOT", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    state_root = os.environ.get("OPL_FLEET_STATE_ROOT", "").strip()
+    if state_root:
+        return Path(state_root).expanduser() / "controller/lease_snapshot.json"
+    return Path.home() / ".local/state/opl-flow/fleet/controller/lease_snapshot.json"
+
+
+def _read_cached_lease_snapshot(max_age_sec: float = 15.0) -> dict[str, Any] | None:
+    """Read atomic `<1ms` read-only `lease_snapshot.json` written by native `opl-fleet-core` without forking."""
+    snap_path = _resolve_lease_snapshot_path()
+    try:
+        st = snap_path.stat()
+    except OSError:
+        return None
+    if max_age_sec > 0 and (time.time() - st.st_mtime) > max_age_sec:
+        return None
+    try:
+        doc = json.loads(snap_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("leases"), list):
+        return None
+    return doc
+
+
+def _lease_list_blocks_gpu_node(leases: list[Any], node_id: str) -> bool:
+    for it in leases:
+        if not isinstance(it, dict):
+            continue
+        rec_node = str(it.get("node_id") or "")
+        if rec_node and rec_node != node_id:
+            continue
+        if str(it.get("state") or "") == "leased":
+            tags = {str(t) for t in (it.get("exclusive_tags") or [])}
+            if bool(it.get("exclusive_node")) or not tags or "gpu-exclusive" in tags:
+                return True
+    return False
+
+
 def _node_confirmed_unleased_gpu(node_id: str) -> bool:
-    """Return True ONLY when `opl-fleet lease show <node_id>` succeeds and confirms zero active gpu-exclusive lease."""
+    """Confirm zero active gpu-exclusive lease via `<1ms` zero-fork `lease_snapshot.json` (with CLI fallback when stale)."""
     if not node_id:
         return False
+    snap = _read_cached_lease_snapshot()
+    if snap is not None:
+        return not _lease_list_blocks_gpu_node(snap.get("leases") or [], node_id)
     rc, doc, _ = _run_fleet_json(["lease", "show", node_id], timeout=10)
     if rc != 0 or not isinstance(doc, dict) or not doc:
         return False
@@ -335,11 +380,8 @@ def _node_confirmed_unleased_gpu(node_id: str) -> bool:
     if isinstance(lease_sub, dict) and str(lease_sub.get("state") or "") == "leased":
         return False
     for k in ("active_leases", "leases", "slots"):
-        for it in doc.get(k) or []:
-            if isinstance(it, dict) and str(it.get("state") or "") == "leased":
-                tags = {str(t) for t in (it.get("exclusive_tags") or [])}
-                if not tags or "gpu-exclusive" in tags:
-                    return False
+        if _lease_list_blocks_gpu_node(list(doc.get(k) or []), node_id):
+            return False
     return True
 
 
@@ -842,28 +884,50 @@ class FleetCudaLeasePool:
 
 
 def _discover_cuda_candidates(nodes_meta: dict[str, Any], allow_wake: bool) -> tuple[list[dict[str, Any]], str]:
-    rc, sel_payload, sel_err = _run_fleet_json(
-        [
-            "select",
-            "--gpu-api",
-            "cuda",
-            "--shared-node",
-            "--exclusive-tags",
-            "gpu-exclusive",
-            "--include-on-demand",
-            *(["--include-wakeable"] if allow_wake else []),
-        ],
-        timeout=20,
-    )
-    raw = sel_payload.get("nodes") if rc == 0 and isinstance(sel_payload.get("nodes"), list) else []
+    snap = _read_cached_lease_snapshot()
+    if snap is not None and nodes_meta:
+        leases = snap.get("leases") or []
+        raw = []
+        for nid, meta in nodes_meta.items():
+            if not isinstance(meta, dict) or not meta.get("approved"):
+                continue
+            labels = {str(x).lower() for x in (meta.get("labels") or [])}
+            cw = meta.get("compute_workload") if isinstance(meta.get("compute_workload"), dict) else {}
+            caps = {str(x).lower() for x in (cw.get("capabilities") or [])}
+            if "cuda" in labels or "cuda_tts" in caps or ("gpu" in labels and "wsl" in labels):
+                if not allow_wake and str(cw.get("offline_state") or "") == "sleeping":
+                    continue
+                if _lease_list_blocks_gpu_node(leases, nid):
+                    continue
+                prio = int(((meta.get("scheduling") or {}).get("priority")) or 500)
+                raw.append({"node_id": nid, "score": prio})
+        sel_err = ""
+    else:
+        rc, sel_payload, sel_err = _run_fleet_json(
+            [
+                "select",
+                "--gpu-api",
+                "cuda",
+                "--shared-node",
+                "--exclusive-tags",
+                "gpu-exclusive",
+                "--include-on-demand",
+                *(["--include-wakeable"] if allow_wake else []),
+            ],
+            timeout=20,
+        )
+        raw = sel_payload.get("nodes") if rc == 0 and isinstance(sel_payload.get("nodes"), list) else []
     by_id: dict[str, dict[str, Any]] = {}
     for item in raw:
         if isinstance(item, dict) and item.get("node_id"):
             by_id[str(item["node_id"])] = dict(item)
 
-    # Union approved Windows/WSL GPU nodes from registry so stale remote catalog `busy` snapshots never starve an idle GPU
+    # Union approved Windows/WSL GPU nodes from registry when unleased so stale remote catalog `busy` snapshots never starve an idle GPU
+    snap_leases = (snap.get("leases") or []) if snap is not None else []
     for nid, meta in nodes_meta.items():
         if not isinstance(meta, dict) or not meta.get("approved"):
+            continue
+        if snap is not None and _lease_list_blocks_gpu_node(snap_leases, nid):
             continue
         labels = {str(x).lower() for x in (meta.get("labels") or [])}
         if "cuda" in labels or ("gpu" in labels and "wsl" in labels):
