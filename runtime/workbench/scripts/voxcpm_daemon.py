@@ -111,6 +111,13 @@ def _is_wsl2_dxg() -> bool:
         return False
 
 
+def _normalize_venv_py(path_val: pathlib.Path | None) -> pathlib.Path | None:
+    """Keep venv symlink path intact via abspath so Python resolves pyvenv.cfg/site-packages properly."""
+    if path_val is None:
+        return None
+    return pathlib.Path(os.path.abspath(str(path_val.expanduser())))
+
+
 def _detect_default_device() -> str:
     if sys.platform == "darwin":
         return "mps"
@@ -1109,7 +1116,7 @@ def main() -> None:
         runtime_root=rt_root,
         model_root=m_root,
         worker_py=(args.worker_py.expanduser().resolve() if args.worker_py else None),
-        venv_py=(args.venv_py.expanduser().resolve() if args.venv_py else None),
+        venv_py=_normalize_venv_py(args.venv_py),
         device=eff_device,
         requested_backend=args.backend,
         max_workers=eff_workers,

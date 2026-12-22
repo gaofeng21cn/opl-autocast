@@ -48,6 +48,15 @@ async def _invoke_asgi(app, *, method: str = "GET", path: str = "/healthz", clie
 
 
 class TestVoxCpmIsolatedHealthz(unittest.TestCase):
+    def test_normalize_venv_py_preserves_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / "venv" / "bin" / "python"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(sys.executable)
+            norm = vd._normalize_venv_py(link)
+            self.assertEqual(str(norm), str(link.absolute()))
+            self.assertIsNone(vd._normalize_venv_py(None))
+
     def test_lan_ip_allowlist(self) -> None:
         self.assertTrue(vd.is_trusted_lan_client_ip("127.0.0.1"))
         self.assertTrue(vd.is_trusted_lan_client_ip("::1"))
