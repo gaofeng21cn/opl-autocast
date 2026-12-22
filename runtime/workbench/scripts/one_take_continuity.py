@@ -425,6 +425,62 @@ def apply_fir_filter(audio: np.ndarray, fir: np.ndarray) -> np.ndarray:
     return np.convolve(audio, fir, mode="same")
 
 
+_VOCATIVE_DR_MIE_HEAD_RE = re.compile(r"(?i)^[诶哎喂嗨噢哦呀嗯哈嘿，,、\s]{0,6}Dr\.?\s*咩(?:\s*Pro)?")
+
+
+def coalesce_vocative_honorific_pause(
+    audio: np.ndarray,
+    sr: int,
+    text: str,
+    *,
+    max_allowed_gap_ms: float = 26.0,
+    target_gap_ms: float = 12.0,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Compact any stochastic intra-name gap (>26ms) between 'doctor' and '咩' in vocative openings (`Dr.咩，...`)."""
+    arr = np.asarray(audio, dtype=np.float64).reshape(-1)
+    clean_txt = _BRACE_NOTE_RE.sub("", str(text or "")).strip()
+    if arr.size < int(0.45 * sr) or sr <= 0 or not _VOCATIVE_DR_MIE_HEAD_RE.match(clean_txt):
+        return arr, {"coalesced": False}
+
+    # Analyze fine-grained speech islands (min_pause_ms=28) across the opening 1.25s of the utterance
+    scan_end = min(arr.size, int(round(1.35 * sr)))
+    sub = arr[:scan_end]
+    islands = segment_speech_and_pause_islands(sub, sr, min_pause_ms=26, rel_db_below_speech=21.0)
+    speech_idxs = [i for i, (k, _st, _en) in enumerate(islands) if k == "speech"]
+    if len(speech_idxs) < 2:
+        return arr, {"coalesced": False}
+
+    # Check consecutive speech-pause-speech triples inside the opening honorific window (<0.95s after voice onset)
+    onset_sample = islands[speech_idxs[0]][1]
+    for pos_i in range(len(speech_idxs) - 1):
+        idx_a = speech_idxs[pos_i]
+        idx_b = speech_idxs[pos_i + 1]
+        if idx_b != idx_a + 2 or islands[idx_a + 1][0] != "pause":
+            continue
+        _ka, st_a, en_a = islands[idx_a]
+        _kp, st_p, en_p = islands[idx_a + 1]
+        _kb, st_b, en_b = islands[idx_b]
+        rel_gap_start_s = (st_p - onset_sample) / float(sr)
+        dur_a_s = (en_a - st_a) / float(sr)
+        dur_b_s = (en_b - st_b) / float(sr)
+        gap_ms = ((en_p - st_p) / float(sr)) * 1000.0
+        # "doctor" (or "诶，doctor") spans ~0.22-0.68s before "咩" (>=0.10s), with any spurious internal gap 28..240ms
+        if 0.20 <= rel_gap_start_s <= 0.72 and 0.18 <= dur_a_s <= 0.68 and dur_b_s >= 0.10 and max_allowed_gap_ms < gap_ms <= 250.0:
+            keep_samples = max(4, int(round((target_gap_ms / 1000.0) * sr)))
+            half_keep = keep_samples // 2
+            left_part = arr[: st_p + half_keep]
+            right_part = arr[en_p - (keep_samples - half_keep) :]
+            xfade = max(8, int(round(0.008 * sr)))
+            merged = _crossfade_concat([left_part, right_part], xfade)
+            return merged, {
+                "coalesced": True,
+                "before_gap_ms": round(gap_ms, 1),
+                "after_gap_ms": round(target_gap_ms, 1),
+                "rel_gap_start_s": round(rel_gap_start_s, 3),
+            }
+    return arr, {"coalesced": False}
+
+
 def equalize_episode_takes(
     beat_specs: list[dict[str, Any]],
     work_dir: Path,
@@ -443,11 +499,21 @@ def equalize_episode_takes(
     work_dir.mkdir(parents=True, exist_ok=True)
     raw_measurements: list[dict[str, Any]] = []
     cps_by_spk: dict[str, list[float]] = {}
+    effective_src_paths: list[Path] = []
+    vocative_coalesce_receipts: dict[str, dict[str, Any]] = {}
 
     for idx, b in enumerate(beat_specs):
-        w, sr = sf.read(str(b["wav_path"]), dtype="float64")
+        src_p = Path(b["wav_path"])
+        w, sr = sf.read(str(src_p), dtype="float64")
         if w.ndim > 1:
             w = w.mean(axis=1)
+        w, voc_info = coalesce_vocative_honorific_pause(w, sr, str(b.get("text") or ""))
+        if voc_info.get("coalesced"):
+            coal_p = work_dir / f"otc_{idx:03d}_vocative.wav"
+            sf.write(str(coal_p), np.clip(w, -0.995, 0.995), sr, subtype="PCM_16")
+            src_p = coal_p
+            vocative_coalesce_receipts[str(b.get("id") or idx)] = voc_info
+        effective_src_paths.append(src_p)
         m = measure_beat_articulation(w, sr, str(b.get("text") or ""))
         raw_measurements.append(m)
         if not b.get("skip_pace"):
@@ -480,19 +546,34 @@ def equalize_episode_takes(
     for idx, b in enumerate(beat_specs):
         spk = str(b.get("speaker") or "default")
         p_out = work_dir / f"otc_{idx:03d}_paced.wav"
+        src_for_pace = effective_src_paths[idx]
+        voc_meta = vocative_coalesce_receipts.get(str(b.get("id") or idx))
         if b.get("skip_pace") or spk not in resolved_targets:
-            shutil.copy2(b["wav_path"], p_out)
-            pace_receipts.append({"id": b["id"], "speaker": spk, "stretched": False, "tempo_ratio": 1.0, "before": raw_measurements[idx], "after": raw_measurements[idx]})
+            shutil.copy2(src_for_pace, p_out)
+            rec_item: dict[str, Any] = {
+                "id": b["id"],
+                "speaker": spk,
+                "stretched": False,
+                "tempo_ratio": 1.0,
+                "before": raw_measurements[idx],
+                "after": raw_measurements[idx],
+            }
+            if voc_meta:
+                rec_item["vocative_coalesced"] = voc_meta
+            pace_receipts.append(rec_item)
         else:
             rep = equalize_beat_articulation_pace(
-                Path(b["wav_path"]),
+                src_for_pace,
                 p_out,
                 text=str(b.get("text") or ""),
                 target_voiced_cps=resolved_targets[spk],
                 min_ratio=(pace_clamp[0] if pace_clamp else (0.85 if dual_speaker_harmonize else 0.89)),
                 max_ratio=(pace_clamp[1] if pace_clamp else (1.16 if dual_speaker_harmonize else 1.11)),
             )
-            pace_receipts.append({"id": b["id"], "speaker": spk, **rep})
+            rec_item = {"id": b["id"], "speaker": spk, **rep}
+            if voc_meta:
+                rec_item["vocative_coalesced"] = voc_meta
+            pace_receipts.append(rec_item)
         paced_paths.append(p_out)
 
     # Pass 2: Intra-speaker & Dual-speaker Damped Partial-LTAS Harmonization + High-Pass 80 Hz cleanup

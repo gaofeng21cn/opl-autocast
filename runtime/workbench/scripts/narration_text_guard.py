@@ -14,6 +14,7 @@ from typing import Any
 
 from chinese_prosody_lexicon import (
     POLYPHONE_LEXICON,
+    detect_common_typos,
     detect_cross_cue_word_splits,
     detect_mid_word_punctuation_splits,
     find_unannotated_high_risk_polyphones,
@@ -21,7 +22,7 @@ from chinese_prosody_lexicon import (
 
 ANNOTATION_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-DOUBLE_PUNCT_RE = re.compile(r"([。！？；：，])\s*[。！？；：，]|、、")
+DOUBLE_PUNCT_RE = re.compile(r"([。！？；：，])\s*[。！？；：，]|、、|—+\s*，\s*—+|，\s*——+|——+\s*，|[吗呢]；")
 DANGLING_ORDINAL_END_RE = re.compile(r"[：；，。]?\s*第[一二三四五六七八九十两\d]+[。！？]$")
 COND_OPEN_END_RE = re.compile(
     r"(?:如果|若|哪怕|一旦|只要|虽然|即使|(?<![把将拿被视充相适正妥应担])当(?!(?:成|作|做|时|前|天|日|年|月|初|场|地|面|众|中|下|即|然)))[^。！？]{2,}[。]$"
@@ -33,7 +34,7 @@ CLAUSE_SOFT_CONT_RE = re.compile(r"^(一旦|千万别|要防|说明|提示|再|�
 MIXED_ORDINAL_RE = re.compile(r"；\s*第[二三四五六七八九十]")
 UNANNOTATED_ASCII_RE = re.compile(r"[A-Za-z]+")
 UNANNOTATED_DIGIT_RE = re.compile(r"\d+")
-CANONICAL_DR_MIE_ASCII_RE = re.compile(r"(?i)(?<![A-Za-z])Dr\.?\s*(?=咩)")
+CANONICAL_DR_MIE_ASCII_RE = re.compile(r"(?i)(?<![A-Za-z])Dr\.?\s*咩(?:\s*Pro(?![A-Za-z]))?")
 FORBIDDEN_MIE_YISHENG_RE = re.compile(r"咩医生")
 EXTERNAL_RECORDING_CLICHE_RE = re.compile(
     r"(请听[^，。！？；：]{0,16}"
@@ -285,7 +286,7 @@ DE_COMMA_ALLOWED_AFTER_RE = re.compile(
     r"同时|尤其|甚至|于是|因此|或者|以及|不仅|不但|虽然|尽管|只是|就是|也是|都是|才是|"
     r"多是|多半|多为|多数|往往|通常|一般|其实|最好|顺手|干脆|直接|尽量|务必|千万|请|别|"
     r"不要|不用|不必|不能|不可|需要|应该|应当|必须|可以|可能|还会|还要|还有|还能|还需|"
-    r"还可|仍|才|就|都|也|不拿|而不|从而|等[\u4e00-\u9fff]*后|要先|要防|这|那|它|你|我|他|是)"
+    r"还可|仍|才|就|都|也|不拿|而不|从而|结果|偏偏|居然|竟然|等[\u4e00-\u9fff]*后|要先|要防|这|那|它|你|我|他|是)"
 )
 DE_COMMA_PREDICATE_BEFORE_RE = re.compile(
     r"(是肯定的|是一样的|是对的|是错的|是真的|是假的|正常的|常见的|安全的|必要的|病毒性的|细菌性的|怎样长的|怎样的)$"
@@ -298,6 +299,8 @@ def _is_allowed_de_comma(prev_clause: str, after: str) -> bool:
     if DE_COMMA_ALLOWED_AFTER_RE.match(after):
         return True
     if DE_COMMA_PREDICATE_BEFORE_RE.search(prev_clause.strip()):
+        return True
+    if re.search(r"有[^，。！？；：]{1,16}$", prev_clause.strip()) and after.lstrip().startswith(("有", "也有", "还有", "却", "全", "都")):
         return True
     return False
 
@@ -480,7 +483,8 @@ def validate_narration_beats(
         }
 
     default_lang = (language or "zh").strip().lower()
-    allow_embedded_latin = default_lang not in ("zh", "zh-cn", "cmn")
+    is_default_yue = default_lang in ("yue", "zh-yue", "cantonese")
+    allow_embedded_latin = default_lang not in ("zh", "zh-cn", "cmn") and not is_default_yue
     zh_counts: list[int] = []
     clause_lengths: list[int] = []
 
@@ -498,12 +502,21 @@ def validate_narration_beats(
         for b_meta in beat_meta_texts:
             for comp_err in audit_platform_compliance_text(b_meta, surface=f"{bid}.meta"):
                 errors.append({"beat": bid, **comp_err})
+            for typo_hit in detect_common_typos(b_meta)[:2]:
+                errors.append({
+                    "beat": bid,
+                    "code": "common_typo_detected",
+                    "wrong": typo_hit["wrong"],
+                    "expected": typo_hit["expected"],
+                    "snippet": typo_hit["snippet"],
+                    "message": f"{bid} 字幕或标题含常见错别字“{typo_hit['wrong']}”（{typo_hit['snippet']!r}），应写作“{typo_hit['expected']}”",
+                })
             if FORBIDDEN_MIE_YISHENG_RE.search(b_meta):
                 errors.append({
                     "beat": bid,
                     "code": "forbidden_mie_yisheng",
                     "snippet": b_meta[:48],
-                    "message": f"{bid} 字幕或标题含禁用称谓“咩医生”，请统一使用账号标准名“Dr.咩”（配音引擎自动读作 Doctor 咩）",
+                    "message": f"{bid} 字幕或标题含禁用称谓“咩医生”，请统一使用账号标准名“Dr.咩”（配音引擎自动连读作 doctor咩）",
                 })
         for b_sub in beat_meta_texts[2:]:
             m_cliche = EXTERNAL_RECORDING_CLICHE_RE.search(b_sub)
@@ -521,6 +534,7 @@ def validate_narration_beats(
             for s_idx, seg in enumerate(segs):
                 s_id = f"{bid}.{seg.get('id') or f's{s_idx + 1}'}"
                 s_lang = str(seg.get("lang") or beat.get("lang") or default_lang).strip().lower()
+                s_is_yue = s_lang in ("yue", "zh-yue", "cantonese") or (is_default_yue and s_lang == default_lang)
                 s_raw = str(seg.get("text") or "").strip()
                 s_tts = str(seg.get("tts_text", s_raw)).strip()
                 seg_subs = [
@@ -533,6 +547,15 @@ def validate_narration_beats(
                 for s_sub in seg_subs:
                     for comp_err in audit_platform_compliance_text(s_sub, surface=f"{s_id}.sub"):
                         errors.append({"beat": s_id, **comp_err})
+                    for typo_hit in detect_common_typos(s_sub)[:2]:
+                        errors.append({
+                            "beat": s_id,
+                            "code": "common_typo_detected",
+                            "wrong": typo_hit["wrong"],
+                            "expected": typo_hit["expected"],
+                            "snippet": typo_hit["snippet"],
+                            "message": f"{s_id} 字幕含常见错别字“{typo_hit['wrong']}”（{typo_hit['snippet']!r}），应写作“{typo_hit['expected']}”",
+                        })
                 for s_sub in seg_subs:
                     m_sub_c = EXTERNAL_RECORDING_CLICHE_RE.search(s_sub)
                     if m_sub_c:
@@ -543,7 +566,7 @@ def validate_narration_beats(
                             "message": f"{s_id} 字幕含第三方录音报幕措辞 {m_sub_c.group(0)!r}，违背第一人称多语主讲人人设，请改为自然第一人称语码切换",
                         })
                         break
-                if not s_lang.startswith("zh"):
+                if not s_lang.startswith("zh") and not s_is_yue:
                     for comp_err in audit_platform_compliance_text(s_raw, surface=s_id):
                         errors.append({"beat": s_id, **comp_err})
                     _validate_foreign_unit(
@@ -556,7 +579,7 @@ def validate_narration_beats(
                     sub_rep = validate_narration_beats(
                         [sub_unit],
                         normalize=normalize,
-                        language="zh",
+                        language="yue" if s_is_yue else "zh",
                         protected_terms=protected_terms,
                     )
                     errors.extend(sub_rep["errors"])
@@ -569,6 +592,7 @@ def validate_narration_beats(
             continue
 
         beat_lang = str(beat.get("lang") or default_lang).strip().lower()
+        b_is_yue = beat_lang in ("yue", "zh-yue", "cantonese") or (is_default_yue and beat_lang == default_lang)
         raw_text = str(beat.get("text") or "").strip()
         tts = str(beat.get("tts_text", raw_text)).strip()
         if not raw_text:
@@ -578,12 +602,22 @@ def validate_narration_beats(
         for comp_err in audit_platform_compliance_text(raw_text, surface=bid):
             errors.append({"beat": bid, **comp_err})
 
+        for typo_hit in detect_common_typos(raw_text)[:3]:
+            errors.append({
+                "beat": bid,
+                "code": "common_typo_detected",
+                "wrong": typo_hit["wrong"],
+                "expected": typo_hit["expected"],
+                "snippet": typo_hit["snippet"],
+                "message": f"{bid} 旁白含常见错别字“{typo_hit['wrong']}”（{typo_hit['snippet']!r}），应写作“{typo_hit['expected']}”",
+            })
+
         if FORBIDDEN_MIE_YISHENG_RE.search(raw_text) or FORBIDDEN_MIE_YISHENG_RE.search(tts):
             errors.append({
                 "beat": bid,
                 "code": "forbidden_mie_yisheng",
                 "snippet": raw_text[:48],
-                "message": f"{bid} 旁白含禁用称谓“咩医生”，请统一使用账号标准名“Dr.咩”（配音引擎自动读作 Doctor 咩）",
+                "message": f"{bid} 旁白含禁用称谓“咩医生”，请统一使用账号标准名“Dr.咩”（配音引擎自动连读作 doctor咩）",
             })
 
         m_raw_cliche = EXTERNAL_RECORDING_CLICHE_RE.search(raw_text)
@@ -595,7 +629,7 @@ def validate_narration_beats(
                 "message": f"{bid} 旁白含第三方录音报幕措辞 {m_raw_cliche.group(0)!r}，违背第一人称多语主讲人人设，请改为自然第一人称语码切换",
             })
 
-        if not beat_lang.startswith("zh") and zh_len(raw_text) == 0:
+        if not beat_lang.startswith("zh") and not b_is_yue and zh_len(raw_text) == 0:
             _validate_foreign_unit(
                 bid, raw_text, tts, normalize=normalize, errors=errors, warnings=warnings
             )
@@ -712,25 +746,26 @@ def validate_narration_beats(
                         "message": f"{bid} 多音字注音 {m_ann.group(0)} 与标准审音 <{word}|{exp_py}> 冲突：{lex_note}",
                     })
 
-        # 2e. Warn on unannotated Tier-1 high-risk polyphones (hard-blocking under `--strict-warnings`)
-        for poly_hit in find_unannotated_high_risk_polyphones(tts):
-            warnings.append({
-                "beat": bid,
-                "code": "unannotated_high_risk_polyphone",
-                "phrase": poly_hit["phrase"],
-                "expected_pinyin": poly_hit["expected_pinyin"],
-                "suggestion": poly_hit["suggestion"],
-                "snippet": poly_hit["phrase"],
-                "message": (
-                    f"{bid} 含高危多音字词“{poly_hit['phrase']}”未在 tts_text 标注拼音，"
-                    f"建议标注 {poly_hit['suggestion']}（{poly_hit['note']}）"
-                ),
-            })
+        # 2e. Warn on unannotated Tier-1 high-risk polyphones (hard-blocking under `--strict-warnings`, skipped for Cantonese)
+        if not b_is_yue:
+            for poly_hit in find_unannotated_high_risk_polyphones(tts):
+                warnings.append({
+                    "beat": bid,
+                    "code": "unannotated_high_risk_polyphone",
+                    "phrase": poly_hit["phrase"],
+                    "expected_pinyin": poly_hit["expected_pinyin"],
+                    "suggestion": poly_hit["suggestion"],
+                    "snippet": poly_hit["phrase"],
+                    "message": (
+                        f"{bid} 含高危多音字词“{poly_hit['phrase']}”未在 tts_text 标注拼音，"
+                        f"建议标注 {poly_hit['suggestion']}（{poly_hit['note']}）"
+                    ),
+                })
 
         # 3. Unannotated digits/ASCII inside Chinese text when normalize=False
         if not normalize and zlen > 0:
             unannotated = mask_annotated_spans(tts)
-            unannotated_ascii_src = CANONICAL_DR_MIE_ASCII_RE.sub("", unannotated)
+            unannotated_ascii_src = CANONICAL_DR_MIE_ASCII_RE.sub("咩", unannotated)
             bad_digits = UNANNOTATED_DIGIT_RE.findall(unannotated)
             bad_ascii = [] if allow_embedded_latin else UNANNOTATED_ASCII_RE.findall(unannotated_ascii_src)
             if bad_digits or bad_ascii:
@@ -776,28 +811,28 @@ def validate_narration_beats(
                     "message": f"{bid} 与 {next_id} 存在半句强拆或条件从句落底切断，应合并为一个完整语义声段",
                 })
 
-        # 5. Soft warnings (>20 zh) & hard error (>24 zh): overlong clauses cause TTS word-splitting & fragmentation
+        # 5. Soft warnings (>24 zh) & hard error (>28 zh): single-breath ceiling without forcing mid-phrase commas
         clauses = [c.strip() for c in re.split(r"[，。！？；：]|—+", raw_text) if c.strip()]
         has_extreme_long = False
         for cl in clauses:
             cl_zh = zh_len(cl)
             clause_lengths.append(cl_zh)
-            if cl_zh > 24 and not has_extreme_long:
+            if cl_zh > 28 and not has_extreme_long:
                 errors.append({
                     "beat": bid,
                     "code": "extreme_overlong_clause",
                     "zh_len": cl_zh,
                     "snippet": cl,
-                    "message": f"{bid} 含 {cl_zh} 字超长无标点句（>24 字会诱发模型憋气或随机劈词）；请在自然语法意群处加逗号",
+                    "message": f"{bid} 含 {cl_zh} 字超长无标点句（>28 字会诱发模型憋气或随机劈词）；请在自然语法意群处加逗号",
                 })
                 has_extreme_long = True
-            if cl_zh > 20:
+            if cl_zh > 24:
                 warnings.append({
                     "beat": bid,
                     "code": "overlong_clause",
                     "zh_len": cl_zh,
                     "snippet": cl,
-                    "message": f"{bid} 含 {cl_zh} 字较长无标点分句（建议 <=20 字，在自然语法意群处加逗号明确气口）",
+                    "message": f"{bid} 含 {cl_zh} 字较长无标点分句（建议 <=24 字，在自然语法意群处加逗号明确气口）",
                 })
 
         # 5b. Block mechanical mid-phrase comma chopping (e.g. '一件，轻薄', '一针，一线', '长达，上千米')

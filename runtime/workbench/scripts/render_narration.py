@@ -17,6 +17,80 @@ import one_take_continuity as _otc
 from narration_text_guard import validate_narration_beats
 
 
+VOXCPM_RUNTIME_PROFILE_KEYS = (
+    "prompt_only_continuation",
+    "auto_lang_continuation",
+    "pace_guard",
+    "target_voiced_cps",
+    "max_cps_drift_ratio",
+    "f0_guard",
+    "f0_min_median_hz",
+    "f0_max_median_hz",
+    "f0_max_p98_hz",
+    "f0_max_beat_jump_semitones",
+    "f0_max_adj_jump_semitones",
+    "max_tilt_jump_db",
+    "max_timbre_dist",
+    "f0_max_retries",
+    "cfg_value",
+    "inference_timesteps",
+    "max_len",
+    "trim_preroll_breath",
+    "retry_badcase",
+    "retry_badcase_max_times",
+    "retry_badcase_ratio_threshold",
+    "optimize",
+    "load_denoiser",
+)
+
+
+def _merge_voxcpm_runtime_profile(base_profile, *layers):
+    """Deterministically merge VoxCPM2 runtime_profile keys across backend < author.voice < style_profile < narration_doc."""
+    merged = dict(base_profile or {})
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        nested = layer.get("runtime_profile")
+        if isinstance(nested, dict):
+            for k in VOXCPM_RUNTIME_PROFILE_KEYS:
+                if k in nested and nested[k] is not None:
+                    merged[k] = nested[k]
+        for k in VOXCPM_RUNTIME_PROFILE_KEYS:
+            if k in layer and layer[k] is not None:
+                merged[k] = layer[k]
+    for f_key in (
+        "cfg_value",
+        "target_voiced_cps",
+        "max_cps_drift_ratio",
+        "f0_min_median_hz",
+        "f0_max_median_hz",
+        "f0_max_p98_hz",
+        "f0_max_beat_jump_semitones",
+        "f0_max_adj_jump_semitones",
+        "max_tilt_jump_db",
+        "max_timbre_dist",
+        "retry_badcase_ratio_threshold",
+    ):
+        if f_key in merged and merged[f_key] is not None:
+            merged[f_key] = float(merged[f_key])
+    for i_key in ("inference_timesteps", "max_len", "f0_max_retries", "retry_badcase_max_times"):
+        if i_key in merged and merged[i_key] is not None:
+            merged[i_key] = int(merged[i_key])
+    for b_key in (
+        "prompt_only_continuation",
+        "auto_lang_continuation",
+        "pace_guard",
+        "f0_guard",
+        "trim_preroll_breath",
+        "retry_badcase",
+        "optimize",
+        "load_denoiser",
+    ):
+        if b_key in merged and merged[b_key] is not None:
+            merged[b_key] = bool(merged[b_key])
+    return merged
+
+
 def digest(value):
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
@@ -146,13 +220,20 @@ def voxcpm_text(value):
 
     validate_annotations(value)
     converted = ANNOTATION.sub(replace, value)
-    # Canonical brand pronunciation: editorial/subtitle text stays "Dr.咩", VoxCPM2 speaks "Doctor 咩"
-    converted = re.sub(r"(?i)(?<![A-Za-z])Dr\.?\s*咩", "Doctor 咩", converted)
+    # Canonical brand pronunciation: editorial/subtitle text stays "Dr.咩" / "Dr.咩Pro",
+    # while VoxCPM2 receives zero-space lowercase "doctor咩" / "doctor咩Pro" (~20ms natural
+    # labial /m/ closure, eliminating the 140ms pause produced by "Doctor 咩").
+    converted = re.sub(r"(?i)(?<![A-Za-z])Dr\.?\s*咩\s*Pro(?![A-Za-z])", "doctor咩Pro", converted)
+    converted = re.sub(r"(?i)(?<![A-Za-z])Dr\.?\s*咩", "doctor咩", converted)
     # Preserve Latin contractions/elisions (don’t -> don't, l’osteria -> l'osteria) before stripping wrappers
     converted = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])[’‘](?=[A-Za-zÀ-ÖØ-öø-ÿ])", "'", converted)
     # Strip non-spoken orthographic quote/book-title wrappers so VoxCPM2 never stalls on 《...》 or “...”
     converted = re.sub(r"[《》“”‘’「」『』]", "", converted)
     if re.search(r"[\u3400-\u9fff]", converted):
+        # Clean malformed dash-comma collisions & accidental detached-enclitic commas before synthesis
+        converted = re.sub(r"—+\s*，\s*—+", "——", converted)
+        converted = re.sub(r"([吗呢])；", r"\1？", converted)
+        converted = re.sub(r"，\s*(?=的(?!(?:确|士|卢))|[了着](?!(?:解|不起|结|断|然|却|手|陆|重|想|迷|急|落|眼|力|实))|[吗呢吧啊呀嘛])", "", converted)
         # Normalize em-dashes and mid-sentence colons to natural comma breath pauses in CJK model_text
         converted = re.sub(r"—+|：", "，", converted)
         converted = re.sub(r"，{2,}", "，", converted)
@@ -190,15 +271,21 @@ def resolve_voice_style_profile(author, style_id=None):
 
 
 def prompt_matches_language(prompt_text_val, target_lang, profile_lang="zh"):
-    """Return True when `prompt_text_val` script/language matches `target_lang` (preventing cross-lingual prosody bleed while preserving target-language anchors such as `voice_anchor_en_v1.wav`)."""
+    """Return True when `prompt_text_val` script/language matches `target_lang` (preventing cross-lingual or Mandarin-into-Cantonese prosody bleed while preserving target-language anchors such as `voice_anchor_en_v1.wav` or `voice_anchor_yue_v1.wav`)."""
     pt = str(prompt_text_val or "").strip()
     if not pt:
         return False
-    t_prim = str(target_lang or "zh").strip().lower().split("-")[0]
+    t_raw = str(target_lang or "zh").strip().lower()
+    p_raw = str(profile_lang or "zh").strip().lower()
+    t_prim = t_raw.split("-")[0]
+    p_prim = p_raw.split("-")[0]
+    is_t_yue = t_prim in ("yue", "cantonese") or t_raw == "zh-yue"
+    is_p_yue = p_prim in ("yue", "cantonese") or p_raw == "zh-yue"
+    if is_t_yue or is_p_yue:
+        return is_t_yue and is_p_yue and bool(re.search(r"[\u3400-\u9fff]", pt))
     if re.search(r"[\u3400-\u9fff]", pt):
-        return t_prim in ("zh", "cmn", "yue")
-    p_prim = str(profile_lang or "en").strip().lower().split("-")[0]
-    if p_prim in ("zh", "cmn", "yue"):
+        return t_prim in ("zh", "cmn")
+    if p_prim in ("zh", "cmn"):
         p_prim = "en"
     return t_prim == p_prim
 
@@ -252,7 +339,8 @@ def synthesize(
     backend = select_audio_backend(author, backends)
     spec = expand(backends["audio"][backend])
     voice = author.get("voice", {})
-    style_profile = resolve_voice_style_profile(author, style_id)
+    effective_style_id = style_id or narration_doc.get("voice_style_id") or narration_doc.get("style_id")
+    style_profile = resolve_voice_style_profile(author, effective_style_id)
     effective_gap = (
         float(gap_seconds)
         if gap_seconds is not None
@@ -277,39 +365,26 @@ def synthesize(
             or (style_profile.get("direction") if style_profile else None)
             or voice.get("direction", "平静、自然、清晰")
         ),
-        "language": language_override or doc_language or voice.get("language", "zh"),
+        "language": language_override or doc_language or (style_profile.get("language") if style_profile else None) or voice.get("language", "zh"),
         "seed": 1601,
     }
     if style_profile and style_profile.get("baseline_id"):
         settings["baseline_id"] = style_profile["baseline_id"]
+    elif voice.get("baseline_id"):
+        settings["baseline_id"] = voice["baseline_id"]
     if spec["definition"] == "voxcpm_2":
         runtime = Path(locate(spec["root"]))
         model = Path(locate(spec["model_root"]))
-        rt_profile = dict(spec.get("runtime_profile", {}))
-        if style_profile:
-            for key in (
-                "cfg_value",
-                "inference_timesteps",
-                "trim_preroll_breath",
-                "f0_guard",
-                "f0_max_median_hz",
-                "f0_min_median_hz",
-                "f0_max_p98_hz",
-                "f0_max_beat_jump_semitones",
-                "f0_max_adj_jump_semitones",
-                "max_tilt_jump_db",
-                "max_timbre_dist",
-                "auto_lang_continuation",
-                "f0_max_retries",
-            ):
-                if key in style_profile:
-                    rt_profile[key] = style_profile[key]
-        if "cfg_value" in rt_profile:
-            rt_profile["cfg_value"] = float(rt_profile["cfg_value"])
+        rt_profile = _merge_voxcpm_runtime_profile(
+            spec.get("runtime_profile", {}),
+            voice,
+            style_profile,
+            narration_doc.get("runtime_profile") if isinstance(narration_doc.get("runtime_profile"), dict) else None,
+        )
         pitch_shift_ratio = (
             float(style_profile.get("pitch_shift_ratio", 1.0))
             if style_profile
-            else 1.0
+            else float(voice.get("pitch_shift_ratio", 1.0))
         )
         if abs(pitch_shift_ratio - 1.0) > 1e-4:
             if not 0.5 <= pitch_shift_ratio <= 2.0:
@@ -339,6 +414,8 @@ def synthesize(
             # on an English track without an English anchor), while preserving matching target-language
             # prompt anchors (e.g. English voice_anchor_en_v1.wav on `papercut_theatre_en`).
             prompt_text_val = ""
+            rt_profile["prompt_only_continuation"] = False
+            rt_profile["pace_guard"] = False
         prompt_wav_val = (
             prompt_wav_override
             or narration_doc.get("prompt_wav_path")
@@ -350,6 +427,8 @@ def synthesize(
             or (style_profile.get("reference_audio") if style_profile else None)
             or voice["reference_audio"]
         )
+        if not (prompt_text_val and str(prompt_text_val).strip()):
+            rt_profile["prompt_only_continuation"] = False
         settings.update(
             reference=locate(ref_val),
             model_root=str(model),
@@ -420,12 +499,29 @@ def synthesize(
                     )
                 )
                 s_eff_settings = {**settings, "direction": s_dir, "language": s_lang}
+                s_rt_override = None
+                if isinstance(b.get("runtime_profile"), dict) or isinstance(seg.get("runtime_profile"), dict):
+                    s_eff_rt = _merge_voxcpm_runtime_profile(
+                        settings.get("runtime_profile", {}),
+                        b.get("runtime_profile") if isinstance(b.get("runtime_profile"), dict) else None,
+                        seg.get("runtime_profile") if isinstance(seg.get("runtime_profile"), dict) else None,
+                    )
+                    s_eff_settings["runtime_profile"] = s_eff_rt
+                    s_rt_override = s_eff_rt
                 if s_clear_mismatched_prompt:
                     s_eff_settings = {
                         k: v
                         for k, v in s_eff_settings.items()
                         if k not in ("prompt_text", "prompt_wav_path", "prompt_wav_sha256")
                     }
+                    if isinstance(s_eff_settings.get("runtime_profile"), dict):
+                        s_eff_rt = {
+                            **s_eff_settings["runtime_profile"],
+                            "pace_guard": False,
+                            "prompt_only_continuation": False,
+                        }
+                        s_eff_settings["runtime_profile"] = s_eff_rt
+                        s_rt_override = s_eff_rt
                 s_cache_in = {"text": seg_obj["text"], "settings": s_eff_settings}
                 if s_spoken != seg_obj["text"]:
                     s_cache_in["tts_text"] = s_spoken
@@ -469,6 +565,8 @@ def synthesize(
                         }
                         if s_clear_mismatched_prompt:
                             job_row["prompt_text"] = ""
+                        if s_rt_override is not None:
+                            job_row["runtime_profile"] = s_rt_override
                         jobs.append(job_row)
                 sub_entries.append({
                     **seg,
@@ -510,6 +608,10 @@ def synthesize(
         controls = pronunciation_controls(spoken)
         b_dir = str(b.get("direction") or settings["direction"]).strip()
         eff_settings = {**settings, "direction": b_dir} if b_dir != settings["direction"] else settings
+        b_rt_override = None
+        if isinstance(b.get("runtime_profile"), dict):
+            b_rt_override = _merge_voxcpm_runtime_profile(settings.get("runtime_profile", {}), b["runtime_profile"])
+            eff_settings = {**eff_settings, "runtime_profile": b_rt_override}
         cache_input = {"text": b["text"], "settings": eff_settings}
         if spoken != b["text"]:
             cache_input["tts_text"] = spoken
@@ -547,7 +649,10 @@ def synthesize(
                 save(target.with_suffix(".json"), cas_hit)
                 valid = True
             else:
-                jobs.append({**b, "direction": b_dir, "model_text": actual, "output": str(target), "key": key})
+                job_item = {**b, "direction": b_dir, "model_text": actual, "output": str(target), "key": key}
+                if b_rt_override is not None:
+                    job_item["runtime_profile"] = b_rt_override
+                jobs.append(job_item)
         records.append({
             **b,
             "model_text": actual,
@@ -756,6 +861,12 @@ def synthesize(
         use_otc = bool(narration_doc.get("one_take_continuity", True)) and len(source_paths) >= 3 and all(is_audio_container(sp) for sp in source_paths)
         if use_otc:
             distinct_spks = {str(b.get("speaker") or "default") for b in records}
+            default_spk_cps = narration_doc.get("target_voiced_cps_by_speaker")
+            if not default_spk_cps and len(distinct_spks) == 1:
+                only_spk = next(iter(distinct_spks))
+                rt_cps = (settings.get("runtime_profile") or {}).get("target_voiced_cps")
+                if rt_cps:
+                    default_spk_cps = {only_spk: float(rt_cps)}
             otc_specs = [
                 {
                     "id": str(b["id"]),
@@ -769,7 +880,7 @@ def synthesize(
             otc_out = _otc.equalize_episode_takes(
                 otc_specs,
                 tmp_dir / "otc",
-                target_voiced_cps_by_speaker=narration_doc.get("target_voiced_cps_by_speaker"),
+                target_voiced_cps_by_speaker=default_spk_cps,
                 dual_speaker_harmonize=bool(narration_doc.get("dual_ip") or len(distinct_spks) >= 2),
             )
             join_paths = list(otc_out["wav_paths"])
@@ -830,7 +941,9 @@ def synthesize(
         normalized = tmp_dir / "narration-normalized.wav"
         normalize(raw, normalized)
         if use_otc and bool(narration_doc.get("shared_stage_acoustics", True)):
-            stage_info = _otc.apply_shared_stage_acoustics(normalized, normalized)
+            stage_norm = tmp_dir / "narration-stage.wav"
+            stage_info = _otc.apply_shared_stage_acoustics(normalized, stage_norm)
+            normalize(stage_norm, normalized)
             if otc_telemetry is not None:
                 otc_telemetry["shared_stage_acoustics"] = stage_info
         with wave.open(str(normalized), "rb") as w:

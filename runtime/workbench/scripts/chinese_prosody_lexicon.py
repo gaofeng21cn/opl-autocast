@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ctypes
+import ctypes.util
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +29,17 @@ except ModuleNotFoundError:
 ANNOTATION_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
-QUOTE_OR_BOOK_RE = re.compile(r"《[^》]{1,20}》|“[^”]{1,18}”|‘[^’]{1,18}’|「[^」]{1,18}」|『[^』]{1,18}』")
-DR_MIE_HONORIFIC_RE = re.compile(r"(?i)Dr\.?\s*咩")
+QUOTE_OR_BOOK_RE = re.compile(
+    r"《[^》]{1,24}》|“[^”，。！？；：]{1,7}”|‘[^’，。！？；：]{1,7}’|「[^」，。！？；：]{1,7}」|『[^』，。！？；：]{1,7}』"
+)
+DR_MIE_HONORIFIC_RE = re.compile(r"(?i)Dr\.?\s*咩(?:\s*Pro)?")
 MIDDLE_DOT_CHAR_RE = re.compile(r"·")
+REDUPLICATED_IDIOM_RE = re.compile(
+    r"([\u4e00-\u9fff])\1(?!\1)([\u4e00-\u9fff])\2"
+    r"|一([\u4e00-\u9fff])\3"
+    r"|([整一半大小多少不无有自百千万满全同各人手口心头脚冷热忽时亦载边越非善难好真假生死进出起落来去里外上下左右前后高低深浅长短轻重快慢明暗新旧老少破平顺逆独单双再屡步句字年日夜家户村镇城国代辈处遍次场番声层批群条块片根颗滴])"
+    r"(?!\4)([^\W\d_的了着过吗呢吧啊呀])\4(?!\4|\5)([^\W\d_的了着过吗呢吧啊呀])"
+)
 
 # Expanded Chinese numeral + quantifier / fraction / historical-span compound matcher
 NUMERAL_QUANTIFIER_RE = re.compile(
@@ -38,32 +49,102 @@ NUMERAL_QUANTIFIER_RE = re.compile(
     r"年|万年|千年|百年|余年|多年|天|日|夜|月|个月|岁|代|世|纪|世纪|年代|"
     r"倍|成|次|场|回|番|种|类|层|重|道|把|口|杯|碗|盘|罐|桶|船|艘|辆|匹|头|枚|张|片|卷|册|部|篇|首|句|字|"
     r"人|名|位|户|家|国|城|邦|州|省|处|项|套|批|群|支|队|具|尊|幅|帧|根|颗|朵|株|棵|双|对|副|顶|面|袋|包|"
-    r"秒|分钟|小时|周|毫克|毫升|微克|升|度|级)"
+    r"秒|分钟|小时|周|毫克|毫升|微克|升|度|级|号)(?:以上|以下|以内|以外|左右)?"
 )
 
-# Domain compounds guaranteed to stay intact as single lexical tokens even without external terms files
+# Numeric & ratio range compounds (`六到十米`, `从一到十三`, `一比一`, `百分之十五到二十五`)
+NUMERIC_RANGE_RE = re.compile(
+    r"(?:从)?(?:百分之|千分之|万分之)?[零一二三四五六七八九十百千万亿两半\d]+(?:点[零一二三四五六七八九\d]+)?"
+    r"(?:个|只|件|条|座|米|厘米|毫米|千米|公里|年|天|月|岁|倍|成|次|层|道|号|级|度|分|秒|克|毫克|升|毫升|人|万|亿)?"
+    r"(?:到|至|比)[零一二三四五六七八九十百千万亿两半\d]+(?:点[零一二三四五六七八九\d]+)?"
+    r"(?:个|只|件|条|座|米|厘米|毫米|千米|公里|年|百年|千年|万年|天|日|月|个月|岁|倍|成|次|层|道|号|级|度|分|秒|克|千克|公斤|吨|毫克|毫升|升|人|万|亿)?"
+)
+
+# Domain compounds & syntactic verb-preposition / copula clusters guaranteed to stay intact
 DOMAIN_COMPOUND_WORDS: tuple[str, ...] = (
-    "Dr.咩",
+    "旅行中的人类学家", "Dr.咩Pro", "Dr.咩",
     "古罗马", "罗马人", "罗马帝国", "古希腊", "希腊人", "古埃及", "埃及人", "美索不达米亚", "巴比伦",
     "亚述人", "苏美尔", "苏美尔人", "腓尼基", "腓尼基人", "波斯帝国", "拜占庭", "奥斯曼", "亚得里亚海",
     "地中海", "爱琴海", "北大西洋", "大西洋", "太平洋", "印度洋", "红海", "黑海", "波罗的海",
     "尼罗河", "底格里斯河", "幼发拉底河", "两河流域", "丝绸之路", "茶马古道", "香料之路",
     "苏格兰", "苏格兰裔", "英格兰", "爱尔兰", "威尔士", "法兰西", "德意志", "伊比利亚", "斯堪的纳维亚",
     "阿姆斯特丹", "君士坦丁堡", "亚历山大港", "威尼斯", "佛罗伦萨", "庞贝古城", "克诺索斯",
+    "里斯本", "特茹河", "庞巴尔", "巴伊萨", "坦博拉", "松巴哇岛", "弗兰肯斯坦", "马仕朗", "徐家汇",
     "人类学", "人类学家", "考古学", "考古学家", "语言学", "语言学家", "黏着语", "孤立语", "屈折语", "天文学", "天文学家",
     "历史学", "历史学家", "民族志", "田野调查", "探险家", "航海家", "银行家", "修道院",
-    "委员会", "皇家学会", "博物馆", "大英博物馆", "卢浮宫", "档案馆", "图书馆",
+    "委员会", "皇家学会", "博物馆", "大英博物馆", "卢浮宫", "档案馆", "图书馆", "出版社",
     "外国人", "原住民", "游牧民", "定居者", "手工业", "手工业者", "印刷术", "造纸术", "指南针",
+    "总工程师", "工程师", "计算员", "飞行员", "林务官", "基层", "密密麻麻", "共振波", "共振", "强烈",
+    "气候系统", "系统", "螺旋桨", "天文台", "调查问卷", "世界杯", "晴空塔", "太极拳", "地球仪", "宽体机",
     "冲水公厕", "公共厕所", "公厕", "下水道", "排水沟", "自来水", "抽水马桶", "存水弯",
     "青铜器", "甲骨文", "楔形文字", "象形文字", "泥板文书", "羊皮纸", "莎草纸", "里程碑",
     "碳十四", "放射性", "同位素", "显微镜", "望远镜", "光谱仪", "基因组", "微生物",
-    "三分之一", "三分之二", "四分之一", "四分之三", "五分之一", "十分之一", "二分之一",
+    "血红蛋白", "前列腺", "内分泌科", "内分泌", "降压药", "肺水肿", "肾上腺素", "动脉瘤", "病死率", "低血糖", "电解质",
+    "釉下彩", "釉上彩", "银探针", "探针", "肛腺感染", "肛腺", "肛瘘", "外口", "内口", "麦角", "麦角菌", "麦角中毒",
+    "黄曲霉", "黄曲霉毒素", "圣安东尼", "铅糖", "铅白", "坏血病", "胶原蛋白", "柠檬汁", "黑麦",
+    "水墙", "老祖宗", "一万多", "一样", "整村整镇", "整村", "整镇", "整冬", "海淘", "老旧",
+    "自己拿", "自己用", "也别", "上嘴唇", "下嘴唇", "上门牙", "下门牙", "带壳", "压力传感器",
+    "三分之一", "三分之二", "四分之一", "四分之三", "五分之一", "十分之一", "二分之一", "一比一",
     "欧美", "中世纪", "文艺复兴", "工业革命", "启蒙运动", "新石器", "旧石器", "青铜时代", "铁器时代",
     "意为", "称为", "名为", "译为", "定为", "视为", "列为", "分为", "普路同",
+    "就在", "正在", "早在", "远在", "嵌在", "沉在", "藏在", "落在", "站在", "坐在", "躺在", "挂在",
+    "贴在", "刻在", "写在", "修在", "建在", "设在", "定在", "留在", "困在", "埋在", "悬在", "架在",
+    "排在", "聚在", "挤在", "缩在", "趴在", "跪在", "走在", "活在", "生在", "长在", "躲在", "泡在",
+    "回到", "走到", "跑到", "看到", "听到", "找到", "遇到", "碰到", "达到", "直到", "感到", "想到",
+    "提到", "讲到", "谈到", "轮到", "落到", "升到", "降到", "掉到", "涨到", "传到", "搬到", "送到",
+    "来自", "出自", "源自", "源于", "属于", "在于", "死于", "始于", "终于", "至于", "由于", "对于", "关于", "善于", "敢于",
+    "恰恰是", "正是", "却是", "才是", "就是", "都是", "也是", "只是", "乃是", "简直是", "根本不是", "绝不是", "并不是", "不只是", "不仅是",
+    "那个", "这个", "哪个", "每个", "每一个", "那场", "这场", "那座", "这座", "那颗", "这颗", "那扇", "这扇", "绝不",
     "晨僵", "听视力", "当时", "以及", "其他",
 )
 
-# Fallback core disyllabic/trisyllabic vocabulary when jieba is unavailable
+# High-precision unambiguous Chinese typo & miswritten-character lexicon (`错别字` -> canonical)
+KNOWN_TYPO_CORRECTIONS: dict[str, str] = {
+    "份量": "分量",
+    "阀值": "阈值",
+    "脉博": "脉搏",
+    "松驰": "松弛",
+    "幅射": "辐射",
+    "震憾": "震撼",
+    "振撼": "震撼",
+    "针炙": "针灸",
+    "急燥": "急躁",
+    "烦燥": "烦躁",
+    "腹泄": "腹泻",
+    "迫不急待": "迫不及待",
+    "按步就班": "按部就班",
+    "嘎然而止": "戛然而止",
+    "走头无路": "走投无路",
+    "再接再励": "再接再厉",
+    "一愁莫展": "一筹莫展",
+    "穿流不息": "川流不息",
+    "名符其实": "名副其实",
+    "默守成规": "墨守成规",
+    "默守陈规": "墨守成规",
+    "世外桃园": "世外桃源",
+    "金榜提名": "金榜题名",
+    "如火如茶": "如火如荼",
+    "相形见拙": "相形见绌",
+    "脍灸人口": "脍炙人口",
+    "病入膏盲": "病入膏肓",
+    "痉孪": "痉挛",
+    "炫晕": "眩晕",
+    "膨涨": "膨胀",
+    "坍踏": "坍塌",
+    "倒踏": "倒塌",
+    "废虚": "废墟",
+    "防碍": "妨碍",
+    "凑和": "凑合",
+    "报歉": "抱歉",
+    "振耳欲聋": "震耳欲聋",
+    "共震": "共振",
+    "地振": "地震",
+}
+TYPO_UNION_RE = re.compile(
+    "|".join(sorted((re.escape(k) for k in KNOWN_TYPO_CORRECTIONS), key=len, reverse=True))
+)
+
+# Fallback core disyllabic/trisyllabic vocabulary when neither jieba nor OS ICU is available
 CORE_FALLBACK_WORDS: tuple[str, ...] = (
     "自己", "中国", "上海", "北京", "广州", "学生", "学者", "存在", "方向", "通用", "女性", "男性",
     "青年", "发明", "发现", "统计", "病历", "周围", "性命", "香水", "香料", "如何", "为何", "佛珠",
@@ -84,20 +165,48 @@ LEGIT_FUNCTION_COMPOUNDS = {
     "大都", "全都", "生还", "归还", "偿还", "退还", "发还", "返还", "还原", "还有",
     "还要", "还会", "还能", "合并", "吞并", "一并", "兼并", "变更", "更换", "更新",
     "更加", "不便", "方便", "顺便", "轻便", "简便", "随便", "即便", "便秘", "便血",
+    "就在", "正在", "早在", "远在", "恰恰", "绝不", "更加",
 }
 
-# Natural phrase-break tokens for word-safe clause & subtitle splitting
+# Natural discourse/clause-head tokens for word-safe clause & subtitle splitting
+# (Excludes bare single-char prepositions like `在/到/从/把/用/给` which glue tightly to preceding verbs/adverbs!)
 SAFE_BREAK_BEFORE: tuple[str, ...] = (
     "从而", "进而", "于是", "因此", "所以", "而且", "并且", "以及", "同时", "随后", "此后",
-    "最终", "终于", "实为", "正是", "恰是", "却是", "则是", "都是", "也是", "成了",
+    "最终", "终于", "实为", "正是", "恰恰是", "恰是", "却是", "则是", "都是", "也是", "成了",
     "变成", "化作", "化为", "揭开", "证实", "证明", "显示", "发现", "不仅", "不但",
-    "反而", "甚至", "尤其", "专门", "直接", "竟然", "居然", "依然", "仍然", "早已",
+    "反而", "甚至", "尤其", "依然", "仍然", "早已",
     "再度", "再次", "共同", "一起", "一举", "瞬间", "彻底", "重新", "借此", "由此",
     "至此", "从此", "唯有", "只有", "只要", "一旦", "如果", "哪怕", "虽然", "尽管",
     "无论", "不管", "为了", "足以", "能够", "可以", "必须", "不得不",
-    "但", "却", "而", "把", "被", "将", "向", "往", "从", "在", "到", "给", "用", "靠", "凭", "沿",
+    "但", "却", "而", "再",
 )
 SAFE_BREAK_AFTER: tuple[str, ...] = ("后", "时", "里", "中", "外", "前", "间", "内", "下", "上")
+
+# Syntactic enclitic / proclitic regexes preventing grammatical particle chopping (`，的`, `/的`, `最，开阔`, `六/到十`)
+ENCLITIC_DE_OK_RE = re.compile(r"^的(?:确|士|卢)")
+ENCLITIC_LE_OK_RE = re.compile(r"^了(?:解|不起|结|断|然|却|如指掌|无|得|事)")
+ENCLITIC_ZHE_OK_RE = re.compile(r"^着(?:手|陆|重|想|迷|急|落|眼|力|实|火|凉|魔|装|色)")
+ENCLITIC_GUO_OK_RE = re.compile(
+    r"^过(?:去|来|度|于|多|少|分|程|后|年|冬|节|半|关|河|夜|目|世|失|滤|敏|山|往|早|晚|快|慢|高|低|长|短|重|轻|硬|量|载|剩|期|瘾|错|问|日|不|人|客|路|桥|境|界|堂|场|火|水|电)"
+)
+ENCLITIC_DEI_OK_RE = re.compile(
+    r"^得(?:到|以|知|失|罪|体|当|力|意|救|病|分|主|天|不|益|宠|逞|胜|手|志|道|名|利)"
+)
+DEGREE_PROCLITIC_END_RE = re.compile(r"(?:(?<!之)最|(?<![变修改])更|(?<![北南两终太无登达至])极)$")
+BOUND_LOC_VERB_END_RE = re.compile(
+    r"(?:嵌|沉|藏|落|站|坐|躺|挂|贴|刻|写|修|建|设|定|留|困|埋|悬|架|排|聚|挤|缩|趴|跪|躲|泡|浸|住|睡)$"
+)
+PREPOSITION_OR_COVERB_END_RE = re.compile(
+    r"(?:(?<![一两二三四五六七八九十百千万半几每这那火门握车扫拖刀手茶壶枪伞])把"
+    r"|(?<![棉夹羽绒丝绸毛毯铺盖衣石植])被"
+    r"|(?<![名大老猛主少中上准神宿败残勇悍女小])将"
+    r"|(?<![方风志意倾导动去双单反内外交横纵逆顺偏航靶])向"
+    r"|(?<![来过以向神独交常日昔])往"
+    r"|(?<![随侍仆跟顺服盲依主])从"
+    r"|(?:自己|亲手|随手|顺手|徒手|直接|专门|干脆)(?:拿|用))$",
+)
+BOUND_COMPLEMENT_DE_END_RE = re.compile(r"(?<![获取赢博落购测算录所心难觉懂记认舍顾怪恨巴免省非必值少])[\u4e00-\u9fff]得$")
+BOUND_ADVERB_END_RE = re.compile(r"(?:还没|尚未|未曾|从未|偏偏全|全都)$")
 
 
 # Cross-domain polyphone lexicon:
@@ -373,8 +482,108 @@ AUTO_ANNOTATE_SORTED: list[tuple[str, str]] = sorted(
 )
 
 _TOKENIZER = None
+_CF_ICU_HANDLE: tuple[Any, Any, Any] | bool | None = None
 _FALLBACK_WORD_SET: set[str] | None = None
 _FALLBACK_MAX_LEN: int = 8
+
+
+class _CFRange(ctypes.Structure):
+    _fields_ = [("location", ctypes.c_long), ("length", ctypes.c_long)]
+
+
+def _get_cf_icu_tokenizer_handle() -> tuple[Any, Any] | None:
+    """Load macOS native CoreFoundation ICU `CFStringTokenizer` (`zh-Hans`) with zero external dependencies."""
+    global _CF_ICU_HANDLE
+    if _CF_ICU_HANDLE is False:
+        return None
+    if isinstance(_CF_ICU_HANDLE, tuple):
+        return _CF_ICU_HANDLE[0], _CF_ICU_HANDLE[1]
+    if sys.platform != "darwin":
+        _CF_ICU_HANDLE = False
+        return None
+    try:
+        lib_path = ctypes.util.find_library("CoreFoundation")
+        if not lib_path:
+            _CF_ICU_HANDLE = False
+            return None
+        cf = ctypes.cdll.LoadLibrary(lib_path)
+        cf.CFStringCreateWithBytes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_long,
+            ctypes.c_uint32,
+            ctypes.c_bool,
+        ]
+        cf.CFStringCreateWithBytes.restype = ctypes.c_void_p
+        cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+        cf.CFStringGetLength.restype = ctypes.c_long
+        cf.CFLocaleCreate.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFLocaleCreate.restype = ctypes.c_void_p
+        cf.CFStringTokenizerCreate.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            _CFRange,
+            ctypes.c_ulong,
+            ctypes.c_void_p,
+        ]
+        cf.CFStringTokenizerCreate.restype = ctypes.c_void_p
+        cf.CFStringTokenizerAdvanceToNextToken.argtypes = [ctypes.c_void_p]
+        cf.CFStringTokenizerAdvanceToNextToken.restype = ctypes.c_ulong
+        cf.CFStringTokenizerGetCurrentTokenRange.argtypes = [ctypes.c_void_p]
+        cf.CFStringTokenizerGetCurrentTokenRange.restype = _CFRange
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        loc_bytes = b"zh-Hans"
+        loc_str = cf.CFStringCreateWithBytes(None, loc_bytes, len(loc_bytes), 0x08000100, False)
+        locale_ref = cf.CFLocaleCreate(None, loc_str)
+        _CF_ICU_HANDLE = (cf, locale_ref, loc_str)
+        return cf, locale_ref
+    except Exception:
+        _CF_ICU_HANDLE = False
+        return None
+
+
+def _cf_segment_cjk_run(run: str) -> list[str] | None:
+    """Tokenize a contiguous CJK run using macOS CoreFoundation ICU dictionary segmentation."""
+    handle = _get_cf_icu_tokenizer_handle()
+    if handle is None or not run:
+        return None
+    cf, locale_ref = handle
+    raw_b = run.encode("utf-8")
+    s_ref = cf.CFStringCreateWithBytes(None, raw_b, len(raw_b), 0x08000100, False)
+    if not s_ref:
+        return None
+    tok_ref = None
+    try:
+        n_u16 = cf.CFStringGetLength(s_ref)
+        tok_ref = cf.CFStringTokenizerCreate(None, s_ref, _CFRange(0, n_u16), 0, locale_ref)
+        if not tok_ref:
+            return None
+        u16_to_py: list[int] = []
+        for idx, ch in enumerate(run):
+            u16_to_py.append(idx)
+            if ord(ch) > 0xFFFF:
+                u16_to_py.append(idx)
+        u16_to_py.append(len(run))
+        tokens: list[str] = []
+        prev_end = 0
+        while cf.CFStringTokenizerAdvanceToNextToken(tok_ref) != 0:
+            rng = cf.CFStringTokenizerGetCurrentTokenRange(tok_ref)
+            st = u16_to_py[max(0, min(len(u16_to_py) - 1, rng.location))]
+            en = u16_to_py[max(0, min(len(u16_to_py) - 1, rng.location + rng.length))]
+            if st > prev_end:
+                for ch in run[prev_end:st]:
+                    tokens.append(ch)
+            if en > st:
+                tokens.append(run[st:en])
+                prev_end = en
+        if prev_end < len(run):
+            for ch in run[prev_end:]:
+                tokens.append(ch)
+        return tokens
+    finally:
+        if tok_ref:
+            cf.CFRelease(tok_ref)
+        cf.CFRelease(s_ref)
 
 
 def _get_jieba_tokenizer():
@@ -385,8 +594,12 @@ def _get_jieba_tokenizer():
         tok = jieba.Tokenizer()
         tok.initialize()
         for w in DOMAIN_COMPOUND_WORDS:
-            tok.add_word(w, freq=200_000)
+            if CJK_RUN_RE.fullmatch(w):
+                tok.add_word(w, freq=200_000)
         for w in POLYPHONE_LEXICON:
+            if len(w) >= 2:
+                tok.add_word(w, freq=200_000)
+        for w in KNOWN_TYPO_CORRECTIONS.values():
             if len(w) >= 2:
                 tok.add_word(w, freq=200_000)
         _TOKENIZER = tok
@@ -397,9 +610,10 @@ def _fallback_segment_cjk_run(run: str, extra_set: set[str]) -> list[str]:
     global _FALLBACK_WORD_SET, _FALLBACK_MAX_LEN
     if _FALLBACK_WORD_SET is None:
         _FALLBACK_WORD_SET = (
-            set(DOMAIN_COMPOUND_WORDS)
+            {w for w in DOMAIN_COMPOUND_WORDS if CJK_RUN_RE.fullmatch(w)}
             | set(CORE_FALLBACK_WORDS)
             | {w for w in POLYPHONE_LEXICON if len(w) >= 2}
+            | {w for w in KNOWN_TYPO_CORRECTIONS.values() if len(w) >= 2}
         )
         _FALLBACK_MAX_LEN = max((len(w) for w in _FALLBACK_WORD_SET), default=6)
     vocab = _FALLBACK_WORD_SET | extra_set
@@ -423,6 +637,80 @@ def _fallback_segment_cjk_run(run: str, extra_set: set[str]) -> list[str]:
     return tokens
 
 
+def _segment_cjk_run(run: str, extra_cjk_set: set[str]) -> list[str]:
+    """3-Tier zero-degradation Mandarin lexical segmenter: `jieba` -> macOS CoreFoundation ICU -> domain fallback."""
+    tok = _get_jieba_tokenizer()
+    if tok is not None:
+        if not extra_cjk_set:
+            return list(tok.cut(run, HMM=False))
+        max_e = max((len(w) for w in extra_cjk_set), default=2)
+        out: list[str] = []
+        buf_start = 0
+        i = 0
+        n = len(run)
+        while i < n:
+            hit = None
+            for ln in range(min(max_e, n - i), 1, -1):
+                cand = run[i : i + ln]
+                if cand in extra_cjk_set:
+                    hit = cand
+                    break
+            if hit:
+                if i > buf_start:
+                    out.extend(tok.cut(run[buf_start:i], HMM=False))
+                out.append(hit)
+                i += len(hit)
+                buf_start = i
+            else:
+                i += 1
+        if buf_start < n:
+            out.extend(tok.cut(run[buf_start:], HMM=False))
+        return out
+
+    cf_words = _cf_segment_cjk_run(run)
+    if cf_words is not None:
+        priority_vocab = (
+            {w for w in DOMAIN_COMPOUND_WORDS if CJK_RUN_RE.fullmatch(w) and len(w) >= 2}
+            | {w for w in POLYPHONE_LEXICON if len(w) >= 2}
+            | extra_cjk_set
+        )
+        if not priority_vocab:
+            return cf_words
+        max_p = max((len(w) for w in priority_vocab), default=2)
+        out_cf: list[str] = []
+        buf_start = 0
+        i = 0
+        n = len(run)
+        while i < n:
+            hit = None
+            for ln in range(min(max_p, n - i), 1, -1):
+                cand = run[i : i + ln]
+                if cand in priority_vocab:
+                    hit = cand
+                    break
+            if hit:
+                if i > buf_start:
+                    sub_cf = _cf_segment_cjk_run(run[buf_start:i])
+                    out_cf.extend(sub_cf if sub_cf is not None else list(run[buf_start:i]))
+                out_cf.append(hit)
+                i += len(hit)
+                buf_start = i
+            else:
+                i += 1
+        if buf_start < n:
+            sub_cf = _cf_segment_cjk_run(run[buf_start:])
+            out_cf.extend(sub_cf if sub_cf is not None else list(run[buf_start:]))
+        return out_cf
+
+    return _fallback_segment_cjk_run(run, extra_cjk_set)
+
+
+def word_boundary_offsets(text: str, protected_terms: list[str] | None = None) -> set[int]:
+    """Return safe inter-word character offsets in `text` (backed by 3-tier `jieba` / OS ICU / domain lexicon)."""
+    spans = iter_protected_word_spans(text, protected_terms)
+    return {pos for pos in range(1, len(text)) if not _inside_any_span(pos, spans)}
+
+
 def strip_annotations(text: str) -> str:
     return ANNOTATION_RE.sub(lambda m: m.group(1), text)
 
@@ -438,15 +726,130 @@ def cjk_count(text: str) -> int:
     return len(CJK_CHAR_RE.findall(text))
 
 
+def detect_common_typos(text: str) -> list[dict[str, str]]:
+    """Detect unambiguous miswritten Chinese words (`错别字`, e.g. `份量`->`分量`, `阀值`->`阈值`, `脉博`->`脉搏`)."""
+    plain = strip_annotations(text or "")
+    if not plain:
+        return []
+    hits: list[dict[str, str]] = []
+    for m in TYPO_UNION_RE.finditer(plain):
+        wrong = m.group(0)
+        right = KNOWN_TYPO_CORRECTIONS[wrong]
+        ctx = plain[max(0, m.start() - 6) : min(len(plain), m.end() + 6)].replace("\n", " ")
+        hits.append({
+            "wrong": wrong,
+            "expected": right,
+            "snippet": ctx,
+        })
+    return hits
+
+
+def heal_common_typos(text: str) -> tuple[str, int]:
+    """Replace unambiguous Chinese typos (`KNOWN_TYPO_CORRECTIONS`) outside `<词|PINYIN>` tags."""
+    if not text or not TYPO_UNION_RE.search(strip_annotations(text)):
+        return text, 0
+    fixes = 0
+
+    def _sub_chunk(chunk: str) -> str:
+        nonlocal fixes
+
+        def _rep(m: re.Match[str]) -> str:
+            nonlocal fixes
+            fixes += 1
+            return KNOWN_TYPO_CORRECTIONS[m.group(0)]
+
+        return TYPO_UNION_RE.sub(_rep, chunk)
+
+    out_parts: list[str] = []
+    last = 0
+    for m_ann in ANNOTATION_RE.finditer(text):
+        if m_ann.start() > last:
+            out_parts.append(_sub_chunk(text[last : m_ann.start()]))
+        w, py = m_ann.group(1), m_ann.group(2)
+        w_fixed = _sub_chunk(w)
+        out_parts.append(f"<{w_fixed}|{py}>")
+        last = m_ann.end()
+    if last < len(text):
+        out_parts.append(_sub_chunk(text[last:]))
+    return "".join(out_parts), fixes
+
+
+def starts_with_bare_enclitic(right_str: str) -> str | None:
+    """Return offending grammatical enclitic label when `right_str` begins with a detached Mandarin enclitic."""
+    r = (right_str or "").lstrip()
+    if not r:
+        return None
+    ch = r[0]
+    if ch == "的" and not ENCLITIC_DE_OK_RE.match(r):
+        return "的"
+    if ch == "了" and not ENCLITIC_LE_OK_RE.match(r):
+        return "了"
+    if ch == "着" and not ENCLITIC_ZHE_OK_RE.match(r):
+        return "着"
+    if ch == "过" and not ENCLITIC_GUO_OK_RE.match(r):
+        return "过"
+    if ch == "得" and not ENCLITIC_DEI_OK_RE.match(r):
+        return "得"
+    if ch in "们吗呢吧啊呀嘛":
+        return ch
+    return None
+
+
+def ends_with_dangling_proclitic(left_str: str, right_str: str, *, is_comma_boundary: bool = False) -> str | None:
+    """Return offending proclitic/compound label when `left_str` leaves a bound modifier/verb/numeral dangling."""
+    l = (left_str or "").rstrip()
+    r = (right_str or "").lstrip()
+    if not l or not r or not CJK_CHAR_RE.match(r[0]):
+        return None
+    m_deg = DEGREE_PROCLITIC_END_RE.search(l)
+    if m_deg:
+        return m_deg.group(0) + r[:1]
+    if l.endswith("恰恰") and r.startswith("是"):
+        return "恰恰是"
+    m_loc = BOUND_LOC_VERB_END_RE.search(l)
+    if m_loc and r.startswith("在"):
+        return m_loc.group(0) + "在"
+    if re.search(r"[零一二三四五六七八九十百千万亿两半]$", l) and re.match(
+        r"^(?:到|至|比)[零一二三四五六七八九十百千万亿两半\d]", r
+    ):
+        return l[-1:] + r[:2]
+    m_prep = PREPOSITION_OR_COVERB_END_RE.search(l)
+    if m_prep:
+        return m_prep.group(0) + r[:1]
+    m_comp = BOUND_COMPLEMENT_DE_END_RE.search(l)
+    if m_comp:
+        return m_comp.group(0) + r[:1]
+    m_adv = BOUND_ADVERB_END_RE.search(l)
+    if m_adv:
+        return m_adv.group(0) + r[:1]
+    if re.search(r"(?<![存还健不留实自外内现潜无处好重仍尚皆俱全永常])在$", l):
+        return l[-1:] + r[:1]
+    if re.search(r"(?<![一不再])再$", l):
+        return "再" + r[:1]
+    if is_comma_boundary:
+        if re.search(r"(?:与|和|及|以及)$", l):
+            return l[-2:] if l.endswith("以及") else l[-1:]
+        if l.endswith("也") and re.match(r"^(?:被|把|将)", r):
+            return "也" + r[:1]
+        if CJK_CHAR_RE.match(l[-1]) and re.match(
+            r"^(?:回[一两二三四五六七八九十半几][只个件套批把口条张块粒颗盏支台匹艘辆封份幅双对顶面袋包杯碗罐桶]|[出入进起][一两二三四五六七八九十百千万半几])",
+            r,
+        ):
+            return l[-1:] + r[:2]
+        if l.endswith("做了") and not l.endswith("照做了") and re.match(r"^(?:全身|全面|全套|一[次场个套番项])", r):
+            return "做了" + r[:2]
+    return None
+
+
 def iter_protected_word_spans(
     plain_text: str,
     protected_terms: list[str] | None = None,
 ) -> list[tuple[int, int, str]]:
     """Return merged lexical & structural multi-character spans `(start, end, surface)` over `plain_text`.
 
-    Uses `jieba.cut(..., HMM=False)` over each maximal CJK run (preventing HMM from inventing spurious
-    out-of-vocabulary bigrams across clause edges) overlaid with book titles/quotes, middle-dot foreign
-    names, numeral+quantifier compounds, domain terms, and caller-supplied `protected_terms`.
+    Uses 3-tier segmentation (`jieba` HMM=False -> macOS CoreFoundation ICU -> domain fallback) over
+    each maximal CJK run, overlaid with book titles/quotes, middle-dot foreign names, numeral+quantifiers,
+    numeric ranges, domain compounds, and syntactic enclitic/proclitic attachments.
     """
     if not plain_text:
         return []
@@ -455,8 +858,8 @@ def iter_protected_word_spans(
     extra_terms = [t.strip() for t in (protected_terms or []) if t and len(t.strip()) >= 2]
     extra_cjk_set = {t for t in extra_terms if CJK_RUN_RE.fullmatch(t)}
 
-    # 1. Structural spans: book titles / short quotes, Dr.咩 honorific, & numeral+quantifiers
-    for pat in (QUOTE_OR_BOOK_RE, DR_MIE_HONORIFIC_RE, NUMERAL_QUANTIFIER_RE):
+    # 1. Structural spans: book titles / short quotes, Dr.咩 honorific, reduplicated idioms, numeral+quantifiers, & numeric ranges
+    for pat in (QUOTE_OR_BOOK_RE, DR_MIE_HONORIFIC_RE, REDUPLICATED_IDIOM_RE, NUMERAL_QUANTIFIER_RE, NUMERIC_RANGE_RE):
         for m in pat.finditer(plain_text):
             if m.end() - m.start() >= 2:
                 spans.append((m.start(), m.end(), m.group(0)))
@@ -473,16 +876,12 @@ def iter_protected_word_spans(
             spans.append((idx, idx + len(term), term))
             start = idx + 1
 
-    # 3. Dictionary word segmentation across each contiguous CJK run (`HMM=False`)
-    tok = _get_jieba_tokenizer()
+    # 3. 3-tier dictionary word segmentation across each contiguous CJK run
     cjk_word_tokens: list[tuple[int, int, str]] = []
     for m_run in CJK_RUN_RE.finditer(plain_text):
         run_str = m_run.group(0)
         base = m_run.start()
-        if tok is not None:
-            words = list(tok.cut(run_str, HMM=False))
-        else:
-            words = _fallback_segment_cjk_run(run_str, extra_cjk_set)
+        words = _segment_cjk_run(run_str, extra_cjk_set)
         cursor = base
         for w in words:
             w_len = len(w)
@@ -496,7 +895,20 @@ def iter_protected_word_spans(
                     spans.append((cursor, cursor + w_len, w))
             cursor += w_len
 
-    # 4. Protect middle-dot transliterated name joints (`路易·巴斯德`, `纳因·辛格`) via adjacent token spans
+    # 4. Syntactic clitic cohesion: bind detached enclitics (`的/了/着/过/得/们/吗/呢`) to left host
+    # and degree proclitics (`最/更/极`) to right adjective/verb
+    for idx_t, (st, en, w) in enumerate(cjk_word_tokens):
+        if idx_t > 0:
+            p_st, p_en, _pw = cjk_word_tokens[idx_t - 1]
+            if p_en == st and starts_with_bare_enclitic(plain_text[st:]) is not None:
+                spans.append((max(p_st, st - 2), st + 1, plain_text[max(p_st, st - 2) : st + 1]))
+        if idx_t + 1 < len(cjk_word_tokens):
+            n_st, n_en, _nw = cjk_word_tokens[idx_t + 1]
+            if en == n_st and ends_with_dangling_proclitic(plain_text[:en], plain_text[n_st:]) is not None:
+                r_bound = min(n_en, n_st + 2)
+                spans.append((max(st, en - 1), r_bound, plain_text[max(st, en - 1) : r_bound]))
+
+    # 5. Protect middle-dot transliterated name joints (`路易·巴斯德`, `纳因·辛格`) via adjacent token spans
     by_end = {en: (st, en, w) for st, en, w in cjk_word_tokens}
     by_start = {st: (st, en, w) for st, en, w in cjk_word_tokens}
     for m_dot in MIDDLE_DOT_CHAR_RE.finditer(plain_text):
@@ -576,15 +988,26 @@ def detect_mid_word_punctuation_splits(
     text: str,
     protected_terms: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect commas (`，`) accidentally inserted inside multi-character Chinese words (e.g. `修建自，己`)."""
+    """Detect commas (`，`) inserted inside multi-char words, clitic bindings (`最庄严，的`), or em-dashes (`—，—`)."""
     plain = strip_annotations(text or "")
     if "，" not in plain:
         return []
 
-    explicit_set = set(DOMAIN_COMPOUND_WORDS) | set(POLYPHONE_LEXICON.keys()) | {
-        t.strip() for t in (protected_terms or []) if t and len(t.strip()) >= 2
-    }
+    explicit_set = (
+        set(DOMAIN_COMPOUND_WORDS)
+        | set(POLYPHONE_LEXICON.keys())
+        | {t.strip() for t in (protected_terms or []) if t and len(t.strip()) >= 2}
+    )
     violations: list[dict[str, Any]] = []
+
+    for m_em in re.finditer(r"—+，—+|，——+|——+，", plain):
+        ctx = plain[max(0, m_em.start() - 5) : min(len(plain), m_em.end() + 5)]
+        violations.append({
+            "word": "——",
+            "kind": "emdash_comma_collision",
+            "snippet": ctx,
+            "comma_index_in_sentence": 0,
+        })
 
     for sent in re.split(r"[。！？；：、\n]+|——+", plain):
         if "，" not in sent:
@@ -602,6 +1025,24 @@ def detect_mid_word_punctuation_splits(
             right_p = parts[idx + 1]
             offset += len(left_p)
             if not (left_p and right_p and CJK_CHAR_RE.match(left_p[-1]) and CJK_CHAR_RE.match(right_p[0])):
+                continue
+            enc = starts_with_bare_enclitic(right_p)
+            if enc is not None:
+                violations.append({
+                    "word": f"{left_p[-1:]}{enc}",
+                    "kind": "enclitic_comma_split",
+                    "snippet": f"{left_p[-6:]}，{right_p[:6]}",
+                    "comma_index_in_sentence": idx,
+                })
+                continue
+            proc = ends_with_dangling_proclitic(left_p, right_p, is_comma_boundary=True)
+            if proc is not None:
+                violations.append({
+                    "word": proc,
+                    "kind": "proclitic_comma_split",
+                    "snippet": f"{left_p[-6:]}，{right_p[:6]}",
+                    "comma_index_in_sentence": idx,
+                })
                 continue
             hit_word: str | None = None
             for st, en, surface in spans:
@@ -623,6 +1064,7 @@ def detect_mid_word_punctuation_splits(
                 ctx_right = right_p[:6]
                 violations.append({
                     "word": hit_word,
+                    "kind": "mid_word_comma_split",
                     "snippet": f"{ctx_left}，{ctx_right}",
                     "comma_index_in_sentence": idx,
                 })
@@ -641,25 +1083,48 @@ def _source_has_hard_stop_between(source_plain: str, left_cue: str, right_cue: s
     return bool(re.search(pat, source_plain))
 
 
+def _source_has_any_punct_between(source_plain: str, left_stub: str, right_head: str) -> bool:
+    """Return True if `source_plain` has any punctuation/pause between `left_stub` and `right_head`."""
+    if not source_plain:
+        return False
+    lt = re.sub(r"[\s，。！？；：、“”‘’《》（）—…]+$", "", left_stub)[-4:]
+    rh = re.sub(r"^[\s，。！？；：、“”‘’《》（）—…]+", "", right_head)[:4]
+    if not lt or not rh:
+        return True
+    if (lt + rh) in source_plain:
+        return False
+    pat = re.escape(lt) + r"[，。！？；：、—…\s]+" + re.escape(rh)
+    return bool(re.search(pat, source_plain))
+
+
 def detect_cross_cue_word_splits(
     cues: list[str],
     protected_terms: list[str] | None = None,
     *,
     source_text: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect multi-character Chinese words broken across adjacent subtitle cues or intra-cue line wraps."""
+    """Detect words, clitic attachments, numeric ranges, or mid-cue comma stubs broken across cues/lines."""
     cleaned_cues = [strip_annotations(str(c or "")).strip() for c in cues if str(c or "").strip()]
     if not cleaned_cues:
         return []
 
-    explicit_set = set(DOMAIN_COMPOUND_WORDS) | set(POLYPHONE_LEXICON.keys()) | {
-        t.strip() for t in (protected_terms or []) if t and len(t.strip()) >= 2
-    }
+    explicit_set = (
+        set(DOMAIN_COMPOUND_WORDS)
+        | set(POLYPHONE_LEXICON.keys())
+        | {t.strip() for t in (protected_terms or []) if t and len(t.strip()) >= 2}
+    )
     source_plain = strip_annotations(source_text) if source_text else ""
     violations: list[dict[str, Any]] = []
 
     # 1. Intra-cue line wrap splits (`\n` inside a non-bilingual Chinese cue)
     for c_idx, cue in enumerate(cleaned_cues):
+        if cue.startswith("——"):
+            violations.append({
+                "kind": "leading_emdash_orphan_cue",
+                "cue_index": c_idx,
+                "word": "——",
+                "snippet": cue[:10],
+            })
         if "\n" not in cue:
             continue
         lines = [ln.strip() for ln in cue.splitlines() if ln.strip()]
@@ -670,6 +1135,24 @@ def detect_cross_cue_word_splits(
             if not (la and lb and (CJK_CHAR_RE.match(la[-1]) or la.lower().endswith(("dr", "dr."))) and CJK_CHAR_RE.match(lb[0])):
                 continue
             if _source_has_hard_stop_between(source_plain, la, lb):
+                continue
+            enc = starts_with_bare_enclitic(lb)
+            if enc is not None:
+                violations.append({
+                    "kind": "intra_cue_word_split",
+                    "cue_index": c_idx,
+                    "word": f"{la[-1:]}{enc}",
+                    "snippet": f"{la[-6:]}/{lb[:6]}",
+                })
+                continue
+            proc = ends_with_dangling_proclitic(la, lb)
+            if proc is not None:
+                violations.append({
+                    "kind": "intra_cue_word_split",
+                    "cue_index": c_idx,
+                    "word": proc,
+                    "snippet": f"{la[-6:]}/{lb[:6]}",
+                })
                 continue
             joined = la + lb
             cut = len(la)
@@ -698,21 +1181,75 @@ def detect_cross_cue_word_splits(
         i_b, lb = primary_lines[idx + 1]
         if i_b != i_a + 1:
             continue
-        if not (la and lb and (CJK_CHAR_RE.match(la[-1]) or la.lower().endswith(("dr", "dr."))) and CJK_CHAR_RE.match(lb[0])):
+        la_clean = re.sub(r"——+$", "", la).rstrip()
+        lb_clean = re.sub(r"^——+", "", lb).lstrip()
+        if not (
+            la_clean
+            and lb_clean
+            and (CJK_CHAR_RE.match(la_clean[-1]) or la_clean.lower().endswith(("dr", "dr.")))
+            and CJK_CHAR_RE.match(lb_clean[0])
+        ):
             continue
-        if _source_has_hard_stop_between(source_plain, la, lb):
+        if _source_has_hard_stop_between(source_plain, la_clean, lb_clean):
             continue
-        joined = la + lb
-        cut = len(la)
+
+        # 2a. Mid-cue comma/colon stub (`...退去，几百年沉` / `在河底...` -> audio breath & subtitle cut out of phase)
+        m_stub = re.search(r"[，：；]([\u4e00-\u9fff]{1,4})$", la_clean)
+        if m_stub:
+            stub_txt = m_stub.group(1)
+            is_stub_split = (
+                (bool(source_plain) and not _source_has_any_punct_between(source_plain, stub_txt, lb_clean))
+                or (
+                    not source_plain
+                    and (
+                        len(stub_txt) <= 2
+                        or starts_with_bare_enclitic(lb_clean) is not None
+                        or ends_with_dangling_proclitic(stub_txt, lb_clean) is not None
+                    )
+                )
+            )
+            if is_stub_split:
+                violations.append({
+                    "kind": "mid_cue_comma_stub",
+                    "cue_pair": [i_a, i_b],
+                    "word": stub_txt + lb_clean[:2],
+                    "snippet": f"{la_clean[-7:]}/{lb_clean[:6]}",
+                })
+                continue
+
+        # 2b. Detached grammatical enclitic at start of next cue (`...最庄严` / `的诸圣节...`)
+        enc = starts_with_bare_enclitic(lb_clean)
+        if enc is not None and not _source_has_any_punct_between(source_plain, la_clean, lb_clean):
+            violations.append({
+                "kind": "cross_cue_word_split",
+                "cue_pair": [i_a, i_b],
+                "word": f"{la_clean[-1:]}{enc}",
+                "snippet": f"{la_clean[-6:]}/{lb_clean[:6]}",
+            })
+            continue
+
+        # 2c. Dangling proclitic / bound verb-prep / numeric range at end of cue (`...最` / `开阔`, `高达六` / `到十米`, `嵌` / `在`)
+        proc = ends_with_dangling_proclitic(la_clean, lb_clean)
+        if proc is not None and not _source_has_any_punct_between(source_plain, la_clean, lb_clean):
+            violations.append({
+                "kind": "cross_cue_word_split",
+                "cue_pair": [i_a, i_b],
+                "word": proc,
+                "snippet": f"{la_clean[-6:]}/{lb_clean[:6]}",
+            })
+            continue
+
+        joined = la_clean + lb_clean
+        cut = len(la_clean)
         for st, en, surface in iter_protected_word_spans(joined, protected_terms):
             if st < cut < en and _boundary_leaves_dangling_chars(
-                la, lb, surface, explicit_set, protected_terms, span_start=st, span_end=en, cut_offset=cut
+                la_clean, lb_clean, surface, explicit_set, protected_terms, span_start=st, span_end=en, cut_offset=cut
             ):
                 violations.append({
                     "kind": "cross_cue_word_split",
                     "cue_pair": [i_a, i_b],
                     "word": surface,
-                    "snippet": f"{la[-6:]}/{lb[:6]}",
+                    "snippet": f"{la_clean[-6:]}/{lb_clean[:6]}",
                 })
                 break
 
@@ -741,29 +1278,47 @@ def _is_safe_de_comma(left: str, right: str) -> bool:
         left.strip(),
     ):
         return True
+    if re.search(r"有[^，。！？；：]{1,16}的$", left.strip()) and right.lstrip().startswith(("有", "也有", "还有", "却", "全", "都")):
+        return True
     if re.match(
         r"^(因为|所以|而且|并且|但是|但|可|不过|而是|反而|否则|如果|若|虽|哪怕|只要|除非|"
         r"同时|尤其|甚至|于是|因此|或者|以及|不仅|不但|虽然|尽管|只是|就是|也是|都是|才是|"
         r"多是|往往|通常|一般|其实|最好|干脆|直接|尽量|务必|千万|请|别|不要|不用|不必|不能|"
-        r"需要|应该|应当|必须|可以|可能|还会|还要|还有|还能|仍|才|就|都|也|从而|等[\u4e00-\u9fff]*后|要先|要防|这|那|它|你|我|他|是)",
+        r"需要|应该|应当|必须|可以|可能|还会|还要|还有|还能|仍|才|就|都|也|从而|结果|偏偏|居然|竟然|等[\u4e00-\u9fff]*后|要先|要防|这|那|它|你|我|他|是)",
         right.lstrip(),
     ):
         return True
     return False
 
 
-def _creates_mechanical_mid_phrase_comma(left: str) -> bool:
-    return bool(re.search(r"(一[件针朵只颗根条匹袋双顶面株棵]|长达|干脆|用水)$", left))
+def _creates_mechanical_mid_phrase_comma(left: str, right: str = "") -> bool:
+    l = left.strip()
+    if re.search(r"(一[件针朵只颗根条匹袋双顶面株棵座支台套份幅扇道处]|长达|干脆|用水)$", l):
+        return True
+    if starts_with_bare_enclitic(right) is not None:
+        return True
+    if ends_with_dangling_proclitic(l, right, is_comma_boundary=True) is not None:
+        return True
+    if re.search(
+        r"(?:竟然|居然|突然|简直|偏偏|直接|专门|根本不是|并不是|绝不是|全是|诱发|学会|看着|看到|望着|听着|逼出了|造出了|写出了|干了|搭起一座|谁敢偷学就)$",
+        l,
+    ):
+        return True
+    return False
 
 
 def split_zh_clause_word_safe(
     clause: str,
     protected_terms: list[str] | None = None,
     *,
-    max_cjk: int = 19,
+    max_cjk: int = 24,
 ) -> str:
-    """Split an overlong unpunctuated Chinese clause (`> max_cjk`) ONLY at true inter-word boundaries."""
+    """Split an overlong unpunctuated Chinese clause (`> max_cjk`) ONLY at true syntactic & inter-word boundaries."""
     if cjk_count(clause) <= max_cjk:
+        return clause
+
+    has_full_lexicon = (_get_jieba_tokenizer() is not None) or (_get_cf_icu_tokenizer_handle() is not None)
+    if not has_full_lexicon and cjk_count(clause) <= 26:
         return clause
 
     spans = iter_protected_word_spans(clause, protected_terms)
@@ -772,24 +1327,24 @@ def split_zh_clause_word_safe(
     best_pos = -1
     best_score = -1e9
 
-    for pos in range(3, n - 3):
+    for pos in range(4, n - 4):
         if _inside_any_span(pos, spans):
             continue
         left = clause[:pos]
         right = clause[pos:]
         lc = cjk_count(left)
         rc = cjk_count(right)
-        if lc < 4 or rc < 4:
+        if lc < 5 or rc < 5:
             continue
-        if left[-1] in "，。！？；：“《（" or right[0] in "，。！？；：、”》）":
+        if left[-1] in "，。！？；：“《（—" or right[0] in "，。！？；：、”》）—":
             continue
-        if left.endswith("以及"):
+        if left.endswith(("以及", "与", "和", "及")):
             continue
         if _has_unbalanced_pairs(left) or _has_unbalanced_pairs(right):
             continue
         if not _is_safe_de_comma(left, right):
             continue
-        if _creates_mechanical_mid_phrase_comma(left):
+        if _creates_mechanical_mid_phrase_comma(left, right):
             continue
 
         score = -abs(pos - mid) * 1.15
@@ -801,10 +1356,10 @@ def split_zh_clause_word_safe(
             if right.startswith(tok):
                 score += 18.0 if len(tok) >= 2 else 11.0
                 break
-        if left[-1] in SAFE_BREAK_AFTER and not left.endswith("的"):
+        if left[-1] in SAFE_BREAK_AFTER and not left.endswith("的") and starts_with_bare_enclitic(right) is None:
             score += 12.0
-        if left[-1] == "了" and not right.startswith("解"):
-            score += 12.0
+        if left[-1] == "了" and starts_with_bare_enclitic(right) is None and not right.startswith("解"):
+            score += 10.0
         if left[-1] == "、":
             score += 16.0
         if score > best_score:
@@ -819,22 +1374,35 @@ def split_zh_clause_word_safe(
     return f"{left_out}，{right_out}"
 
 
+def normalize_zh_punctuation_anomalies(text: str) -> str:
+    """Normalize malformed punctuation collisions (`—，—`, `，——`, `吗；`, `的；恰恰是`) without altering words."""
+    if not text:
+        return text
+    out = re.sub(r"—+\s*，\s*—+", "——", text)
+    out = re.sub(r"[，；]\s*(——+)", r"\1", out)
+    out = re.sub(r"(——+)\s*[，；]", r"\1", out)
+    out = re.sub(r"([吗呢])；", r"\1？", out)
+    out = re.sub(r"的；\s*(?=(?:恰恰是|正是|却是|就是|才是))", "的，", out)
+    return out
+
+
 def heal_zh_spoken_text(
     text: str,
     protected_terms: list[str] | None = None,
     *,
-    max_cjk: int = 19,
+    max_cjk: int = 24,
 ) -> str:
-    """Remove mid-word commas (`自，己` -> `自己`) and re-split any resulting >max_cjk clause at word boundaries."""
-    plain = strip_annotations(text or "").strip()
+    """Remove mid-word/clitic commas (`里，斯本`->`里斯本`, `最庄严，的`->`最庄严的`) & re-split >max_cjk clauses."""
+    plain = normalize_zh_punctuation_anomalies(strip_annotations(text or "").strip())
     if not plain or cjk_count(plain) == 0:
         return plain
 
-    explicit_set = set(DOMAIN_COMPOUND_WORDS) | set(POLYPHONE_LEXICON.keys()) | {
-        t.strip() for t in (protected_terms or []) if t and len(t.strip()) >= 2
-    }
+    explicit_set = (
+        set(DOMAIN_COMPOUND_WORDS)
+        | set(POLYPHONE_LEXICON.keys())
+        | {t.strip() for t in (protected_terms or []) if t and len(t.strip()) >= 2}
+    )
 
-    # Split preserving delimiters `([。！？；：\n]+|——+)`
     tokens = re.split(r"([。！？；：\n]+|——+)", plain)
     rebuilt: list[str] = []
     for tok in tokens:
@@ -866,10 +1434,9 @@ def heal_zh_spoken_text(
                         ):
                             is_mid_word = True
                             break
-                # Also heal disallowed `的，` or mechanical mid-phrase commas
                 if not is_mid_word and cur_left.endswith("的") and not _is_safe_de_comma(cur_left, nxt_p):
                     is_mid_word = True
-                if not is_mid_word and _creates_mechanical_mid_phrase_comma(cur_left):
+                if not is_mid_word and _creates_mechanical_mid_phrase_comma(cur_left, nxt_p):
                     is_mid_word = True
 
                 if is_mid_word:
@@ -888,61 +1455,37 @@ def heal_zh_spoken_text(
     return res
 
 
-def split_zh_cues_word_safe(
-    line: str,
-    protected_terms: list[str] | None = None,
-    *,
-    max_units: float = 20.8,
+def _split_single_unpunctuated_cue(
+    clause: str,
+    protected_terms: list[str] | None,
+    max_units: float,
 ) -> list[str]:
-    """Split a Chinese subtitle cue into `<= max_units` lines strictly at punctuation or word boundaries."""
-    line = line.strip().strip("，；： ")
-    if not line:
+    """Split a single punctuation-free Chinese clause into `<= max_units` pieces at clean word/syntactic boundaries."""
+    clause = clause.strip().strip("，；： ")
+    if not clause:
         return []
-    if display_char_units(line) <= max_units:
-        return [line]
+    if display_char_units(clause) <= max_units:
+        return [clause]
 
-    # 1. Prefer splitting at existing internal punctuation (`，`, `；`, `：`, `——`, `。`, `？`, `！`)
-    best_punct_pair: tuple[str, str] | None = None
-    best_punct_dist = 1e9
-    mid = len(line) / 2.0
-    for m in re.finditer(r"[，；：。！？]|——+", line):
-        a = line[: m.start()].strip(" ，；：")
-        b = line[m.end() :].strip(" ，；：")
-        if len(a) < 3 or len(b) < 3:
-            continue
-        if _has_unbalanced_pairs(a) or _has_unbalanced_pairs(b):
-            continue
-        if detect_cross_cue_word_splits([a, b], protected_terms):
-            continue
-        dist = abs(m.start() - mid)
-        if dist < best_punct_dist:
-            best_punct_dist = dist
-            best_punct_pair = (a, b)
-
-    if best_punct_pair is not None:
-        a, b = best_punct_pair
-        return (
-            split_zh_cues_word_safe(a, protected_terms, max_units=max_units)
-            + split_zh_cues_word_safe(b, protected_terms, max_units=max_units)
-        )
-
-    # 2. Split at highest-scoring inter-word lexical boundary
-    spans = iter_protected_word_spans(line, protected_terms)
-    n = len(line)
+    spans = iter_protected_word_spans(clause, protected_terms)
+    n = len(clause)
+    mid = n / 2.0
     best_pos = -1
     best_score = -1e9
     for pos in range(3, n - 3):
         if _inside_any_span(pos, spans):
             continue
-        a = line[:pos].strip(" ，、")
-        b = line[pos:].strip(" ，、")
+        a = clause[:pos].strip(" ，、")
+        b = clause[pos:].strip(" ，、")
         if len(a) < 3 or len(b) < 3:
             continue
         if _has_unbalanced_pairs(a) or _has_unbalanced_pairs(b):
             continue
-        if a[-1] in "《“‘（([" or b[0] in "》”’），。！？、：；,.!?;:])]":
+        if a[-1] in "《“‘（([—" or b[0] in "》”’），。！？、：；,.!?;:])]—":
             continue
-        if detect_cross_cue_word_splits([a, b], protected_terms):
+        if starts_with_bare_enclitic(b) is not None or ends_with_dangling_proclitic(a, b) is not None:
+            continue
+        if detect_cross_cue_word_splits([a, b], protected_terms, source_text=clause):
             continue
 
         score = -abs(pos - mid) * 1.2
@@ -950,25 +1493,92 @@ def split_zh_cues_word_safe(
             score += 26.0
         if display_char_units(b) <= max_units:
             score += 26.0
+        if cjk_count(a) >= 5 and cjk_count(b) >= 5:
+            score += 8.0
         for tok in SAFE_BREAK_BEFORE:
             if b.startswith(tok):
                 score += 16.0 if len(tok) >= 2 else 10.0
                 break
-        if a[-1] in ("的", "了", *SAFE_BREAK_AFTER):
+        if a[-1] in ("的", "了", *SAFE_BREAK_AFTER) and starts_with_bare_enclitic(b) is None:
             score += 10.0
         if score > best_score:
             best_score = score
             best_pos = pos
 
     if best_pos > 0:
-        a = line[:best_pos].strip(" ，、")
-        b = line[best_pos:].strip(" ，、")
+        a = clause[:best_pos].strip(" ，、")
+        b = clause[best_pos:].strip(" ，、")
         return (
-            split_zh_cues_word_safe(a, protected_terms, max_units=max_units)
-            + split_zh_cues_word_safe(b, protected_terms, max_units=max_units)
+            _split_single_unpunctuated_cue(a, protected_terms, max_units)
+            + _split_single_unpunctuated_cue(b, protected_terms, max_units)
         )
+    return [clause]
 
-    return [line]
+
+def split_zh_cues_word_safe(
+    line: str,
+    protected_terms: list[str] | None = None,
+    *,
+    max_units: float = 20.8,
+) -> list[str]:
+    """Split Chinese text into `<= max_units` subtitle cues strictly aligned to clause & word boundaries.
+
+    Never produces a mid-cue comma stub (`...退去，几百年沉` / `在河底...`): major clause stops (`。！？；：——`)
+    and commas (`，`) always divide clauses first before sub-splitting any overlong single clause.
+    """
+    line = normalize_zh_punctuation_anomalies(line.strip()).strip("，；： ")
+    line = re.sub(r"^——+\s*", "", line)
+    if not line:
+        return []
+    if display_char_units(line) <= max_units and "——" not in line:
+        return [line]
+
+    hard_parts = [p.strip(" ，；：") for p in re.split(r"[。！？；：]+|——+", line) if p.strip(" ，；：")]
+    if len(hard_parts) >= 2 and all(not _has_unbalanced_pairs(p) for p in hard_parts):
+        out_hard: list[str] = []
+        for hp in hard_parts:
+            out_hard.extend(split_zh_cues_word_safe(hp, protected_terms, max_units=max_units))
+        if out_hard:
+            return out_hard
+
+    if "，" in line:
+        raw_clauses = [c.strip() for c in line.split("，") if c.strip()]
+        merged_clauses: list[str] = []
+        for rc in raw_clauses:
+            if merged_clauses and (
+                _has_unbalanced_pairs(merged_clauses[-1])
+                or detect_cross_cue_word_splits([merged_clauses[-1], rc], protected_terms)
+            ):
+                merged_clauses[-1] = f"{merged_clauses[-1]}，{rc}"
+            else:
+                merged_clauses.append(rc)
+        if len(merged_clauses) >= 2:
+            expanded: list[tuple[str, bool]] = []
+            for mc in merged_clauses:
+                pieces = _split_single_unpunctuated_cue(mc, protected_terms, max_units)
+                is_whole = len(pieces) == 1
+                for pc in pieces:
+                    expanded.append((pc, is_whole))
+            packed: list[str] = []
+            idx_e = 0
+            while idx_e < len(expanded):
+                cur_txt, cur_whole = expanded[idx_e]
+                if (
+                    cur_whole
+                    and idx_e + 1 < len(expanded)
+                    and expanded[idx_e + 1][1]
+                    and (cjk_count(cur_txt) <= 5 or cjk_count(expanded[idx_e + 1][0]) <= 5)
+                ):
+                    comb = f"{cur_txt}，{expanded[idx_e + 1][0]}"
+                    if display_char_units(comb) <= max_units:
+                        packed.append(comb)
+                        idx_e += 2
+                        continue
+                packed.append(cur_txt)
+                idx_e += 1
+            return packed
+
+    return _split_single_unpunctuated_cue(line, protected_terms, max_units)
 
 
 def heal_zh_cues_list(
@@ -979,30 +1589,33 @@ def heal_zh_cues_list(
     min_cues: int = 1,
     max_units: float = 20.8,
 ) -> list[str]:
-    """Repair cross-cue word splits and line-length overflows in a Chinese cue list."""
-    cleaned = [str(c).strip() for c in cues if str(c).strip()]
+    """Repair cross-cue word/clitic splits, mid-cue comma stubs, and line-length overflows in a Chinese cue list."""
+    cleaned = [re.sub(r"^——+\s*", "", str(c).strip()) for c in cues if str(c).strip()]
+    cleaned = [c for c in cleaned if c]
     if not cleaned:
         return cleaned
 
     has_splits = bool(detect_cross_cue_word_splits(cleaned, protected_terms, source_text=source_text))
     has_overflow = any(display_char_units(c) > max_units + 0.5 for c in cleaned)
-    if not has_splits and not has_overflow and len(cleaned) >= min_cues:
+    has_orphan_dash = any(str(c).strip().startswith("——") for c in cues if str(c).strip())
+    if not has_splits and not has_overflow and not has_orphan_dash and len(cleaned) >= min_cues:
         return cleaned
 
-    # If `source_text` has identical CJK character sequence to `cleaned`, rebuild cues directly from healed `source_text`
     if source_text:
         src_cjk = "".join(CJK_CHAR_RE.findall(strip_annotations(source_text)))
         cue_cjk = "".join(CJK_CHAR_RE.findall("".join(cleaned)))
         if src_cjk and src_cjk == cue_cjk:
-            target_max = max_units
-            rebuilt = split_zh_cues_word_safe(strip_annotations(source_text).rstrip("。"), protected_terms, max_units=target_max)
+            rebuilt = split_zh_cues_word_safe(
+                strip_annotations(source_text).rstrip("。"),
+                protected_terms,
+                max_units=max_units,
+            )
             if len(rebuilt) < min_cues and len(rebuilt) == 1:
                 half_u = max(9.5, display_char_units(rebuilt[0]) * 0.58)
                 rebuilt = split_zh_cues_word_safe(rebuilt[0], protected_terms, max_units=half_u)
             if rebuilt and not detect_cross_cue_word_splits(rebuilt, protected_terms, source_text=source_text):
                 return rebuilt
 
-    # Otherwise merge only adjacent cue pairs that split a lexical word, then re-split word-safely
     merged: list[str] = [cleaned[0]]
     for nxt in cleaned[1:]:
         if detect_cross_cue_word_splits([merged[-1], nxt], protected_terms, source_text=source_text):
@@ -1338,40 +1951,69 @@ def polish_narration_doc(
     protected_terms: list[str] | None = None,
     *,
     auto_polyphones: bool = True,
+    auto_typos: bool = True,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """First-draft enhancer: heal mid-word commas, fix cross-cue splits, wrap bilingual cues, and inject Tier-1 `<词|PINYIN>` in `tts_text`."""
+    """First-draft enhancer: heal typos, mid-word/clitic commas, cross-cue splits, bilingual wraps, and Tier-1 `<词|PINYIN>`."""
     out = copy.deepcopy(doc)
     default_lang = str(out.get("language") or "zh").strip().lower()
+    is_default_yue = default_lang in ("yue", "zh-yue", "cantonese")
     stats = {
         "healed_text_units": 0,
         "healed_cue_lists": 0,
         "polyphones_injected": 0,
+        "typos_fixed": 0,
     }
 
+    if auto_typos:
+        for top_f in ("title", "title_zh"):
+            if isinstance(out.get(top_f), str) and out[top_f]:
+                fixed_t, n_tf = heal_common_typos(out[top_f])
+                if n_tf:
+                    out[top_f] = fixed_t
+                    stats["typos_fixed"] += n_tf
+
     for beat in out.get("beats") or []:
+        if auto_typos:
+            for bf in ("title", "goal", "caption_text"):
+                if isinstance(beat.get(bf), str) and beat[bf]:
+                    fixed_b, n_bf = heal_common_typos(beat[bf])
+                    if n_bf:
+                        beat[bf] = fixed_b
+                        stats["typos_fixed"] += n_bf
+
         segs = beat.get("segments")
         if isinstance(segs, list) and segs:
             for seg in segs:
                 s_lang = str(seg.get("lang") or beat.get("lang") or default_lang).strip().lower()
-                s_raw = str(seg.get("text") or "").strip()
+                s_is_yue = s_lang in ("yue", "zh-yue", "cantonese") or (is_default_yue and s_lang == default_lang)
+                s_orig = str(seg.get("text") or "").strip()
+                s_raw = s_orig
                 s_tts = str(seg.get("tts_text", s_raw)).strip()
-                if s_lang.startswith("zh") or cjk_count(s_raw) > 0:
+                if auto_typos:
+                    s_raw, n_sr = heal_common_typos(s_raw)
+                    s_tts, _ = heal_common_typos(s_tts)
+                    stats["typos_fixed"] += n_sr
+                    if isinstance(seg.get("caption_text"), str) and seg["caption_text"]:
+                        seg["caption_text"], n_sc = heal_common_typos(seg["caption_text"])
+                        stats["typos_fixed"] += n_sc
+                if s_lang.startswith("zh") or s_is_yue or cjk_count(s_raw) > 0:
                     healed_text = heal_zh_spoken_text(s_raw, protected_terms)
-                    if healed_text != s_raw:
+                    if healed_text != s_orig:
                         stats["healed_text_units"] += 1
                     new_tts = _reconcile_tts_with_healed_text(s_raw, s_tts, healed_text)
-                    if auto_polyphones:
+                    if auto_polyphones and not s_is_yue:
                         new_tts, n_inj = annotate_unambiguous_polyphones(new_tts)
                         stats["polyphones_injected"] += n_inj
                     seg["text"] = healed_text
                     seg["tts_text"] = new_tts
                     if isinstance(seg.get("cues"), list) and seg["cues"]:
-                        old_cues = list(seg["cues"])
+                        old_cues = [str(x) for x in seg["cues"]]
+                        cue_in = [heal_common_typos(c)[0] if auto_typos else c for c in old_cues]
                         new_cues = heal_zh_cues_list(
-                            old_cues,
+                            cue_in,
                             protected_terms,
                             source_text=healed_text,
-                            min_cues=len(old_cues),
+                            min_cues=min(2, len(old_cues)),
                         )
                         if new_cues != old_cues:
                             seg["cues"] = new_cues
@@ -1379,7 +2021,6 @@ def polish_narration_doc(
                 else:
                     if _polish_bilingual_segment_captions(seg, protected_terms):
                         stats["healed_cue_lists"] += 1
-            # Keep parent beat `text` / `tts_text` synchronized with segments
             beat["text"] = " ".join(str(s.get("text", "")).strip() for s in segs if str(s.get("text", "")).strip())
             beat["tts_text"] = " ".join(
                 str(s.get("tts_text", s.get("text", ""))).strip()
@@ -1389,25 +2030,32 @@ def polish_narration_doc(
             continue
 
         b_lang = str(beat.get("lang") or default_lang).strip().lower()
-        b_raw = str(beat.get("text") or "").strip()
+        b_is_yue = b_lang in ("yue", "zh-yue", "cantonese") or (is_default_yue and b_lang == default_lang)
+        b_orig = str(beat.get("text") or "").strip()
+        b_raw = b_orig
         b_tts = str(beat.get("tts_text", b_raw)).strip()
-        if b_lang.startswith("zh") or cjk_count(b_raw) > 0:
+        if auto_typos:
+            b_raw, n_br = heal_common_typos(b_raw)
+            b_tts, _ = heal_common_typos(b_tts)
+            stats["typos_fixed"] += n_br
+        if b_lang.startswith("zh") or b_is_yue or cjk_count(b_raw) > 0:
             healed_text = heal_zh_spoken_text(b_raw, protected_terms)
-            if healed_text != b_raw:
+            if healed_text != b_orig:
                 stats["healed_text_units"] += 1
             new_tts = _reconcile_tts_with_healed_text(b_raw, b_tts, healed_text)
-            if auto_polyphones:
+            if auto_polyphones and not b_is_yue:
                 new_tts, n_inj = annotate_unambiguous_polyphones(new_tts)
                 stats["polyphones_injected"] += n_inj
             beat["text"] = healed_text
             beat["tts_text"] = new_tts
             if isinstance(beat.get("cues"), list) and beat["cues"]:
-                old_cues = list(beat["cues"])
+                old_cues = [str(x) for x in beat["cues"]]
+                cue_in = [heal_common_typos(c)[0] if auto_typos else c for c in old_cues]
                 new_cues = heal_zh_cues_list(
-                    old_cues,
+                    cue_in,
                     protected_terms,
                     source_text=healed_text,
-                    min_cues=len(old_cues),
+                    min_cues=min(2, len(old_cues)),
                 )
                 if new_cues != old_cues:
                     beat["cues"] = new_cues

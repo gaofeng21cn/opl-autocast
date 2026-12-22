@@ -71,6 +71,12 @@ def caption_display_text(text: str) -> str:
 
 def _jieba_word_boundaries(text: str) -> set[int] | None:
     try:
+        import chinese_prosody_lexicon as _cpl
+
+        return _cpl.word_boundary_offsets(text, list(PROTECTED_TERMS))
+    except Exception:
+        pass
+    try:
         import jieba  # type: ignore
     except ImportError:
         return None
