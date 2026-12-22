@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MAC-owned project/media projection and revision-bound review notes."""
+"""Unified DomainPack-aware project/media projection and revision-bound review notes."""
 from __future__ import annotations
 
 import hashlib
@@ -59,11 +59,58 @@ except ModuleNotFoundError as exc:
     opl_helpers = None  # The standalone MCP carrier can call the owner directly.
 
 BUNDLE = Path(__file__).resolve().parents[1] / 'workbench/scripts'
-sys.path.insert(0, str(BUNDLE))
+if str(BUNDLE) not in sys.path:
+    sys.path.insert(0, str(BUNDLE))
 from delivery_layout import locations  # noqa: E402
 from _opl_file_hash import sha256_file  # noqa: E402
+import domain_pack as _dp  # noqa: E402
 
-PACKAGE_ID = 'opl-autocast'
+
+def _resolve_active_identity(request: dict | None = None) -> tuple[str, str, str, str]:
+    req_pkg = (request or {}).get('package_id')
+    req_ref = (request or {}).get('ref') or (request or {}).get('action_id') or ''
+    inferred_pkg = None
+    if isinstance(req_pkg, str) and req_pkg.strip():
+        inferred_pkg = req_pkg.strip()
+    elif isinstance(req_ref, str) and '.workspace.v1#' in req_ref:
+        inferred_pkg = req_ref.split('.workspace.v1#', 1)[0].strip()
+
+    pack = _dp.load_domain_pack(inferred_pkg)
+    pkg_id = str(inferred_pkg or pack.get('package_id') or 'opl-autocast')
+    mini = pack.get('miniapp') or {}
+    ws_ns = str(mini.get('workspace_namespace') or f'{pkg_id}.workspace.v1')
+    if inferred_pkg and not ws_ns.startswith(f'{pkg_id}.'):
+        ws_ns = f'{pkg_id}.workspace.v1'
+    data_schema = str(mini.get('data_schema') or 'med_autocast_miniapp/v1')
+    note_schema = str(mini.get('note_schema') or 'med_autocast_review_note/v1')
+    return pkg_id, ws_ns, data_schema, note_schema
+
+
+PACKAGE_ID, _DEFAULT_WS_NS, _DEFAULT_DATA_SCHEMA, _DEFAULT_NOTE_SCHEMA = _resolve_active_identity()
+NOTE_ACTION = f'{_DEFAULT_WS_NS}#review.note'
+
+INPUT_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'series_id': {'type': 'string', 'title': '系列'},
+        'episode_id': {'type': 'string', 'title': '集号'},
+        'shot_id': {'type': 'string', 'title': '镜头（可选）'},
+        'request_id': {'type': 'string', 'title': '回查意见编号（可选）'},
+    },
+    'additionalProperties': False,
+}
+NOTE_SCHEMA = {
+    'type': 'object',
+    'required': ['series_id', 'episode_id', 'revision', 'request_id', 'note'],
+    'properties': {
+        **{name: {**field, **({'readOnly': True} if name != 'shot_id' else {})}
+           for name, field in INPUT_SCHEMA['properties'].items()},
+        'revision': {'type': 'string', 'title': '候选版本', 'readOnly': True},
+        'request_id': {'type': 'string', 'title': '意见编号', 'readOnly': True},
+        'note': {'type': 'string', 'title': '审看意见', 'format': 'textarea', 'maxLength': 20000},
+    },
+    'additionalProperties': False,
+}
 
 
 def resolve_workspace_root() -> Path:
@@ -114,7 +161,6 @@ def write_note(target: Path, record: dict, identity: dict) -> dict:
             handle.flush()
             os.fsync(handle.fileno())
         try:
-            # Only one writer can claim the request ID, after its JSON is complete.
             os.link(temporary, target)
         except FileExistsError:
             return read_note(target, identity)
@@ -122,31 +168,6 @@ def write_note(target: Path, record: dict, identity: dict) -> dict:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-
-
-NOTE_ACTION = 'opl-autocast.workspace.v1#review.note'
-INPUT_SCHEMA = {
-    'type': 'object',
-    'properties': {
-        'series_id': {'type': 'string', 'title': '系列'},
-        'episode_id': {'type': 'string', 'title': '集号'},
-        'shot_id': {'type': 'string', 'title': '镜头（可选）'},
-        'request_id': {'type': 'string', 'title': '回查意见编号（可选）'},
-    },
-    'additionalProperties': False,
-}
-NOTE_SCHEMA = {
-    'type': 'object',
-    'required': ['series_id', 'episode_id', 'revision', 'request_id', 'note'],
-    'properties': {
-        **{name: {**field, **({'readOnly': True} if name != 'shot_id' else {})}
-           for name, field in INPUT_SCHEMA['properties'].items()},
-        'revision': {'type': 'string', 'title': '候选版本', 'readOnly': True},
-        'request_id': {'type': 'string', 'title': '意见编号', 'readOnly': True},
-        'note': {'type': 'string', 'title': '审看意见', 'format': 'textarea', 'maxLength': 20000},
-    },
-    'additionalProperties': False,
-}
 
 
 def identifier(value: object) -> str:
@@ -177,7 +198,7 @@ def artifact(root: Path, path: Path, title: str, kind: str) -> dict | None:
     }
 
 
-def episode(root: Path, sid: str, eid: str, series: dict, spec: dict) -> dict:
+def episode(root: Path, sid: str, eid: str, series: dict, spec: dict, *, note_action: str = NOTE_ACTION) -> dict:
     identifier(sid)
     identifier(eid)
     project = local_path(root, spec.get('project'), exists=False)
@@ -287,13 +308,21 @@ def episode(root: Path, sid: str, eid: str, series: dict, spec: dict) -> dict:
             'title': '阅读审看意见并继续当前任务',
             'summary': '通过当前 OPL 任务动作将意见交给复核或返修阶段',
         },
-        'actions': [{'action_ref': NOTE_ACTION, 'input': defaults}],
+        'actions': [{'action_ref': note_action, 'input': defaults}],
         'source_refs': [str(p) for p in (project_file, score_path, pointer) if p.is_file()],
     }
 
 
-def read_workspace(root: Path, value: dict, view: str) -> dict:
+def read_workspace(
+    root: Path,
+    value: dict,
+    view: str,
+    *,
+    ws_ns: str = _DEFAULT_WS_NS,
+    data_schema: str = _DEFAULT_DATA_SCHEMA,
+) -> dict:
     root = root.resolve()
+    note_action = f'{ws_ns}#review.note'
     config = mapping(local_path(root, 'workbench.yaml'), yaml_format=True)
     series_map = config.get('series') or {}
     selected_series = value.get('series_id')
@@ -314,7 +343,7 @@ def read_workspace(root: Path, value: dict, view: str) -> dict:
             if selected_episode and eid != selected_episode:
                 continue
             try:
-                row = episode(root, sid, eid, series, spec)
+                row = episode(root, sid, eid, series, spec, note_action=note_action)
                 if value.get('request_id'):
                     request_id = identifier(value['request_id'])
                     saved = next((note for note in row['review_notes'] if note.get('request_id') == request_id), None)
@@ -338,35 +367,39 @@ def read_workspace(root: Path, value: dict, view: str) -> dict:
         'state': 'ready',
         'input_schema': INPUT_SCHEMA,
         'data': {
-            'schema': 'med_autocast_miniapp/v1',
+            'schema': data_schema,
             'view': view,
             'items': items,
             'diagnostics': diagnostics,
-            'command_inputs': {NOTE_ACTION: {'input_schema': NOTE_SCHEMA}},
+            'command_inputs': {note_action: {'input_schema': NOTE_SCHEMA}},
             'workspace_ref': str(root),
             'domain_quality_approved': False,
         },
     }
 
 
-def record_note(root: Path, value: dict) -> dict:
+def record_note(
+    root: Path,
+    value: dict,
+    *,
+    ws_ns: str = _DEFAULT_WS_NS,
+    note_schema: str = _DEFAULT_NOTE_SCHEMA,
+) -> dict:
     text = value.get('note')
     if not isinstance(text, str) or not text.strip() or len(text) > 20000:
         raise ContractError('审看意见必须为 1–20000 字符')
     request_id = identifier(value.get('request_id'))
     for key in ('series_id', 'episode_id'):
         identifier(value.get(key))
-    # Resolve the registered episode first. An old shot may have disappeared
-    # after the write succeeded; that must not prevent reading its receipt.
     selection = {key: value[key] for key in ('series_id', 'episode_id')}
-    row = read_workspace(root, selection, 'media')['data']['items'][0]
+    row = read_workspace(root, selection, 'media', ws_ns=ws_ns)['data']['items'][0]
     project = Path(row['project_ref']).parent
     notes_dir = local_path(root, str(project / 'qa/miniapp-notes'), exists=False)
     target = notes_dir / f'{request_id}.json'
     identity_keys = ('series_id', 'episode_id', 'shot_id', 'revision', 'request_id', 'note')
     identity = {key: value.get(key, '') for key in identity_keys}
     if target.is_file() or target.is_symlink():
-        return note_result(target, read_note(target, identity))
+        return note_result(target, read_note(target, identity), ws_ns=ws_ns)
     if value.get('revision') != row['revision']:
         raise ContractError('当前工程或候选已变化；刷新后针对当前版本记录意见')
     if value.get('shot_id'):
@@ -377,7 +410,7 @@ def record_note(root: Path, value: dict) -> dict:
         if row['media']:
             row['media'].update(start=shot['start'], end=shot['end'])
     record = {
-        'schema': 'med_autocast_review_note/v1',
+        'schema': note_schema,
         **identity,
         'project_ref': row['project_ref'],
         'media': row['media'],
@@ -387,10 +420,10 @@ def record_note(root: Path, value: dict) -> dict:
     }
     from datetime import datetime, timezone
     record['recorded_at'] = datetime.now(timezone.utc).isoformat()
-    return note_result(target, write_note(target, record, identity))
+    return note_result(target, write_note(target, record, identity), ws_ns=ws_ns)
 
 
-def note_result(target: Path, saved: dict) -> dict:
+def note_result(target: Path, saved: dict, *, ws_ns: str = _DEFAULT_WS_NS) -> dict:
     return {
         'state': 'ready',
         'result': {
@@ -398,7 +431,7 @@ def note_result(target: Path, saved: dict) -> dict:
             'artifact_ref': str(target),
             'note': saved,
             'readback': {
-                'data_ref': 'opl-autocast.workspace.v1#status',
+                'data_ref': f'{ws_ns}#status',
                 'input': {key: saved[key] for key in ('series_id', 'episode_id', 'request_id')},
             },
         },
@@ -418,9 +451,17 @@ def read_request() -> dict:
 def main() -> int:
     command = sys.argv[1] if len(sys.argv) > 1 else None
     execute = command == 'note'
-    ref = NOTE_ACTION if execute else None
+    active_pkg = PACKAGE_ID
+    ws_ns = _DEFAULT_WS_NS
+    data_schema = _DEFAULT_DATA_SCHEMA
+    note_schema = _DEFAULT_NOTE_SCHEMA
+    ref = f'{ws_ns}#review.note' if execute else None
     try:
         request = read_request()
+        active_pkg, ws_ns, data_schema, note_schema = _resolve_active_identity(request)
+        note_action = f'{ws_ns}#review.note'
+        if execute and ref is not None:
+            ref = note_action
         if command is None and 'operation' in request:
             operation = request['operation']
             execute = operation == 'execute'
@@ -428,34 +469,41 @@ def main() -> int:
             value = request.get('input', request.get('payload'))
             if not isinstance(value, dict):
                 raise ContractError('请求输入必须是 JSON 对象')
-            if execute and ref == NOTE_ACTION:
+            if execute and ref == note_action:
                 command = 'note'
             elif operation == 'read':
                 command = {
-                    'opl-autocast.workspace.v1#status': 'status',
-                    'opl-autocast.workspace.v1#media': 'media',
+                    f'{ws_ns}#status': 'status',
+                    f'{ws_ns}#media': 'media',
                 }.get(ref)
         else:
             command = command or 'status'
             value = request
-        if request.get('package_id') not in (None, PACKAGE_ID):
-            raise ContractError('请求的软件包标识与 opl-autocast 不一致')
+        expected_pkg = os.environ.get('OPL_EXPECTED_PACKAGE_ID', '').strip()
+        if expected_pkg and request.get('package_id') not in (None, expected_pkg):
+            raise ContractError(f'请求的软件包标识与 {expected_pkg} 不一致')
+        if request.get('package_id') not in (None, active_pkg):
+            raise ContractError(f'请求的软件包标识与 {active_pkg} 不一致')
         if command not in ('status', 'media', 'note'):
             raise ContractError('未知 Mini App 操作')
 
         root = resolve_workspace_root()
-        result = record_note(root, value) if command == 'note' else read_workspace(root, value, command)
+        result = (
+            record_note(root, value, ws_ns=ws_ns, note_schema=note_schema)
+            if command == 'note'
+            else read_workspace(root, value, command, ws_ns=ws_ns, data_schema=data_schema)
+        )
         if opl_helpers is not None and command != 'note':
-            result = {**opl_helpers.ready_envelope(package_id=PACKAGE_ID, data=result['data']), **result}
+            result = {**opl_helpers.ready_envelope(package_id=active_pkg, data=result['data']), **result}
     except (ValueError, OSError, TypeError, KeyError, *YAML_ERRORS) as exc:
         result = {'state': 'unavailable', 'reason': str(exc), 'error': {'message': str(exc)}}
         if opl_helpers is not None:
-            result = {**result, **opl_helpers.unavailable_envelope(package_id=PACKAGE_ID, reason=str(exc))}
+            result = {**result, **opl_helpers.unavailable_envelope(package_id=active_pkg, reason=str(exc))}
 
     if execute:
         envelope = {
             'schema_version': 'opl-package-app-contribution-response.v1',
-            'package_id': PACKAGE_ID,
+            'package_id': active_pkg,
             'operation': 'execute',
             'ref': ref,
             'ok': result['state'] == 'ready',
@@ -470,7 +518,6 @@ def main() -> int:
     else:
         print(json.dumps(result, ensure_ascii=False))
     return 0
-
 
 
 if __name__ == '__main__':

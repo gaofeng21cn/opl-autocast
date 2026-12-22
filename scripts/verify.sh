@@ -6,8 +6,16 @@ export PYTHONDONTWRITEBYTECODE=1
 py_bin="${PYTHON_BIN:-python3}"
 "${py_bin}" -m unittest discover -s "${repo_dir}/tests" -v
 "${py_bin}" "${repo_dir}/scripts/verify_contracts.py"
-if command -v node >/dev/null 2>&1 && [[ -d "${repo_dir}/media-review/node_modules" ]]; then
-  (cd "${repo_dir}/media-review" && node --test test/*.test.mjs)
+if command -v node >/dev/null 2>&1; then
+  if [[ -d "${repo_dir}/media-review/node_modules" ]]; then
+    (cd "${repo_dir}/media-review" && node --test test/*.test.mjs)
+  fi
+  pt_dir="${repo_dir}/runtime/workbench/templates/animation/paper_theatre"
+  if [[ -d "${pt_dir}/node_modules" ]]; then
+    (cd "${pt_dir}" && node --experimental-strip-types --test tests/*.test.ts)
+  elif [[ -f "${pt_dir}/tests/visualGolden6Scenes.test.ts" ]]; then
+    (cd "${pt_dir}" && node --experimental-strip-types --test tests/overlays.test.ts tests/visualGolden6Scenes.test.ts)
+  fi
 fi
 
 if [[ "${1:-fast}" == "full" ]]; then

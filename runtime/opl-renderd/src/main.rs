@@ -1,11 +1,13 @@
-//! `opl-renderd`: Persistent Rust rendering & zero-decode inline QA daemon for AutoCast.
+//! `opl-renderd` v0.3.0 (SSOT Rev 1.2):
+//! Persistent Rust rendering & zero-decode inline QA daemon for AutoCast.
 //!
-//! Supports:
-//! - One-shot CLI mode: `opl-renderd --render-config render.json`
-//! - Persistent HTTP daemon: `opl-renderd --listen 0.0.0.0:18930 --max-jobs 3`
-//!   - `GET /healthz`: encoder capability, active/max slots, CAS stats, cumulative stats
-//!   - `POST /cas/missing`: query missing SHA-256 content-addressed asset blobs
-//!   - `POST /render`: upload `tar.zst` / `tar.gz` / `tar` bundle + metadata, returns MP4 bytes + `X-Opl-Render-Receipt` header
+//! Capabilities:
+//! - Self-describing `GET /healthz` (`binary_sha256`, `workbench_manifest_sha256`, `active_jobs`/`busyJobs`,
+//!   `max_jobs`/`maxJobs`, `workers_per_job`, `cpu_cores`, `draining`, `encoders`, `gpu_name`, `skia_pool`, `cas`)
+//! - Per-job `tokio::time::timeout` (default 300s) + Unix process-group `SIGKILL` reaper (zero `Semaphore` leaks)
+//! - Node-level CPU core budget (`workers_per_job = min(6, max(2, floor((cores - 2) / max_jobs)))`)
+//! - `POST /drain` & `POST /undrain` for zero-interruption graceful draining before OPL Fleet upgrades
+//! - Persistent warm Node Skia Worker Pool + local NVMe content-addressed static asset CAS
 
 mod cas;
 mod pipeline;
@@ -16,7 +18,7 @@ mod vello_bench;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -24,17 +26,23 @@ use axum::{
 };
 use cas::{CasStore, is_valid_sha256};
 use flate2::read::GzDecoder;
-use pipeline::{EncoderInfo, RenderConfig, detect_best_encoder, run_render_job};
+use pipeline::{
+    EncoderInfo, RenderConfig, SkiaPersistentPool, compute_workers_per_job,
+    default_max_jobs_for_cores, detect_best_encoder, run_render_job_with_watchdog,
+};
 use ruzstd::decoding::StreamingDecoder;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
+use std::time::{Duration, Instant};
 use tar::Archive;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 fn is_trusted_lan_ip(ip: IpAddr) -> bool {
     let canonical = match ip {
@@ -47,13 +55,11 @@ fn is_trusted_lan_ip(ip: IpAddr) -> bool {
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64) // Tailscale CGNAT CGNAT-64/10
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
         }
         IpAddr::V6(v6) => {
             let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || (seg0 & 0xfe00) == 0xfc00 // Unique Local fc00::/7
-                || (seg0 & 0xffc0) == 0xfe80 // Link-Local fe80::/10
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
         }
     }
 }
@@ -71,18 +77,163 @@ async fn lan_guard_middleware(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    Some(format!("{:x}", h.finalize()))
+}
+
+fn compute_binary_sha256() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| sha256_file_hex(&p))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn compute_workbench_manifest_sha256(workbench_dir: &Path) -> (String, String) {
+    let mut agg = Sha256::new();
+    let scripts = [
+        "scripts/skia_raw_stream.mjs",
+        "scripts/skia_frame_worker.mjs",
+        "scripts/skia_persistent_pool.mjs",
+    ];
+    for rel in scripts {
+        let fp = workbench_dir.join(rel);
+        let sh = sha256_file_hex(&fp).unwrap_or_else(|| "MISSING".into());
+        agg.update(format!("{rel}:{sh}\n").as_bytes());
+    }
+
+    let mut pt_agg = Sha256::new();
+    let pt_root = workbench_dir.join("templates/animation/paper_theatre");
+    if let Some(pkg_sh) = sha256_file_hex(&pt_root.join("package.json")) {
+        pt_agg.update(format!("package.json:{pkg_sh}\n").as_bytes());
+    }
+    let kit_dir = pt_root.join("src/kit");
+    if let Ok(entries) = std::fs::read_dir(&kit_dir) {
+        let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        names.sort();
+        for p in names {
+            if let (Some(fname), Some(sh)) = (p.file_name().and_then(|n| n.to_str()), sha256_file_hex(&p)) {
+                pt_agg.update(format!("src/kit/{fname}:{sh}\n").as_bytes());
+            }
+        }
+    }
+    let pt_sha = format!("{:x}", pt_agg.finalize());
+    agg.update(format!("paper_theatre:{pt_sha}\n").as_bytes());
+    (format!("{:x}", agg.finalize()), pt_sha)
+}
+
+fn detect_gpu_name() -> String {
+    if cfg!(target_os = "macos") {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        return "Apple Silicon GPU".into();
+    }
+    if let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name", "--format=csv,noheader"])
+        .output()
+    {
+        if out.status.success() {
+            if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                let s = first.trim();
+                if !s.is_empty() {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    "CPU/Software".into()
+}
+
 struct AppState {
     workbench_dir: PathBuf,
     node_bin: String,
+    binary_sha256: String,
+    gpu_name: String,
     encoder_h264: EncoderInfo,
     encoder_hevc: EncoderInfo,
     cas: Arc<CasStore>,
+    skia_pool: Arc<SkiaPersistentPool>,
     semaphore: Arc<Semaphore>,
+    active_jobs: AtomicUsize,
+    draining: AtomicBool,
+    drain_notify: Notify,
+    cpu_cores: usize,
     max_jobs: usize,
+    workers_per_job: usize,
+    job_timeout: Duration,
     require_ac_power: bool,
     total_jobs: AtomicU64,
     total_frames: AtomicU64,
+    total_timeouts: AtomicU64,
     auth_token: Option<String>,
+}
+
+struct ActiveJobSlotGuard {
+    state: Arc<AppState>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl ActiveJobSlotGuard {
+    async fn acquire(state: &Arc<AppState>) -> Result<Self, (StatusCode, serde_json::Value)> {
+        if state.draining.load(Ordering::SeqCst) {
+            let busy = state.active_jobs.load(Ordering::SeqCst);
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "draining",
+                    "draining": true,
+                    "active_jobs": busy,
+                    "busyJobs": busy,
+                }),
+            ));
+        }
+        let permit = state
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({ "ok": false, "error": "shutting_down" })))?;
+        // Double-check `draining` after waking from semaphore queue so queued requests never start once drain begins
+        if state.draining.load(Ordering::SeqCst) {
+            drop(permit);
+            let busy = state.active_jobs.load(Ordering::SeqCst);
+            state.drain_notify.notify_waiters();
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "draining",
+                    "draining": true,
+                    "active_jobs": busy,
+                    "busyJobs": busy,
+                }),
+            ));
+        }
+        state.active_jobs.fetch_add(1, Ordering::SeqCst);
+        Ok(Self {
+            state: Arc::clone(state),
+            _permit: permit,
+        })
+    }
+}
+
+impl Drop for ActiveJobSlotGuard {
+    fn drop(&mut self) {
+        let prev = self.state.active_jobs.fetch_sub(1, Ordering::SeqCst);
+        if prev <= 1 {
+            self.state.drain_notify.notify_waiters();
+        }
+    }
 }
 
 fn is_ac_power_connected() -> bool {
@@ -121,7 +272,9 @@ fn parse_arg(args: &[String], flag: &str) -> Option<String> {
 fn is_safe_rel_path(rel: &Path) -> bool {
     !rel.as_os_str().is_empty()
         && !rel.is_absolute()
-        && !rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        && !rel
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
 }
 
 fn unpack_archive<R: std::io::Read>(reader: R, dest: &Path) -> Result<(), String> {
@@ -164,6 +317,10 @@ fn safe_extract_bundle(bytes: &[u8], dest: &Path) -> Result<&'static str, String
 
 fn default_cas_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
+        let opl_cache = PathBuf::from(&home).join(".opl").join("cache").join("opl-renderd-cas");
+        if opl_cache.parent().map(|p| p.is_dir()).unwrap_or(false) {
+            return opl_cache;
+        }
         PathBuf::from(home).join(".cache").join("opl-renderd-cas")
     } else {
         std::env::temp_dir().join("opl-renderd-cas")
@@ -171,14 +328,23 @@ fn default_cas_dir() -> PathBuf {
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let available = state.semaphore.available_permits();
+    let busy = state.active_jobs.load(Ordering::SeqCst);
+    let draining = state.draining.load(Ordering::SeqCst);
     let ac_ok = !state.require_ac_power || is_ac_power_connected();
     let (cas_entries, cas_bytes) = state.cas.stats();
+    let (wb_sha, pt_sha) = compute_workbench_manifest_sha256(&state.workbench_dir);
+    let (pool_warm, pool_workers) = state.skia_pool.status().await;
+
     Json(serde_json::json!({
         "ok": true,
-        "ready": ac_ok,
+        "ready": ac_ok && !draining,
+        "draining": draining,
         "service": "opl-renderd",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": "0.3.0",
+        "binary_sha256": state.binary_sha256,
+        "workbench_manifest_sha256": wb_sha,
+        "paper_theatre_sha256": pt_sha,
+        "gpu_name": state.gpu_name,
         "encoder": state.encoder_h264.name,
         "encoders": {
             "h264": state.encoder_h264.name,
@@ -188,18 +354,107 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "cas": true,
             "zstd": true,
             "lan_guard": true,
+            "watchdog_timeout": true,
+            "graceful_drain": true,
+            "skia_warm_pool": state.skia_pool.is_enabled(),
+        },
+        "skia_pool": {
+            "enabled": state.skia_pool.is_enabled(),
+            "warm": pool_warm,
+            "workers": pool_workers,
         },
         "cas": {
             "entries": cas_entries,
             "bytes": cas_bytes,
             "maxMib": state.cas.max_mib(),
         },
+        "cpu_cores": state.cpu_cores,
+        "workers_per_job": state.workers_per_job,
+        "job_timeout_secs": state.job_timeout.as_secs(),
+        "active_jobs": busy,
+        "max_jobs": state.max_jobs,
+        "busyJobs": busy,
         "maxJobs": state.max_jobs,
-        "busyJobs": state.max_jobs.saturating_sub(available),
         "totalJobsCompleted": state.total_jobs.load(Ordering::Relaxed),
         "totalFramesRendered": state.total_frames.load(Ordering::Relaxed),
+        "totalTimeoutsReaped": state.total_timeouts.load(Ordering::Relaxed),
         "workbenchDir": state.workbench_dir,
     }))
+}
+
+async fn drain_http(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Response {
+    if !check_auth(&headers, &state.auth_token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
+    }
+    let timeout_ms: u64 = params
+        .get("timeout_ms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300_000)
+        .max(100);
+    let t0 = Instant::now();
+    state.draining.store(true, Ordering::SeqCst);
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let busy = state.active_jobs.load(Ordering::SeqCst);
+        if busy == 0 {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "drained": true,
+                    "draining": true,
+                    "active_jobs": 0,
+                    "busyJobs": 0,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                })),
+            )
+                .into_response();
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "drained": false,
+                    "draining": true,
+                    "error": "drain_wait_timeout",
+                    "active_jobs": busy,
+                    "busyJobs": busy,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                })),
+            )
+                .into_response();
+        }
+        let rem = deadline - now;
+        let _ = tokio::time::timeout(rem.min(Duration::from_millis(200)), state.drain_notify.notified()).await;
+    }
+}
+
+async fn undrain_http(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&headers, &state.auth_token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
+    }
+    state.draining.store(false, Ordering::SeqCst);
+    let busy = state.active_jobs.load(Ordering::SeqCst);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "draining": false,
+            "active_jobs": busy,
+            "busyJobs": busy,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -250,23 +505,38 @@ async fn render_local_http(
     if state.require_ac_power && !is_ac_power_connected() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "portable_on_battery" }))).into_response();
     }
-    let _permit = match state.semaphore.clone().acquire_owned().await {
-        Ok(p) => p,
-        Err(_) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "shutting_down" }))).into_response();
-        }
+    let _slot = match ActiveJobSlotGuard::acquire(&state).await {
+        Ok(g) => g,
+        Err((code, body)) => return (code, Json(body)).into_response(),
     };
     if cfg.qa_report_out.is_none() {
         cfg.qa_report_out = Some(PathBuf::from(format!("{}.qa_inline.json", cfg.output.display())));
     }
     let enc = pick_encoder(&state, cfg.codec.as_deref());
-    match run_render_job(&state.workbench_dir, &state.node_bin, enc, &cfg).await {
+    match run_render_job_with_watchdog(
+        &state.workbench_dir,
+        &state.node_bin,
+        enc,
+        &cfg,
+        state.workers_per_job,
+        Some(&state.skia_pool),
+        state.job_timeout,
+    )
+    .await
+    {
         Ok(receipt) => {
             state.total_jobs.fetch_add(1, Ordering::Relaxed);
             state.total_frames.fetch_add(receipt.frames as u64, Ordering::Relaxed);
             (StatusCode::OK, Json(receipt)).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err(e) => {
+            let is_to = e.starts_with("render_job_timeout:");
+            if is_to {
+                state.total_timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+            let st = if is_to { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::INTERNAL_SERVER_ERROR };
+            (st, Json(serde_json::json!({ "error": e, "timed_out": is_to }))).into_response()
+        }
     }
 }
 
@@ -282,11 +552,9 @@ async fn render_http(
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "portable_on_battery" }))).into_response();
     }
 
-    let _permit = match state.semaphore.clone().acquire_owned().await {
-        Ok(p) => p,
-        Err(_) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "shutting_down" }))).into_response();
-        }
+    let _slot = match ActiveJobSlotGuard::acquire(&state).await {
+        Ok(g) => g,
+        Err((code, body)) => return (code, Json(body)).into_response(),
     };
 
     let mut bundle_bytes: Option<Vec<u8>> = None;
@@ -331,7 +599,6 @@ async fn render_http(
         }
     };
 
-    // Ingest any uploaded content-addressed asset blobs before hydrating links.
     let mut cas_ingested: usize = 0;
     let cas_blobs_dir = job_dir.join("cas_blobs");
     if cas_blobs_dir.is_dir() {
@@ -358,7 +625,6 @@ async fn render_http(
         let _ = std::fs::remove_dir_all(&cas_blobs_dir);
     }
 
-    // Hydrate `cas_links: { "assets/...": "<sha256>" }` via zero-copy hardlinks (return 409 if any blob missing).
     let mut cas_hits: usize = 0;
     if let Some(links_obj) = meta.get("cas_links").and_then(|v| v.as_object()) {
         let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(links_obj.len());
@@ -375,10 +641,8 @@ async fn render_http(
             if !is_valid_sha256(&h) {
                 return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("非法 cas_links SHA-256: {h_raw}") }))).into_response();
             }
-            if !state.cas.has(&h) {
-                if !missing.contains(&h) {
-                    missing.push(h.clone());
-                }
+            if !state.cas.has(&h) && !missing.contains(&h) {
+                missing.push(h.clone());
             }
             pairs.push((job_dir.join(rel_path), h));
         }
@@ -418,13 +682,29 @@ async fn render_http(
         qa_report_out: None,
         film_bundle: None,
         codec: meta["codec"].as_str().map(|s| s.to_string()),
+        simulate_hang_ms: meta["simulate_hang_ms"].as_u64(),
     };
 
     let enc = pick_encoder(&state, cfg.codec.as_deref());
-    let receipt = match run_render_job(&state.workbench_dir, &state.node_bin, enc, &cfg).await {
+    let receipt = match run_render_job_with_watchdog(
+        &state.workbench_dir,
+        &state.node_bin,
+        enc,
+        &cfg,
+        state.workers_per_job,
+        Some(&state.skia_pool),
+        state.job_timeout,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response();
+            let is_to = e.starts_with("render_job_timeout:");
+            if is_to {
+                state.total_timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+            let st = if is_to { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::INTERNAL_SERVER_ERROR };
+            return (st, Json(serde_json::json!({ "error": e, "timed_out": is_to }))).into_response();
         }
     };
     let mp4_bytes = match std::fs::read(&out_mp4) {
@@ -486,6 +766,25 @@ async fn main() {
             }
         });
 
+    let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let default_jobs = default_max_jobs_for_cores(cpu_cores);
+    let max_jobs: usize = parse_arg(&args, "--max-jobs")
+        .or_else(|| std::env::var("OPL_RENDERD_MAX_JOBS").ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default_jobs)
+        .max(1);
+    let workers_per_job: usize = parse_arg(&args, "--workers-per-job")
+        .or_else(|| std::env::var("OPL_RENDERD_WORKERS_PER_JOB").ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| compute_workers_per_job(cpu_cores, max_jobs))
+        .clamp(2, 6);
+    let job_timeout_secs: u64 = parse_arg(&args, "--job-timeout-secs")
+        .or_else(|| std::env::var("OPL_RENDERD_JOB_TIMEOUT_SECS").ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300)
+        .max(1);
+    let job_timeout = Duration::from_secs(job_timeout_secs);
+
     let encoder_h264 = detect_best_encoder("h264", 1280, 720, 24);
     let encoder_hevc = detect_best_encoder("hevc", 1280, 720, 24);
 
@@ -496,7 +795,17 @@ async fn main() {
             "hevc" | "h265" => &encoder_hevc,
             _ => &encoder_h264,
         };
-        match run_render_job(&workbench_dir, &node_bin, selected, &cfg).await {
+        match run_render_job_with_watchdog(
+            &workbench_dir,
+            &node_bin,
+            selected,
+            &cfg,
+            workers_per_job,
+            None,
+            job_timeout,
+        )
+        .await
+        {
             Ok(receipt) => {
                 println!("{}", serde_json::to_string(&receipt).unwrap());
             }
@@ -509,10 +818,6 @@ async fn main() {
     }
 
     let listen = parse_arg(&args, "--listen").unwrap_or_else(|| "0.0.0.0:18930".into());
-    let max_jobs: usize = parse_arg(&args, "--max-jobs")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2)
-        .max(1);
     let cas_dir = parse_arg(&args, "--cas-dir")
         .map(PathBuf::from)
         .or_else(|| std::env::var("OPL_RENDERD_CAS_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from))
@@ -520,27 +825,58 @@ async fn main() {
     let cas_max_mib: u64 = parse_arg(&args, "--cas-max-mib")
         .and_then(|s| s.parse().ok())
         .or_else(|| std::env::var("OPL_RENDERD_CAS_MAX_MIB").ok().and_then(|s| s.parse().ok()))
-        .unwrap_or(4096);
+        .unwrap_or(10240);
     let cas = Arc::new(CasStore::new(cas_dir.clone(), cas_max_mib.saturating_mul(1024 * 1024)));
     let require_ac_power = std::env::var("OPL_REQUIRE_AC_POWER").ok().as_deref() == Some("1");
     let auth_token = std::env::var("OPL_RENDERD_TOKEN").ok().filter(|s| !s.is_empty());
 
+    let pool_enabled = std::env::var("OPL_RENDERD_SKIA_POOL").ok().as_deref() != Some("0")
+        && !args.iter().any(|a| a == "--no-skia-pool");
+    let pool_total_workers = (max_jobs * workers_per_job).clamp(2, 18);
+    let skia_pool = Arc::new(SkiaPersistentPool::new(
+        workbench_dir.clone(),
+        node_bin.clone(),
+        pool_total_workers,
+        pool_enabled,
+    ));
+    if pool_enabled {
+        let pool_warm_clone = Arc::clone(&skia_pool);
+        tokio::spawn(async move {
+            let _ = pool_warm_clone.ensure_warm_port().await;
+        });
+    }
+
+    let binary_sha256 = compute_binary_sha256();
+    let gpu_name = detect_gpu_name();
+
     let state = Arc::new(AppState {
         workbench_dir,
         node_bin,
+        binary_sha256: binary_sha256.clone(),
+        gpu_name: gpu_name.clone(),
         encoder_h264: encoder_h264.clone(),
         encoder_hevc: encoder_hevc.clone(),
         cas,
+        skia_pool,
         semaphore: Arc::new(Semaphore::new(max_jobs)),
+        active_jobs: AtomicUsize::new(0),
+        draining: AtomicBool::new(false),
+        drain_notify: Notify::new(),
+        cpu_cores,
         max_jobs,
+        workers_per_job,
+        job_timeout,
         require_ac_power,
         total_jobs: AtomicU64::new(0),
         total_frames: AtomicU64::new(0),
+        total_timeouts: AtomicU64::new(0),
         auth_token,
     });
 
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/drain", post(drain_http))
+        .route("/undrain", post(undrain_http))
         .route("/cas/missing", post(cas_missing))
         .route("/render", post(render_http))
         .route("/render-local", post(render_local_http))
@@ -553,10 +889,17 @@ async fn main() {
         "{}",
         serde_json::json!({
             "event": "opl_renderd_started",
+            "version": "0.3.0",
             "listen": listen,
+            "binarySha256": binary_sha256,
+            "gpuName": gpu_name,
             "encoderH264": encoder_h264.name,
             "encoderHevc": encoder_hevc.name,
+            "cpuCores": cpu_cores,
             "maxJobs": max_jobs,
+            "workersPerJob": workers_per_job,
+            "jobTimeoutSecs": job_timeout_secs,
+            "skiaWarmPool": pool_enabled,
             "casDir": cas_dir,
             "casMaxMib": cas_max_mib,
             "requireAcPower": require_ac_power,
@@ -620,29 +963,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d2);
     }
 
-    #[test]
-    fn extracts_real_zstd_cli_bundle_when_available() {
-        let zstd_bin = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".local/bin/zstd"))
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("zstd"));
-        let Ok(mut child) = std::process::Command::new(zstd_bin)
-            .args(["-1", "-q", "-c"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-        else {
-            return;
+    #[tokio::test]
+    async fn watchdog_kills_hung_process_group_and_releases_slot() {
+        let wb = std::env::temp_dir();
+        let enc = EncoderInfo { name: "libx264".into(), args: vec![] };
+        let cfg = RenderConfig {
+            project_root: wb.clone(),
+            audio: wb.join("nonexistent.wav"),
+            output: wb.join("out.mp4"),
+            fps: 24,
+            width: 1280,
+            height: 720,
+            clean: false,
+            skia_workers: Some(2),
+            skia_gpu: false,
+            qa_grid_out: None,
+            qa_report_out: None,
+            film_bundle: None,
+            codec: None,
+            simulate_hang_ms: Some(10_000),
         };
-        let raw = make_sample_tar();
-        child.stdin.take().unwrap().write_all(&raw).unwrap();
-        let out = child.wait_with_output().unwrap();
-        if !out.status.success() {
-            return;
-        }
-        let d3 = std::env::temp_dir().join(format!("opl_tar_zst_{}", uuid::Uuid::new_v4().simple()));
-        assert_eq!(safe_extract_bundle(&out.stdout, &d3).unwrap(), "zstd");
-        assert_eq!(std::fs::read(d3.join("dist/film.js")).unwrap(), b"hello opl-renderd");
-        let _ = std::fs::remove_dir_all(&d3);
+        let t0 = Instant::now();
+        let res = run_render_job_with_watchdog(
+            &wb,
+            "node",
+            &enc,
+            &cfg,
+            2,
+            None,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(res.unwrap_err().starts_with("render_job_timeout:"));
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 }

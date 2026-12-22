@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Pack 2.5-head stylized layered cardstock papercut 示例主讲 puppets:
+Pack 2.5-head stylized layered cardstock papercut presenter puppets (DomainPack-parameterized):
   - `--mode desk` (default): close-up waist-up desk presenter (`papercut-atlas.png`, `papercut-rig.json`, optional `inhaler_papercut.png`)
   - `--mode fullbody`: full-body standing presenter (`papercut-fullbody-atlas.png`, `papercut-fullbody-rig.json`)
 
+Reads presenter `actorId` and `imageId` from `--actor-id` / `--image-id` or `DomainPack` (`--domain-pack` / `OPL_DOMAIN_PACK`).
 Also exports shared `defringe_cutout_edge` utility used across papercut packing scripts.
-Must run with `<workspace>/.venv/bin/python` (Pillow + NumPy enabled).
 """
 
 from __future__ import annotations
@@ -24,25 +24,39 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+import domain_pack as _dp  # noqa: E402
 import pack_puppet_rig as ppr  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Pack 2.5-Head Layered Papercut 示例主讲 Rig")
+    p = argparse.ArgumentParser(description="Pack 2.5-Head Layered Papercut Presenter Rig")
     p.add_argument("--mode", choices=["desk", "fullbody"], default="desk")
     p.add_argument("--parts-sheet", required=True)
     p.add_argument("--heads-sheet", required=True)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--inspect-only", action="store_true")
     p.add_argument("--config", default="")
+    p.add_argument("--domain-pack", default="")
+    p.add_argument("--actor-id", default="")
+    p.add_argument("--image-id", default="")
     return p.parse_args()
 
 
+def _resolve_presenter_ids(args: argparse.Namespace, mode: str) -> tuple[str, str]:
+    pack = _dp.load_domain_pack(args.domain_pack or None)
+    pres = pack.get("presenter") or {}
+    actor_id = str(args.actor_id or pres.get("actor_id") or "persona_example").strip()
+    default_img = (
+        pres.get("fullbody_image_id") or f"{actor_id}_papercut_fullbody_v1"
+        if mode == "fullbody"
+        else pres.get("desk_image_id") or f"{actor_id}_papercut_v1"
+    )
+    image_id = str(args.image_id or default_img).strip()
+    return actor_id, image_id
+
+
 def defringe_cutout_edge(im: Image.Image, trim_px: int = 1, brighten_coat: bool = False) -> Image.Image:
-    """
-    Remove 1-2px outer magenta/blue-purple compression fringe from scissor-cut paper edges:
-    erodes extreme outer fringe and replaces translucent edge RGB with nearest interior neighbor RGB.
-    """
+    """Remove 1-2px outer magenta/blue-purple compression fringe from scissor-cut paper edges."""
     arr = np.array(im).astype(np.float32)
     a = arr[..., 3]
     h, w = a.shape
@@ -102,7 +116,6 @@ def defringe_cutout_edge(im: Image.Image, trim_px: int = 1, brighten_coat: bool 
 
 
 def trim_remind_forearm(im: Image.Image) -> tuple[Image.Image, float, float]:
-    """Remove redundant upper-arm branch off close-up `arm_near_forearm_remind`."""
     w, h = im.size
     arr = np.array(im)
     px_old, py_old = 0.545 * w, 0.855 * h
@@ -135,7 +148,6 @@ def trim_forearm_with_elbow_cap(
     cap_radius: float,
     erase_poly_norm: list[tuple[float, float]],
 ) -> tuple[Image.Image, float, float]:
-    """Remove redundant upper-arm branch while keeping a circular elbow sleeve cap."""
     w, h = im.size
     arr = np.array(im).astype(np.float32)
     erase_mask = Image.new("L", (w, h), 0)
@@ -157,7 +169,6 @@ def trim_forearm_with_elbow_cap(
 
 
 def clean_open_palm_finger_purple(im: Image.Image) -> Image.Image:
-    """Clear tiny dark-purple background scraps between fingers of `arm_near_forearm_open`."""
     arr = np.array(im)
     h, w, _ = arr.shape
     yy, xx = np.mgrid[0:h, 0:w]
@@ -199,12 +210,13 @@ def _joint_end(sx: float, sy: float, w_px: float, h_px: float, sc: float, p0: li
 
 
 def pack_desk(args: argparse.Namespace, out_dir: Path, parts_raw: np.ndarray, parts_rgba: np.ndarray, parts_fg: np.ndarray, heads_raw: np.ndarray, heads_rgba: np.ndarray, heads_fg: np.ndarray) -> None:
+    actor_id, image_id = _resolve_presenter_ids(args, "desk")
     part_comps = ppr.connected_components(parts_fg, min_area=1500)
     if args.inspect_only:
         print(f"Desk parts: {len(part_comps)}")
         return
     if len(part_comps) != 7:
-        raise SystemExit(f"Expected 7 desk parts (6 doctor + 1 inhaler), found {len(part_comps)}")
+        raise SystemExit(f"Expected 7 desk parts, found {len(part_comps)}")
     ph_mid = parts_raw.shape[0] * 0.50
     top_row = sorted([c for c in part_comps if c["cy"] < ph_mid], key=lambda c: c["cx"])
     bot_row = sorted([c for c in part_comps if c["cy"] >= ph_mid], key=lambda c: c["cx"])
@@ -232,7 +244,6 @@ def pack_desk(args: argparse.Namespace, out_dir: Path, parts_raw: np.ndarray, pa
     extracted.update(_extract_locked_heads(heads_raw, heads_rgba, heads_fg, mirror=False, lower_warm=bool(cfg.get("lowerFaceWarm", False))))
 
     atlas, placements = ppr.pack_atlas(extracted, max_width=1280, padding=12)
-    (out_dir / "papercut-atlas.png").write_bytes(b"") if False else None
     atlas.save(out_dir / "papercut-atlas.png", optimize=True)
 
     tw, th = extracted["torso"].size
@@ -264,7 +275,7 @@ def pack_desk(args: argparse.Namespace, out_dir: Path, parts_raw: np.ndarray, pa
     nu_x, nu_y, nu_rot = cx + tw * 0.32, torso_y - th * 0.72, cfg.get("nearUpperRestRot", -0.04)
     nf_x, nf_y = _joint_end(nu_x, nu_y, nu_w, nu_h, near_upper_scale, pivots["arm_near_upper"], cfg.get("nearUpperElbowRatio", [0.510, 0.825]), nu_rot)
     rig = {
-        "version": 1, "actorId": "persona_example", "imageId": "persona_example_papercut_v1",
+        "version": 1, "actorId": actor_id, "imageId": image_id,
         "logicalWidth": logical_w, "logicalHeight": logical_h, "origin": [round(cx, 1), round(torso_y + 4, 1)],
         "sourceFacesRight": False, "contentBounds": [round(cx - tw * 0.75), 18, round(cx + tw * 0.75), round(torso_y + 4)],
         "parts": parts_spec,
@@ -280,10 +291,11 @@ def pack_desk(args: argparse.Namespace, out_dir: Path, parts_raw: np.ndarray, pa
         "forearmFarVariants": {"rest": "arm_far_arm"},
     }
     (out_dir / "papercut-rig.json").write_text(json.dumps(rig, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote desk papercut atlas {atlas.size}, rig JSON & inhaler to {out_dir}")
+    print(f"Wrote desk papercut atlas {atlas.size}, rig JSON ({actor_id}) & inhaler to {out_dir}")
 
 
 def pack_fullbody(args: argparse.Namespace, out_dir: Path, parts_raw: np.ndarray, parts_rgba: np.ndarray, parts_fg: np.ndarray, heads_raw: np.ndarray, heads_rgba: np.ndarray, heads_fg: np.ndarray) -> None:
+    actor_id, image_id = _resolve_presenter_ids(args, "fullbody")
     part_comps = ppr.connected_components(parts_fg, min_area=1200)
     if args.inspect_only:
         print(f"Fullbody parts: {len(part_comps)}")
@@ -347,7 +359,7 @@ def pack_fullbody(args: argparse.Namespace, out_dir: Path, parts_raw: np.ndarray
     }
     head_top = joints["head"]["y"] - hh * head_scale * 0.87
     rig = {
-        "version": 1, "actorId": "persona_example", "imageId": "persona_example_papercut_fullbody_v1",
+        "version": 1, "actorId": actor_id, "imageId": image_id,
         "logicalWidth": logical_w, "logicalHeight": int(round(foot_bottom_y + 12)),
         "origin": [round(cx, 1), round(foot_bottom_y, 1)], "sourceFacesRight": True,
         "contentBounds": [round(cx - tw * 0.85), max(12, int(round(head_top))), round(cx + tw * 1.12), round(foot_bottom_y)],
@@ -357,7 +369,7 @@ def pack_fullbody(args: argparse.Namespace, out_dir: Path, parts_raw: np.ndarray
         "forearmFarVariants": {"rest": "arm_far_arm"},
     }
     (out_dir / "papercut-fullbody-rig.json").write_text(json.dumps(rig, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote fullbody papercut atlas {atlas.size} & rig JSON to {out_dir}")
+    print(f"Wrote fullbody papercut atlas {atlas.size} & rig JSON ({actor_id}) to {out_dir}")
 
 
 def main() -> None:

@@ -45,9 +45,16 @@ try:
 except Exception:
     _audio_codec = None  # type: ignore
 
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import tts_backends as _tts_backends  # noqa: E402
+
 WORKER_RUNTIME_FILES: tuple[str, ...] = (
     "voxcpm_worker.py",
     "voxcpm_daemon.py",
+    "tts_backends.py",
     "_opl_audio_codec.py",
     "one_take_continuity.py",
     "chinese_prosody_lexicon.py",
@@ -86,7 +93,7 @@ def _encode_wav_to_flac_bytes(wav_path: pathlib.Path) -> bytes:
     return buf.getvalue()
 
 
-APP = FastAPI(title="opl-voxcpm-daemon", version="1.4.0")
+APP = FastAPI(title="opl-voxcpm-daemon", version="1.5.0")
 _GPU_TELEMETRY_LOCK = threading.Lock()
 _GPU_TELEMETRY_CACHE: dict[str, Any] = {"ts": 0.0, "owned": frozenset(), "data": None}
 _HOST_VITALS_LOCK = threading.Lock()
@@ -455,6 +462,7 @@ class WorkerPool:
         worker_py: pathlib.Path | None = None,
         venv_py: pathlib.Path | None = None,
         device: str = "cuda",
+        requested_backend: str = "auto",
         max_workers: int,
         optimize: bool,
         nice_increment: int = 0,
@@ -475,6 +483,10 @@ class WorkerPool:
         default_py = runtime_root / ".venv/bin/python"
         self.venv_py = venv_py or (default_py if default_py.is_file() else pathlib.Path(sys.executable))
         self.device = device
+        self.tts_probe = _tts_backends.probe_tts_backends(self.venv_py)
+        self.requested_backend, self.effective_backend, self.backend_fallback_reason = (
+            _tts_backends.resolve_effective_tts_backend(requested_backend, device=self.device, probe=self.tts_probe)
+        )
         self.max_workers = max(1, int(max_workers))
         self.optimize = False if device == "mps" else bool(optimize)
         self.nice_increment = int(nice_increment)
@@ -523,9 +535,14 @@ class WorkerPool:
         files_sha, anchors_sha, manifest_sha = _compute_runtime_manifest(self.runtime_root)
         return {
             "ok": True,
-            "version": "1.4.0",
+            "version": "1.5.0",
             "host": socket.gethostname(),
             "device": self.device,
+            "tts_backend": self.effective_backend,
+            "requested_tts_backend": self.requested_backend,
+            "backend_fallback_reason": self.backend_fallback_reason,
+            "available_tts_backends": self.tts_probe.get("available_backends", []),
+            "tts_capabilities": self.tts_probe.get("capabilities", {}),
             "workers_max": self.max_workers,
             "optimize": self.optimize,
             "idle_unload_sec": self.idle_unload_sec,
@@ -699,6 +716,8 @@ class WorkerPool:
             str(self.model_root),
             "--device",
             self.device,
+            "--backend",
+            self.effective_backend,
             "--optimize",
             "1" if self.optimize else "0",
         ]
@@ -906,6 +925,7 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
 
     rt_prof = dict(job.get("runtime_profile") or {})
     rt_prof["optimize"] = POOL.optimize
+    rt_prof.setdefault("tts_backend", POOL.effective_backend)
     job["runtime_profile"] = rt_prof
 
     active_dirs: set[str] = set()
@@ -939,6 +959,10 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
         receipt["worker_slot"] = slot.slot_id
         receipt["worker_spawned"] = spawned
         receipt["device"] = POOL.device
+        receipt["tts_backend"] = POOL.effective_backend
+        receipt["requested_tts_backend"] = POOL.requested_backend
+        if POOL.backend_fallback_reason:
+            receipt["backend_fallback_reason"] = POOL.backend_fallback_reason
         receipt["wall_seconds"] = round(time.perf_counter() - t0, 3)
 
         fmt_low = format.lower().strip()
@@ -1049,6 +1073,7 @@ def main() -> None:
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=18940)
     ap.add_argument("--device", choices=("auto", "cuda", "mps"), default=os.environ.get("OPL_VOXCPM_DEVICE", "auto"))
+    ap.add_argument("--backend", choices=_tts_backends.VALID_TTS_BACKENDS, default=os.environ.get("OPL_TTS_BACKEND", "auto"))
     ap.add_argument("--runtime-root", type=pathlib.Path, default=pathlib.Path.home() / "ai/voxcpm-remote")
     ap.add_argument("--model-root", type=pathlib.Path, default=None)
     ap.add_argument("--worker-py", type=pathlib.Path, default=None)
@@ -1086,6 +1111,7 @@ def main() -> None:
         worker_py=(args.worker_py.expanduser().resolve() if args.worker_py else None),
         venv_py=(args.venv_py.expanduser().resolve() if args.venv_py else None),
         device=eff_device,
+        requested_backend=args.backend,
         max_workers=eff_workers,
         optimize=eff_opt,
         nice_increment=args.nice,

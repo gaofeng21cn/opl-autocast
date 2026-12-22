@@ -21,6 +21,12 @@ from typing import Any, Callable
 
 import numpy as np
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import tts_backends as _tts_backends  # noqa: E402
+
 CJK_OR_FULLWIDTH_END_RE = re.compile(r"[\u3400-\u9fff。！？；：，、》”’）」』]$")
 _LEADING_STYLE_PAREN_RE = re.compile(r"^\([^)]{1,240}\)")
 _BRACE_ANNOTATION_RE = re.compile(r"\{[^}]*\}")
@@ -541,23 +547,16 @@ def _lru_get_prompt_bundle(
         if prompt_anchor_stats.get("f0_med") and not prompt_only_continuation:
             ref_f0_med = prompt_anchor_stats["f0_med"]
 
+    build_pc = model.build_prompt_cache if hasattr(model, "build_prompt_cache") else model.tts_model.build_prompt_cache
     if prompt_text and prompt_wav:
         if prompt_only_continuation:
-            # OpenBMB/VoxCPM #302 / PR #313: Fixed prompt-only seed continuation avoids dual ref+prompt over-conditioning.
-            prompt_cache = model.tts_model.build_prompt_cache(
-                prompt_text=prompt_text,
-                prompt_wav_path=prompt_wav,
-            )
-            ref_only_prompt_cache = model.tts_model.build_prompt_cache(reference_wav_path=reference)
+            prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=prompt_wav)
+            ref_only_prompt_cache = build_pc(reference_wav_path=reference)
         else:
-            prompt_cache = model.tts_model.build_prompt_cache(
-                prompt_text=prompt_text,
-                prompt_wav_path=prompt_wav,
-                reference_wav_path=reference,
-            )
+            prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=prompt_wav, reference_wav_path=reference)
             ref_only_prompt_cache = None
     else:
-        prompt_cache = model.tts_model.build_prompt_cache(reference_wav_path=reference)
+        prompt_cache = build_pc(reference_wav_path=reference)
         ref_only_prompt_cache = prompt_cache
 
     bundle = {
@@ -605,6 +604,8 @@ def synthesize_job_with_model(
     runtime_profile = job.get("runtime_profile", {})
     if runtime_profile.get("normalize", False):
         raise ValueError("Cached VoxCPM generation requires normalize=false")
+
+    backend = model if hasattr(model, "generate_candidates_batch") else _tts_backends.PyTorchLegacyTTSBackend(model, device=device, optimized=optimized, load_seconds=load_seconds)
 
     lru = prompt_cache_lru if prompt_cache_lru is not None else OrderedDict()
     reference = job["reference"]
@@ -658,6 +659,7 @@ def synthesize_job_with_model(
         "f0_guard": f0_guard_enabled,
         "f0_limits": f0_limits if f0_guard_enabled else None,
         "optimize": optimized,
+        "tts_backend": backend.backend_id,
         "load_seconds": round(load_seconds, 3),
         "seconds": round(time.perf_counter() - t_pc + load_seconds, 3),
         "device": device,
@@ -669,7 +671,7 @@ def synthesize_job_with_model(
     if emit_fn is not None:
         emit_fn(ready_evt)
 
-    sample_rate = int(model.tts_model.sample_rate)
+    sample_rate = int(backend.sample_rate)
     default_pitch_shift_ratio = float(job.get("pitch_shift_ratio", 1.0))
 
     default_spk_key = str(job.get("speaker") or os.path.abspath(reference))
@@ -779,49 +781,38 @@ def synthesize_job_with_model(
         anc_st = spk_anchor_stats.get(trk_key)
 
         base_cfg = float(beat_rt.get("cfg_value", settings["cfg_value"]))
-        best_candidate: tuple[float, np.ndarray, dict[str, Any], list[str], int, Any] | None = None
-        attempts_used = 0
-        for attempt in range(beat_max_attempts):
-            attempts_used = attempt + 1
-            attempt_seed = int(beat.get("seed", seed)) + attempt * 997
-            attempt_settings = dict(settings)
-            attempt_settings["cfg_value"] = (
-                base_cfg
-                if attempt == 0
-                else round(max(1.55, base_cfg - 0.10 * attempt), 3)
-            )
-            torch.manual_seed(attempt_seed)
-            np.random.seed(attempt_seed)
-            _mark_cudagraph_step(torch, device)
-            wav, _, pred_feat = model.tts_model.generate_with_prompt_cache(
-                target_text=prompt, prompt_cache=active_prompt_cache, **attempt_settings
-            )
-            audio = wav.squeeze(0).detach().cpu().numpy()
-            pred_feat_cpu = pred_feat.detach().cpu() if pred_feat is not None else None
-            del wav, pred_feat
-            if not audio.size or not np.isfinite(audio).all() or np.max(np.abs(audio)) < 1e-6:
-                raise ValueError(f"Invalid waveform for {beat['id']}")
+        cand_batch_width = int(beat_rt.get("f0_candidate_batch_width") or (4 if backend.backend_id in ("nano_vllm", "vllm_omni") else 3))
+        call_base_settings = dict(settings)
+        if beat_rt.get("eager_parallel_wave0"):
+            call_base_settings["eager_parallel_wave0"] = True
 
-            ac_stats = measure_waveform_acoustics(audio, sample_rate, spoken_units=spoken_units)
-            penalty, reasons = (
-                score_f0_guard(
-                    ac_stats,
-                    anchor_med,
-                    beat_f0_limits,
-                    prev_stats=prev_st,
-                    anchor_stats=anc_st,
-                    target_cps=eff_target_cps,
-                )
-                if beat_f0_guard
-                else (0.0, [])
+        def _eval_cand_waveform(audio_arr: np.ndarray) -> tuple[float, dict[str, Any], list[str]]:
+            ac_s = measure_waveform_acoustics(audio_arr, sample_rate, spoken_units=spoken_units)
+            if not beat_f0_guard:
+                return 0.0, ac_s, []
+            pen, reas = score_f0_guard(
+                ac_s,
+                anchor_med,
+                beat_f0_limits,
+                prev_stats=prev_st,
+                anchor_stats=anc_st,
+                target_cps=eff_target_cps,
             )
-            if best_candidate is None or penalty < best_candidate[0]:
-                best_candidate = (penalty, audio, ac_stats, reasons, attempts_used, pred_feat_cpu)
-            if penalty == 0.0:
-                break
+            return pen, ac_s, reas
 
-        assert best_candidate is not None
-        best_penalty, best_audio, best_ac, best_reasons, _, best_feat_cpu = best_candidate
+        best_penalty, best_audio, best_ac, best_reasons, attempts_used, best_feat_cpu, waves_used = (
+            _tts_backends.select_best_candidate_from_waves(
+                backend=backend,
+                target_text=prompt,
+                prompt_cache=active_prompt_cache,
+                base_seed=int(beat.get("seed", seed)),
+                base_cfg=base_cfg,
+                max_attempts=beat_max_attempts,
+                batch_width=cand_batch_width,
+                base_settings=call_base_settings,
+                eval_fn=_eval_cand_waveform,
+            )
+        )
 
         raw_dur_s = float(best_audio.size) / float(max(1, sample_rate))
         if (
@@ -831,17 +822,13 @@ def synthesize_job_with_model(
             and trk_key not in spk_dynamic_caches
             and best_feat_cpu is not None
             and cur_ref_only_cache is not None
-            and hasattr(model.tts_model, "merge_prompt_cache")
             and 1.6 <= raw_dur_s <= 11.5
             and best_penalty <= 12.0
         ):
-            # Strip `(control)` prefix when storing `prompt_text` into dynamic continuation cache (OpenBMB/VoxCPM #302)
             clean_anchor_txt = normalize_continuation_prompt_text(model_text)
-            spk_dynamic_caches[trk_key] = model.tts_model.merge_prompt_cache(
-                cur_ref_only_cache,
-                clean_anchor_txt,
-                best_feat_cpu,
-            )
+            merged_cache = backend.merge_prompt_cache(cur_ref_only_cache, clean_anchor_txt, best_feat_cpu)
+            if merged_cache is not None:
+                spk_dynamic_caches[trk_key] = merged_cache
 
         if bool(beat_rt.get("trim_preroll_breath", False)):
             best_audio = trim_waveform_breath_edges(best_audio, sample_rate)
@@ -896,6 +883,8 @@ def synthesize_job_with_model(
             "spectral_tilt_db": best_ac.get("spectral_tilt_db"),
             "active_rms_db": best_ac.get("active_rms_db"),
             "attempts": attempts_used,
+            "candidate_waves": waves_used,
+            "tts_backend": backend.backend_id,
             "rerolled": attempts_used > 1,
             "f0_penalty": best_penalty,
             "f0_guard_reasons": best_reasons,
@@ -908,6 +897,7 @@ def synthesize_job_with_model(
     elapsed_gen_s = time.perf_counter() - started_job
     return {
         "ok": True,
+        "tts_backend": backend.backend_id,
         "beats_count": len(beat_events),
         "outputs": outputs_written,
         "total_audio_seconds": round(total_audio_s, 3),
@@ -922,7 +912,26 @@ def synthesize_job_with_model(
     }
 
 
-def _load_model_for_job(model_root: str, runtime_profile: dict[str, Any], device: str, num_beats: int):
+def _load_backend_for_job(
+    model_root: str,
+    runtime_profile: dict[str, Any],
+    device: str,
+    num_beats: int,
+    requested_backend: str = "auto",
+) -> tuple[_tts_backends.TTSBackend, bool, float, str | None]:
+    _req_b, eff_b, fallback_reason = _tts_backends.resolve_effective_tts_backend(
+        requested_backend or runtime_profile.get("tts_backend"),
+        device=device,
+    )
+    if fallback_reason:
+        print(f"[voxcpm_worker] INFO: {fallback_reason}", file=sys.stderr, flush=True)
+    if eff_b == "nano_vllm":
+        b_nv = _tts_backends.NanoVllmTTSBackend(model_root, device=device)
+        return b_nv, True, b_nv.load_seconds, fallback_reason
+    if eff_b == "mlx":
+        b_mlx = _tts_backends.MlxAudioTTSBackend(model_root)
+        return b_mlx, True, b_mlx.load_seconds, fallback_reason
+
     if device.startswith("cuda"):
         _configure_cuda_env_before_import()
     import torch
@@ -939,11 +948,16 @@ def _load_model_for_job(model_root: str, runtime_profile: dict[str, Any], device
         device=device,
     )
     _sync_device(torch, device)
-    return model, use_opt, time.perf_counter() - t0
+    load_s = time.perf_counter() - t0
+    return (
+        _tts_backends.PyTorchLegacyTTSBackend(model, device=device, optimized=use_opt, load_seconds=load_s),
+        use_opt,
+        load_s,
+        fallback_reason,
+    )
 
 
-def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool) -> None:
-    """Serve sequential shard requests over stdin/stdout JSON lines inside one isolated CUDA process."""
+def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool, requested_backend: str = "auto") -> None:
     proto_out = sys.stdout
     sys.stdout = sys.stderr
 
@@ -951,32 +965,26 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool) -
         proto_out.write(json.dumps(obj, ensure_ascii=False) + "\n")
         proto_out.flush()
 
-    if device.startswith("cuda"):
-        _configure_cuda_env_before_import()
-    import torch
-    from voxcpm import VoxCPM
-
-    if device.startswith("cuda"):
-        _configure_cuda_runtime_flags(torch)
-    use_opt = bool(optimize_flag and device.startswith("cuda") and _has_c_compiler())
-    if use_opt and _is_wsl2_dxg():
+    use_opt_hint = bool(optimize_flag and device.startswith("cuda") and _has_c_compiler())
+    if use_opt_hint and _is_wsl2_dxg():
         print("[voxcpm_worker] INFO: WSL2 /dev/dxg active; running Triton mode=default (zero CUDA Graphs, zero fork pool)", file=sys.stderr, flush=True)
-    if optimize_flag and device.startswith("cuda") and not use_opt:
+    if optimize_flag and device.startswith("cuda") and not use_opt_hint:
         print("[voxcpm_worker] WARN: no C compiler (gcc/cc/clang) found; daemon worker running eager", file=sys.stderr, flush=True)
-    t0 = time.perf_counter()
-    model = VoxCPM.from_pretrained(
+
+    backend, use_opt, load_s, fallback_reason = _load_backend_for_job(
         model_root,
-        load_denoiser=False,
-        optimize=use_opt,
-        device=device,
+        {"optimize": use_opt_hint},
+        device,
+        10,
+        requested_backend=requested_backend,
     )
-    _sync_device(torch, device)
-    load_s = time.perf_counter() - t0
     lru: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
     send({
         "event": "ready",
         "pid": os.getpid(),
         "device": device,
+        "tts_backend": backend.backend_id,
+        "backend_fallback_reason": fallback_reason,
         "optimize": use_opt,
         "load_seconds": round(load_s, 3),
     })
@@ -995,7 +1003,7 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool) -
             send({"event": "bye"})
             break
         if cmd == "ping":
-            send({"event": "pong", "pid": os.getpid(), "cache_entries": len(lru)})
+            send({"event": "pong", "pid": os.getpid(), "tts_backend": backend.backend_id, "cache_entries": len(lru)})
             continue
         if cmd == "clear_cache":
             lru.clear()
@@ -1006,7 +1014,7 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool) -
             job = req.get("job") or {}
             try:
                 receipt = synthesize_job_with_model(
-                    model,
+                    backend,
                     job,
                     device=device,
                     prompt_cache_lru=lru,
@@ -1032,13 +1040,14 @@ def main() -> None:
     parser.add_argument("--daemon-worker", action="store_true")
     parser.add_argument("--model-root", type=str)
     parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--backend", choices=_tts_backends.VALID_TTS_BACKENDS, default=os.environ.get("OPL_TTS_BACKEND", "auto"))
     parser.add_argument("--optimize", type=int, default=1)
     args = parser.parse_args()
 
     if args.daemon_worker:
         if not args.model_root:
             raise SystemExit("--model-root is required with --daemon-worker")
-        _run_daemon_worker_loop(args.model_root, args.device, bool(args.optimize))
+        _run_daemon_worker_loop(args.model_root, args.device, bool(args.optimize), requested_backend=args.backend)
         return
 
     if not args.job:
@@ -1055,11 +1064,15 @@ def main() -> None:
     device = job.get("device") or (
         "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     )
-    model, used_opt, load_s = _load_model_for_job(
-        job["model_root"], runtime_profile, device, len(job.get("beats") or [])
+    backend, used_opt, load_s, _fb = _load_backend_for_job(
+        job["model_root"],
+        runtime_profile,
+        device,
+        len(job.get("beats") or []),
+        requested_backend=str(job.get("tts_backend") or args.backend),
     )
     synthesize_job_with_model(
-        model,
+        backend,
         job,
         device=device,
         prompt_cache_lru=OrderedDict(),

@@ -1,0 +1,40 @@
+{
+  "schema": "opl.autocast.domain_pack.v1",
+  "id": "general-science",
+  "package_id": "opl-autocast",
+  "display_name": {
+    "zh-CN": "通识与跨学科叙事",
+    "en-US": "General Science & Interdisciplinary Narrative"
+  },
+  "presenter": {
+    "actor_id": "persona_example",
+    "display_name": "示例主讲",
+    "desk_image_id": "persona_example_papercut_v1",
+    "fullbody_image_id": "persona_example_papercut_fullbody_v1",
+    "role_aliases": ["presenter", "host", "narrator", "主讲", "学者"]
+  },
+  "sound_palette": {
+    "preferred_voice_profile": "persona_example_voice_v4_1_papercut_natural",
+    "reference_audio": "assets/authors/persona_example/voice_reference_clean_10s.wav",
+    "cfg_value": 1.9,
+    "loudness_lufs": -16.0,
+    "gap_seconds": 0.28
+  },
+  "asset_library": {
+    "package_id": "opl-autocast-assets",
+    "catalog_format": "json",
+    "env_var": "OPL_AUTOCAST_ASSETS_ROOT",
+    "taxonomy_path": ""
+  },
+  "cover_theme": {
+    "palette_family": "editorial",
+    "default_signature": "OPL AutoCast · 立体剪纸博物志",
+    "bilingual_signature": "OPL AutoCast · 双语立体剪纸博物志"
+  },
+  "compliance_pack_path": "contracts/compliance_packs/xiaohongshu_rule195.json",
+  "miniapp": {
+    "workspace_namespace": "opl-autocast.workspace.v1",
+    "data_schema": "med_autocast_miniapp/v1",
+    "note_schema": "med_autocast_review_note/v1"
+  }
+}
