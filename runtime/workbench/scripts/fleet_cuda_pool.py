@@ -392,13 +392,25 @@ def _default_daemon_urls(node_id: str, route: dict[str, Any] | None = None) -> l
         if isinstance(r_list, list):
             urls.extend(str(x).strip() for x in r_list if str(x).strip())
     nid_low = (node_id or "").lower()
-    if "workstation" in nid_low or "4090" in nid_low:
-        urls.append("http://127.0.0.1:18941")
-    elif "nuc" in nid_low or "3090" in nid_low:
-        urls.append("http://127.0.0.1:18942")
     lan_host = str((route or {}).get("lan_host") or "").strip()
-    if lan_host:
+    tunnel_url = ""
+    if "workstation" in nid_low or "4090" in nid_low:
+        tunnel_url = "http://127.0.0.1:18941"
+    elif "nuc" in nid_low or "3090" in nid_low:
+        tunnel_url = "http://127.0.0.1:18942"
+    elif (route or {}).get("local") is True or "mini-m5" in nid_low:
+        urls.append("http://127.0.0.1:18940")
+
+    # Prefer zero-overhead 10GbE/GbE direct LAN HTTP over single-core SSH loopback port-forwards
+    if lan_host and _is_same_ipv4_24_subnet(lan_host):
         urls.append(f"http://{lan_host}:18940")
+        if tunnel_url:
+            urls.append(tunnel_url)
+    else:
+        if tunnel_url:
+            urls.append(tunnel_url)
+        if lan_host:
+            urls.append(f"http://{lan_host}:18940")
     return list(dict.fromkeys(u.rstrip("/") for u in urls if u))
 
 
@@ -553,20 +565,33 @@ def _probe_remote_gpu_and_runtime(
     return True, "ok", info
 
 
+RUNTIME_SYNC_MODULES: tuple[str, ...] = (
+    "voxcpm_worker.py",
+    "voxcpm_daemon.py",
+    "_opl_audio_codec.py",
+    "one_take_continuity.py",
+    "chinese_prosody_lexicon.py",
+    "narration_text_guard.py",
+)
+
+
 def _sync_worker_and_anchors(
     ssh_alias: str,
     local_worker_py: Path,
     local_anchor_wavs: dict[str, Path],
+    *,
+    daemon_health: dict[str, Any] | None = None,
+    daemon_url: str | None = None,
 ) -> None:
     expected: dict[str, tuple[Path, str]] = {
         f"{REMOTE_VOXCPM_ROOT}/voxcpm_worker.py": (local_worker_py, _sha256_file(local_worker_py)),
     }
-    local_daemon_py = local_worker_py.with_name("voxcpm_daemon.py")
-    if local_daemon_py.is_file():
-        expected[f"{REMOTE_VOXCPM_ROOT}/voxcpm_daemon.py"] = (local_daemon_py, _sha256_file(local_daemon_py))
-    local_codec_py = local_worker_py.with_name("_opl_audio_codec.py")
-    if local_codec_py.is_file():
-        expected[f"{REMOTE_VOXCPM_ROOT}/_opl_audio_codec.py"] = (local_codec_py, _sha256_file(local_codec_py))
+    for mod_name in RUNTIME_SYNC_MODULES:
+        if mod_name == "voxcpm_worker.py":
+            continue
+        cand = local_worker_py.with_name(mod_name)
+        if cand.is_file():
+            expected[f"{REMOTE_VOXCPM_ROOT}/{mod_name}"] = (cand, _sha256_file(cand))
     for remote_path, local_path in local_anchor_wavs.items():
         if local_path.is_file():
             expected[remote_path] = (local_path, _sha256_file(local_path))
@@ -576,6 +601,38 @@ def _sync_worker_and_anchors(
     with _ANCHOR_SYNC_LOCK:
         last_sync = _ANCHOR_SYNC_CACHE.get(cache_key)
     if last_sync is not None and (now_mono - last_sync) < 900.0:
+        return
+
+    # Fast zero-SSH verification via voxcpm_daemon v1.3+ self-describing /healthz manifest
+    if isinstance(daemon_health, dict) and isinstance(daemon_health.get("runtime_files_sha256"), dict):
+        rt_map = daemon_health["runtime_files_sha256"]
+        anc_map = daemon_health.get("anchors_sha256") if isinstance(daemon_health.get("anchors_sha256"), dict) else {}
+        if all(
+            (rt_map.get(Path(rp).name) if rp.endswith(".py") else anc_map.get(Path(rp).name)) == dg
+            for rp, (_lp, dg) in expected.items()
+        ):
+            with _ANCHOR_SYNC_LOCK:
+                _ANCHOR_SYNC_CACHE[cache_key] = now_mono
+            return
+
+    if ssh_alias in ("local", "127.0.0.1"):
+        import shutil as _shutil
+
+        local_rt = Path.home() / "ai/voxcpm-remote"
+        local_rt.mkdir(parents=True, exist_ok=True)
+        py_updated = False
+        for remote_path, (local_path, digest) in expected.items():
+            dst = local_rt / Path(remote_path).name
+            if dst.is_file() and _sha256_file(dst) == digest:
+                continue
+            if local_path.resolve() != dst.resolve():
+                _shutil.copy2(local_path, dst)
+            if dst.suffix == ".py":
+                py_updated = True
+        if py_updated and daemon_url:
+            _unload_voxcpm_daemon(daemon_url)
+        with _ANCHOR_SYNC_LOCK:
+            _ANCHOR_SYNC_CACHE[cache_key] = time.monotonic()
         return
 
     check_py = (
@@ -595,6 +652,7 @@ def _sync_worker_and_anchors(
         except Exception:
             remote_hashes = {}
 
+    py_updated = False
     for remote_path, (local_path, digest) in expected.items():
         if remote_hashes.get(remote_path) == digest:
             continue
@@ -604,6 +662,10 @@ def _sync_worker_and_anchors(
             timeout=60,
             check=True,
         )
+        if remote_path.endswith(".py"):
+            py_updated = True
+    if py_updated and daemon_url:
+        _unload_voxcpm_daemon(daemon_url)
     with _ANCHOR_SYNC_LOCK:
         _ANCHOR_SYNC_CACHE[cache_key] = time.monotonic()
 
@@ -746,12 +808,14 @@ class FleetCudaLeasePool:
                     node.local_lock_fh = None
                 if os.environ.get("OPL_VOXCPM_UNLOAD_ON_CLOSE", "0").strip() == "1":
                     _unload_voxcpm_daemon(node.daemon_url)
-                _stop_lease_keepawake(node.ssh_alias, node.keepawake_pid)
-                # Leave a 15-min post-lease render keepawake (throttled once per 300s on micro-batch daemon fast-path)
-                now_ka = time.monotonic()
-                if not node.daemon_url or (now_ka - _POST_KEEPAWAKE_CACHE.get(node.ssh_alias, -999.0)) >= 300.0:
-                    _POST_KEEPAWAKE_CACHE[node.ssh_alias] = now_ka
-                    _start_lease_keepawake(node.ssh_alias, 900)
+                is_mps_node = node.ssh_alias in ("local", "127.0.0.1") or "mps" in node.gpu_name.lower()
+                if not is_mps_node:
+                    _stop_lease_keepawake(node.ssh_alias, node.keepawake_pid)
+                    # Leave a 15-min post-lease render keepawake (throttled once per 300s on micro-batch daemon fast-path)
+                    now_ka = time.monotonic()
+                    if not node.daemon_url or (now_ka - _POST_KEEPAWAKE_CACHE.get(node.ssh_alias, -999.0)) >= 300.0:
+                        _POST_KEEPAWAKE_CACHE[node.ssh_alias] = now_ka
+                        _start_lease_keepawake(node.ssh_alias, 900)
                 node.keepawake_pid = None
         self.nodes.clear()
 
@@ -786,6 +850,12 @@ def _discover_cuda_candidates(nodes_meta: dict[str, Any], allow_wake: bool) -> t
                 prio = int(((meta.get("scheduling") or {}).get("priority")) or 500)
                 by_id[nid] = {"node_id": nid, "score": prio}
 
+    # Enroll warm Apple Silicon MPS persistent `voxcpm_daemon` spillover slots (WS-M5 64GB + WS-M4MAX 128GB)
+    if os.environ.get("OPL_VOXCPM_ENABLE_MPS_SPILLOVER", "1").strip() != "0":
+        for mps_id, mps_score in (("gaofeng-mbp-m4max", 190), ("gaofeng-mini", 180)):
+            if mps_id not in by_id:
+                by_id[mps_id] = {"node_id": mps_id, "score": mps_score, "mps_spillover": True}
+
     ordered = sorted(by_id.values(), key=lambda c: (-int(c.get("score") or 500), str(c.get("node_id") or "")))
     return ordered, sel_err
 
@@ -804,7 +874,7 @@ def acquire_cuda_pool(
     should_yield: Callable[[int], str | None] | None = None,
     on_wait: Callable[[str], None] | None = None,
 ) -> FleetCudaLeasePool:
-    """Discover, safety-gate, wake if needed, and acquire up to `max_nodes` CUDA `gpu-exclusive` leases."""
+    """Discover, safety-gate, wake if needed, and acquire up to `max_nodes` CUDA (+ optional MPS spillover) leases."""
     anchors = local_anchor_wavs or {}
     while True:
         nodes_meta, routes_map = _load_fleet_registry_and_routes()
@@ -833,7 +903,7 @@ def acquire_cuda_pool(
             screen_by_id: dict[str, tuple[bool, bool]] = {}
             for _c in candidates:
                 _nid = str(_c.get("node_id") or "").strip()
-                if _nid:
+                if _nid and not _c.get("mps_spillover"):
                     screen_by_id[_nid] = _fast_screen_lan_node(_nid, routes_map.get(_nid) or {})
             any_lan_peer_awake = any(is_up for _nid, (_has_s, is_up) in screen_by_id.items() if is_up and not gaming_flags.get(_nid))
 
@@ -843,7 +913,17 @@ def acquire_cuda_pool(
                 node_id = str(cand.get("node_id") or "").strip()
                 if not node_id:
                     continue
-                route = routes_map.get(node_id) or {}
+                is_mps_spill = bool(cand.get("mps_spillover"))
+                if is_mps_spill and leased and max_nodes <= 2:
+                    # Keep 2-node CUDA batches purely on fast CUDA when at least one CUDA slot was already acquired;
+                    # use MPS daemon strictly when CUDA slots are full/sleeping or when 3+ slots are requested.
+                    continue
+                route = dict(routes_map.get(node_id) or {})
+                if is_mps_spill and node_id == "gaofeng-mini" and not route:
+                    route = {"local": True, "voxcpm_daemon_url": "http://127.0.0.1:18940"}
+                elif is_mps_spill and node_id == "gaofeng-mbp-m4max" and not route.get("lan_host"):
+                    route.setdefault("lan_host", "192.168.1.188")
+                    route.setdefault("lan_ssh", "gaofeng-mbp-m4max-lan")
                 meta = nodes_meta.get(node_id) or {}
                 lan_ssh_cfg = str(route.get("lan_ssh") or "").strip()
 
@@ -855,7 +935,7 @@ def acquire_cuda_pool(
                 woken = False
                 early_keepawake_pid: str | None = None
 
-                if has_lan_screen and not lan_awake:
+                if not is_mps_spill and has_lan_screen and not lan_awake:
                     if not allow_wake or not route.get("power_control"):
                         skip_reasons.append(f"{node_id}:offline_fast_skip")
                         continue
@@ -875,10 +955,13 @@ def acquire_cuda_pool(
                         continue
 
                 # Lock-Free Per-Slot Persistent Daemon Fast-Path (<5ms HTTP healthz, zero SSH inventory/lease bubble):
-                # Activates when live voxcpm_daemon v1.1 reports real GPU telemetry (`total_vram_mib` present).
-                if not (has_lan_screen and not lan_awake):
-                    fast_d_url, fast_d_snap = _probe_voxcpm_daemon(node_id, route, timeout=1.0)
+                # Activates when live voxcpm_daemon v1.1+ reports real GPU/MPS telemetry (`total_vram_mib` present).
+                if is_mps_spill or not (has_lan_screen and not lan_awake):
+                    fast_d_url, fast_d_snap = _probe_voxcpm_daemon(node_id, route, timeout=0.6 if is_mps_spill else 1.0)
                     if fast_d_url and isinstance(fast_d_snap, dict) and "total_vram_mib" in fast_d_snap:
+                        if is_mps_spill and float(fast_d_snap.get("cpu_load1") or 0.0) >= 12.0:
+                            skip_reasons.append(f"{node_id}:mps_yield_high_cpu_load")
+                            continue
                         d_temp = int(fast_d_snap.get("temp_c") or 0)
                         d_foreign = int(fast_d_snap.get("foreign_vram_mib") or 0)
                         if d_temp >= MAX_GPU_TEMP_CELSIUS:
@@ -887,33 +970,36 @@ def acquire_cuda_pool(
                         if d_foreign > MAX_PREEXISTING_VRAM_MIB:
                             skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
                             continue
-                        d_wmax = max(1, int(fast_d_snap.get("workers_max") or 2))
+                        d_wmax = max(1, int(fast_d_snap.get("workers_max") or (1 if is_mps_spill else 2)))
                         slot_cap = d_wmax
                         dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
                         if dslot_fh is None:
                             skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
                             continue
                         fast_ssh = (
-                            str(route.get("lan_ssh") or route.get("ssh") or node_id).strip()
-                            if (has_lan_screen and lan_awake and route.get("lan_ssh"))
-                            else resolve_fast_ssh_alias(node_id, route)
+                            "local"
+                            if route.get("local") is True
+                            else (
+                                str(route.get("lan_ssh") or route.get("ssh") or node_id).strip()
+                                if (has_lan_screen and lan_awake and route.get("lan_ssh"))
+                                else resolve_fast_ssh_alias(node_id, route)
+                            )
                         )
                         try:
-                            _sync_worker_and_anchors(fast_ssh, local_worker_py, anchors)
+                            _sync_worker_and_anchors(fast_ssh, local_worker_py, anchors, daemon_health=fast_d_snap, daemon_url=fast_d_url)
                         except Exception as sync_exc:
                             dslot_fh.close()
                             skip_reasons.append(f"{node_id}:anchor_sync_failed({str(sync_exc)[:40]})")
                             continue
-                        gpu_name = str(fast_d_snap.get("gpu_name") or "CUDA GPU")
+                        gpu_name = str(fast_d_snap.get("gpu_name") or ("Apple Silicon MPS" if is_mps_spill else "CUDA GPU"))
                         vram_total_mib = int(fast_d_snap.get("total_vram_mib") or 0)
                         is_4090 = "4090" in gpu_name
-                        is_24gb = is_4090 or ("3090" in gpu_name) or (vram_total_mib >= 22000)
+                        is_24gb = (not is_mps_spill) and (is_4090 or ("3090" in gpu_name) or (vram_total_mib >= 22000))
                         raw_fmts = fast_d_snap.get("formats")
                         daemon_fmts = tuple(str(x).lower() for x in raw_fmts) if isinstance(raw_fmts, list) and raw_fmts else ("json", "tar")
                         d_busy = int(fast_d_snap.get("workers_busy") or 0)
-                        eff_weight = (1.45 if is_4090 else (1.05 if is_24gb else 0.65)) * (
-                            1.0 if d_busy == 0 else (0.72 if d_busy == 1 else 0.45)
-                        )
+                        base_w = 0.42 if is_mps_spill else (1.45 if is_4090 else (1.05 if is_24gb else 0.65))
+                        eff_weight = base_w * (1.0 if d_busy == 0 else (0.72 if d_busy == 1 else 0.45))
                         leased.append(
                             LeasedCudaNode(
                                 node_id=node_id,
@@ -935,6 +1021,9 @@ def acquire_cuda_pool(
                                 local_lock_fh=dslot_fh,
                             )
                         )
+                        continue
+                    if is_mps_spill:
+                        skip_reasons.append(f"{node_id}:mps_daemon_offline")
                         continue
 
                 local_lock_fh = _try_acquire_local_gpu_coexec_lock(node_id)
@@ -1135,7 +1224,7 @@ def acquire_cuda_pool(
                     local_lock_fh=local_lock_fh,
                 )
                 try:
-                    _sync_worker_and_anchors(ssh_alias, local_worker_py, anchors)
+                    _sync_worker_and_anchors(ssh_alias, local_worker_py, anchors, daemon_health=daemon_snap, daemon_url=daemon_url)
                 except Exception as sync_exc:
                     if not local_coexec_only:
                         _run_fleet_json(
@@ -1543,4 +1632,104 @@ def dispatch_episode_buckets_across_pool(
             for n in active_nodes
         ],
         "shards": sorted(shard_receipts, key=lambda r: r["shard_index"]),
+    }
+
+
+def stream_episodes_dag(
+    episodes: list[Any],
+    *,
+    voice_stage_fn: Callable[[Any], Any],
+    render_seal_stage_fn: Callable[[Any, Any], Any],
+    max_voice_workers: int = 4,
+    max_render_workers: int = 9,
+    max_inflight_queue: int = 12,
+    fail_fast: bool = False,
+) -> dict[str, Any]:
+    """Bounded async single-episode streaming DAG executor (Std 2.5 SSOT Pillar 1 §二.3).
+
+    Eliminates batch barriers between S2/S3 (CUDA+MPS VoxCPM2 synthesis + One-Take continuity splice)
+    and S4/S5/S6 (9-13 slot `opl-renderd` CAS fanout + 50-pt QA + NAS .248 seal):
+    the millisecond ANY single episode finishes `voice_stage_fn`, it is pushed into a bounded
+    backpressure queue and picked up immediately by `render_seal_stage_fn` while the next episode
+    enters an idle CUDA/MPS voice slot.
+    """
+    import queue as _q
+
+    if not episodes:
+        return {"total": 0, "completed": [], "errors": []}
+
+    v_workers = max(1, min(int(max_voice_workers), len(episodes)))
+    r_workers = max(1, int(max_render_workers))
+    ready_q: _q.Queue[tuple[int, Any, Any] | None] = _q.Queue(maxsize=max(1, int(max_inflight_queue)))
+    abort_ev = threading.Event()
+    results_lock = threading.Lock()
+    completed: list[tuple[int, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    def _voice_one(indexed_ep: tuple[int, Any]) -> None:
+        idx, ep = indexed_ep
+        if abort_ev.is_set():
+            return
+        try:
+            voiced_ctx = voice_stage_fn(ep)
+            while not abort_ev.is_set():
+                try:
+                    ready_q.put((idx, ep, voiced_ctx), timeout=0.25)
+                    return
+                except _q.Full:
+                    continue
+        except BaseException as exc:
+            with results_lock:
+                errors.append({"index": idx, "stage": "voice_s2_s3", "episode": repr(ep)[:160], "error": repr(exc)})
+            if fail_fast:
+                abort_ev.set()
+
+    def _producer_driver() -> None:
+        try:
+            with cf.ThreadPoolExecutor(max_workers=v_workers, thread_name_prefix="opl-dag-voice") as v_pool:
+                futs = [v_pool.submit(_voice_one, (i, ep)) for i, ep in enumerate(episodes)]
+                for f in cf.as_completed(futs):
+                    f.result()
+        finally:
+            for _ in range(r_workers):
+                ready_q.put(None)
+
+    def _render_consumer() -> None:
+        while True:
+            item = ready_q.get()
+            try:
+                if item is None:
+                    return
+                idx, ep, voiced_ctx = item
+                if abort_ev.is_set():
+                    continue
+                try:
+                    sealed_res = render_seal_stage_fn(ep, voiced_ctx)
+                    with results_lock:
+                        completed.append((idx, sealed_res))
+                except BaseException as exc:
+                    with results_lock:
+                        errors.append({"index": idx, "stage": "render_seal_s4_s6", "episode": repr(ep)[:160], "error": repr(exc)})
+                    if fail_fast:
+                        abort_ev.set()
+            finally:
+                ready_q.task_done()
+
+    prod_t = threading.Thread(target=_producer_driver, name="opl-dag-voice-driver", daemon=True)
+    prod_t.start()
+    cons_threads = [
+        threading.Thread(target=_render_consumer, name=f"opl-dag-render-{i}", daemon=True)
+        for i in range(r_workers)
+    ]
+    for t in cons_threads:
+        t.start()
+    prod_t.join()
+    for t in cons_threads:
+        t.join()
+
+    completed.sort(key=lambda pair: pair[0])
+    return {
+        "total": len(episodes),
+        "completed": [res for _idx, res in completed],
+        "errors": errors,
     }
