@@ -1,0 +1,181 @@
+{
+  "schema": "opl.autocast.motion_editorial_deck.v1",
+  "episode_id": "ta_cha_vs_tea_full",
+  "title": "陆路读 Cha，海路读 Tea：两种中国方言如何瓜分全球七千种语言",
+  "theme": "editorial_ivory",
+  "duration": 121.125,
+  "scenes": [
+    {
+      "id": "s1_hook",
+      "kind": "editorial_title_hook",
+      "t_start": 0.0,
+      "t_end": 18.255,
+      "kicker": "舌尖上的活化石 · 语言人类学 · EP01",
+      "title": "七千种语言，为何对“茶”几乎只有两种叫法？",
+      "center_symbol": "茶",
+      "left_card": { "big": "CHA", "sub": "陆路系 · 北方音", "detail": "丝绸之路 / 茶马古道" },
+      "right_card": { "big": "TEA", "sub": "海路系 · 闽南音", "detail": "17 世纪航海帆船" },
+      "chips": ["伦敦 Tea", "莫斯科 Chai", "东京 Cha", "内罗毕 Chai"]
+    },
+    {
+      "id": "s2_etymology",
+      "kind": "rough_concept_flow",
+      "t_start": 18.255,
+      "t_end": 28.745,
+      "kicker": "词源分叉 · 同字异音",
+      "title": "上古词根“荼”，在中国南北分化出两组声音密码",
+      "root": { "big": "荼", "sub": "上古同源词根 · 读 tú", "note": "后分化出“茶”字" },
+      "branches": [
+        { "tone": "land", "sound": "Cha", "title": "中原与北方 · 卷舌塞擦音", "desc": "陆上商队与唐宋朝贡圈带走的主流读音" },
+        { "tone": "sea", "sound": "Te", "title": "福建闽南语 · 古齿音", "desc": "厦门、漳州、泉州海商港口完整保留的古音" }
+      ]
+    },
+    {
+      "id": "s3_land_map",
+      "kind": "geo_route_map",
+      "view": "eurasia",
+      "t_start": 28.745,
+      "t_end": 43.66,
+      "kicker": "陆路传播 · 驼队带走的北方音",
+      "title": "沿着丝绸之路与茶马古道，“Cha” 一路向西席卷欧亚非",
+      "routes": [
+        {
+          "tone": "land", "start": 0.4, "end": 8.2, "width": 5.5,
+          "coords": [[108.9, 34.3], [94.7, 40.1], [75.9, 39.5], [64.4, 39.8], [51.4, 35.7], [44.4, 33.3], [37.6, 55.7]]
+        },
+        {
+          "tone": "land", "start": 4.2, "end": 11.2, "width": 4.5, "dashed": true,
+          "coords": [[51.4, 35.7], [46.7, 24.7], [31.2, 30.0], [36.8, -1.3]]
+        },
+        {
+          "tone": "land", "start": 3.0, "end": 7.5, "width": 4.0, "dashed": true,
+          "coords": [[64.4, 39.8], [77.2, 28.6]]
+        }
+      ],
+      "labels": [
+        { "at": 0.5, "lon": 108.9, "lat": 34.3, "text": "长安 Cha", "sub": "起点", "tone": "land", "dx": -18, "dy": 32, "align": "right" },
+        { "at": 3.8, "lon": 51.4, "lat": 35.7, "text": "波斯 Chay", "sub": "加词尾 -y", "tone": "land", "dx": -22, "dy": -34, "align": "right" },
+        { "at": 6.4, "lon": 37.6, "lat": 55.7, "text": "俄语 Chai", "sub": "东欧草原", "tone": "land", "dx": -14, "dy": -30, "align": "right" },
+        { "at": 7.6, "lon": 77.2, "lat": 28.6, "text": "印地语 Chai", "sub": "南亚陆路", "tone": "land", "dx": 14, "dy": 22 },
+        { "at": 8.6, "lon": 31.2, "lat": 30.0, "text": "阿拉伯 Shay", "sub": "中东商路", "tone": "land", "dx": -16, "dy": 28, "align": "right" },
+        { "at": 10.2, "lon": 36.8, "lat": -1.3, "text": "斯瓦希里 Chai", "sub": "东非走廊", "tone": "land", "dx": 16, "dy": -12 }
+      ],
+      "callout": { "at": 8.8, "pos": "right", "tone": "land", "title": "波斯语后缀转换", "body": "Cha → Chay → Chai / Shay\n驼队把北方音印进欧亚非内陆" }
+    },
+    {
+      "id": "s4_sea_map",
+      "kind": "geo_route_map",
+      "view": "eurasia",
+      "t_start": 43.66,
+      "t_end": 60.935,
+      "kicker": "海路传播 · 17 世纪荷兰东印度公司",
+      "title": "荷兰商船停靠福建沿海，将闽南语 “Te” 装船运回欧洲",
+      "routes": [
+        {
+          "tone": "sea", "start": 0.4, "end": 10.5, "width": 5.5,
+          "coords": [[118.1, 24.5], [114.0, 20.0], [106.8, -4.2], [79.0, 4.0], [45.0, -3.5], [18.0, -5.0], [-11.5, 16.0], [-9.5, 38.0], [4.9, 52.4]]
+        },
+        { "tone": "sea", "start": 9.8, "end": 13.0, "width": 4.2, "coords": [[4.9, 52.4], [-0.1, 51.5]] },
+        { "tone": "sea", "start": 10.0, "end": 13.2, "width": 4.2, "coords": [[4.9, 52.4], [2.3, 48.9]] },
+        { "tone": "sea", "start": 10.2, "end": 13.5, "width": 4.2, "coords": [[4.9, 52.4], [13.4, 52.5]] }
+      ],
+      "labels": [
+        { "at": 0.8, "lon": 118.1, "lat": 24.5, "text": "福建闽南 Te", "sub": "海商码头", "tone": "sea", "dx": -14, "dy": -34, "align": "right" },
+        { "at": 3.5, "lon": 106.8, "lat": -4.2, "text": "巴达维亚", "sub": "中转港", "tone": "sea", "dx": 16, "dy": -24 },
+        { "at": 8.6, "lon": 4.9, "lat": 52.4, "text": "阿姆斯特丹 Thee", "sub": "荷兰集散", "tone": "sea", "dx": 22, "dy": -40 },
+        { "at": 10.6, "lon": -0.1, "lat": 51.5, "text": "英语 Tea", "sub": "不列颠", "tone": "sea", "dx": -8, "dy": -52, "align": "left" },
+        { "at": 11.4, "lon": 2.3, "lat": 48.9, "text": "法语 Thé", "sub": "法兰西", "tone": "sea", "dx": -2, "dy": 42, "align": "left" },
+        { "at": 12.0, "lon": 13.4, "lat": 52.5, "text": "德语 Tee", "sub": "中欧港口", "tone": "sea", "dx": 24, "dy": 14 }
+      ],
+      "callout": { "at": 6.2, "pos": "right", "tone": "sea", "title": "17 世纪 VOC 航线", "body": "福建口岸 Te → 荷兰 Thee\n再分发成英 Tea / 法 Thé / 德 Tee" }
+    },
+    {
+      "id": "s5_portugal_exception",
+      "kind": "magic_move_focus",
+      "view": "west_europe",
+      "highlight_portugal": true,
+      "t_start": 60.935,
+      "t_end": 77.5,
+      "kicker": "地图特写反转 · 唯一的西欧例外",
+      "title": "四周全是海路 Tea，唯独葡萄牙语坚定读作 “Chá”！",
+      "routes": [
+        { "tone": "sea", "start": 0.4, "end": 4.0, "width": 4.0, "dashed": true, "coords": [[4.9, 52.4], [-0.1, 51.5]] },
+        { "tone": "sea", "start": 0.8, "end": 4.2, "width": 4.0, "dashed": true, "coords": [[4.9, 52.4], [2.3, 48.9]] },
+        { "tone": "sea", "start": 1.2, "end": 4.6, "width": 4.0, "dashed": true, "coords": [[4.9, 52.4], [-3.7, 40.4]] },
+        { "tone": "alert", "start": 3.6, "end": 10.2, "width": 6.0, "coords": [[22.0, 36.2], [6.0, 36.2], [-9.1, 38.7]] }
+      ],
+      "labels": [
+        { "at": 0.6, "lon": -0.1, "lat": 51.5, "text": "Tea", "sub": "英国", "tone": "sea", "dx": -18, "dy": -22, "align": "right" },
+        { "at": 1.0, "lon": 2.3, "lat": 48.9, "text": "Thé", "sub": "法国", "tone": "sea", "dx": 14, "dy": -16 },
+        { "at": 1.4, "lon": 4.9, "lat": 52.4, "text": "Thee", "sub": "荷兰", "tone": "sea", "dx": 16, "dy": -26 },
+        { "at": 1.8, "lon": -3.7, "lat": 40.4, "text": "Té", "sub": "西班牙", "tone": "sea", "dx": 16, "dy": 16 },
+        { "at": 2.4, "lon": 12.5, "lat": 41.9, "text": "Tè", "sub": "意大利", "tone": "sea", "dx": 14, "dy": 16 },
+        { "at": 4.2, "lon": -9.1, "lat": 38.7, "text": "葡萄牙 Chá !", "sub": "经粤语澳门通商", "tone": "alert", "dx": -18, "dy": -40, "align": "left" }
+      ],
+      "callout": { "at": 7.5, "pos": "left", "tone": "alert", "title": "早了一百年的航权", "body": "16 世纪葡萄牙帆船专经澳门通商\n带回的是粤语 Cha，而非闽南 Te" }
+    },
+    {
+      "id": "s6_asia_corridors",
+      "kind": "geo_route_map",
+      "view": "east_asia",
+      "t_start": 77.5,
+      "t_end": 91.245,
+      "kicker": "亚洲内部双走廊 · 同一道方言指纹",
+      "title": "唐宋僧侣将 Cha 带向日韩，闽南船队将 Teh 播向南洋",
+      "routes": [
+        { "tone": "land", "start": 0.4, "end": 6.5, "width": 5.5, "coords": [[108.9, 34.3], [120.2, 30.3], [127.0, 37.5], [135.8, 35.0]] },
+        { "tone": "sea", "start": 4.0, "end": 10.5, "width": 5.5, "coords": [[118.1, 24.5], [114.0, 14.0], [103.8, 1.3], [106.8, -6.2]] }
+      ],
+      "labels": [
+        { "at": 0.6, "lon": 108.9, "lat": 34.3, "text": "长安 / 江南", "sub": "唐宋 Cha 源头", "tone": "land", "dx": -18, "dy": -26, "align": "right" },
+        { "at": 3.5, "lon": 127.0, "lat": 37.5, "text": "朝鲜语 Cha", "sub": "留学僧东传", "tone": "land", "dx": -18, "dy": -34, "align": "right" },
+        { "at": 4.8, "lon": 135.8, "lat": 35.0, "text": "日语 Cha", "sub": "京都茶道", "tone": "land", "dx": 14, "dy": 20 },
+        { "at": 5.5, "lon": 118.1, "lat": 24.5, "text": "闽南出海", "sub": "下南洋船队", "tone": "sea", "dx": 16, "dy": -10 },
+        { "at": 8.0, "lon": 103.8, "lat": 1.3, "text": "马来语 Teh", "sub": "南洋港湾", "tone": "sea", "dx": -16, "dy": -20, "align": "right" },
+        { "at": 9.2, "lon": 106.8, "lat": -6.2, "text": "印尼语 Teh", "sub": "群岛贸易网", "tone": "sea", "dx": 20, "dy": -26 }
+      ],
+      "callout": { "at": 6.5, "pos": "right", "tone": "sea", "title": "东亚与东南亚的分野", "body": "陆路朝贡/留学圈 → Cha\n闽南下南洋船队 → Teh" }
+    },
+    {
+      "id": "s7_fossil_compare",
+      "kind": "d3_split_compare",
+      "t_start": 91.245,
+      "t_end": 105.73,
+      "kicker": "语言人类学 · 活态考古化石",
+      "title": "只听第一个辅音，就能判定这片茶叶是坐驼队还是乘帆船",
+      "left": {
+        "tone": "land",
+        "title": "🐫  陆路声系  ·  Cha（卷舌塞擦音）",
+        "items": [
+          { "k": "Chai", "label": "俄语 / 印地语 / 斯瓦希里语", "sub": "丝绸之路与波斯商队中转" },
+          { "k": "Shay", "label": "阿拉伯语", "sub": "经波斯 Chay 辅音擦化演变" },
+          { "k": "Chá", "label": "葡萄牙语（大西洋唯一例外）", "sub": "16 世纪经粤语澳门直航" },
+          { "k": "Cha", "label": "日语 / 朝鲜语", "sub": "唐宋长安与江南文化东传" }
+        ]
+      },
+      "right": {
+        "tone": "sea",
+        "title": "⛵  海路声系  ·  Tea（齿音）",
+        "items": [
+          { "k": "Te", "label": "福建闽南语（出海起点）", "sub": "沿海海商口岸保留古齿音" },
+          { "k": "Thee", "label": "荷兰语（欧洲中转站）", "sub": "17 世纪东印度公司船队" },
+          { "k": "Tea / Thé", "label": "英语 / 法语 / 德语 Tee", "sub": "阿姆斯特丹贸易网辐射西欧" },
+          { "k": "Teh", "label": "马来语 / 印尼语", "sub": "下南洋闽南船队直航传播" }
+        ]
+      }
+    },
+    {
+      "id": "s8_finale",
+      "kind": "editorial_quote_summary",
+      "t_start": 105.73,
+      "t_end": 121.125,
+      "kicker": "尾声 · 第一次全球化的声音地图",
+      "title": "下次举杯轻啜时，你舌尖品味的正是两千年音变与季风航线",
+      "quote": "陆路读 Cha，海路读 Tea\n两种中国方言，绘出了第一次全球化版图",
+      "badges": [
+        { "tone": "land", "text": "🐫  驼队与朝贡 · Cha" },
+        { "tone": "sea", "text": "⛵  季风与帆船 · Tea" }
+      ]
+    }
+  ]
+}

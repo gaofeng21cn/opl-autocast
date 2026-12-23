@@ -1,0 +1,111 @@
+{
+  "schema": "autocast_storyboard/v3",
+  "episode_id": "drmie_caffeine_hybrid_v2",
+  "title": "Dr.咩 新一代 70/30 混剪样板间：咖啡因半衰期避坑表、晨光锚点与两周睡眠日记",
+  "engine_id": "papercut_theatre",
+  "source_video": "$OPL_SOURCE_VIDEO",
+  "style_id": "papercut_plus_3_mechanism_engines",
+  "aspect_ratio": "16:9",
+  "width": 1280,
+  "height": 720,
+  "fps": 24,
+  "language_mode": "zh_or_multilingual",
+  "shots": [
+    {
+      "shot_id": "s01_papercut_hook",
+      "t_start": 0.0,
+      "t_end": 15.495,
+      "heading": "奶茶咖啡因开场钩子",
+      "silent_read": "保留 Dr.咩 原版立体剪纸剧场开场，讲述浓茶底奶茶的咖啡因等同两杯浓缩美式",
+      "engine_override": "source_passthrough"
+    },
+    {
+      "shot_id": "s02_three_receptor",
+      "t_start": 15.495,
+      "t_end": 23.608,
+      "heading": "A2A 腺苷受体竞争性占位（3D 剖面）",
+      "silent_read": "蓝色咖啡因晶块抢先卡死三个发光 A2A 困意受体口袋，暖金腺苷球体被弹开无法入座",
+      "engine_override": "three_npr_3d",
+      "composite_mode": "papercut_stage_inset",
+      "inset_height": 556,
+      "engine_params": {
+        "template": "receptor_antagonist",
+        "kicker": "Dr.咩 机理放大镜 · 神经突触剖面",
+        "title": "咖啡因抢占困意受体，把“腺苷”挡在门外",
+        "receptor_label": "A2A 困意受体",
+        "ligand_a_label": "腺苷（困意分子）",
+        "ligand_b_label": "咖啡因晶块",
+        "badge_text": "困意信号被强行拦截"
+      }
+    },
+    {
+      "shot_id": "s03_manim_halflife",
+      "t_start": 23.608,
+      "t_end": 33.830,
+      "heading": "200mg 咖啡因半衰期衰减曲线（Manim）",
+      "silent_read": "下午4点 200mg 咖啡因沿指数衰减至 23 点仍剩 100mg，慢代谢虚线更高，右侧深睡慢波柱直降 30%",
+      "engine_override": "manim_mechanism",
+      "composite_mode": "papercut_stage_inset",
+      "inset_height": 556,
+      "engine_params": {
+        "template": "exponential_half_life",
+        "kicker": "Dr.咩 药代动力学图板 · 咖啡因半衰期",
+        "title": "下午4点喝 200mg，半夜11点血里还剩一半",
+        "c0": 200,
+        "half_life_h": 7,
+        "slow_half_life_h": 10,
+        "sleep_loss_pct": 30
+      }
+    },
+    {
+      "shot_id": "s04_papercut_actions",
+      "t_start": 33.830,
+      "t_end": 71.724,
+      "heading": "下午两点宵禁与晨光温水澡",
+      "silent_read": "保留 Dr.咩 原版立体剪纸剧场主体段，讲清下午两点宵禁、晨光十五分钟与睡前温水澡",
+      "engine_override": "source_passthrough"
+    },
+    {
+      "shot_id": "s05_editorial_diary",
+      "t_start": 71.724,
+      "t_end": 82.553,
+      "heading": "两周睡眠日记 5 项打卡表（信息杂志）",
+      "silent_read": "暗夜暖金细框信息卡片逐条弹出睡眠日记五项记录要素：上床时间、入睡耗时、夜醒次数、起床时间、下午饮品",
+      "engine_override": "motion_editorial",
+      "composite_mode": "papercut_stage_inset",
+      "inset_height": 556,
+      "engine_params": {
+        "theme": "papercut_inset",
+        "scene_deck": {
+          "theme": "papercut_inset",
+          "stage_inset": true,
+          "scenes": [
+            {
+              "id": "sleep_diary_checklist",
+              "kind": "d3_split_compare",
+              "t_start": 0.0,
+              "t_end": 12.0,
+              "kicker": "Dr.咩 门诊实用清单 · 两周睡眠日记",
+              "title": "每天早上花 1 分钟，连记两周带给医生看",
+              "checklist": [
+                { "num": "01", "label": "昨晚几点上床", "sub": "记录躺下关灯准备睡觉的时刻", "example": "23:20 关灯", "tag": "上床锚点", "color": "#B45309" },
+                { "num": "02", "label": "大约多久睡着", "sub": "估算入睡潜伏期时长", "example": "约 45 分钟", "tag": "入睡难度", "color": "#0369A1" },
+                { "num": "03", "label": "半夜醒来几次", "sub": "标记早醒与中途清醒时间", "example": "2 次（共 20 分）", "tag": "睡眠维持", "color": "#6D28D9" },
+                { "num": "04", "label": "早上几点起床", "sub": "区分自然醒与闹钟硬叫", "example": "07:00 闹钟", "tag": "节律终点", "color": "#047857" },
+                { "num": "05", "label": "下午喝了什么", "sub": "排查奶茶 / 绿茶 / 咖啡 / 功能饮", "example": "15:30 鲜奶茶", "tag": "隐藏元凶", "color": "#B91C1C" }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "shot_id": "s06_papercut_outro",
+      "t_start": 82.553,
+      "t_end": 86.292,
+      "heading": "温情收尾",
+      "silent_read": "回到 Dr.咩 立体剪纸剧场完成温情收束与复诊提醒",
+      "engine_override": "source_passthrough"
+    }
+  ]
+}

@@ -92,6 +92,22 @@ class AnimationEnginePluginTests(unittest.TestCase):
         self.assertEqual(spans[0]["frame_start"], 0)
         self.assertEqual(spans[-1]["frame_end"], total_frames)
 
+    def test_v2_pilot_configs_and_versions(self) -> None:
+        engines = discover_engines(probe_runtime=False)
+        for eid in ("motion_editorial", "manim_mechanism", "three_npr_3d"):
+            self.assertEqual(engines[eid]["semver"], "2.0.0")
+
+        deck_path = REPO_ROOT / "runtime/engines/demos/track_a_cha_vs_tea_deck.json"
+        deck = json.loads(deck_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(deck["scenes"]), 8)
+        self.assertAlmostEqual(deck["scenes"][-1]["t_end"], 121.125, places=3)
+
+        track_b = REPO_ROOT / "runtime/engines/demos/track_b_drmie_caffeine_hybrid_v3.json"
+        res_b = validate(track_b)
+        self.assertEqual(res_b["status"], "passed", res_b.get("errors"))
+        self.assertEqual(res_b["schema"], "autocast_storyboard/v3")
+        self.assertEqual(res_b["shots"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()
