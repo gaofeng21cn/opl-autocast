@@ -32,6 +32,7 @@ export class Stage {
   private clips: Rect[] = [];
   private _bgCache: HTMLCanvasElement | null | undefined = undefined;
   readonly _lumaCache = new Map<string, boolean>();
+  hasDarkWalnutApron = false;
   _currentShotId = "";
   readonly g: CanvasRenderingContext2D;
   readonly width: number;
@@ -172,6 +173,7 @@ export class Stage {
   reset() {
     this.g.setTransform(1, 0, 0, 1, 0, 0);
     this.g.globalAlpha = 1;
+    this.hasDarkWalnutApron = false;
     this.layoutData = { subjects: [], text: [] };
     this.clips = [];
     this.tracking = true;

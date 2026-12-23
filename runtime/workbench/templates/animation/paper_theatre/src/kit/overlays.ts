@@ -1,7 +1,41 @@
 import type { Stage } from "./stage";
 import type { Brand, Rect, Score } from "./types";
+const _OVERLAY_CACHE_MAX = 24;
+const _captionLayerCache = new Map<string, { canvas: HTMLCanvasElement; rect: Rect; yOffset: number }>();
+const _scholarlyPillCache = new Map<string, { canvas: HTMLCanvasElement; ox: number; oy: number }>();
+const _brandMarkCache = new Map<string, { canvas: HTMLCanvasElement; rect: Rect }>();
+
+function _makeOverlayOffscreen(w: number, h: number): HTMLCanvasElement | null {
+  try {
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.ceil(w));
+      c.height = Math.max(1, Math.ceil(h));
+      return c;
+    }
+    if (typeof OffscreenCanvas !== "undefined") {
+      return new OffscreenCanvas(Math.max(1, Math.ceil(w)), Math.max(1, Math.ceil(h))) as unknown as HTMLCanvasElement;
+    }
+  } catch {}
+  return null;
+}
+
+function _canBlitOverlay(g: CanvasRenderingContext2D): boolean {
+  return typeof g.drawImage === "function";
+}
+
 export function brandMark(s: Stage, brand: Brand): Rect {
   const g = s.g;
+  const bKey = `${brand.text}|${brand.paper}|${brand.ink}|${brand.accent}`;
+  if (_canBlitOverlay(g) && !s.tracking) {
+    const hit = _brandMarkCache.get(bKey);
+    if (hit) {
+      _brandMarkCache.delete(bKey);
+      _brandMarkCache.set(bKey, hit);
+      g.drawImage(hit.canvas, 0, 0);
+      return hit.rect;
+    }
+  }
   const isLatin = /[A-Za-z]/.test(brand.text) && !/[\u4e00-\u9fff]/.test(brand.text);
   const isWideCoBrand = brand.text.length >= 11 && !isLatin;
   const maxBadgeW = isWideCoBrand ? 214 : (isLatin ? 212 : 158);
@@ -24,6 +58,30 @@ export function brandMark(s: Stage, brand: Brand): Rect {
   const cx = Math.round(brand.text.length >= 7 ? 12 + w / 2 : 69);
   const cy = isLatin ? 38 : (brand.text.length >= 7 ? 42 : 44);
 
+  const rect = { x: cx - w / 2, y: cy - h / 2, w, h, name: "brand" };
+  if (_canBlitOverlay(g) && !s.tracking && typeof (s as unknown as { constructor?: any }).constructor === "function") {
+    const off = _makeOverlayOffscreen(Math.ceil(cx + w / 2 + 28), Math.ceil(cy + h / 2 + 28));
+    const ox = off?.getContext("2d");
+    if (off && ox) {
+      const StageCtor = (s as unknown as { constructor: new (ctx: CanvasRenderingContext2D, cw: number, ch: number) => Stage }).constructor;
+      const offStage = new StageCtor(ox, off.width, off.height);
+      offStage.tracking = false;
+      offStage.group({ x: cx, y: cy, rotation: -0.025 }, () => {
+        offStage.paper({ x: 0, y: 0, w, h, color: brand.paper, seed: 99, name: "brand" });
+        offStage.text(brand.text, 0, -2, fontSize, brand.ink);
+        const sg = offStage.g;
+        sg.strokeStyle = brand.accent;
+        sg.lineWidth = 2;
+        sg.beginPath();
+        sg.moveTo(-w * 0.36, 11.5);
+        sg.lineTo(w * 0.36, 10.5);
+        sg.stroke();
+      });
+      _setBounded(_brandMarkCache, bKey, { canvas: off, rect }, 16);
+      g.drawImage(off, 0, 0);
+      return rect;
+    }
+  }
   s.group({ x: cx, y: cy, rotation: -0.025 }, () => {
     s.paper({
       x: 0,
@@ -43,7 +101,7 @@ export function brandMark(s: Stage, brand: Brand): Rect {
     sg.lineTo(w * 0.36, 10.5);
     sg.stroke();
   });
-  return { x: cx - w / 2, y: cy - h / 2, w, h, name: "brand" };
+  return rect;
 }
 export function imprint(s: Stage, brand: Brand, x: number, y: number) {
   const rx = Math.max(47, Math.min(118, Math.ceil(brand.text.length * 8.2 + 16)));
@@ -103,6 +161,10 @@ function _sampleCaptionDarkCached(
   mode: "bi" | "mo",
   ys: number[],
 ): boolean {
+  // Fast path: real paper_theatre scenes pin a guaranteed dark walnut apron at y >= 558.
+  if ((s as unknown as { hasDarkWalnutApron?: boolean }).hasDarkWalnutApron === true && ys.every((yy) => yy >= 558)) {
+    return true;
+  }
   const shotKey = `${(s as unknown as { _currentShotId?: string })._currentShotId || ""}:${mode}:${ys.join(",")}`;
   const lumaCache = (s as unknown as { _lumaCache?: Map<string, boolean> })._lumaCache;
   if (lumaCache && (s as unknown as { _currentShotId?: string })._currentShotId) {
@@ -274,12 +336,49 @@ export function caption(s: Stage, score: Score, t: number) {
   // Cinema/documentary subtitle standard: keep `c.speaker` strictly for stage
   // puppet viseme & listening-gaze isolation; never render RPG speaker name pills.
   const subRaw = typeof c.subtext === "string" ? c.subtext.trim() : "";
+  const badgeRaw = typeof c.langBadge === "string" ? c.langBadge.trim() : "";
+  const hasWalnutApron = (s as unknown as { hasDarkWalnutApron?: boolean }).hasDarkWalnutApron === true;
+
+  if (_canBlitOverlay(g) && hasWalnutApron) {
+    const capKey = `${s.width}x${s.height}|${c.text}|${subRaw}|${badgeRaw}`;
+    const cached = _captionLayerCache.get(capKey);
+    if (cached) {
+      _captionLayerCache.delete(capKey);
+      _captionLayerCache.set(capKey, cached);
+      g.drawImage(cached.canvas, 0, cached.yOffset);
+      return cached.rect;
+    }
+    const bandH = 180;
+    const yOffset = Math.max(0, s.height - bandH);
+    const off = _makeOverlayOffscreen(s.width, bandH);
+    const ox = off?.getContext("2d");
+    if (off && ox) {
+      ox.save();
+      ox.translate(0, -yOffset);
+      const offStage = {
+        width: s.width,
+        height: s.height,
+        g: ox,
+        hasDarkWalnutApron: true,
+        _currentShotId: (s as unknown as { _currentShotId?: string })._currentShotId || "",
+        _lumaCache: undefined,
+      } as unknown as Stage;
+      const drawnRect = _drawCaptionDirect(offStage, ox, c, subRaw, badgeRaw);
+      ox.restore();
+      _setBounded(_captionLayerCache, capKey, { canvas: off, rect: drawnRect, yOffset }, 16);
+      g.drawImage(off, 0, yOffset);
+      return drawnRect;
+    }
+  }
+  return _drawCaptionDirect(s, g, c, subRaw, badgeRaw);
+}
+
+function _drawCaptionDirect(s: Stage, g: CanvasRenderingContext2D, c: Score["cues"][number], subRaw: string, badgeRaw: string): Rect {
   if (subRaw) {
     g.save();
     g.textAlign = "center";
     g.textBaseline = "middle";
     const primaryLine = c.text.replace(/\s*\r?\n\s*/g, " ").trim();
-    const badgeRaw = typeof c.langBadge === "string" ? c.langBadge.trim() : "";
     const hasBadge = badgeRaw.length > 0;
     const maxWPrimary = s.width - 136;
     const maxWSub = s.width - 116;
@@ -437,6 +536,49 @@ export function drawTopScholarlyNote(
   const y = opts.y ?? 38;
   const drawPill = () => {
     const g = s.g;
+    if (_canBlitOverlay(g)) {
+      const pKey = `${trimmed}|${rightX}|${y}`;
+      let cached = _scholarlyPillCache.get(pKey);
+      if (!cached) {
+        const tmpW = 760;
+        const tmpH = 48;
+        const off = _makeOverlayOffscreen(tmpW, tmpH);
+        const ox = off?.getContext("2d");
+        if (off && ox) {
+          ox.save();
+          ox.font = '600 16px "Noto Sans SC", "PingFang SC", sans-serif';
+          const textW = Math.ceil(ox.measureText(trimmed).width);
+          const padX = 12;
+          const pillH = 26;
+          const pillW = textW + padX * 2;
+          const x0 = tmpW - pillW - 4;
+          const y0 = Math.round(tmpH / 2 - pillH / 2);
+          ox.fillStyle = "rgba(28, 36, 43, 0.72)";
+          ox.strokeStyle = "rgba(255, 243, 216, 0.38)";
+          ox.lineWidth = 1;
+          b_roundRect(ox, x0, y0, pillW, pillH, 13);
+          ox.fill();
+          ox.stroke();
+          ox.fillStyle = "#fff3d8";
+          ox.textAlign = "center";
+          ox.textBaseline = "middle";
+          ox.fillText(trimmed, x0 + pillW / 2, tmpH / 2 + 0.5);
+          ox.restore();
+          cached = { canvas: off, ox: rightX - (tmpW - 4), oy: Math.round(y - tmpH / 2) };
+          _setBounded(_scholarlyPillCache, pKey, cached, _OVERLAY_CACHE_MAX);
+        }
+      } else {
+        _scholarlyPillCache.delete(pKey);
+        _scholarlyPillCache.set(pKey, cached);
+      }
+      if (cached) {
+        g.save();
+        if (typeof g.setTransform === "function") g.setTransform(1, 0, 0, 1, 0, 0);
+        g.drawImage(cached.canvas, cached.ox, cached.oy);
+        g.restore();
+        return;
+      }
+    }
     g.save();
     if (typeof g.setTransform === "function") g.setTransform(1, 0, 0, 1, 0, 0);
     g.font = '600 16px "Noto Sans SC", "PingFang SC", sans-serif';
