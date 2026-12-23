@@ -50,7 +50,7 @@ if (!config.remotion_entry && requestedEngine !== 'remotion' && hasFilmBundle) {
             method: 'POST',
             headers,
             body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(Number(config.timeout_sec || 300) * 1000),
+            signal: AbortSignal.timeout(Number(config.timeout_sec || process.env.OPL_RENDERD_HTTP_TIMEOUT_SEC || 540) * 1000),
           });
           if (rRes.ok) {
             const receipt = await rRes.json();
