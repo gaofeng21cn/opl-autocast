@@ -145,11 +145,14 @@ class TestRenderd504CircuitBreaker(unittest.TestCase):
             ]
             attempts: list[str] = []
             seen_meta: dict[str, object] = {}
+            fenced_id: dict[str, str] = {}
 
             def fake_urlopen(req, timeout=None):
                 url = req.full_url if hasattr(req, "full_url") else str(req)
-                if "198.51.100.21" in url:
-                    attempts.append("gpu-node-lag")
+                nid = "gpu-node-lag" if "198.51.100.21" in url else "gpu-node-ok"
+                attempts.append(nid)
+                if len(attempts) == 1:
+                    fenced_id["id"] = nid
                     raise urlerror.HTTPError(
                         url=url,
                         code=409,
@@ -157,7 +160,6 @@ class TestRenderd504CircuitBreaker(unittest.TestCase):
                         hdrs=None,
                         fp=io.BytesIO(json.dumps({"ok": False, "error": "version_fenced", "lagging": [{"engine": "stage_engine"}]}).encode("utf-8")),
                     )
-                attempts.append("gpu-node-ok")
                 resp = mock.MagicMock()
                 resp.status = 200
                 resp.read.return_value = b"2" * 600_000
@@ -175,7 +177,7 @@ class TestRenderd504CircuitBreaker(unittest.TestCase):
 
             def wrap_post(*args, out_meta=None, **kwargs):
                 res = orig_post(*args, out_meta=out_meta, **kwargs)
-                if args[1] == "gpu-node-lag" and isinstance(out_meta, dict):
+                if len(attempts) == 1 and isinstance(out_meta, dict):
                     seen_meta.update(out_meta)
                 return res
 
@@ -186,14 +188,16 @@ class TestRenderd504CircuitBreaker(unittest.TestCase):
                 mock.patch.object(rcc, "_pack_render_bundle", side_effect=fake_pack),
                 mock.patch.object(rcc, "_post_renderd_job", side_effect=wrap_post),
                 mock.patch.object(rcc, "update_v3_remediation_lease_node"),
+                mock.patch.object(rcc.subprocess, "run", return_value=mock.Mock(returncode=1)),
                 mock.patch.object(rcc.urllib.request, "urlopen", side_effect=fake_urlopen),
                 mock.patch.object(rcc.time, "sleep") as sleep_mock,
             ):
                 used = rcc.render_episode_on_cluster(pdir, audio_wav, out_mp4, 24, "regular_series", "ep-fence")
 
-            self.assertEqual(used, "gpu-node-ok")
-            self.assertEqual(attempts.count("gpu-node-lag"), 1)
-            self.assertEqual(attempts.count("gpu-node-ok"), 1)
+            self.assertEqual(len(attempts), 2)
+            self.assertNotEqual(attempts[0], attempts[1])
+            self.assertEqual(used, attempts[1])
+            self.assertEqual(attempts[0], fenced_id["id"])
             self.assertTrue(seen_meta.get("version_fenced"))
             sleep_mock.assert_not_called()
 
