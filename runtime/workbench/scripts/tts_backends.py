@@ -481,6 +481,91 @@ class NanoVllmTTSBackend:
             out.append((wav, {"_wav_f32": wav, "_sr": self.sample_rate}))
         return out
 
+    def generate_multi_beat_candidates_batch(
+        self,
+        requests: list[dict[str, Any]],
+    ) -> list[list[tuple[np.ndarray, Any]]]:
+        """Submit Wave-0 candidates across multiple beats in ONE asyncio.gather continuous batch.
+
+        Each request dict carries: `target_text`, `prompt_cache`, `candidate_seeds`,
+        `candidate_cfgs`, and `base_settings`.
+        """
+        if not requests:
+            return []
+        loop = getattr(self._server, "loop", None)
+        pool = getattr(self._server, "server_pool", None)
+        if loop is None or pool is None or len(requests) == 1:
+            return [
+                self.generate_candidates_batch(
+                    target_text=req["target_text"],
+                    prompt_cache=req["prompt_cache"],
+                    candidate_seeds=req["candidate_seeds"],
+                    candidate_cfgs=req["candidate_cfgs"],
+                    base_settings=req["base_settings"],
+                )
+                for req in requests
+            ]
+
+        async def _collect_one(
+            target_text: str,
+            prompt_latents: Any,
+            prompt_text: str,
+            ref_latents: Any,
+            max_gen_len: int,
+            seed_val: int,
+            cfg_val: float,
+        ) -> Any:
+            chunks: list[Any] = []
+            async for data in pool.generate(
+                target_text=target_text,
+                prompt_latents=prompt_latents,
+                prompt_text=prompt_text,
+                max_generate_length=max_gen_len,
+                cfg_value=float(cfg_val),
+                ref_audio_latents=ref_latents,
+                seed=int(seed_val),
+            ):
+                chunks.append(data)
+            return _concat_float32_chunks(chunks)
+
+        coros = []
+        slices: list[tuple[int, int]] = []
+        cursor = 0
+        for req in requests:
+            pc = req["prompt_cache"]
+            p_lat = pc.get("prompt_latents")
+            p_txt = str(pc.get("prompt_text") or "")
+            if p_lat is None or not p_txt:
+                p_lat = None
+                p_txt = ""
+            r_lat = pc.get("ref_audio_latents")
+            max_gen_len = min(int((req.get("base_settings") or {}).get("max_len", 2000)), 2000)
+            seeds = req["candidate_seeds"]
+            cfgs = req["candidate_cfgs"]
+            for s_val, c_val in zip(seeds, cfgs):
+                coros.append(
+                    _collect_one(
+                        req["target_text"],
+                        p_lat,
+                        p_txt,
+                        r_lat,
+                        max_gen_len,
+                        int(s_val),
+                        float(c_val),
+                    )
+                )
+            slices.append((cursor, cursor + len(seeds)))
+            cursor += len(seeds)
+
+        async def _gather_all() -> list[Any]:
+            return list(await asyncio.gather(*coros))
+
+        flat_wavs = loop.run_until_complete(_gather_all())
+        grouped: list[list[tuple[np.ndarray, Any]]] = []
+        for s0, s1 in slices:
+            grouped.append([(w, {"_wav_f32": w, "_sr": self.sample_rate}) for w in flat_wavs[s0:s1]])
+        return grouped
+
 
 class MlxAudioTTSBackend:
     """`mlx-audio` unified-memory Apple Silicon backend (supports BF16 & INT8 VoxCPM2)."""
@@ -634,9 +719,14 @@ def select_best_candidate_from_waves(
     batch_width: int,
     base_settings: dict[str, Any],
     eval_fn: Callable[[np.ndarray], tuple[float, dict[str, Any], list[str]]],
+    precomputed_wave0: list[tuple[np.ndarray, Any]] | None = None,
 ) -> tuple[float, np.ndarray, dict[str, Any], list[str], int, Any, int]:
     """Evaluate `f0_max_retries` using intra-batch candidate waves (`batch_width >= 2` for Continuous Batching,
     or adaptive 1-then-parallel-wave so `penalty == 0.0` beats pay zero extra compute while retries batch in parallel!).
+
+    When `precomputed_wave0` is supplied (from multi-beat Wave-0 micro-batching), candidate evaluation runs
+    strictly in order against the exact `eval_fn` (using true accepted `prev_stats`), and only triggers
+    targeted retry waves if no Wave-0 candidate reaches `penalty == 0.0`.
 
     Returns `(best_penalty, best_audio, best_ac_stats, best_reasons, attempts_used, best_feat_cpu, waves_executed)`.
     """
@@ -655,24 +745,31 @@ def select_best_candidate_from_waves(
     cursor = 0
 
     while cursor < total_cap:
-        # For continuous-batching backends (`nano_vllm` / `vllm_omni`) or explicit `parallel_first_wave`,
-        # run full `eff_width` immediately; on sequential backends (`pytorch_legacy` / `mlx`), probe candidate 0
-        # first so clean beats exit immediately in 1 step, and if `penalty > 0`, run the retry wave!
-        if cursor == 0 and backend.backend_id in ("pytorch_legacy", "mlx") and eff_width > 1 and base_settings.get("eager_parallel_wave0") is not True:
-            wave_len = 1
+        if cursor == 0 and precomputed_wave0 is not None:
+            cands = list(precomputed_wave0)
+            wave_len = max(1, min(len(cands), total_cap))
+            waves += 1
         else:
-            wave_len = min(eff_width, total_cap - cursor)
+            # For continuous-batching backends (`nano_vllm` / `vllm_omni`), Wave-0 defaults to `wave0_width`
+            # (typically 2) so clean beats stop early without wasting 4-way compute; retries draw remaining slots.
+            # On sequential backends (`pytorch_legacy` / `mlx`), probe candidate 0 first.
+            if cursor == 0 and backend.backend_id in ("pytorch_legacy", "mlx") and eff_width > 1 and base_settings.get("eager_parallel_wave0") is not True:
+                wave_len = 1
+            elif cursor == 0 and base_settings.get("wave0_width") is not None:
+                wave_len = max(1, min(total_cap, int(base_settings["wave0_width"])))
+            else:
+                wave_len = min(eff_width, total_cap - cursor)
 
-        w_seeds = all_seeds[cursor : cursor + wave_len]
-        w_cfgs = all_cfgs[cursor : cursor + wave_len]
-        waves += 1
-        cands = backend.generate_candidates_batch(
-            target_text=target_text,
-            prompt_cache=prompt_cache,
-            candidate_seeds=w_seeds,
-            candidate_cfgs=w_cfgs,
-            base_settings={k: v for k, v in base_settings.items() if k != "eager_parallel_wave0"},
-        )
+            w_seeds = all_seeds[cursor : cursor + wave_len]
+            w_cfgs = all_cfgs[cursor : cursor + wave_len]
+            waves += 1
+            cands = backend.generate_candidates_batch(
+                target_text=target_text,
+                prompt_cache=prompt_cache,
+                candidate_seeds=w_seeds,
+                candidate_cfgs=w_cfgs,
+                base_settings={k: v for k, v in base_settings.items() if k not in ("eager_parallel_wave0", "wave0_width")},
+            )
         for offset, (audio, feat_cpu) in enumerate(cands):
             attempts_used = cursor + offset + 1
             if np is not None:

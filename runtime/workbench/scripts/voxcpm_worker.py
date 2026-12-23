@@ -696,34 +696,41 @@ def synthesize_job_with_model(
     rerolled_count = 0
     outputs_written: list[str] = []
 
-    for beat in job["beats"]:
-        t_b = time.perf_counter()
-        model_text = beat.get("model_text", beat.get("text", ""))
-        beat_direction = (beat.get("direction") or "").strip() or direction
-        beat_lang = str(beat.get("lang") or job_primary_lang).strip().lower().split("-")[0]
+    cb_backend = backend.backend_id in ("nano_vllm", "vllm_omni")
+    wave0_width_cfg = max(1, int(os.environ.get("OPL_NANOVLLM_WAVE0_WIDTH", "2") or 2)) if cb_backend else 1
+    microbatch_cap = (
+        max(1, int(os.environ.get("OPL_NANOVLLM_BEAT_MICROBATCH", "4") or 4))
+        if (cb_backend and hasattr(backend, "generate_multi_beat_candidates_batch"))
+        else 1
+    )
+
+    def _prepare_beat_ctx(beat_obj: dict[str, Any]) -> dict[str, Any]:
+        model_text = beat_obj.get("model_text", beat_obj.get("text", ""))
+        beat_direction = (beat_obj.get("direction") or "").strip() or direction
+        beat_lang = str(beat_obj.get("lang") or job_primary_lang).strip().lower().split("-")[0]
 
         beat_rt = dict(runtime_profile)
-        if isinstance(beat.get("runtime_profile"), dict):
-            beat_rt.update(beat["runtime_profile"])
-        if isinstance(beat.get("f0_limits_override"), dict):
-            beat_rt.update(beat["f0_limits_override"])
+        if isinstance(beat_obj.get("runtime_profile"), dict):
+            beat_rt.update(beat_obj["runtime_profile"])
+        if isinstance(beat_obj.get("f0_limits_override"), dict):
+            beat_rt.update(beat_obj["f0_limits_override"])
         beat_po_cont = bool(beat_rt.get("prompt_only_continuation", prompt_only_cont))
 
-        beat_ref = str(beat.get("reference") or reference)
+        beat_ref = str(beat_obj.get("reference") or reference)
         has_custom_ref = os.path.abspath(beat_ref) != os.path.abspath(reference)
         raw_beat_pt = (
-            str(beat["prompt_text"]).strip()
-            if "prompt_text" in beat and beat["prompt_text"] is not None
+            str(beat_obj["prompt_text"]).strip()
+            if "prompt_text" in beat_obj and beat_obj["prompt_text"] is not None
             else ("" if has_custom_ref else raw_prompt_text)
         )
         beat_prompt_text = normalize_continuation_prompt_text(raw_beat_pt)
         beat_prompt_wav = (
-            str(beat["prompt_wav_path"])
-            if beat.get("prompt_wav_path")
+            str(beat_obj["prompt_wav_path"])
+            if beat_obj.get("prompt_wav_path")
             else (beat_ref if raw_beat_pt else (None if has_custom_ref else prompt_wav))
         )
 
-        if has_custom_ref or beat.get("prompt_wav_path") or ("prompt_text" in beat and beat_prompt_text) or (beat_po_cont != prompt_only_cont):
+        if has_custom_ref or beat_obj.get("prompt_wav_path") or ("prompt_text" in beat_obj and beat_prompt_text) or (beat_po_cont != prompt_only_cont):
             cur_bundle, _ = _lru_get_prompt_bundle(
                 model,
                 lru,
@@ -741,7 +748,7 @@ def synthesize_job_with_model(
         cur_ref_f0_med = cur_bundle["ref_f0_med"]
         cur_prompt_anchor_stats = cur_bundle["prompt_anchor_stats"]
 
-        spk_key = str(beat.get("speaker") or os.path.abspath(beat_ref))
+        spk_key = str(beat_obj.get("speaker") or os.path.abspath(beat_ref))
         trk_key = (spk_key, beat_lang)
         if cur_prompt_anchor_stats is not None and trk_key not in spk_anchor_stats:
             spk_anchor_stats[trk_key] = cur_prompt_anchor_stats
@@ -749,7 +756,7 @@ def synthesize_job_with_model(
         beat_f0_guard = bool(beat_rt.get("f0_guard", f0_guard_enabled))
         beat_f0_limits = resolve_f0_guard_limits(cur_ref_f0_med, beat_rt)
         beat_max_attempts = 1 + (int(beat_f0_limits["max_retries"]) if beat_f0_guard else 0)
-        beat_pitch_shift = float(beat.get("pitch_shift_ratio", default_pitch_shift_ratio))
+        beat_pitch_shift = float(beat_obj.get("pitch_shift_ratio", default_pitch_shift_ratio))
 
         used_dynamic_anchor = False
         if not beat_prompt_text:
@@ -777,127 +784,235 @@ def synthesize_job_with_model(
 
         prompt = build_target_text(model_text, beat_direction, effective_pt_for_target)
         spoken_units = estimate_spoken_units(model_text)
-        med_hist = spk_accepted_medians.get(trk_key) or []
-        anchor_med = float(np.median(med_hist)) if med_hist else cur_ref_f0_med
-        cps_hist = spk_accepted_cps.get(trk_key) or []
-        explicit_target_cps = float(beat_f0_limits.get("target_voiced_cps") or 0.0)
-        eff_target_cps = explicit_target_cps if explicit_target_cps > 0.5 else (float(np.median(cps_hist)) if cps_hist else None)
-        prev_st = spk_prev_stats.get(trk_key)
-        anc_st = spk_anchor_stats.get(trk_key)
-
         base_cfg = float(beat_rt.get("cfg_value", settings["cfg_value"]))
-        cand_batch_width = int(beat_rt.get("f0_candidate_batch_width") or (4 if backend.backend_id in ("nano_vllm", "vllm_omni") else 3))
+        cand_batch_width = int(beat_rt.get("f0_candidate_batch_width") or (4 if cb_backend else 3))
         call_base_settings = dict(settings)
         if beat_rt.get("eager_parallel_wave0"):
             call_base_settings["eager_parallel_wave0"] = True
+        if cb_backend:
+            call_base_settings["wave0_width"] = max(1, min(beat_max_attempts, int(beat_rt.get("wave0_width") or wave0_width_cfg)))
 
-        def _eval_cand_waveform(audio_arr: np.ndarray) -> tuple[float, dict[str, Any], list[str]]:
-            ac_s = measure_waveform_acoustics(audio_arr, sample_rate, spoken_units=spoken_units)
-            if not beat_f0_guard:
-                return 0.0, ac_s, []
-            pen, reas = score_f0_guard(
-                ac_s,
-                anchor_med,
-                beat_f0_limits,
-                prev_stats=prev_st,
-                anchor_stats=anc_st,
-                target_cps=eff_target_cps,
-            )
-            return pen, ac_s, reas
-
-        best_penalty, best_audio, best_ac, best_reasons, attempts_used, best_feat_cpu, waves_used = (
-            _tts_backends.select_best_candidate_from_waves(
-                backend=backend,
-                target_text=prompt,
-                prompt_cache=active_prompt_cache,
-                base_seed=int(beat.get("seed", seed)),
-                base_cfg=base_cfg,
-                max_attempts=beat_max_attempts,
-                batch_width=cand_batch_width,
-                base_settings=call_base_settings,
-                eval_fn=_eval_cand_waveform,
-            )
-        )
-
-        raw_dur_s = float(best_audio.size) / float(max(1, sample_rate))
-        if (
-            auto_lang_continuation
-            and not beat_prompt_text
-            and not used_dynamic_anchor
-            and trk_key not in spk_dynamic_caches
-            and best_feat_cpu is not None
-            and cur_ref_only_cache is not None
-            and 1.6 <= raw_dur_s <= 11.5
-            and best_penalty <= 12.0
-        ):
-            clean_anchor_txt = normalize_continuation_prompt_text(model_text)
-            merged_cache = backend.merge_prompt_cache(cur_ref_only_cache, clean_anchor_txt, best_feat_cpu)
-            if merged_cache is not None:
-                spk_dynamic_caches[trk_key] = merged_cache
-
-        if bool(beat_rt.get("trim_preroll_breath", False)):
-            best_audio = trim_waveform_breath_edges(best_audio, sample_rate)
-            best_ac = measure_waveform_acoustics(best_audio, sample_rate, spoken_units=spoken_units)
-
-        if best_ac.get("f0_med") is not None and best_penalty <= 30.0:
-            spk_accepted_medians.setdefault(trk_key, []).append(float(best_ac["f0_med"]))
-            if best_ac.get("voiced_cps") is not None:
-                spk_accepted_cps.setdefault(trk_key, []).append(float(best_ac["voiced_cps"]))
-            spk_prev_stats[trk_key] = best_ac
-            if trk_key not in spk_anchor_stats:
-                spk_anchor_stats[trk_key] = best_ac
-
-        output = Path(beat["output"])
-        output.parent.mkdir(parents=True, exist_ok=True)
-        tmp_out = output.with_name(f".{output.stem}.tmp.{os.getpid()}{output.suffix}")
-        if abs(beat_pitch_shift - 1.0) > 1e-4:
-            raw_out = output.with_name(f".{output.stem}.raw{output.suffix}")
-            sf.write(raw_out, best_audio, sample_rate, format="WAV")
-            tempo = 1.0 / beat_pitch_shift
-            filt = f"asetrate={sample_rate}*{beat_pitch_shift:.8f},aresample={sample_rate},atempo={tempo:.8f}"
-            subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", str(raw_out), "-af", filt, "-c:a", "pcm_s16le", str(tmp_out)],
-                check=True,
-            )
-            raw_out.unlink(missing_ok=True)
-            os.replace(tmp_out, output)
-        else:
-            sf.write(tmp_out, best_audio, sample_rate, format="WAV")
-            os.replace(tmp_out, output)
-
-        final_dur_s = float(best_audio.size) / float(max(1, sample_rate))
-        total_audio_s += final_dur_s
-        total_attempts += attempts_used
-        if attempts_used > 1:
-            rerolled_count += 1
-        outputs_written.append(str(output))
-        del best_audio, best_feat_cpu
-        _sync_device(torch, device)
-
-        b_evt = {
-            "beat": beat["id"],
-            "speaker": beat.get("speaker"),
-            "lang": beat_lang,
-            "clone_mode": active_prompt_cache.get("mode", "reference"),
-            "status": "synthesized",
-            "sample_rate": sample_rate,
-            "duration_seconds": round(final_dur_s, 3),
-            "voiced_cps": best_ac.get("voiced_cps"),
-            "f0_med": best_ac.get("f0_med"),
-            "f0_p98": best_ac.get("f0_p98"),
-            "spectral_tilt_db": best_ac.get("spectral_tilt_db"),
-            "active_rms_db": best_ac.get("active_rms_db"),
-            "attempts": attempts_used,
-            "candidate_waves": waves_used,
-            "tts_backend": backend.backend_id,
-            "rerolled": attempts_used > 1,
-            "f0_penalty": best_penalty,
-            "f0_guard_reasons": best_reasons,
-            "seconds": round(time.perf_counter() - t_b, 3),
+        # Anchor-ready means this beat won't mint a new dynamic anchor cache needed by the next beat.
+        anchor_locked = bool(beat_prompt_text) or (not auto_lang_continuation) or (trk_key in spk_dynamic_caches)
+        return {
+            "beat": beat_obj,
+            "model_text": model_text,
+            "beat_lang": beat_lang,
+            "beat_rt": beat_rt,
+            "beat_prompt_text": beat_prompt_text,
+            "cur_ref_only_cache": cur_ref_only_cache,
+            "cur_ref_f0_med": cur_ref_f0_med,
+            "trk_key": trk_key,
+            "beat_f0_guard": beat_f0_guard,
+            "beat_f0_limits": beat_f0_limits,
+            "beat_max_attempts": beat_max_attempts,
+            "beat_pitch_shift": beat_pitch_shift,
+            "used_dynamic_anchor": used_dynamic_anchor,
+            "active_prompt_cache": active_prompt_cache,
+            "prompt": prompt,
+            "spoken_units": spoken_units,
+            "base_cfg": base_cfg,
+            "cand_batch_width": cand_batch_width,
+            "call_base_settings": call_base_settings,
+            "anchor_locked": anchor_locked,
+            "has_custom_ref": has_custom_ref,
         }
-        beat_events.append(b_evt)
-        if emit_fn is not None:
-            emit_fn(b_evt)
+
+    beats_list = list(job["beats"])
+    b_idx = 0
+    while b_idx < len(beats_list):
+        group_ctxs: list[dict[str, Any]] = []
+        first_ctx = _prepare_beat_ctx(beats_list[b_idx])
+        group_ctxs.append(first_ctx)
+        b_idx += 1
+
+        # Pack up to `microbatch_cap` consecutive same-track, anchor-locked beats sharing the same prompt cache.
+        if microbatch_cap > 1 and first_ctx["anchor_locked"] and first_ctx["beat_f0_guard"]:
+            first_trk = first_ctx["trk_key"]
+            first_pc = first_ctx["active_prompt_cache"]
+            while len(group_ctxs) < microbatch_cap and b_idx < len(beats_list):
+                nxt_ctx = _prepare_beat_ctx(beats_list[b_idx])
+                if (
+                    nxt_ctx["anchor_locked"]
+                    and nxt_ctx["trk_key"] == first_trk
+                    and nxt_ctx["active_prompt_cache"] is first_pc
+                    and not nxt_ctx["has_custom_ref"]
+                ):
+                    group_ctxs.append(nxt_ctx)
+                    b_idx += 1
+                else:
+                    # Process this boundary beat in the next iteration cleanly.
+                    pending_boundary_ctx = nxt_ctx
+                    break
+            else:
+                pending_boundary_ctx = None
+        else:
+            pending_boundary_ctx = None
+
+        precomputed_waves: list[list[tuple[np.ndarray, Any]] | None] = [None] * len(group_ctxs)
+        t_batch_start = time.perf_counter()
+        if len(group_ctxs) > 1:
+            mb_reqs = []
+            for ctx in group_ctxs:
+                b_seed = int(ctx["beat"].get("seed", seed))
+                b_cfg = float(ctx["base_cfg"])
+                w0 = max(1, min(int(ctx["beat_max_attempts"]), int(ctx["call_base_settings"].get("wave0_width") or wave0_width_cfg)))
+                w_seeds = [b_seed + i * 997 for i in range(w0)]
+                w_cfgs = [b_cfg if i == 0 else round(max(1.55, b_cfg - 0.10 * i), 3) for i in range(w0)]
+                mb_reqs.append({
+                    "target_text": ctx["prompt"],
+                    "prompt_cache": ctx["active_prompt_cache"],
+                    "candidate_seeds": w_seeds,
+                    "candidate_cfgs": w_cfgs,
+                    "base_settings": {k: v for k, v in ctx["call_base_settings"].items() if k not in ("eager_parallel_wave0", "wave0_width")},
+                })
+            mb_results = backend.generate_multi_beat_candidates_batch(mb_reqs)
+            for gi, res_list in enumerate(mb_results):
+                precomputed_waves[gi] = res_list
+
+        batch_gen_elapsed = time.perf_counter() - t_batch_start
+
+        for gi, ctx in enumerate(group_ctxs):
+            t_b = time.perf_counter()
+            beat = ctx["beat"]
+            model_text = ctx["model_text"]
+            beat_lang = ctx["beat_lang"]
+            beat_rt = ctx["beat_rt"]
+            beat_prompt_text = ctx["beat_prompt_text"]
+            cur_ref_only_cache = ctx["cur_ref_only_cache"]
+            cur_ref_f0_med = ctx["cur_ref_f0_med"]
+            trk_key = ctx["trk_key"]
+            beat_f0_guard = ctx["beat_f0_guard"]
+            beat_f0_limits = ctx["beat_f0_limits"]
+            beat_max_attempts = ctx["beat_max_attempts"]
+            beat_pitch_shift = ctx["beat_pitch_shift"]
+            used_dynamic_anchor = ctx["used_dynamic_anchor"]
+            active_prompt_cache = ctx["active_prompt_cache"]
+            prompt = ctx["prompt"]
+            spoken_units = ctx["spoken_units"]
+            base_cfg = ctx["base_cfg"]
+            cand_batch_width = ctx["cand_batch_width"]
+            call_base_settings = ctx["call_base_settings"]
+
+            med_hist = spk_accepted_medians.get(trk_key) or []
+            anchor_med = float(np.median(med_hist)) if med_hist else cur_ref_f0_med
+            cps_hist = spk_accepted_cps.get(trk_key) or []
+            explicit_target_cps = float(beat_f0_limits.get("target_voiced_cps") or 0.0)
+            eff_target_cps = explicit_target_cps if explicit_target_cps > 0.5 else (float(np.median(cps_hist)) if cps_hist else None)
+            prev_st = spk_prev_stats.get(trk_key)
+            anc_st = spk_anchor_stats.get(trk_key)
+
+            def _eval_cand_waveform(audio_arr: np.ndarray) -> tuple[float, dict[str, Any], list[str]]:
+                ac_s = measure_waveform_acoustics(audio_arr, sample_rate, spoken_units=spoken_units)
+                if not beat_f0_guard:
+                    return 0.0, ac_s, []
+                pen, reas = score_f0_guard(
+                    ac_s,
+                    anchor_med,
+                    beat_f0_limits,
+                    prev_stats=prev_st,
+                    anchor_stats=anc_st,
+                    target_cps=eff_target_cps,
+                )
+                return pen, ac_s, reas
+
+            best_penalty, best_audio, best_ac, best_reasons, attempts_used, best_feat_cpu, waves_used = (
+                _tts_backends.select_best_candidate_from_waves(
+                    backend=backend,
+                    target_text=prompt,
+                    prompt_cache=active_prompt_cache,
+                    base_seed=int(beat.get("seed", seed)),
+                    base_cfg=base_cfg,
+                    max_attempts=beat_max_attempts,
+                    batch_width=cand_batch_width,
+                    base_settings=call_base_settings,
+                    eval_fn=_eval_cand_waveform,
+                    precomputed_wave0=precomputed_waves[gi],
+                )
+            )
+
+            raw_dur_s = float(best_audio.size) / float(max(1, sample_rate))
+            if (
+                auto_lang_continuation
+                and not beat_prompt_text
+                and not used_dynamic_anchor
+                and trk_key not in spk_dynamic_caches
+                and best_feat_cpu is not None
+                and cur_ref_only_cache is not None
+                and 1.6 <= raw_dur_s <= 11.5
+                and best_penalty <= 12.0
+            ):
+                clean_anchor_txt = normalize_continuation_prompt_text(model_text)
+                merged_cache = backend.merge_prompt_cache(cur_ref_only_cache, clean_anchor_txt, best_feat_cpu)
+                if merged_cache is not None:
+                    spk_dynamic_caches[trk_key] = merged_cache
+
+            if bool(beat_rt.get("trim_preroll_breath", False)):
+                best_audio = trim_waveform_breath_edges(best_audio, sample_rate)
+                best_ac = measure_waveform_acoustics(best_audio, sample_rate, spoken_units=spoken_units)
+
+            if best_ac.get("f0_med") is not None and best_penalty <= 30.0:
+                spk_accepted_medians.setdefault(trk_key, []).append(float(best_ac["f0_med"]))
+                if best_ac.get("voiced_cps") is not None:
+                    spk_accepted_cps.setdefault(trk_key, []).append(float(best_ac["voiced_cps"]))
+                spk_prev_stats[trk_key] = best_ac
+                if trk_key not in spk_anchor_stats:
+                    spk_anchor_stats[trk_key] = best_ac
+
+            output = Path(beat["output"])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            tmp_out = output.with_name(f".{output.stem}.tmp.{os.getpid()}{output.suffix}")
+            if abs(beat_pitch_shift - 1.0) > 1e-4:
+                raw_out = output.with_name(f".{output.stem}.raw{output.suffix}")
+                sf.write(raw_out, best_audio, sample_rate, format="WAV")
+                tempo = 1.0 / beat_pitch_shift
+                filt = f"asetrate={sample_rate}*{beat_pitch_shift:.8f},aresample={sample_rate},atempo={tempo:.8f}"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(raw_out), "-af", filt, "-c:a", "pcm_s16le", str(tmp_out)],
+                    check=True,
+                )
+                raw_out.unlink(missing_ok=True)
+                os.replace(tmp_out, output)
+            else:
+                sf.write(tmp_out, best_audio, sample_rate, format="WAV")
+                os.replace(tmp_out, output)
+
+            final_dur_s = float(best_audio.size) / float(max(1, sample_rate))
+            total_audio_s += final_dur_s
+            total_attempts += attempts_used
+            if attempts_used > 1:
+                rerolled_count += 1
+            outputs_written.append(str(output))
+            del best_audio, best_feat_cpu
+            _sync_device(torch, device)
+
+            per_beat_sec = (batch_gen_elapsed / len(group_ctxs)) + (time.perf_counter() - t_b) if len(group_ctxs) > 1 else (time.perf_counter() - t_b)
+            b_evt = {
+                "beat": beat["id"],
+                "speaker": beat.get("speaker"),
+                "lang": beat_lang,
+                "clone_mode": active_prompt_cache.get("mode", "reference"),
+                "status": "synthesized",
+                "sample_rate": sample_rate,
+                "duration_seconds": round(final_dur_s, 3),
+                "voiced_cps": best_ac.get("voiced_cps"),
+                "f0_med": best_ac.get("f0_med"),
+                "f0_p98": best_ac.get("f0_p98"),
+                "spectral_tilt_db": best_ac.get("spectral_tilt_db"),
+                "active_rms_db": best_ac.get("active_rms_db"),
+                "attempts": attempts_used,
+                "candidate_waves": waves_used,
+                "microbatch_size": len(group_ctxs),
+                "tts_backend": backend.backend_id,
+                "rerolled": attempts_used > 1,
+                "f0_penalty": best_penalty,
+                "f0_guard_reasons": best_reasons,
+                "seconds": round(per_beat_sec, 3),
+            }
+            beat_events.append(b_evt)
+            if emit_fn is not None:
+                emit_fn(b_evt)
+        del pending_boundary_ctx
 
     elapsed_gen_s = time.perf_counter() - started_job
     return {

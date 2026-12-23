@@ -410,6 +410,105 @@ class TestMwp2SingleEngine(unittest.TestCase):
         if vw is not None:
             vw._sync_device(None, "mps")
 
+    def test_nanovllm_wave0_width_and_multibeat_microbatch_strict_order(self) -> None:
+        # 1. Wave-0 width=2 early-stops on penalty==0.0 without wasting 4-way compute
+        fake_be = _FakeBatchBackend([5.0, 0.0, 9.0, 9.0])
+        idx_box = {"i": 0}
+
+        def _eval_w0(_a):
+            p = fake_be.penalties[idx_box["i"]]
+            idx_box["i"] += 1
+            return p, {"f0_med": 182.0}, ([] if p == 0.0 else ["f0_jump"])
+
+        pen, _a, _ac, _r, attempts, _f, waves = tb.select_best_candidate_from_waves(
+            backend=fake_be,
+            target_text="波次收紧测试",
+            prompt_cache={"mode": "reference"},
+            base_seed=1601,
+            base_cfg=2.0,
+            max_attempts=5,
+            batch_width=4,
+            base_settings={"inference_timesteps": 10, "wave0_width": 2},
+            eval_fn=_eval_w0,
+        )
+        self.assertEqual(pen, 0.0)
+        self.assertEqual(waves, 1)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(len(fake_be.batch_calls[0]), 2)
+
+        # 2. Precomputed Wave-0 retries cleanly when neither candidate hits 0.0
+        fake_be2 = _FakeBatchBackend([12.0, 8.0, 0.0])
+        idx_box2 = {"i": 0}
+
+        def _eval_retry(_a):
+            p = fake_be2.penalties[idx_box2["i"]]
+            idx_box2["i"] += 1
+            return p, {"f0_med": 182.0}, ([] if p == 0.0 else ["f0_jump"])
+
+        pre_w0 = [([0.1, 0.2], None), ([0.3, 0.4], None)]
+        if tb.np is not None:
+            pre_w0 = [(tb.np.asarray(x, dtype=tb.np.float32), None) for x, _ in pre_w0]
+        pen2, _a2, _ac2, _r2, attempts2, _f2, waves2 = tb.select_best_candidate_from_waves(
+            backend=fake_be2,
+            target_text="微批定向重试测试",
+            prompt_cache={"mode": "reference"},
+            base_seed=1601,
+            base_cfg=2.0,
+            max_attempts=5,
+            batch_width=4,
+            base_settings={"inference_timesteps": 10, "wave0_width": 2},
+            eval_fn=_eval_retry,
+            precomputed_wave0=pre_w0,
+        )
+        self.assertEqual(pen2, 0.0)
+        self.assertEqual(waves2, 2)
+        self.assertEqual(attempts2, 3)
+        self.assertEqual(len(fake_be2.batch_calls), 1)
+        self.assertEqual(len(fake_be2.batch_calls[0]), 3)
+
+        # 3. NanoVllmTTSBackend.generate_multi_beat_candidates_batch packs K beats into ONE gather
+        import asyncio
+
+        seen_reqs: list[dict] = []
+
+        class _MultiPool:
+            async def generate(self, **kwargs):
+                seen_reqs.append(kwargs)
+                yield [0.2, 0.3]
+
+        class _MultiServer:
+            def __init__(self):
+                self.loop = asyncio.new_event_loop()
+                self.server_pool = _MultiPool()
+
+            def get_model_info(self):
+                return {"sample_rate": 48000}
+
+            def stop(self):
+                self.loop.close()
+
+        class _MultiVox:
+            @staticmethod
+            def from_pretrained(**_kw):
+                return _MultiServer()
+
+        fake_mod = types.ModuleType("nanovllm_voxcpm")
+        fake_mod.VoxCPM = _MultiVox
+        with mock.patch.dict(sys.modules, {"nanovllm_voxcpm": fake_mod}):
+            be = tb.NanoVllmTTSBackend("/tmp/m", device="cuda:0")
+            try:
+                pc = {"mode": "combined", "ref_audio_latents": b"ref", "prompt_latents": b"p", "prompt_text": "hi "}
+                grouped = be.generate_multi_beat_candidates_batch([
+                    {"target_text": "句1", "prompt_cache": pc, "candidate_seeds": [1, 2], "candidate_cfgs": [2.0, 1.9], "base_settings": {}},
+                    {"target_text": "句2", "prompt_cache": pc, "candidate_seeds": [3, 4], "candidate_cfgs": [2.0, 1.9], "base_settings": {}},
+                ])
+                self.assertEqual(len(grouped), 2)
+                self.assertEqual(len(grouped[0]), 2)
+                self.assertEqual(len(grouped[1]), 2)
+                self.assertEqual(len(seen_reqs), 4)
+            finally:
+                be.close()
+
     def test_contract_a_cli_season_manifest_execution(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
