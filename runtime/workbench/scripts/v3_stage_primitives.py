@@ -204,9 +204,12 @@ def compile_effective_digest(
     *,
     lexicon: dict[str, str] | None = None,
     typo_map: dict[str, str] | None = None,
+    target_sub_engines: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Contract A `compile_effective_digest(episode_spec, stage?, domain_pack?) -> DigestResult`."""
     resolved_pack = _dp.load_domain_pack(domain_pack or episode_spec.get("domain_pack_id") or None) if (domain_pack or episode_spec.get("domain_pack_id")) else None
+    raw_sub = target_sub_engines if target_sub_engines is not None else episode_spec.get("target_sub_engines")
+    eff_sub = {str(k): str(v).strip() for k, v in raw_sub.items() if str(k).strip() and str(v).strip()} if isinstance(raw_sub, dict) else {}
     segments = _normalize_segments(episode_spec)
     full_spoken = "\n".join(s["spoken_text"] for s in segments)
     full_subtitle = "\n".join(s["subtitle_text"] for s in segments)
@@ -232,13 +235,14 @@ def compile_effective_digest(
         "speed": round(float(voice_cfg.get("speed") or 1.0), 3),
         "vocative_rule": str(voice_cfg.get("vocative_rule") or "std25"),
     }
-    audio_digest = "v3:audio:" + _canonical_sha256(
-        {
-            "voice": voice_payload,
-            "segments": effective_spoken,
-            "matched_lexicon": matched_lexicon,
-        }
-    )[:32]
+    audio_in: dict[str, Any] = {
+        "voice": voice_payload,
+        "segments": effective_spoken,
+        "matched_lexicon": matched_lexicon,
+    }
+    if "voice_engine" in eff_sub:
+        audio_in["voice_engine"] = eff_sub["voice_engine"]
+    audio_digest = "v3:audio:" + _canonical_sha256(audio_in)[:32]
 
     matched_typos: list[tuple[str, str]] = []
     if typo_map:
@@ -259,14 +263,15 @@ def compile_effective_digest(
         "no_mid_word_comma": True,
         "no_overwide_quote": True,
     }
-    srt_digest = "v3:srt:" + _canonical_sha256(
-        {
-            "audio_digest": audio_digest,
-            "cues": effective_cues,
-            "matched_typos": matched_typos,
-            "wrap_policy": srt_wrap_policy,
-        }
-    )[:32]
+    srt_in: dict[str, Any] = {
+        "audio_digest": audio_digest,
+        "cues": effective_cues,
+        "matched_typos": matched_typos,
+        "wrap_policy": srt_wrap_policy,
+    }
+    if "subtitle_engine" in eff_sub:
+        srt_in["subtitle_engine"] = eff_sub["subtitle_engine"]
+    srt_digest = "v3:srt:" + _canonical_sha256(srt_in)[:32]
 
     raw_shots = episode_spec.get("shots") or []
     effective_shots: list[dict[str, Any]] = []
@@ -294,18 +299,20 @@ def compile_effective_digest(
         )
 
     ed_std = str(episode_spec.get("edition_std") or "2.4")
-    video_digest = "v3:video:" + _canonical_sha256(
-        {
-            "audio_digest": audio_digest,
-            "srt_digest": srt_digest,
-            "shots": effective_shots,
-            "dimensions": "1920x1080",
-            "edition_std": ed_std,
-        }
-    )[:32]
+    video_in: dict[str, Any] = {
+        "audio_digest": audio_digest,
+        "srt_digest": srt_digest,
+        "shots": effective_shots,
+        "dimensions": "1920x1080",
+        "edition_std": ed_std,
+    }
+    video_subs = {k: eff_sub[k] for k in ("asset_engine", "stage_engine", "subtitle_engine", "qa_engine") if k in eff_sub}
+    if video_subs:
+        video_in["sub_engines"] = video_subs
+    video_digest = "v3:video:" + _canonical_sha256(video_in)[:32]
 
     cover_cfg = episode_spec.get("cover") or {}
-    cover_payload = {
+    cover_payload: dict[str, Any] = {
         "title": str(cover_cfg.get("title") or episode_spec.get("xhs_title") or episode_spec.get("title") or ""),
         "subtitle": str(cover_cfg.get("subtitle") or episode_spec.get("series_display_name") or ""),
         "badge": str(cover_cfg.get("badge") or episode_spec.get("tier") or "Std2.4"),
@@ -314,6 +321,8 @@ def compile_effective_digest(
         "aspect": "4:3",
         "edition_std": ed_std,
     }
+    if "package_engine" in eff_sub:
+        cover_payload["package_engine"] = eff_sub["package_engine"]
     cover_digest = "v3:cover:" + _canonical_sha256(cover_payload)[:32]
 
     combined_surface = "\n".join(
@@ -337,9 +346,19 @@ def compile_effective_digest(
         "video": video_digest,
         "cover": cover_digest,
     }
+    req_by_stage: dict[str, dict[str, str]] = {}
+    if "voice_engine" in eff_sub:
+        req_by_stage["audio"] = {"voice_engine": eff_sub["voice_engine"]}
+    if "voice_engine" in eff_sub or "subtitle_engine" in eff_sub:
+        req_by_stage["srt"] = {k: eff_sub[k] for k in ("voice_engine", "subtitle_engine") if k in eff_sub}
+    if video_subs or "voice_engine" in eff_sub:
+        req_by_stage["video"] = {**video_subs, **({"voice_engine": eff_sub["voice_engine"]} if "voice_engine" in eff_sub else {})}
+    if "package_engine" in eff_sub:
+        req_by_stage["cover"] = {"package_engine": eff_sub["package_engine"]}
     res: dict[str, Any] = {
         "engine_contract_ver": ENGINE_CONTRACT_VER,
         "stage_digests": stage_digests,
+        "required_sub_engines_by_stage": req_by_stage,
         "matched_lexicon_count": len(matched_lexicon),
         "matched_typo_count": len(matched_typos),
         "compliance_ok": compliance_ok,
