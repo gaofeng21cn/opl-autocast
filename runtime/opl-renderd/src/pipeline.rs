@@ -1,18 +1,26 @@
-//! Single-pass Rust rendering & muxing pipeline (SSOT Rev 1.2):
-//! - Persistent Node Skia Worker Pool (`skia_persistent_pool.mjs`) with automatic one-shot fallback
+//! Single-pass Rust rendering & muxing pipeline (v0.5.0):
+//! - Multi-process isolated warm Node Skia Worker Pools (`SkiaPersistentPoolSet`), one dedicated
+//!   Node process per concurrent render slot over Unix Domain Socket + intra-process SharedArrayBuffer
+//!   ring buffer, eliminating macOS CoreText/Skia process-wide lock contention & single-event-loop jams
+//! - Holds child `stdin` handles + `SIGTERM`/Drop PGID `SIGKILL` cleanup => ZERO orphan processes
+//! - Asynchronous double-buffered read/QA50/FFmpeg write pipeline with bounded pre-allocated frame pool
 //! - Node-level CPU core budget: `workers_per_job = min(6, max(2, floor((cores - 2) / max_jobs)))`
-//! - Per-job `tokio::time::timeout` (default 300s) + Unix process-group `SIGKILL` reaper (`ProcessGroupKillGuard`)
+//! - Per-job `tokio::time::timeout` + Unix process-group `SIGKILL` reaper (`ProcessGroupKillGuard`)
 //! - Zero-decode inline 50-pt visual QA (`qa50.rs`) -> hardware H.264/HEVC MP4.
 
 use crate::qa50::{Qa50Accumulator, Qa50Telemetry, QaSamplePlan, ScoreDoc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+#[cfg(unix)]
+use tokio::net::UnixStream;
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 #[cfg(unix)]
 unsafe extern "C" {
@@ -87,33 +95,136 @@ pub fn default_max_jobs_for_cores(cpu_cores: usize) -> usize {
     }
 }
 
-/// Persistent warm Node Skia Worker Pool supervisor (`skia_persistent_pool.mjs`).
-pub struct SkiaPersistentPool {
+#[derive(Debug, Clone)]
+pub enum PoolEndpoint {
+    #[cfg(unix)]
+    Unix(PathBuf),
+    Tcp(u16),
+}
+
+/// Multi-process isolated persistent warm Node Skia Worker Pool supervisor (`skia_persistent_pool.mjs`).
+/// Spawns `process_count` independent Node child processes (one per concurrent render slot), each
+/// with `workers_per_process` warm `worker_threads`, Unix Domain Socket transport, and held `stdin` pipe.
+pub struct SkiaPersistentPoolSet {
     workbench_dir: PathBuf,
     node_bin: String,
-    pool_workers: usize,
+    process_count: usize,
+    workers_per_process: usize,
     enabled: bool,
-    hot_reloads: std::sync::atomic::AtomicU64,
-    inner: Mutex<Option<PoolProcess>>,
+    hot_reloads: AtomicU64,
+    slots: Vec<Arc<Mutex<Option<PoolProcess>>>>,
+    idle_indices: std::sync::Mutex<Vec<usize>>,
+    slot_sem: Arc<Semaphore>,
 }
 
 struct PoolProcess {
     child: Child,
-    port: u16,
+    _stdin_keepalive: Option<ChildStdin>,
+    endpoint: PoolEndpoint,
+    socket_path: Option<PathBuf>,
     warm_workers: usize,
     manifest_sha256: String,
     pid: Option<u32>,
 }
 
-impl SkiaPersistentPool {
-    pub fn new(workbench_dir: PathBuf, node_bin: String, pool_workers: usize, enabled: bool) -> Self {
+impl PoolProcess {
+    fn kill_and_cleanup_sync(&mut self) {
+        // Close stdin first to trigger clean EOF exit, then force-kill entire process group.
+        self._stdin_keepalive.take();
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            if pid > 1 {
+                unsafe {
+                    let _ = kill(-(pid as i32), 9);
+                    let _ = kill(pid as i32, 9);
+                }
+            }
+        }
+        let _ = self.child.start_kill();
+        if let Some(ref sp) = self.socket_path {
+            let _ = std::fs::remove_file(sp);
+        }
+    }
+}
+
+impl Drop for PoolProcess {
+    fn drop(&mut self) {
+        self.kill_and_cleanup_sync();
+    }
+}
+
+pub struct PoolSlotLease<'a> {
+    pool: &'a SkiaPersistentPoolSet,
+    slot_idx: usize,
+    pub endpoint: PoolEndpoint,
+    pub pid: Option<u32>,
+    tainted: AtomicBool,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl<'a> PoolSlotLease<'a> {
+    pub fn mark_tainted(&self) {
+        self.tainted.store(true, Ordering::Relaxed);
+    }
+}
+
+impl<'a> Drop for PoolSlotLease<'a> {
+    fn drop(&mut self) {
+        let slot_idx = self.slot_idx;
+        let tainted = self.tainted.load(Ordering::Relaxed);
+        if tainted {
+            // Best-effort synchronous reap so hung/timed-out isolated pool worker never leaks.
+            if let Ok(mut guard) = self.pool.slots[slot_idx].try_lock() {
+                if let Some(mut proc_obj) = guard.take() {
+                    proc_obj.kill_and_cleanup_sync();
+                }
+            }
+        }
+        if let Ok(mut idle) = self.pool.idle_indices.lock() {
+            idle.push(slot_idx);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkiaPoolHealth {
+    pub enabled: bool,
+    pub warm: bool,
+    pub processes: usize,
+    pub warm_processes: usize,
+    pub workers_per_process: usize,
+    pub workers: usize,
+    pub transport: String,
+    pub manifest_sha256: Option<String>,
+    pub hot_reloads: u64,
+}
+
+impl SkiaPersistentPoolSet {
+    pub fn new(
+        workbench_dir: PathBuf,
+        node_bin: String,
+        process_count: usize,
+        workers_per_process: usize,
+        enabled: bool,
+    ) -> Self {
+        let p_count = process_count.clamp(1, 8);
+        let wpp = workers_per_process.clamp(1, 12);
+        let mut slots = Vec::with_capacity(p_count);
+        let mut idle = Vec::with_capacity(p_count);
+        for i in 0..p_count {
+            slots.push(Arc::new(Mutex::new(None)));
+            idle.push(p_count - 1 - i); // pop() hands out slot 0, 1, 2...
+        }
         Self {
             workbench_dir,
             node_bin,
-            pool_workers: pool_workers.clamp(2, 24),
+            process_count: p_count,
+            workers_per_process: wpp,
             enabled,
-            hot_reloads: std::sync::atomic::AtomicU64::new(0),
-            inner: Mutex::new(None),
+            hot_reloads: AtomicU64::new(0),
+            slots,
+            idle_indices: std::sync::Mutex::new(idle),
+            slot_sem: Arc::new(Semaphore::new(p_count)),
         }
     }
 
@@ -121,43 +232,70 @@ impl SkiaPersistentPool {
         self.enabled
     }
 
-    pub async fn status(&self) -> (bool, usize, Option<String>, u64) {
-        let reloads = self.hot_reloads.load(std::sync::atomic::Ordering::Relaxed);
+    pub async fn status(&self) -> SkiaPoolHealth {
+        let reloads = self.hot_reloads.load(Ordering::Relaxed);
+        let transport = if cfg!(unix) { "unix_socket_shm" } else { "tcp_shm" }.to_string();
         if !self.enabled {
-            return (false, 0, None, reloads);
+            return SkiaPoolHealth {
+                enabled: false,
+                warm: false,
+                processes: self.process_count,
+                warm_processes: 0,
+                workers_per_process: self.workers_per_process,
+                workers: 0,
+                transport,
+                manifest_sha256: None,
+                hot_reloads: reloads,
+            };
         }
-        let mut guard = self.inner.lock().await;
-        if let Some(p) = guard.as_mut() {
-            if let Ok(None) = p.child.try_wait() {
-                return (true, p.warm_workers, Some(p.manifest_sha256.clone()), reloads);
+        let mut warm_procs = 0usize;
+        let mut warm_workers = 0usize;
+        let mut manifest_sha: Option<String> = None;
+        for slot in &self.slots {
+            if let Ok(mut guard) = slot.try_lock() {
+                if let Some(p) = guard.as_mut() {
+                    if let Ok(None) = p.child.try_wait() {
+                        warm_procs += 1;
+                        warm_workers += p.warm_workers;
+                        if manifest_sha.is_none() {
+                            manifest_sha = Some(p.manifest_sha256.clone());
+                        }
+                    } else {
+                        *guard = None;
+                    }
+                }
+            } else {
+                // Slot lock held while warming or reloading; count as present but avoid blocking /healthz.
+                warm_procs += 1;
+                warm_workers += self.workers_per_process;
             }
-            *guard = None;
         }
-        (false, 0, None, reloads)
+        SkiaPoolHealth {
+            enabled: true,
+            warm: warm_procs > 0,
+            processes: self.process_count,
+            warm_processes: warm_procs,
+            workers_per_process: self.workers_per_process,
+            workers: warm_workers,
+            transport,
+            manifest_sha256: manifest_sha,
+            hot_reloads: reloads,
+        }
     }
 
-    pub async fn ensure_warm_port(&self, expected_manifest_sha: &str) -> Result<(u16, Option<u32>), String> {
+    async fn ensure_slot_warm(&self, slot_idx: usize, expected_manifest_sha: &str) -> Result<(PoolEndpoint, Option<u32>), String> {
         if !self.enabled {
             return Err("skia_pool_disabled".into());
         }
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.slots[slot_idx].lock().await;
         if let Some(existing) = guard.as_mut() {
             if let Ok(None) = existing.child.try_wait() {
                 if expected_manifest_sha.is_empty() || existing.manifest_sha256 == expected_manifest_sha {
-                    return Ok((existing.port, existing.pid));
+                    return Ok((existing.endpoint.clone(), existing.pid));
                 }
-                #[cfg(unix)]
-                if let Some(pid) = existing.pid {
-                    if pid > 1 {
-                        unsafe {
-                            let _ = kill(-(pid as i32), 9);
-                            let _ = kill(pid as i32, 9);
-                        }
-                    }
-                }
-                let _ = existing.child.kill().await;
+                existing.kill_and_cleanup_sync();
                 let _ = existing.child.wait().await;
-                self.hot_reloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.hot_reloads.fetch_add(1, Ordering::Relaxed);
             }
             *guard = None;
         }
@@ -167,15 +305,33 @@ impl SkiaPersistentPool {
             return Err(format!("missing skia_persistent_pool.mjs at {}", script.display()));
         }
 
+        let parent_pid = std::process::id();
+        #[cfg(unix)]
+        let sock_path = Some(PathBuf::from(format!("/tmp/opl_skia_slot_{parent_pid}_{slot_idx}.sock")));
+        #[cfg(not(unix))]
+        let sock_path: Option<PathBuf> = None;
+
+        if let Some(ref sp) = sock_path {
+            let _ = std::fs::remove_file(sp);
+        }
+
         let mut cmd = Command::new(&self.node_bin);
         cmd.arg(&script)
-            .arg(self.pool_workers.to_string())
+            .arg("--workers")
+            .arg(self.workers_per_process.to_string())
+            .arg("--parent-pid")
+            .arg(parent_pid.to_string());
+        if let Some(ref sp) = sock_path {
+            cmd.arg("--socket").arg(sp);
+        }
+        cmd.env("RAYON_NUM_THREADS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         configure_isolated_process_group(&mut cmd);
 
-        let mut child = cmd.spawn().map_err(|e| format!("spawn skia_persistent_pool failed: {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| format!("spawn skia_persistent_pool#{slot_idx} failed: {e}"))?;
+        let stdin_keepalive = child.stdin.take();
         let stdout = child.stdout.take().ok_or("skia pool stdout missing")?;
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -187,9 +343,21 @@ impl SkiaPersistentPool {
                 if doc["event"].as_str() != Some("skia_pool_listening") {
                     return Err(format!("unexpected skia pool event: {doc}"));
                 }
-                let port = doc["port"].as_u64().ok_or("missing port in skia pool ready")? as u16;
-                let warm = doc["warm_workers"].as_u64().unwrap_or(self.pool_workers as u64) as usize;
-                // Keep draining stdout quietly so child never blocks
+                let endpoint = if let Some(sp_str) = doc["socket"].as_str() {
+                    #[cfg(unix)]
+                    {
+                        PoolEndpoint::Unix(PathBuf::from(sp_str))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        return Err(format!("unix socket unsupported: {sp_str}"));
+                    }
+                } else {
+                    let port = doc["port"].as_u64().ok_or("missing port/socket in skia pool ready")? as u16;
+                    PoolEndpoint::Tcp(port)
+                };
+                let warm = doc["warm_workers"].as_u64().unwrap_or(self.workers_per_process as u64) as usize;
+                // Keep draining stdout quietly so child never blocks on pipe buffer.
                 tokio::spawn(async move {
                     let mut sink = String::new();
                     while let Ok(k) = reader.read_line(&mut sink).await {
@@ -202,20 +370,96 @@ impl SkiaPersistentPool {
                 let child_pid = child.id();
                 *guard = Some(PoolProcess {
                     child,
-                    port,
+                    _stdin_keepalive: stdin_keepalive,
+                    endpoint: endpoint.clone(),
+                    socket_path: sock_path,
                     warm_workers: warm,
                     manifest_sha256: expected_manifest_sha.to_string(),
                     pid: child_pid,
                 });
-                Ok((port, child_pid))
+                Ok((endpoint, child_pid))
             }
             _ => {
+                drop(stdin_keepalive);
                 let _ = child.kill().await;
-                Err("skia_persistent_pool init timed out".into())
+                if let Some(ref sp) = sock_path {
+                    let _ = std::fs::remove_file(sp);
+                }
+                Err(format!("skia_persistent_pool#{slot_idx} init timed out"))
+            }
+        }
+    }
+
+    pub async fn warm_all(&self, expected_manifest_sha: &str) {
+        if !self.enabled {
+            return;
+        }
+        let mut futs = Vec::with_capacity(self.process_count);
+        for i in 0..self.process_count {
+            futs.push(self.ensure_slot_warm(i, expected_manifest_sha));
+        }
+        for f in futs {
+            let _ = f.await;
+        }
+    }
+
+    pub async fn acquire_slot(&self, expected_manifest_sha: &str) -> Result<PoolSlotLease<'_>, String> {
+        if !self.enabled {
+            return Err("skia_pool_disabled".into());
+        }
+        let permit = self
+            .slot_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "skia_pool_closed".to_string())?;
+        let slot_idx = {
+            let mut idle = self.idle_indices.lock().map_err(|_| "skia_pool_lock_poisoned".to_string())?;
+            idle.pop().ok_or_else(|| "skia_pool_no_slot".to_string())?
+        };
+        match self.ensure_slot_warm(slot_idx, expected_manifest_sha).await {
+            Ok((endpoint, pid)) => Ok(PoolSlotLease {
+                pool: self,
+                slot_idx,
+                endpoint,
+                pid,
+                tainted: AtomicBool::new(false),
+                _permit: permit,
+            }),
+            Err(e) => {
+                if let Ok(mut idle) = self.idle_indices.lock() {
+                    idle.push(slot_idx);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        for slot in &self.slots {
+            let mut guard = slot.lock().await;
+            if let Some(mut proc_obj) = guard.take() {
+                proc_obj.kill_and_cleanup_sync();
+                let _ = tokio::time::timeout(Duration::from_secs(2), proc_obj.child.wait()).await;
             }
         }
     }
 }
+
+impl Drop for SkiaPersistentPoolSet {
+    fn drop(&mut self) {
+        for slot in &self.slots {
+            if let Ok(mut guard) = slot.try_lock() {
+                if let Some(mut proc_obj) = guard.take() {
+                    proc_obj.kill_and_cleanup_sync();
+                }
+            }
+        }
+    }
+}
+
+trait AsyncBidirectional: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncBidirectional for T {}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RenderConfig {
@@ -493,7 +737,7 @@ pub async fn run_render_job_with_watchdog(
     encoder: &EncoderInfo,
     cfg: &RenderConfig,
     budgeted_workers_per_job: usize,
-    skia_pool: Option<&SkiaPersistentPool>,
+    skia_pool: Option<&SkiaPersistentPoolSet>,
     workbench_manifest_sha: &str,
     timeout_dur: Duration,
 ) -> Result<RenderReceipt, String> {
@@ -552,7 +796,7 @@ async fn run_render_job_inner(
     encoder: &EncoderInfo,
     cfg: &RenderConfig,
     budgeted_workers_per_job: usize,
-    skia_pool: Option<&SkiaPersistentPool>,
+    skia_pool: Option<&SkiaPersistentPoolSet>,
     workbench_manifest_sha: &str,
 ) -> Result<RenderReceipt, String> {
     let t0 = Instant::now();
@@ -664,19 +908,35 @@ async fn run_render_job_inner(
 
     let force_isolated = cfg.isolated_subprocess
         || std::env::var("OPL_RENDERD_ISOLATED_SUBPROCESS").ok().as_deref() == Some("1");
-    let mut pool_stream: Option<TcpStream> = None;
+    let mut pool_lease: Option<PoolSlotLease<'_>> = None;
+    let mut pool_stream: Option<Box<dyn AsyncBidirectional>> = None;
     let mut subprocess_pid: Option<u32> = None;
     if !force_isolated {
         if let Some(pool) = skia_pool.filter(|p| p.is_enabled()) {
-            if let Ok((port, warm_pid)) = pool.ensure_warm_port(workbench_manifest_sha).await {
-                if let Ok(mut sock) = TcpStream::connect(("127.0.0.1", port)).await {
-                    let _ = sock.set_nodelay(true);
+            if let Ok(lease) = pool.acquire_slot(workbench_manifest_sha).await {
+                let conn: Option<Box<dyn AsyncBidirectional>> = match &lease.endpoint {
+                    #[cfg(unix)]
+                    PoolEndpoint::Unix(sp) => UnixStream::connect(sp).await.ok().map(|s| Box::new(s) as Box<dyn AsyncBidirectional>),
+                    PoolEndpoint::Tcp(port) => match TcpStream::connect(("127.0.0.1", *port)).await {
+                        Ok(s) => {
+                            let _ = s.set_nodelay(true);
+                            Some(Box::new(s) as Box<dyn AsyncBidirectional>)
+                        }
+                        Err(_) => None,
+                    },
+                };
+                if let Some(mut sock) = conn {
                     let mut payload = serde_json::to_vec(&stream_cfg).unwrap();
                     payload.push(b'\n');
                     if sock.write_all(&payload).await.is_ok() {
+                        subprocess_pid = lease.pid;
                         pool_stream = Some(sock);
-                        subprocess_pid = warm_pid;
+                        pool_lease = Some(lease);
+                    } else {
+                        lease.mark_tainted();
                     }
+                } else {
+                    lease.mark_tainted();
                 }
             }
         }
@@ -695,6 +955,7 @@ async fn run_render_job_inner(
         prod_cmd
             .arg(&producer_script)
             .arg(&cfg_tmp)
+            .env("RAYON_NUM_THREADS", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         configure_isolated_process_group(&mut prod_cmd);
@@ -714,55 +975,98 @@ async fn run_render_job_inner(
         oneshot_producer = Some(producer);
     }
 
-    let mut hdr = [0u8; 4];
-    let mut frame_buf = vec![0u8; frame_bytes];
+    // Asynchronous double-buffered frame pipeline with bounded 4-slot pre-allocated buffer pool:
+    // Reader task continuously drains socket/stdout while writer task overlaps inline QA50 + FFmpeg stdin write.
+    let pool_depth: usize = 4;
+    let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(pool_depth);
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<(usize, Vec<u8>)>(pool_depth);
+    for _ in 0..pool_depth {
+        let _ = free_tx.try_send(vec![0u8; frame_bytes]);
+    }
+
+    let reader_task = if let Some(mut sock) = pool_stream {
+        let is_pool = true;
+        tokio::spawn(async move {
+            let mut hdr = [0u8; 4];
+            for done in 0..frames {
+                let Some(mut buf) = free_rx.recv().await else {
+                    break;
+                };
+                if let Err(e) = sock.read_exact(&mut hdr).await {
+                    return Err(format!("读取热池帧头失败 (done={done}/{frames}): {e}"));
+                }
+                let frame_id = u32::from_le_bytes(hdr) as usize;
+                if let Err(e) = sock.read_exact(&mut buf).await {
+                    return Err(format!("读取热池帧像素失败 (frame={frame_id}): {e}"));
+                }
+                if ready_tx.send((frame_id, buf)).await.is_err() {
+                    return Err("帧写管道提前关闭".into());
+                }
+            }
+            let _ = is_pool;
+            Ok::<usize, String>(frames)
+        })
+    } else if let Some(mut prod_stdout) = oneshot_stdout {
+        tokio::spawn(async move {
+            let mut hdr = [0u8; 4];
+            for done in 0..frames {
+                let Some(mut buf) = free_rx.recv().await else {
+                    break;
+                };
+                if let Err(e) = prod_stdout.read_exact(&mut hdr).await {
+                    return Err(format!("读取帧头失败 (done={done}/{frames}): {e}"));
+                }
+                let frame_id = u32::from_le_bytes(hdr) as usize;
+                if let Err(e) = prod_stdout.read_exact(&mut buf).await {
+                    return Err(format!("读取帧像素失败 (frame={frame_id}): {e}"));
+                }
+                if ready_tx.send((frame_id, buf)).await.is_err() {
+                    return Err("帧写管道提前关闭".into());
+                }
+            }
+            Ok::<usize, String>(frames)
+        })
+    } else {
+        return Err("无可用帧流来源".into());
+    };
+
     let mut frames_written: usize = 0;
     let mut qa_total_ms: f64 = 0.0;
-
-    let loop_res: Result<(), String> = async {
-        for _ in 0..frames {
-            if let Some(sock) = pool_stream.as_mut() {
-                sock.read_exact(&mut hdr)
-                    .await
-                    .map_err(|e| format!("读取热池帧头失败 (done={frames_written}/{frames}): {e}"))?;
-                let frame_id = u32::from_le_bytes(hdr) as usize;
-                sock.read_exact(&mut frame_buf)
-                    .await
-                    .map_err(|e| format!("读取热池帧像素失败 (frame={frame_id}): {e}"))?;
-                if qa_acc.plan().needs_frame(frame_id) {
-                    let tq = Instant::now();
-                    qa_acc.ingest_rgba_frame(frame_id, &frame_buf, cfg.qa_grid_out.is_some());
-                    qa_total_ms += tq.elapsed().as_secs_f64() * 1000.0;
-                }
-                ff_stdin
-                    .write_all(&frame_buf)
-                    .await
-                    .map_err(|e| format!("写入 FFmpeg 管道失败 (frame={frame_id}): {e}"))?;
-            } else if let Some(prod_stdout) = oneshot_stdout.as_mut() {
-                prod_stdout
-                    .read_exact(&mut hdr)
-                    .await
-                    .map_err(|e| format!("读取帧头失败 (done={frames_written}/{frames}): {e}"))?;
-                let frame_id = u32::from_le_bytes(hdr) as usize;
-                prod_stdout
-                    .read_exact(&mut frame_buf)
-                    .await
-                    .map_err(|e| format!("读取帧像素失败 (frame={frame_id}): {e}"))?;
-                if qa_acc.plan().needs_frame(frame_id) {
-                    let tq = Instant::now();
-                    qa_acc.ingest_rgba_frame(frame_id, &frame_buf, cfg.qa_grid_out.is_some());
-                    qa_total_ms += tq.elapsed().as_secs_f64() * 1000.0;
-                }
-                ff_stdin
-                    .write_all(&frame_buf)
-                    .await
-                    .map_err(|e| format!("写入 FFmpeg 管道失败 (frame={frame_id}): {e}"))?;
+    let write_res: Result<(), String> = async {
+        while let Some((frame_id, buf)) = ready_rx.recv().await {
+            if qa_acc.plan().needs_frame(frame_id) {
+                let tq = Instant::now();
+                qa_acc.ingest_rgba_frame(frame_id, &buf, cfg.qa_grid_out.is_some());
+                qa_total_ms += tq.elapsed().as_secs_f64() * 1000.0;
             }
+            ff_stdin
+                .write_all(&buf)
+                .await
+                .map_err(|e| format!("写入 FFmpeg 管道失败 (frame={frame_id}): {e}"))?;
             frames_written += 1;
+            let _ = free_tx.send(buf).await;
         }
         Ok(())
     }
     .await;
+    drop(ready_rx);
+    drop(free_tx);
+
+    let read_res = match reader_task.await {
+        Ok(r) => r,
+        Err(e) => Err(format!("读帧任务异常中止: {e}")),
+    };
+    let loop_res: Result<(), String> = match (write_res, read_res) {
+        (Ok(()), Ok(_)) if frames_written == frames => Ok(()),
+        (Err(we), _) => Err(we),
+        (_, Err(re)) => Err(re),
+        (Ok(()), Ok(_)) => Err(format!("帧数不完整 ({frames_written}/{frames})")),
+    };
+    if loop_res.is_err() {
+        if let Some(ref lease) = pool_lease {
+            lease.mark_tainted();
+        }
+    }
 
     drop(ff_stdin);
     let _ = std::fs::remove_file(&cfg_tmp);
@@ -856,5 +1160,22 @@ mod tests {
         assert_eq!(compute_workers_per_job(24, 2), 6);
         // Low-core host never drops below 2
         assert_eq!(compute_workers_per_job(4, 3), 2);
+    }
+
+    #[tokio::test]
+    async fn pool_set_disabled_and_shutdown_cleans_cleanly() {
+        let pool = SkiaPersistentPoolSet::new(
+            std::env::temp_dir(),
+            "node".into(),
+            3,
+            5,
+            false,
+        );
+        let st = pool.status().await;
+        assert!(!st.enabled);
+        assert_eq!(st.processes, 3);
+        assert_eq!(st.workers_per_process, 5);
+        assert!(pool.acquire_slot("sha").await.is_err());
+        pool.shutdown_all().await;
     }
 }

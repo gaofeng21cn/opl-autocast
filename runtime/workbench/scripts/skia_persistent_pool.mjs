@@ -1,14 +1,16 @@
-// Persistent Node Skia Worker Pool daemon for Rust `opl-renderd`.
-// Pre-warms `totalWorkers` `node:worker_threads` (`skia-canvas` + system FontMgr + decoded asset bitmap LRU)
+// Persistent Node Skia Worker Pool daemon for Rust `opl-renderd` (v0.5.0).
+// Pre-warms `totalWorkers` `node:worker_threads` (`skia-canvas` + system FontMgr + pre-decoded raster LRU)
 // once at daemon boot, eliminating per-episode Node + Skia native addon cold-start (`0ms` cold-start).
 //
-// Protocol over loopback TCP (`127.0.0.1:0`):
-// 1. At startup, prints single JSON line to stdout: `{"event":"skia_pool_listening","port":<u16>,"warm_workers":<n>}`
-// 2. For each incoming render connection:
-//    - Client sends 1 UTF-8 JSON line (`stream_cfg`) terminated by `\n`.
-//    - Pool leases `min(cfg.skia_workers, warm_workers)` idle warm workers (waiting seamlessly if concurrent jobs contend),
-//      loads the episode `dist/film.js` into those warm workers, streams ordered `[u32le frameIndex][RGBA bytes]`,
-//      unloads episode VM context, and closes the TCP stream cleanly.
+// Performance & reliability upgrades (v0.5.0):
+// 1. Multi-process isolation ready: supports `--workers <N> --socket <unix_path> --parent-pid <pid>`
+//    so `opl-renderd` runs one small isolated pool process per concurrent render slot, eliminating
+//    macOS CoreText/Skia process-wide lock contention and single-event-loop head-of-line blocking.
+// 2. SharedArrayBuffer frame ring: eliminates per-frame 3.7 MB ArrayBuffer allocations & GC pressure.
+// 3. Corked writev framing (`[u32le frameIndex][RGBA bytes]`) over Unix Domain Socket (with TCP fallback).
+// 4. Zero orphan leak guarantee: calls `process.stdin.resume()`, exits immediately on stdin EOF/close,
+//    AND runs an unref'd 2s parent-PID / `ppid === 1` watchdog that unlinks the socket before exit.
+import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,10 +20,82 @@ import { Worker } from 'node:worker_threads';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const workerPath = path.join(scriptDir, 'skia_frame_worker.mjs');
 
-const totalWorkers = Math.max(
-  2,
-  Math.min(24, Number(process.argv[2] || process.env.OPL_SKIA_POOL_WORKERS || Math.max(4, (os.cpus()?.length || 8) - 2))),
-);
+function parseCliArgs(argv) {
+  let workers = null;
+  let socketPath = null;
+  let parentPid = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--workers' && i + 1 < argv.length) {
+      workers = Number(argv[++i]);
+    } else if (a === '--socket' && i + 1 < argv.length) {
+      socketPath = String(argv[++i]).trim() || null;
+    } else if (a === '--parent-pid' && i + 1 < argv.length) {
+      parentPid = Number(argv[++i]);
+    } else if (/^\d+$/.test(a) && workers === null) {
+      workers = Number(a);
+    }
+  }
+  const totalWorkers = Math.max(
+    1,
+    Math.min(24, Number(workers || process.env.OPL_SKIA_POOL_WORKERS || Math.max(4, (os.cpus()?.length || 8) - 2))),
+  );
+  return {
+    totalWorkers,
+    socketPath,
+    parentPid: Number.isInteger(parentPid) && parentPid > 1 ? parentPid : null,
+  };
+}
+
+const cli = parseCliArgs(process.argv.slice(2));
+const totalWorkers = cli.totalWorkers;
+const listenSocketPath = cli.socketPath;
+const watchedParentPid = cli.parentPid;
+
+function cleanupSocketFile() {
+  if (!listenSocketPath) return;
+  try {
+    if (fs.existsSync(listenSocketPath)) fs.unlinkSync(listenSocketPath);
+  } catch {}
+}
+
+let exiting = false;
+function gracefulExit(code = 0) {
+  if (exiting) return;
+  exiting = true;
+  cleanupSocketFile();
+  process.exit(code);
+}
+
+// Keep stdin flowing so EOF reliably fires when parent (`opl-renderd`) dies or closes its pipe handle.
+try {
+  process.stdin.resume();
+  process.stdin.on('end', () => gracefulExit(0));
+  process.stdin.on('close', () => gracefulExit(0));
+  process.stdin.on('error', () => gracefulExit(0));
+} catch {}
+
+// Secondary orphan safeguard: detect reparenting (`ppid === 1`) or dead explicit parent PID.
+if (watchedParentPid) {
+  const wd = setInterval(() => {
+    try {
+      if (process.ppid === 1) {
+        gracefulExit(0);
+        return;
+      }
+      process.kill(watchedParentPid, 0);
+    } catch (err) {
+      if (err && err.code === 'ESRCH') {
+        gracefulExit(0);
+      }
+    }
+  }, 2000);
+  if (typeof wd.unref === 'function') wd.unref();
+}
+
+process.on('SIGTERM', () => gracefulExit(0));
+process.on('SIGINT', () => gracefulExit(0));
+process.on('exit', cleanupSocketFile);
 
 class WarmWorkerSlot {
   constructor(id) {
@@ -58,14 +132,33 @@ class WarmWorkerSlot {
       const h = this.currentHandler;
       this.currentHandler = null;
       if (h) h({ type: 'fatal', message: `pool worker#${this.id} exited(${code})` });
-      // Self-heal dead worker slot asynchronously
-      this.init().catch((e) => console.error(`[skia-pool] respawn worker#${this.id} failed:`, e));
+      if (!exiting) {
+        // Self-heal dead worker slot asynchronously
+        this.init().catch((e) => console.error(`[skia-pool] respawn worker#${this.id} failed:`, e));
+      }
     });
   }
 }
 
 const pool = [];
 const waitQueue = [];
+const shmRingCache = new Map(); // `${frameBytes}:${slotCount}` -> { sab, frameBytes, slotCount }
+
+function getOrAllocShmRing(frameBytes, slotCount) {
+  const key = `${frameBytes}:${slotCount}`;
+  let entry = shmRingCache.get(key);
+  if (!entry) {
+    // Keep ring cache bounded to prevent runaway memory across mixed resolutions.
+    if (shmRingCache.size >= 3) {
+      const oldest = shmRingCache.keys().next().value;
+      shmRingCache.delete(oldest);
+    }
+    const sab = new SharedArrayBuffer(frameBytes * slotCount);
+    entry = { sab, frameBytes, slotCount };
+    shmRingCache.set(key, entry);
+  }
+  return entry;
+}
 
 function notifyPoolWaiters() {
   while (waitQueue.length > 0) {
@@ -103,6 +196,7 @@ function releaseWorkers(leased) {
 
 async function handleJobSocket(sock, cfg) {
   const projectRoot = path.resolve(cfg.project_root);
+  const filmBundleExplicit = Boolean(cfg.film_bundle && cfg.film_bundle !== 'dist/film.js');
   const filmBundlePath = path.resolve(projectRoot, cfg.film_bundle || 'dist/film.js');
   const width = Number(cfg.width || 1280);
   const height = Number(cfg.height || 720);
@@ -110,14 +204,23 @@ async function handleJobSocket(sock, cfg) {
   const frames = Math.max(1, Number(cfg.frames || 1));
   const clean = Boolean(cfg.clean);
   const useGpu = cfg.skia_gpu === true || process.env.OPL_SKIA_GPU === '1';
-  const wantWorkers = Math.max(1, Math.min(frames, Math.min(8, Number(cfg.skia_workers || 4))));
+  const wantWorkers = Math.max(1, Math.min(frames, Math.min(totalWorkers, Number(cfg.skia_workers || totalWorkers))));
   const jobId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
   const leased = await acquireWorkers(wantWorkers);
   const wCount = leased.length;
-  const maxBuffered = Math.max(wCount * 2, 12);
+  const frameBytes = width * height * 4;
+  // Enable SharedArrayBuffer ring when only 1 concurrent job runs inside this isolated pool process
+  // (the default in v0.5.0 multi-process pool mode); safely fallback to transferable buffers if shared.
+  const canUseShm = typeof SharedArrayBuffer !== 'undefined' && leased.length === pool.length;
+  const slotCount = Math.max(wCount * 3, 12);
+  const shmEntry = canUseShm ? getOrAllocShmRing(frameBytes, slotCount) : null;
+  const freeSlots = shmEntry ? Array.from({ length: slotCount }, (_, i) => i) : [];
+  const shmView = shmEntry ? new Uint8Array(shmEntry.sab) : null;
+
+  const maxBuffered = shmEntry ? slotCount : Math.max(wCount * 2, 12);
   const workerBusy = new Array(wCount).fill(false);
-  const buffered = new Map();
+  const buffered = new Map(); // frame -> { kind: 'slot', slotIdx } | { kind: 'buf', data: Uint8Array }
   let nextToDispatch = 0;
   let nextToWrite = 0;
   let writing = false;
@@ -156,15 +259,18 @@ async function handleJobSocket(sock, cfg) {
     for (let i = 0; i < wCount; i++) {
       if (workerBusy[i] || nextToDispatch >= frames) continue;
       if (buffered.size >= maxBuffered || nextToDispatch - nextToWrite >= maxBuffered * 2) break;
+      let slotIdx = -1;
+      if (shmEntry) {
+        if (freeSlots.length === 0) break;
+        slotIdx = freeSlots.pop();
+      }
       const frame = nextToDispatch++;
       workerBusy[i] = true;
-      leased[i].worker.postMessage({ type: 'render_frame', jobId, frame });
+      leased[i].worker.postMessage({ type: 'render_frame', jobId, frame, slotIdx });
     }
   }
 
-  async function writeChunk(buf) {
-    if (aborted) return;
-    if (sock.write(buf)) return;
+  async function waitDrain() {
     await new Promise((resolve, reject) => {
       const onDrain = () => { sock.off('error', onErr); resolve(); };
       const onErr = (e) => { sock.off('drain', onDrain); reject(e); };
@@ -180,18 +286,28 @@ async function handleJobSocket(sock, cfg) {
       const hdr = Buffer.allocUnsafe(4);
       while (!aborted && buffered.has(nextToWrite)) {
         const f = nextToWrite;
-        const rgba = buffered.get(f);
+        const item = buffered.get(f);
         buffered.delete(f);
         nextToWrite += 1;
         hdr.writeUInt32LE(f, 0);
-        await writeChunk(hdr);
-        await writeChunk(rgba);
+        const payload = item.kind === 'slot'
+          ? shmView.subarray(item.slotIdx * frameBytes, (item.slotIdx + 1) * frameBytes)
+          : item.data;
+
+        sock.cork();
+        const ok1 = sock.write(hdr);
+        const ok2 = sock.write(payload);
+        sock.uncork();
+        if (!ok1 || !ok2) {
+          await waitDrain();
+        }
+        if (item.kind === 'slot') {
+          freeSlots.push(item.slotIdx);
+        }
         dispatch();
       }
       if (!aborted && nextToWrite >= frames) {
-        try {
-          sock.end();
-        } catch {}
+        try { sock.end(); } catch {}
         finishResolve();
       } else {
         dispatch();
@@ -223,9 +339,14 @@ async function handleJobSocket(sock, cfg) {
                 failJob(e);
                 return;
               }
-              if (msg.type === 'frame') {
+              if (msg.type === 'frame_slot') {
                 workerBusy[idx] = false;
-                buffered.set(msg.frame, new Uint8Array(msg.data));
+                buffered.set(msg.frame, { kind: 'slot', slotIdx: msg.slotIdx });
+                void drainFrames();
+                dispatch();
+              } else if (msg.type === 'frame') {
+                workerBusy[idx] = false;
+                buffered.set(msg.frame, { kind: 'buf', data: new Uint8Array(msg.data) });
                 void drainFrames();
                 dispatch();
               }
@@ -235,11 +356,14 @@ async function handleJobSocket(sock, cfg) {
               jobId,
               projectRoot,
               filmBundlePath,
+              filmBundleExplicit,
               width,
               height,
               fps,
               useGpu,
               clean,
+              shmBuffer: shmEntry ? shmEntry.sab : null,
+              frameBytes,
             });
           }),
       ),
@@ -259,7 +383,9 @@ async function boot() {
   }
 
   const server = net.createServer((sock) => {
-    sock.setNoDelay(true);
+    if (!listenSocketPath) {
+      sock.setNoDelay(true);
+    }
     let headerBuf = '';
     const onData = (chunk) => {
       headerBuf += chunk.toString('utf8');
@@ -291,23 +417,34 @@ async function boot() {
     sock.on('data', onData);
   });
 
-  server.listen(0, '127.0.0.1', () => {
-    const addr = server.address();
-    process.stdout.write(
-      JSON.stringify({
-        event: 'skia_pool_listening',
-        port: addr.port,
-        warm_workers: pool.length,
-      }) + '\n',
-    );
-  });
-
-  process.stdin.on('end', () => process.exit(0));
-  process.on('SIGTERM', () => process.exit(0));
-  process.on('SIGINT', () => process.exit(0));
+  if (listenSocketPath) {
+    cleanupSocketFile();
+    server.listen(listenSocketPath, () => {
+      process.stdout.write(
+        JSON.stringify({
+          event: 'skia_pool_listening',
+          socket: listenSocketPath,
+          transport: 'unix_socket_shm',
+          warm_workers: pool.length,
+        }) + '\n',
+      );
+    });
+  } else {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      process.stdout.write(
+        JSON.stringify({
+          event: 'skia_pool_listening',
+          port: addr.port,
+          transport: 'tcp_shm',
+          warm_workers: pool.length,
+        }) + '\n',
+      );
+    });
+  }
 }
 
 boot().catch((err) => {
   console.error('[skia-pool] fatal boot error:', err?.stack || String(err));
-  process.exit(1);
+  gracefulExit(1);
 });
