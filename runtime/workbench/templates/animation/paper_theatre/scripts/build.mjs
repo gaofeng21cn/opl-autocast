@@ -22,3 +22,23 @@ for (const { name, entry, outdir } of entries) {
     ...(name === "film" ? {} : { define: { __GALLERY__: "true" } }),
   });
 }
+
+// Optional split-bundle mode (`OPL_SPLIT_FILM_BUNDLE=1`) for light episode uploads to persistent warm workers.
+if (process.env.OPL_SPLIT_FILM_BUNDLE === "1" && existsSync("src/kit/index.ts") && existsSync("src/episode.ts")) {
+  await mkdir("dist", { recursive: true });
+  await build({
+    entryPoints: ["src/kit/index.ts"],
+    bundle: true,
+    format: "iife",
+    globalName: "__OPL_PAPER_THEATRE_KIT__",
+    target: "es2022",
+    outfile: "dist/kit.js",
+  });
+  await build({
+    entryPoints: ["src/episode.ts"],
+    bundle: true,
+    format: "iife",
+    target: "es2022",
+    outfile: "dist/episode.js",
+  });
+}

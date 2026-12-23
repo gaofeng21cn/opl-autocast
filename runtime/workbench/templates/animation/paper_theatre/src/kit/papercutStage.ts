@@ -125,6 +125,16 @@ const _PCS_GRAIN_CACHE_MAX = 64;
 const _pcsGrainCache = new Map<string, HTMLCanvasElement>();
 const _PCS_BG_CACHE_MAX = 16;
 const _pcsBgCache = new Map<string, HTMLCanvasElement>();
+const _PCS_TAPE_CACHE_MAX = 32;
+const _pcsTapeCache = new Map<string, HTMLCanvasElement>();
+const _PCS_HEADING_CACHE_MAX = 32;
+const _pcsHeadingCache = new Map<string, { canvas: HTMLCanvasElement; ox: number; oy: number; tw: number; bx: number; by: number; bh: number }>();
+const _PCS_CARD_CACHE_MAX = 64;
+const _pcsCardCache = new Map<string, HTMLCanvasElement>();
+
+function _pcsCanBlit(g: CanvasRenderingContext2D): boolean {
+  return typeof g.drawImage === 'function';
+}
 
 function _pcsMakeOffscreen(w: number, h: number): HTMLCanvasElement | null {
   try {
@@ -216,51 +226,83 @@ export function drawWashiTape(
   const g = c.stage.g;
   const prev = c.stage.tracking;
   c.stage.tracking = false;
+  const paintTape = (ctx: CanvasRenderingContext2D) => {
+    ctx.shadowColor = 'rgba(44,32,18,0.20)';
+    ctx.shadowBlur = 5;
+    ctx.shadowOffsetX = 1;
+    ctx.shadowOffsetY = 2;
+    ctx.beginPath();
+    const hw = w / 2;
+    const hh = h / 2;
+    const teeth = 5;
+    ctx.moveTo(-hw, -hh);
+    ctx.lineTo(hw, -hh);
+    for (let i = 1; i <= teeth; i++) {
+      const ty = -hh + (h * i) / teeth;
+      const tx = hw + (i % 2 === 1 ? 3.2 : -1.4);
+      ctx.lineTo(tx, ty);
+    }
+    ctx.lineTo(-hw, hh);
+    for (let i = teeth - 1; i >= 0; i--) {
+      const ty = -hh + (h * i) / teeth;
+      const tx = -hw - (i % 2 === 1 ? 3.2 : -1.4);
+      ctx.lineTo(tx, ty);
+    }
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(237,221,182,0.90)';
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.clip();
+    ctx.strokeStyle = stripe;
+    ctx.globalAlpha = 0.22;
+    ctx.lineWidth = 2.4;
+    for (let sx = -hw - 20; sx <= hw + 20; sx += 11) {
+      ctx.beginPath();
+      ctx.moveTo(sx, -hh - 4);
+      ctx.lineTo(sx + 10, hh + 4);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 0.35;
+    ctx.strokeStyle = 'rgba(255,252,242,0.7)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(-hw + 2, -hh + 1.5);
+    ctx.lineTo(hw - 2, -hh + 1.5);
+    ctx.stroke();
+  };
+
   g.save();
   g.translate(x, y);
   g.rotate(rot);
-  g.shadowColor = 'rgba(44,32,18,0.20)';
-  g.shadowBlur = 5;
-  g.shadowOffsetX = 1;
-  g.shadowOffsetY = 2;
-  g.beginPath();
-  const hw = w / 2;
-  const hh = h / 2;
-  const teeth = 5;
-  g.moveTo(-hw, -hh);
-  g.lineTo(hw, -hh);
-  for (let i = 1; i <= teeth; i++) {
-    const ty = -hh + (h * i) / teeth;
-    const tx = hw + (i % 2 === 1 ? 3.2 : -1.4);
-    g.lineTo(tx, ty);
+  if (_pcsCanBlit(g)) {
+    const pad = 12;
+    const cw = Math.ceil(w + pad * 2);
+    const ch = Math.ceil(h + pad * 2);
+    const key = `${Math.round(w)}x${Math.round(h)}:${stripe}`;
+    let tex = _pcsTapeCache.get(key);
+    if (!tex) {
+      const off = _pcsMakeOffscreen(cw, ch);
+      const ox = off?.getContext('2d');
+      if (off && ox) {
+        ox.save();
+        ox.translate(cw / 2, ch / 2);
+        paintTape(ox);
+        ox.restore();
+        _pcsLruSet(_pcsTapeCache, key, off, _PCS_TAPE_CACHE_MAX);
+        tex = off;
+      }
+    } else {
+      _pcsTapeCache.delete(key);
+      _pcsTapeCache.set(key, tex);
+    }
+    if (tex) {
+      g.drawImage(tex, -cw / 2, -ch / 2);
+      g.restore();
+      c.stage.tracking = prev;
+      return;
+    }
   }
-  g.lineTo(-hw, hh);
-  for (let i = teeth - 1; i >= 0; i--) {
-    const ty = -hh + (h * i) / teeth;
-    const tx = -hw - (i % 2 === 1 ? 3.2 : -1.4);
-    g.lineTo(tx, ty);
-  }
-  g.closePath();
-  g.fillStyle = 'rgba(237,221,182,0.90)';
-  g.fill();
-  g.shadowColor = 'transparent';
-  g.clip();
-  g.strokeStyle = stripe;
-  g.globalAlpha = 0.22;
-  g.lineWidth = 2.4;
-  for (let sx = -hw - 20; sx <= hw + 20; sx += 11) {
-    g.beginPath();
-    g.moveTo(sx, -hh - 4);
-    g.lineTo(sx + 10, hh + 4);
-    g.stroke();
-  }
-  g.globalAlpha = 0.35;
-  g.strokeStyle = 'rgba(255,252,242,0.7)';
-  g.lineWidth = 1;
-  g.beginPath();
-  g.moveTo(-hw + 2, -hh + 1.5);
-  g.lineTo(hw - 2, -hh + 1.5);
-  g.stroke();
+  paintTape(g);
   g.restore();
   c.stage.tracking = prev;
 }
@@ -297,6 +339,76 @@ export function withScreenSpace<T>(c: ShotContext, draw: () => T): T {
 export function drawPapercutHeading(c: ShotContext, title: string, owner = 'papercut_heading') {
   withScreenSpace(c, () => {
     const g = c.stage.g;
+    if (_pcsCanBlit(g)) {
+      let cached = _pcsHeadingCache.get(title);
+      if (!cached) {
+        const prev = c.stage.tracking;
+        c.stage.tracking = false;
+        g.save();
+        g.font = '700 24px "PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",sans-serif';
+        const tw = g.measureText(title).width;
+        g.restore();
+        const bx = 158;
+        const by = 20;
+        const bw = Math.ceil(tw) + 70;
+        const bh = 48;
+        const pad = 20;
+        const ox = bx - pad;
+        const oy = by - pad;
+        const cw = bw + pad * 2 + 8;
+        const ch = bh + pad * 2 + 8;
+        const off = _pcsMakeOffscreen(cw, ch);
+        const ctx = off?.getContext('2d');
+        if (off && ctx) {
+          ctx.save();
+          ctx.translate(-ox, -oy);
+          ctx.shadowColor = 'rgba(36,26,16,0.22)';
+          ctx.shadowBlur = 10;
+          ctx.shadowOffsetX = 2;
+          ctx.shadowOffsetY = 4;
+          roundRectPath(ctx, bx + 6, by + 5, bw, bh, 12);
+          ctx.fillStyle = '#d8b87a';
+          ctx.fill();
+          roundRectPath(ctx, bx, by, bw, bh, 12);
+          ctx.fillStyle = '#185549';
+          ctx.fill();
+          ctx.shadowColor = 'transparent';
+          ctx.strokeStyle = '#f5ebd4';
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(bx + 24, by + bh / 2, 5.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#ebc270';
+          ctx.fill();
+          ctx.strokeStyle = '#fff8e6';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.font = '700 24px "PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",sans-serif';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = '#fbf7ec';
+          ctx.fillText(title, bx + 42, by + bh / 2 + 0.5);
+          ctx.restore();
+          if (_pcsHeadingCache.size >= _PCS_HEADING_CACHE_MAX) {
+            const oldest = _pcsHeadingCache.keys().next().value;
+            if (oldest !== undefined) _pcsHeadingCache.delete(oldest);
+          }
+          cached = { canvas: off, ox, oy, tw, bx, by, bh };
+          _pcsHeadingCache.set(title, cached);
+        }
+        c.stage.tracking = prev;
+      } else {
+        _pcsHeadingCache.delete(title);
+        _pcsHeadingCache.set(title, cached);
+      }
+      if (cached) {
+        g.drawImage(cached.canvas, cached.ox, cached.oy);
+        if (c.stage.tracking) {
+          c.stage.bounds({ x: cached.bx + 42, y: cached.by + cached.bh / 2 - 12, w: cached.tw, h: 24, name: title }, 'text');
+        }
+        return;
+      }
+    }
     const prev = c.stage.tracking;
     c.stage.tracking = false;
     g.save();
@@ -306,7 +418,6 @@ export function drawPapercutHeading(c: ShotContext, title: string, owner = 'pape
     const by = 20;
     const bw = Math.ceil(tw) + 70;
     const bh = 48;
-    // Offset warm ochre cardstock backing tab
     g.shadowColor = 'rgba(36,26,16,0.22)';
     g.shadowBlur = 10;
     g.shadowOffsetX = 2;
@@ -314,7 +425,6 @@ export function drawPapercutHeading(c: ShotContext, title: string, owner = 'pape
     roundRectPath(g, bx + 6, by + 5, bw, bh, 12);
     g.fillStyle = '#d8b87a';
     g.fill();
-    // Foreground teal-pine cardstock ribbon
     roundRectPath(g, bx, by, bw, bh, 12);
     g.fillStyle = '#185549';
     g.fill();
@@ -322,7 +432,6 @@ export function drawPapercutHeading(c: ShotContext, title: string, owner = 'pape
     g.strokeStyle = '#f5ebd4';
     g.lineWidth = 1.8;
     g.stroke();
-    // Small gold paper brad pin
     g.beginPath();
     g.arc(bx + 24, by + bh / 2, 5.5, 0, Math.PI * 2);
     g.fillStyle = '#ebc270';
@@ -369,63 +478,102 @@ export function drawStackedCard(
   const r = opts.radius ?? 18;
   const hw = w / 2;
   const hh = h / 2;
+  const backColor = opts.backColor ?? '#c7dbd0';
+  const midColor = opts.midColor ?? '#ecdab7';
+  const faceColor = opts.faceColor ?? '#fcf7ea';
+  const borderColor = opts.borderColor ?? '#d6c8ad';
+  const cardSeed = opts.seed ?? 419;
+  const hasFold = Boolean(opts.drawCenterFold);
 
-  g.save();
-  g.rotate(-0.020);
-  g.shadowColor = 'rgba(40,30,18,0.16)';
-  g.shadowBlur = 10;
-  g.shadowOffsetX = 2;
-  g.shadowOffsetY = 5;
-  roundRectPath(g, -hw - 2, -hh - 2, w + 4, h + 4, r);
-  g.fillStyle = opts.backColor ?? '#c7dbd0';
-  g.fill();
-  g.shadowColor = 'transparent';
-  g.strokeStyle = '#f5efe0';
-  g.lineWidth = 2;
-  g.stroke();
-  g.restore();
+  const paintCardBody = (ctx: CanvasRenderingContext2D) => {
+    ctx.save();
+    ctx.rotate(-0.020);
+    ctx.shadowColor = 'rgba(40,30,18,0.16)';
+    ctx.shadowBlur = 10;
+    ctx.shadowOffsetX = 2;
+    ctx.shadowOffsetY = 5;
+    roundRectPath(ctx, -hw - 2, -hh - 2, w + 4, h + 4, r);
+    ctx.fillStyle = backColor;
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.strokeStyle = '#f5efe0';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.restore();
 
-  g.save();
-  g.rotate(0.012);
-  g.shadowColor = 'rgba(40,30,18,0.14)';
-  g.shadowBlur = 8;
-  g.shadowOffsetX = 1;
-  g.shadowOffsetY = 4;
-  roundRectPath(g, -hw, -hh, w, h, r);
-  g.fillStyle = opts.midColor ?? '#ecdab7';
-  g.fill();
-  g.restore();
+    ctx.save();
+    ctx.rotate(0.012);
+    ctx.shadowColor = 'rgba(40,30,18,0.14)';
+    ctx.shadowBlur = 8;
+    ctx.shadowOffsetX = 1;
+    ctx.shadowOffsetY = 4;
+    roundRectPath(ctx, -hw, -hh, w, h, r);
+    ctx.fillStyle = midColor;
+    ctx.fill();
+    ctx.restore();
 
-  g.save();
-  g.shadowColor = 'rgba(36,26,14,0.24)';
-  g.shadowBlur = 14;
-  g.shadowOffsetX = 2;
-  g.shadowOffsetY = 6;
-  roundRectPath(g, -hw, -hh, w, h, r);
-  g.fillStyle = opts.faceColor ?? '#fcf7ea';
-  g.fill();
-  g.shadowColor = 'transparent';
-  g.strokeStyle = opts.borderColor ?? '#d6c8ad';
-  g.lineWidth = 2.5;
-  g.stroke();
+    ctx.save();
+    ctx.shadowColor = 'rgba(36,26,14,0.24)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetX = 2;
+    ctx.shadowOffsetY = 6;
+    roundRectPath(ctx, -hw, -hh, w, h, r);
+    ctx.fillStyle = faceColor;
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
 
-  roundRectPath(g, -hw + 12, -hh + 12, w - 24, h - 24, Math.max(8, r - 5));
-  g.setLineDash([7, 6]);
-  g.strokeStyle = 'rgba(176,158,128,0.45)';
-  g.lineWidth = 1.4;
-  g.stroke();
-  g.setLineDash([]);
-  fillPaperGrain(g, -hw + 8, -hh + 8, w - 16, h - 16, opts.seed ?? 419, 150, 0.05);
+    roundRectPath(ctx, -hw + 12, -hh + 12, w - 24, h - 24, Math.max(8, r - 5));
+    ctx.setLineDash([7, 6]);
+    ctx.strokeStyle = 'rgba(176,158,128,0.45)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    fillPaperGrain(ctx, -hw + 8, -hh + 8, w - 16, h - 16, cardSeed, 150, 0.05);
 
-  if (opts.drawCenterFold) {
-    const foldGrad = g.createLinearGradient(-16, 0, 16, 0);
-    foldGrad.addColorStop(0, 'rgba(140,122,94,0)');
-    foldGrad.addColorStop(0.5, 'rgba(120,100,72,0.15)');
-    foldGrad.addColorStop(1, 'rgba(255,252,244,0.35)');
-    g.fillStyle = foldGrad;
-    g.fillRect(-16, -hh + 12, 32, h - 24);
+    if (hasFold) {
+      const foldGrad = ctx.createLinearGradient(-16, 0, 16, 0);
+      foldGrad.addColorStop(0, 'rgba(140,122,94,0)');
+      foldGrad.addColorStop(0.5, 'rgba(120,100,72,0.15)');
+      foldGrad.addColorStop(1, 'rgba(255,252,244,0.35)');
+      ctx.fillStyle = foldGrad;
+      ctx.fillRect(-16, -hh + 12, 32, h - 24);
+    }
+    ctx.restore();
+  };
+
+  let blitted = false;
+  if (_pcsCanBlit(g) && w <= 1400 && h <= 800) {
+    const pad = 28;
+    const cw = Math.ceil(w + pad * 2);
+    const ch = Math.ceil(h + pad * 2);
+    const key = `${Math.round(w)}x${Math.round(h)}:${r}:${backColor}:${midColor}:${faceColor}:${borderColor}:${cardSeed}:${hasFold ? 1 : 0}`;
+    let tex = _pcsCardCache.get(key);
+    if (!tex) {
+      const off = _pcsMakeOffscreen(cw, ch);
+      const ctx = off?.getContext('2d');
+      if (off && ctx) {
+        ctx.save();
+        ctx.translate(cw / 2, ch / 2);
+        paintCardBody(ctx);
+        ctx.restore();
+        _pcsLruSet(_pcsCardCache, key, off, _PCS_CARD_CACHE_MAX);
+        tex = off;
+      }
+    } else {
+      _pcsCardCache.delete(key);
+      _pcsCardCache.set(key, tex);
+    }
+    if (tex) {
+      g.drawImage(tex, -cw / 2, -ch / 2);
+      blitted = true;
+    }
   }
-  g.restore();
+  if (!blitted) {
+    paintCardBody(g);
+  }
 
   c.stage.tracking = prevTrack;
   c.stage.bounds({ x: -hw, y: -hh, w, h, name });
@@ -638,6 +786,7 @@ export function drawPapercutTableStage(
   // Screen-pinned bottom dark walnut cardstock desk apron (y=558..720+) guaranteeing
   // crisp white captions and zero bottom blank strip under any shot camera.
   withScreenSpace(c, () => {
+    (c.stage as unknown as { hasDarkWalnutApron?: boolean }).hasDarkWalnutApron = true;
     _renderCachedLayer(g, 'table-apron:walnut', -160, -80, 1600, 880, (ctx) => {
       ctx.save();
       ctx.save();
@@ -701,6 +850,7 @@ export function drawPapercutRadialBackdrop(
   });
 
   withScreenSpace(c, () => {
+    (c.stage as unknown as { hasDarkWalnutApron?: boolean }).hasDarkWalnutApron = true;
     _renderCachedLayer(g, 'radial-apron:walnut', -160, 100, 1600, 690, (ctx) => {
       ctx.save();
       ctx.strokeStyle = 'rgba(255,243,216,0.16)';
