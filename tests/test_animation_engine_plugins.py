@@ -94,19 +94,67 @@ class AnimationEnginePluginTests(unittest.TestCase):
 
     def test_v2_pilot_configs_and_versions(self) -> None:
         engines = discover_engines(probe_runtime=False)
-        for eid in ("motion_editorial", "manim_mechanism", "three_npr_3d"):
+        self.assertEqual(engines["motion_editorial"]["semver"], "2.1.0")
+        for eid in ("manim_mechanism", "three_npr_3d"):
             self.assertEqual(engines[eid]["semver"], "2.0.0")
+
+        # Compliance: hand-drawn world polygons MUST stay deleted from motion_editorial
+        self.assertFalse((REPO_ROOT / "runtime/engines/motion_editorial/world_geo.mjs").exists())
+        for js_file in (REPO_ROOT / "runtime/engines/motion_editorial").glob("*.mjs"):
+            src = js_file.read_text(encoding="utf-8")
+            self.assertNotIn("LAND_POLYGONS", src, f"{js_file.name} leaked hand-drawn landmasses")
+            self.assertNotIn("PORTUGAL_POLYGON", src, f"{js_file.name} leaked hand-drawn polygon")
+        # Compliance: official_standard_map enforces GS(YYYY)NNN号 fail-closed check
+        app_src = (REPO_ROOT / "runtime/engines/motion_editorial/apparatus.mjs").read_text(encoding="utf-8")
+        self.assertIn("GS_APPROVAL_RE", app_src)
+        self.assertIn("official_standard_map requires valid approval_number", app_src)
+
+        # Hybrid inset compositor MUST use crop + vstack (physically zero leak), never alpha fade over [bg]
+        hybrid_src = (REPO_ROOT / "runtime/workbench/scripts/render_hybrid_episode.py").read_text(encoding="utf-8")
+        self.assertIn("vstack=inputs=2", hybrid_src)
+        self.assertIn("crop={width}:{apron_h}:0:{render_h}", hybrid_src)
+        self.assertNotIn("fade=t=out", hybrid_src)
+        self.assertNotIn("overlay=0:0", hybrid_src)
 
         deck_path = REPO_ROOT / "runtime/engines/demos/track_a_cha_vs_tea_deck.json"
         deck = json.loads(deck_path.read_text(encoding="utf-8"))
         self.assertEqual(len(deck["scenes"]), 8)
         self.assertAlmostEqual(deck["scenes"][-1]["t_end"], 121.125, places=3)
+        for s in deck["scenes"]:
+            self.assertNotIn(s.get("kind"), ("geo_route_map", "magic_move_focus"))
+        self.assertEqual(sum(1 for s in deck["scenes"] if s.get("kind") == "schematic_route_map"), 4)
 
         track_b = REPO_ROOT / "runtime/engines/demos/track_b_drmie_caffeine_hybrid_v3.json"
         res_b = validate(track_b)
         self.assertEqual(res_b["status"], "passed", res_b.get("errors"))
         self.assertEqual(res_b["schema"], "autocast_storyboard/v3")
         self.assertEqual(res_b["shots"], 6)
+
+    def test_official_standard_map_fails_closed_without_gs_number(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg.json"
+            cfg.write_text(json.dumps({
+                "width": 320, "height": 180, "fps": 24, "frames": 1,
+                "workbench_dir": str(REPO_ROOT / "runtime/workbench"),
+                "engine_params": {
+                    "scene_deck": {
+                        "scenes": [{
+                            "id": "bad_map",
+                            "kind": "official_standard_map",
+                            "t_start": 0.0,
+                            "t_end": 1.0,
+                            "approval_number": "INVALID-123",
+                        }]
+                    }
+                }
+            }), encoding="utf-8")
+            proc = subprocess.run(
+                ["node", str(REPO_ROOT / "runtime/engines/motion_editorial/producer.mjs"), str(cfg)],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("approval_number", proc.stderr)
 
 
 if __name__ == "__main__":

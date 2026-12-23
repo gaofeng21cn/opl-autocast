@@ -1,7 +1,7 @@
-// Data-driven reusable editorial apparatus library for `motion_editorial` v2.0.0.
-// Supports 6 declarative scene types, 3 color themes, and Verbatim SRT bilingual subtitle bar.
+// Data-driven reusable editorial apparatus library for `motion_editorial` v2.1.0.
+// Supports declarative scene types, 3 color themes, compliant zero-coastline schematic route diagrams,
+// fail-closed official standard map plates (with GS approval watermark), and Verbatim SRT bilingual subtitle bar.
 import fs from 'node:fs';
-import { LAND_POLYGONS, PORTUGAL_POLYGON, createProjector } from './world_geo.mjs';
 
 export const FONT = '"PingFang SC", "Hiragino Sans GB", "Heiti SC", "STHeiti", sans-serif';
 
@@ -362,7 +362,8 @@ function renderTitleHook(ctx, rc, scene, theme, W, H, localT, dur, inset) {
     const cx = W / 2 - totalW / 2 + i * 168 + 8;
     ctx.save();
     ctx.globalAlpha = cp;
-    drawCard(ctx, rc, cx, chipY + (1 - cp) * 18, 152, 42, theme, 30 + i, theme.cardAlt, i % 2 === 0 ? theme.routeLand : theme.routeSea, 2);
+    const chipStroke = /tea|thé|tee|teh|\bte\b/i.test(String(c)) ? theme.routeSea : theme.routeLand;
+    drawCard(ctx, rc, cx, chipY + (1 - cp) * 18, 152, 42, theme, 30 + i, theme.cardAlt, chipStroke, 2);
     ctx.font = `700 16px ${FONT}`;
     ctx.fillStyle = theme.ink;
     ctx.textAlign = 'center';
@@ -421,118 +422,372 @@ function renderConceptFlow(ctx, rc, scene, theme, W, H, localT, dur, inset) {
   });
 }
 
-// 3. geo_route_map
-function renderGeoRouteMap(ctx, rc, scene, theme, W, H, localT, dur, inset) {
+// 3. schematic_route_map (Zero-coastline, zero-border Beck/transit-style corridor diagram)
+//    Strictly contains NO continental polygons, NO coastlines, and NO national boundaries.
+function toneColor(theme, tone) {
+  if (tone === 'sea') return theme.routeSea;
+  if (tone === 'alert') return '#DC2626';
+  if (tone === 'gold') return theme.gold;
+  return theme.routeLand;
+}
+
+function drawRoundedPolyline(ctx, pts, radius = 22) {
+  if (pts.length < 2) return;
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const l1 = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+    const l2 = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+    const r = Math.min(radius, l1 * 0.42, l2 * 0.42);
+    if (r < 2) {
+      ctx.lineTo(p1[0], p1[1]);
+    } else {
+      ctx.arcTo(p1[0], p1[1], p2[0], p2[1], r);
+    }
+  }
+  const last = pts[pts.length - 1];
+  ctx.lineTo(last[0], last[1]);
+}
+
+function samplePolylineAt(pts, tNorm) {
+  if (pts.length < 2) return pts[0] || [0, 0];
+  const segLens = [];
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const l = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    segLens.push(l);
+    total += l;
+  }
+  const target = total * clamp01(tNorm);
+  let acc = 0;
+  for (let i = 0; i < segLens.length; i++) {
+    if (acc + segLens[i] >= target || i === segLens.length - 1) {
+      const f = segLens[i] > 0 ? clamp01((target - acc) / segLens[i]) : 0;
+      return [lerp(pts[i][0], pts[i + 1][0], f), lerp(pts[i][1], pts[i + 1][1], f)];
+    }
+    acc += segLens[i];
+  }
+  return pts[pts.length - 1];
+}
+
+function normalizeLegacyGeoToSchematic(scene) {
+  const routes = scene.routes || [];
+  const labels = scene.labels || [];
+  const allCoords = [];
+  for (const rt of routes) for (const c of (rt.coords || [])) allCoords.push(c);
+  for (const lb of labels) if (typeof lb.lon === 'number' && typeof lb.lat === 'number') allCoords.push([lb.lon, lb.lat]);
+  let minLo = Infinity, maxLo = -Infinity, minLa = Infinity, maxLa = -Infinity;
+  for (const [lo, la] of allCoords) {
+    minLo = Math.min(minLo, lo); maxLo = Math.max(maxLo, lo);
+    minLa = Math.min(minLa, la); maxLa = Math.max(maxLa, la);
+  }
+  const loSpan = Math.max(1, maxLo - minLo);
+  const laSpan = Math.max(1, maxLa - minLa);
+  const norm = (lo, la) => [
+    0.10 + ((lo - minLo) / loSpan) * 0.80,
+    0.16 + ((maxLa - la) / laSpan) * 0.68,
+  ];
+  return {
+    corridors: routes.map((rt) => ({
+      tone: rt.tone,
+      start: rt.start,
+      end: rt.end,
+      width: rt.width,
+      dashed: rt.dashed,
+      points: (rt.coords || []).map(([lo, la]) => norm(lo, la)),
+    })),
+    nodes: labels.map((lb) => {
+      const [nx, ny] = norm(lb.lon ?? 0, lb.lat ?? 0);
+      return {
+        x: nx,
+        y: ny,
+        title: lb.text || '',
+        sub: lb.sub || '',
+        tone: lb.tone,
+        at: lb.at,
+        dx: lb.dx,
+        dy: lb.dy,
+        align: lb.align,
+      };
+    }),
+  };
+}
+
+function renderSchematicRouteMap(ctx, rc, scene, theme, W, H, localT, dur, inset) {
   drawHeader(ctx, scene, theme, localT, inset);
   const mx = 52;
-  const my = inset ? 116 : 138;
+  const my = inset ? 116 : 136;
   const mw = W - 104;
-  const mh = inset ? 404 : 434;
-  const view = scene.view || 'eurasia';
-  const proj = createProjector(view, mx, my, mw, mh);
+  const mh = inset ? 404 : 436;
+  const panelBg = theme.id === 'editorial_ivory' ? '#FAF6EC' : theme.id === 'papercut_inset' ? '#F7F3E7' : '#101B30';
+  const railGridCol = theme.id === 'midnight_slate' ? 'rgba(148,163,184,0.10)' : 'rgba(27,42,74,0.06)';
+  const toXY = ([nx, ny]) => [mx + nx * mw, my + ny * mh];
 
-  // Map sea panel
-  drawCard(ctx, rc, mx, my, mw, mh, theme, 80, theme.sea, theme.cardStroke, 2.5);
+  // Clean editorial schematic board (no coastlines, no continents, no borders)
+  drawCard(ctx, rc, mx, my, mw, mh, theme, 80, panelBg, theme.cardStroke, 2.5);
   ctx.save();
   ctx.beginPath();
   ctx.rect(mx + 2, my + 2, mw - 4, mh - 4);
   ctx.clip();
 
-  // Subtle lat/lon graticule
-  ctx.strokeStyle = theme.id === 'editorial_ivory' ? 'rgba(27,42,74,0.08)' : 'rgba(148,163,184,0.08)';
+  // Subtle architectural drafting grid
+  ctx.strokeStyle = railGridCol;
   ctx.lineWidth = 1;
-  for (let gx = 1; gx < 8; gx++) {
-    const px = mx + (mw * gx) / 8;
+  for (let gx = 1; gx < 12; gx++) {
+    const px = mx + (mw * gx) / 12;
     ctx.beginPath(); ctx.moveTo(px, my); ctx.lineTo(px, my + mh); ctx.stroke();
   }
-  for (let gy = 1; gy < 5; gy++) {
-    const py = my + (mh * gy) / 5;
+  for (let gy = 1; gy < 8; gy++) {
+    const py = my + (mh * gy) / 8;
     ctx.beginPath(); ctx.moveTo(mx, py); ctx.lineTo(mx + mw, py); ctx.stroke();
   }
 
-  // Draw landmasses
-  ctx.fillStyle = theme.land;
-  ctx.strokeStyle = theme.landStroke;
-  ctx.lineWidth = 1.6;
-  for (const poly of LAND_POLYGONS) {
+  // Soft rounded schematic zone plates (pure abstract typography zones, never geographic shapes)
+  const zones = scene.zones || [];
+  for (let zi = 0; zi < zones.length; zi++) {
+    const z = zones[zi];
+    const zp = easeOutCubic((localT - Number(z.at ?? 0.1)) / 0.55);
+    if (zp <= 0.02) continue;
+    const zx = mx + Number(z.x ?? 0.05) * mw;
+    const zy = my + Number(z.y ?? 0.08) * mh;
+    const zw = Number(z.w ?? 0.30) * mw;
+    const zh = Number(z.h ?? 0.30) * mh;
+    const col = toneColor(theme, z.tone);
+    ctx.save();
+    ctx.globalAlpha = zp;
+    ctx.fillStyle = z.fill || (z.tone === 'sea' ? 'rgba(3,105,161,0.08)' : z.tone === 'alert' ? 'rgba(220,38,38,0.08)' : 'rgba(194,65,12,0.08)');
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([7, 5]);
     ctx.beginPath();
-    poly.forEach(([lo, la], idx) => {
-      const [px, py] = proj(lo, la);
-      if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-    });
-    ctx.closePath();
+    ctx.roundRect(zx, zy, zw, zh, 18);
     ctx.fill();
     ctx.stroke();
+    ctx.setLineDash([]);
+    if (z.label) {
+      ctx.font = `800 13px ${FONT}`;
+      ctx.fillStyle = col;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(z.label, zx + 14, zy + 10);
+    }
+    ctx.restore();
   }
 
-  // Highlight Portugal when requested (clean delicate outline polygon with soft crimson tint)
-  if (scene.highlight_portugal) {
+  // Abstract compass/orientation markers (pure typographic legend)
+  const compassLabels = scene.axis_labels || { w: '西 ←', e: '→ 东', n: '↑ 北', s: '↓ 南' };
+  ctx.save();
+  ctx.font = `700 12px ${FONT}`;
+  ctx.fillStyle = theme.muted;
+  ctx.globalAlpha = 0.72;
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(compassLabels.w || '', mx + 14, my + mh / 2);
+  ctx.textAlign = 'right';
+  ctx.fillText(compassLabels.e || '', mx + mw - 14, my + mh / 2);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.fillText(compassLabels.n || '', mx + mw / 2, my + 10);
+  ctx.textBaseline = 'bottom';
+  ctx.fillText(compassLabels.s || '', mx + mw / 2, my + mh - 10);
+  ctx.restore();
+
+  // Compliance badge explicitly noting schematic diagram (non-geographic topology)
+  ctx.save();
+  const badgeText = scene.diagram_badge || '抽象传播拓扑示意图（非地理疆界地图）';
+  ctx.font = `700 11px ${FONT}`;
+  const btw = ctx.measureText(badgeText).width + 18;
+  ctx.fillStyle = theme.id === 'midnight_slate' ? 'rgba(15,23,42,0.82)' : 'rgba(255,253,247,0.90)';
+  ctx.strokeStyle = theme.cardStroke;
+  ctx.globalAlpha = 0.85;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(mx + 14, my + mh - 32, btw, 22, 6);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = theme.muted;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(badgeText, mx + 23, my + mh - 21);
+  ctx.restore();
+
+  // Determine corridors & nodes (native schematic or auto-normalized fallback from legacy coords)
+  const fallback = (!scene.corridors && !scene.nodes && (scene.routes || scene.labels))
+    ? normalizeLegacyGeoToSchematic(scene)
+    : null;
+  const corridors = scene.corridors || (fallback ? fallback.corridors : []);
+  const nodes = scene.nodes || (fallback ? fallback.nodes : []);
+
+  // Underlay tracks (soft transit ghost rails for instant Beck-map structure readability)
+  for (const rt of corridors) {
+    const pts = (rt.points || []).map(toXY);
+    if (pts.length < 2) continue;
     ctx.save();
-    ctx.fillStyle = 'rgba(220, 38, 38, 0.72)';
-    ctx.strokeStyle = '#FFFDF8';
-    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = theme.id === 'midnight_slate' ? 'rgba(148,163,184,0.16)' : 'rgba(27,42,74,0.09)';
+    ctx.lineWidth = (rt.width || 9) + 5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
     ctx.beginPath();
-    PORTUGAL_POLYGON.forEach(([lo, la], idx) => {
-      const [px, py] = proj(lo, la);
-      if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-    });
-    ctx.closePath();
-    ctx.fill();
+    drawRoundedPolyline(ctx, pts, 24);
     ctx.stroke();
     ctx.restore();
   }
 
-  // Animated routes
-  const routes = scene.routes || [];
-  for (const rt of routes) {
+  // Animated transit corridors with glowing travelling pulse dot
+  for (let ri = 0; ri < corridors.length; ri++) {
+    const rt = corridors[ri];
     const rStart = Number(rt.start ?? 0);
     const rEnd = Number(rt.end ?? Math.max(1.5, dur * 0.72));
-    const prog = clamp01((localT - rStart) / Math.max(0.2, rEnd - rStart));
-    const pts = (rt.coords || []).map(([lo, la]) => proj(lo, la));
-    const col = rt.tone === 'sea' ? theme.routeSea : rt.tone === 'alert' ? '#DC2626' : theme.routeLand;
-    const dash = rt.dashed ? [10, 7] : [];
-    const head = drawPartialPolyline(ctx, pts, prog, col, rt.width || 5, dash);
-    if (head && prog > 0.02 && prog < 0.99) {
+    const prog = easeInOut(clamp01((localT - rStart) / Math.max(0.25, rEnd - rStart)));
+    const pts = (rt.points || []).map(toXY);
+    const col = toneColor(theme, rt.tone);
+    const dash = rt.dashed ? [12, 8] : [];
+    const lw = Number(rt.width || 9);
+
+    if (prog > 0.01) {
+      // Crisp white casing gives signature Beck metro-line depth
+      drawPartialPolyline(ctx, pts, prog, theme.id === 'midnight_slate' ? '#0D1526' : '#FFFDF8', lw + 4, []);
+      const head = drawPartialPolyline(ctx, pts, prog, col, lw, dash);
+      if (head && prog > 0.02 && prog < 0.99) {
+        ctx.save();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(head[0], head[1], 8.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+      // Continuous ambient pulse along completed corridor so frame stays lively
+      if (prog >= 0.99) {
+        const cycle = ((localT - rEnd) * 0.28 + ri * 0.37) % 1;
+        const pxy = samplePolylineAt(pts, cycle);
+        ctx.save();
+        ctx.fillStyle = col;
+        ctx.globalAlpha = 0.26;
+        ctx.beginPath();
+        ctx.arc(pxy[0], pxy[1], 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 0.95;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(pxy[0], pxy[1], 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // Optional inline route label pill along midpoint
+    if (rt.label && prog > 0.52) {
+      const lp = easeOutCubic((prog - 0.52) / 0.48);
+      const mid = samplePolylineAt(pts, Number(rt.label_at ?? 0.5));
       ctx.save();
-      ctx.fillStyle = '#FFFFFF';
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 3;
+      ctx.globalAlpha = lp;
+      ctx.font = `800 12px ${FONT}`;
+      const tw = ctx.measureText(rt.label).width + 18;
+      ctx.fillStyle = col;
       ctx.beginPath();
-      ctx.arc(head[0], head[1], 7, 0, Math.PI * 2);
+      ctx.roundRect(mid[0] - tw / 2, mid[1] - 12 + Number(rt.label_dy ?? -18), tw, 24, 12);
       ctx.fill();
-      ctx.stroke();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(rt.label, mid[0], mid[1] + Number(rt.label_dy ?? -18));
       ctx.restore();
     }
   }
 
-  // Timed city/word labels
-  const labels = scene.labels || [];
-  for (const lb of labels) {
-    const lp = clamp01((localT - Number(lb.at ?? 0.3)) / 0.45);
+  // Station nodes & typographic badges
+  for (let ni = 0; ni < nodes.length; ni++) {
+    const nd = nodes[ni];
+    const lp = clamp01((localT - Number(nd.at ?? 0.3)) / 0.45);
     if (lp <= 0.02) continue;
-    const [px, py] = proj(lb.lon, lb.lat);
-    const col = lb.tone === 'sea' ? theme.routeSea : lb.tone === 'alert' ? '#DC2626' : theme.routeLand;
+    const [px, py] = toXY([nd.x, nd.y]);
+    const col = toneColor(theme, nd.tone);
+    const isHub = Boolean(nd.hub);
+    const isHi = Boolean(nd.highlight);
+    const r = isHub ? 13 : isHi ? 12 : 9;
+
     ctx.save();
     ctx.globalAlpha = easeOutCubic(lp);
-    ctx.fillStyle = col;
-    ctx.beginPath();
-    ctx.arc(px, py, 6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#FFFFFF';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-    const ox = Number(lb.dx ?? 12);
-    const oy = Number(lb.dy ?? -24);
+
+    // Animated pulse ring for origin hubs and highlight exceptions
+    if (isHi || isHub) {
+      const pulse = (Math.sin(localT * 3.8 + ni) + 1) * 0.5;
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = easeOutCubic(lp) * (0.28 + pulse * 0.32);
+      ctx.lineWidth = isHi ? 3.5 : 2.5;
+      ctx.beginPath();
+      ctx.arc(px, py, r + 6 + pulse * 9, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Leader line + station info card
+    const ox = Number(nd.dx ?? 18);
+    const oy = Number(nd.dy ?? -34);
     ctx.strokeStyle = col;
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(px, py);
     ctx.lineTo(px + ox, py + oy);
     ctx.stroke();
-    const boxBg = theme.id === 'editorial_ivory' || theme.id === 'papercut_inset' ? 'rgba(255,253,247,0.96)' : 'rgba(15,23,42,0.92)';
-    drawTextBox(ctx, px + ox, py + oy, lb.text, lb.sub || '', col, boxBg, theme.ink, lb.align || 'left', { x: mx, y: my, w: mw, h: mh });
+
+    // Station disc (classic Beck white-core interchange ring)
+    ctx.fillStyle = isHi ? col : '#FFFFFF';
+    ctx.strokeStyle = isHi ? '#FFFFFF' : col;
+    ctx.lineWidth = isHub ? 4.5 : 3.5;
+    ctx.beginPath();
+    ctx.arc(px, py, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    if (isHub && !isHi) {
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const boxBg = theme.id === 'editorial_ivory' || theme.id === 'papercut_inset' ? 'rgba(255,253,247,0.97)' : 'rgba(15,23,42,0.94)';
+    const titleStr = nd.title || nd.text || '';
+    const subStr = nd.sub || '';
+    drawTextBox(ctx, px + ox, py + oy, titleStr, subStr, col, boxBg, theme.ink, nd.align || 'left', { x: mx, y: my, w: mw, h: mh - 28 });
     ctx.restore();
   }
+
+  // Optional legend strip in top-right corner
+  const legend = scene.legend || [];
+  if (legend.length) {
+    ctx.save();
+    let lx = mx + mw - 18;
+    const ly = my + 24;
+    for (let i = legend.length - 1; i >= 0; i--) {
+      const item = legend[i];
+      const col = toneColor(theme, item.tone);
+      ctx.font = `700 12px ${FONT}`;
+      const tw = ctx.measureText(item.text || '').width;
+      const pw = tw + 34;
+      lx -= pw;
+      ctx.fillStyle = theme.id === 'midnight_slate' ? 'rgba(15,23,42,0.88)' : 'rgba(255,253,247,0.92)';
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.roundRect(lx, ly - 12, pw, 24, 12);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = col;
+      ctx.fillRect(lx + 9, ly - 2.5, 14, 5);
+      ctx.fillStyle = theme.ink;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(item.text || '', lx + 28, ly);
+      lx -= 10;
+    }
+    ctx.restore();
+  }
+
   ctx.restore();
 
   // Floating evidence callout card (if provided)
@@ -540,22 +795,103 @@ function renderGeoRouteMap(ctx, rc, scene, theme, W, H, localT, dur, inset) {
     const c = scene.callout;
     const cp = easeOutCubic((localT - Number(c.at ?? 0.8)) / 0.5);
     if (cp > 0.02) {
-      const cw = Number(c.w || 320);
-      const ch = Number(c.h || 108);
+      const cw = Number(c.w || 330);
+      const ch = Number(c.h || 104);
       const cx = c.pos === 'left' ? mx + 20 : mx + mw - cw - 20;
       const cy = my + mh - ch - 20;
+      const cCol = toneColor(theme, c.tone);
       ctx.save();
       ctx.globalAlpha = cp;
-      drawCard(ctx, rc, cx, cy, cw, ch, theme, 99, theme.card, c.tone === 'alert' ? '#DC2626' : c.tone === 'sea' ? theme.routeSea : theme.routeLand, 2.5);
+      drawCard(ctx, rc, cx, cy, cw, ch, theme, 99, theme.card, cCol, 2.5);
       ctx.font = `800 18px ${FONT}`;
-      ctx.fillStyle = c.tone === 'alert' ? '#DC2626' : c.tone === 'sea' ? theme.routeSea : theme.routeLand;
-      ctx.fillText(c.title || '', cx + 18, cy + 32);
+      ctx.fillStyle = cCol;
+      ctx.fillText(c.title || '', cx + 18, cy + 30);
       ctx.font = `600 15px ${FONT}`;
       ctx.fillStyle = theme.ink;
       const lines = String(c.body || '').split('\n');
-      lines.forEach((ln, li) => ctx.fillText(ln, cx + 18, cy + 62 + li * 23));
+      lines.forEach((ln, li) => ctx.fillText(ln, cx + 18, cy + 59 + li * 23));
       ctx.restore();
     }
+  }
+}
+
+// 3b. official_standard_map (Fail-closed unmodified GS-approved base map plate)
+//     Never crops, recolors, or draws over the official base map; places all callouts strictly outside.
+export const GS_APPROVAL_RE = /^GS\(\d{4}\)\d+号$/;
+
+function renderOfficialStandardMap(ctx, rc, scene, theme, W, H, localT, dur, inset) {
+  const approval = String(scene.approval_number || '').trim();
+  if (!GS_APPROVAL_RE.test(approval)) {
+    throw new Error(`official_standard_map requires valid approval_number matching /^GS\\(\\d{4}\\)\\d+号$/, got ${JSON.stringify(approval)}`);
+  }
+  const mapImg = scene._loadedMapImg;
+  if (!mapImg) {
+    throw new Error(`official_standard_map requires a valid loaded standard_map_image file (got ${JSON.stringify(scene.standard_map_image || '')})`);
+  }
+
+  drawHeader(ctx, scene, theme, localT, inset);
+  const mx = 52;
+  const my = inset ? 116 : 136;
+  const totalW = W - 104;
+  const mh = inset ? 404 : 436;
+  const hasNotes = Array.isArray(scene.notes) && scene.notes.length > 0;
+  const mapPaneW = hasNotes ? Math.round(totalW * 0.67) : totalW;
+
+  // Unmodified full-frame standard map plate (aspect-fit contain, zero cropping!)
+  drawCard(ctx, rc, mx, my, mapPaneW, mh, theme, 88, '#FFFFFF', theme.cardStroke, 2.5);
+  const pad = 14;
+  const innerW = mapPaneW - pad * 2;
+  const innerH = mh - pad * 2 - 28;
+  const scale = Math.min(innerW / mapImg.width, innerH / mapImg.height);
+  const dw = mapImg.width * scale;
+  const dh = mapImg.height * scale;
+  const dx = mx + pad + (innerW - dw) / 2;
+  const dy = my + pad + (innerH - dh) / 2;
+  ctx.drawImage(mapImg, dx, dy, dw, dh);
+
+  // Mandatory bottom-right GS approval attribution strip (strictly outside map pixels)
+  const attr = `官方标准底图（未裁切修改） · 审图号：${approval}`;
+  ctx.save();
+  ctx.font = `700 13px ${FONT}`;
+  ctx.fillStyle = theme.cardAlt;
+  ctx.fillRect(mx + 2, my + mh - 30, mapPaneW - 4, 28);
+  ctx.fillStyle = theme.ink;
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(attr, mx + mapPaneW - 14, my + mh - 16);
+  ctx.restore();
+
+  // Separate side commentary rail (never overlaps the official base map)
+  if (hasNotes) {
+    const nx = mx + mapPaneW + 22;
+    const nw = totalW - mapPaneW - 22;
+    drawCard(ctx, rc, nx, my, nw, mh, theme, 94, theme.card, theme.cardStroke, 2.2);
+    ctx.save();
+    ctx.font = `800 18px ${FONT}`;
+    ctx.fillStyle = theme.accent;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(scene.notes_title || '图面导读', nx + 20, my + 20);
+    let cy = my + 62;
+    scene.notes.forEach((n, idx) => {
+      const np = easeOutCubic((localT - idx * 0.45) / 0.45);
+      if (np <= 0.02) return;
+      ctx.save();
+      ctx.globalAlpha = np;
+      ctx.font = `800 16px ${FONT}`;
+      ctx.fillStyle = theme.ink;
+      ctx.fillText(String(n.title || n), nx + 20, cy, nw - 40);
+      cy += 26;
+      if (n.body) {
+        ctx.font = `600 14px ${FONT}`;
+        ctx.fillStyle = theme.muted;
+        ctx.fillText(String(n.body), nx + 20, cy, nw - 40);
+        cy += 26;
+      }
+      cy += 14;
+      ctx.restore();
+    });
+    ctx.restore();
   }
 }
 
@@ -640,16 +976,19 @@ function renderSplitCompare(ctx, rc, scene, theme, W, H, localT, dur, inset) {
       const iy = topY + (1 - p) * 20 + 102 + ii * 74;
       ctx.save();
       ctx.globalAlpha = p * ip;
+      const kStr = it.k || '•';
       ctx.fillStyle = toneCol;
-      ctx.font = `900 19px ${FONT}`;
-      ctx.fillText(it.k || '•', cx + 22, iy);
+      ctx.font = `900 18px ${FONT}`;
+      const kw = ctx.measureText(kStr).width;
+      ctx.fillText(kStr, cx + 22, iy);
+      const labelX = cx + Math.max(176, Math.round(22 + kw + 24));
       ctx.fillStyle = theme.ink;
       ctx.font = `800 19px ${FONT}`;
-      ctx.fillText(it.label || '', cx + 166, iy);
+      ctx.fillText(it.label || '', labelX, iy, cx + colW - labelX - 18);
       if (it.sub) {
         ctx.fillStyle = theme.muted;
         ctx.font = `600 15px ${FONT}`;
-        ctx.fillText(it.sub, cx + 166, iy + 26);
+        ctx.fillText(it.sub, labelX, iy + 26, cx + colW - labelX - 18);
       }
       ctx.restore();
     });
@@ -698,7 +1037,8 @@ export function renderDeckScene(ctx, rc, scene, theme, W, H, localT, dur, inset)
   const kind = scene.kind || 'editorial_title_hook';
   if (kind === 'editorial_title_hook') return renderTitleHook(ctx, rc, scene, theme, W, H, localT, dur, inset);
   if (kind === 'rough_concept_flow') return renderConceptFlow(ctx, rc, scene, theme, W, H, localT, dur, inset);
-  if (kind === 'geo_route_map' || kind === 'magic_move_focus') return renderGeoRouteMap(ctx, rc, scene, theme, W, H, localT, dur, inset);
+  if (kind === 'schematic_route_map' || kind === 'geo_route_map' || kind === 'magic_move_focus') return renderSchematicRouteMap(ctx, rc, scene, theme, W, H, localT, dur, inset);
+  if (kind === 'official_standard_map') return renderOfficialStandardMap(ctx, rc, scene, theme, W, H, localT, dur, inset);
   if (kind === 'd3_split_compare') return renderSplitCompare(ctx, rc, scene, theme, W, H, localT, dur, inset);
   if (kind === 'editorial_quote_summary') return renderQuoteSummary(ctx, rc, scene, theme, W, H, localT, dur, inset);
   return renderTitleHook(ctx, rc, scene, theme, W, H, localT, dur, inset);
