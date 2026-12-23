@@ -1,9 +1,9 @@
 {
   "schema": "opl.autocast.animation_engine.v1",
   "engine_id": "motion_editorial",
-  "semver": "1.0.0",
-  "display_name": "Vox 信息杂志 / 手绘白板引擎",
-  "description": "程序化信息图、Rough.js 固定种子手绘线条、D3 动态曲线与 Excalidraw Magic Move 状态迁移",
+  "semver": "2.0.0",
+  "display_name": "Vox 信息杂志 / 手绘白板通用引擎",
+  "description": "数据驱动场景编排引擎（scene_deck）：含 6 大通用装置、风格化世界地理投影、Verbatim SRT 双语底栏字幕及 3 套主题（ivory/midnight/papercut_inset）",
   "protocol": "raw_rgba_stream",
   "uses_skia_warm_pool": false,
   "command": ["{node}", "{engine_dir}/producer.mjs", "{config}"],
@@ -11,5 +11,5 @@
   "required_capabilities": ["node", "skia_canvas", "roughjs", "d3"],
   "optional_capabilities": [],
   "qa_profile": "qa_profile.json",
-  "maturity": "beta"
+  "maturity": "production_beta"
 }

@@ -1,9 +1,9 @@
 {
   "schema": "opl.autocast.animation_engine.v1",
   "engine_id": "manim_mechanism",
-  "semver": "1.0.0",
-  "display_name": "ManimCE 数学/生物动力学引擎",
-  "description": "3Blue1Brown 风格连续几何形变（Transform/Axes/Spectrum），Pango 原生中文渲染，零 dvisvgm 依赖",
+  "semver": "2.0.0",
+  "display_name": "ManimCE 数学/机制动力学通用引擎",
+  "description": "3Blue1Brown 风格参数化动力学模板（circadian_phase_shift / exponential_half_life），Pango 原生中文 + stage_inset 内嵌支持",
   "protocol": "clip_render",
   "uses_skia_warm_pool": false,
   "command": ["{manim_python}", "{engine_dir}/producer.py", "{config}"],
@@ -11,5 +11,5 @@
   "required_capabilities": ["python_manim", "ffmpeg"],
   "optional_capabilities": [],
   "qa_profile": "qa_profile.json",
-  "maturity": "beta"
+  "maturity": "production_beta"
 }

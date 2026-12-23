@@ -70,12 +70,13 @@ def validate_v3(data: dict, path: Path) -> dict:
         if len(sr) < 8:
             errors.append(f"root.shots[{index}].silent_read must be >=8 chars")
         eff_eng = str(shot.get("engine_override") or default_engine).strip() or default_engine
-        if eff_eng not in registry:
-            errors.append(f"root.shots[{index}].engine_override '{eff_eng}' is not registered in engine_registry")
-        elif not registry[eff_eng]["available"]:
-            warnings.append(
-                f"root.shots[{index}] engine '{eff_eng}' missing capabilities: {registry[eff_eng]['missing_capabilities']}"
-            )
+        if eff_eng not in ("source_passthrough", "passthrough"):
+            if eff_eng not in registry:
+                errors.append(f"root.shots[{index}].engine_override '{eff_eng}' is not registered in engine_registry")
+            elif not registry[eff_eng]["available"]:
+                warnings.append(
+                    f"root.shots[{index}] engine '{eff_eng}' missing capabilities: {registry[eff_eng]['missing_capabilities']}"
+                )
         used_engines.append(eff_eng)
         if eff_eng == DEFAULT_ENGINE_ID:
             papercut_shots.append(shot)
