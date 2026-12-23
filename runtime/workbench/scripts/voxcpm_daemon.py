@@ -613,7 +613,9 @@ class WorkerPool:
             "version": "1.6.0",
             "host": socket.gethostname(),
             "device": self.device,
-            "sub_engines": _load_worker_sub_engines(self.runtime_root),
+            "runtime_root": str(self.runtime_root),
+            "sub_engines": (sub_eng := _load_worker_sub_engines(self.runtime_root)),
+            "owned_sub_engines": ({"voice_engine": sub_eng["voice_engine"]} if "voice_engine" in sub_eng else {}),
             "subprocess_mode": True,
             "hot_reload_protocol": "manifest_pgid_respawn_v1",
             "capabilities": {
@@ -656,7 +658,10 @@ class WorkerPool:
         loaded, busy, pids, last_act = self._atomic_slot_state
         idle_s = max(0.0, time.monotonic() - last_act)
         snap = dict(self._cached_telemetry_base)
-        snap["sub_engines"] = _load_worker_sub_engines(self.runtime_root)
+        sub_eng = _load_worker_sub_engines(self.runtime_root)
+        snap["runtime_root"] = str(self.runtime_root)
+        snap["sub_engines"] = sub_eng
+        snap["owned_sub_engines"] = {"voice_engine": sub_eng["voice_engine"]} if "voice_engine" in sub_eng else {}
         snap["hot_reloads"] = self._hot_reloads
         snap["workers_loaded"] = loaded
         snap["workers_busy"] = busy

@@ -67,7 +67,9 @@ class TestVoxCpmFencingAndHotReload(unittest.TestCase):
             vd.POOL = pool
             try:
                 snap1 = pool.health_snapshot_nonblocking()
+                self.assertEqual(snap1["runtime_root"], str(rt))
                 self.assertEqual(snap1["sub_engines"]["voice_engine"], "2.4.0")
+                self.assertEqual(snap1["owned_sub_engines"], {"voice_engine": "2.4.0"})
                 self.assertTrue(snap1["subprocess_mode"])
                 self.assertEqual(snap1["hot_reload_protocol"], "manifest_pgid_respawn_v1")
 
@@ -90,6 +92,7 @@ class TestVoxCpmFencingAndHotReload(unittest.TestCase):
                 )
                 snap2 = pool.health_snapshot_nonblocking()
                 self.assertEqual(snap2["sub_engines"]["voice_engine"], "2.5.0")
+                self.assertEqual(snap2["owned_sub_engines"], {"voice_engine": "2.5.0"})
                 self.assertEqual(snap2["sub_engines"]["subtitle_engine"], "2.6.0")
             finally:
                 pool.shutdown()
@@ -161,6 +164,34 @@ class TestVoxCpmFencingAndHotReload(unittest.TestCase):
                 pool.release_slot(slot3, failed=False)
             finally:
                 pool.shutdown()
+
+    def test_local_sync_respects_daemon_health_runtime_root_and_writes_manifest_last(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wb = base / "wb"
+            scripts = wb / "scripts"
+            scripts.mkdir(parents=True)
+            worker_py = scripts / "voxcpm_worker.py"
+            worker_py.write_text("# worker\n", encoding="utf-8")
+            (wb / "worker_sub_engines.json").write_text(
+                json.dumps({"sub_engines": {"voice_engine": "2.7.0"}}),
+                encoding="utf-8",
+            )
+            custom_rt = base / "custom-local-rt"
+            custom_rt.mkdir()
+            (custom_rt / "worker_sub_engines.json").write_text(
+                json.dumps({"sub_engines": {"voice_engine": "2.5.0"}}),
+                encoding="utf-8",
+            )
+            fcp._sync_worker_and_anchors(
+                "local",
+                worker_py,
+                {},
+                daemon_health={"runtime_root": str(custom_rt)},
+                daemon_url=None,
+            )
+            synced = json.loads((custom_rt / "worker_sub_engines.json").read_text(encoding="utf-8"))
+            self.assertEqual(synced["sub_engines"]["voice_engine"], "2.7.0")
 
 
 if __name__ == "__main__":
