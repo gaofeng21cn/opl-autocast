@@ -6,7 +6,6 @@
     "asset_engine": "2.1.0",
     "asset_engine:clinician-pro": "2.1.0",
     "asset_engine:dr-mie": "2.1.0",
-    "asset_engine:traveling-anthropologist": "1.4.0",
     "package_engine": "2.5.0",
     "qa_engine": "2.5.0",
     "stage_engine": "2.5.0",

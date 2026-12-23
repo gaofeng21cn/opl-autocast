@@ -74,6 +74,44 @@ class TestMwp2SingleEngine(unittest.TestCase):
         self.assertEqual(palette["style_id"], "papercut_theatre")
         self.assertEqual(palette["voice_recipe"]["loudness_lufs"], -16.0)
 
+    def test_domain_pack_env_alias_roots_map_and_versioned_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            v_old = root / "packages/med-autocast/0.9.0"
+            v_new = root / "packages/med-autocast/0.14.0"
+            eng_ver = root / "packages/opl-autocast/0.6.0"
+            for d in (v_old, v_new, eng_ver):
+                d.mkdir(parents=True)
+            (v_old / "domain_pack.json").write_text(
+                json.dumps({"schema": "opl.autocast.domain_pack.v1", "id": "medical-old", "package_id": "med-autocast"}),
+                encoding="utf-8",
+            )
+            (v_new / "domain_pack.json").write_text(
+                json.dumps({"schema": "opl.autocast.domain_pack.v1", "id": "medical", "package_id": "med-autocast"}),
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"OPL_DOMAIN_PACK_PATH": str(v_new / "domain_pack.json")}, clear=False):
+                os.environ.pop("OPL_DOMAIN_PACK", None)
+                self.assertEqual(dp.load_domain_pack()["id"], "medical")
+
+            with mock.patch.dict(
+                os.environ,
+                {"OPL_PACKAGE_ROOTS_JSON": json.dumps({"med-autocast": str(v_new)})},
+                clear=False,
+            ):
+                os.environ.pop("OPL_DOMAIN_PACK", None)
+                os.environ.pop("OPL_DOMAIN_PACK_PATH", None)
+                self.assertEqual(dp.load_domain_pack("med-autocast")["id"], "medical")
+                self.assertEqual(dp.load_domain_pack("medical")["id"], "medical")
+
+            with mock.patch.object(dp, "ENGINE_ROOT", eng_ver), mock.patch.dict(os.environ, {}, clear=False):
+                for k in ("OPL_DOMAIN_PACK", "OPL_DOMAIN_PACK_PATH", "OPL_PACKAGE_ROOTS_JSON"):
+                    os.environ.pop(k, None)
+                loaded = dp.load_domain_pack("med-autocast")
+                self.assertEqual(loaded["id"], "medical")
+                self.assertEqual(loaded["_pack_dir"], str(v_new.resolve()))
+
     def test_pure_memory_build_srt_from_alignment_speed_and_no_split(self) -> None:
         segs = [
             {
