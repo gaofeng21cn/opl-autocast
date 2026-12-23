@@ -46,6 +46,78 @@ except Exception:  # pragma: no cover
     sosfiltfilt = None  # type: ignore[assignment]
 
 
+def _read_wav_f64(path: Path | str) -> tuple[np.ndarray, int]:
+    """Read a WAV file into float64 [-1.0, 1.0] array + sample rate with stdlib `wave` fallback when `soundfile` is absent."""
+    if sf is not None:
+        arr, sr = sf.read(str(path), dtype="float64")
+        return np.asarray(arr, dtype=np.float64), int(sr)
+    if np is None:
+        raise RuntimeError("one_take_continuity requires numpy for waveform DSP")
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            raw = wf.readframes(wf.getnframes())
+        if sw == 2:
+            pcm = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+        elif sw == 4:
+            pcm = np.frombuffer(raw, dtype="<i4").astype(np.float64) / 2147483648.0
+        elif sw == 1:
+            pcm = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128.0) / 128.0
+        elif sw == 3:
+            b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+            signed = (
+                b[:, 0].astype(np.int32)
+                | (b[:, 1].astype(np.int32) << 8)
+                | (b[:, 2].astype(np.int8).astype(np.int32) << 16)
+            )
+            pcm = signed.astype(np.float64) / 8388608.0
+        else:
+            raise wave.Error(f"Unsupported PCM sample width: {sw}")
+        if nch > 1:
+            pcm = pcm.reshape(-1, nch)
+        return pcm, int(sr)
+    except wave.Error:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate", "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        sr = int(probe.stdout.strip().splitlines()[0])
+        dec = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-f", "f64le", "-acodec", "pcm_f64le", "pipe:1"],
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        return np.frombuffer(dec.stdout, dtype="<f8").copy(), sr
+
+
+def _write_wav_pcm16(path: Path | str, data: np.ndarray, sr: int) -> None:
+    """Write waveform as 16-bit PCM WAV with stdlib `wave` fallback when `soundfile` is absent."""
+    if sf is not None:
+        sf.write(str(path), data, int(sr), subtype="PCM_16")
+        return
+    if np is None:
+        raise RuntimeError("one_take_continuity requires numpy for waveform DSP")
+    import wave
+
+    arr = np.asarray(data, dtype=np.float64)
+    nch = 1 if arr.ndim <= 1 else int(arr.shape[1])
+    clipped = np.clip(arr, -1.0, 32767.0 / 32768.0)
+    pcm16 = np.round(clipped * 32768.0).astype("<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(nch)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sr))
+        wf.writeframes(pcm16.tobytes())
+
+
 _BRACE_NOTE_RE = re.compile(r"\{[^}]*\}")
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff]")
 _LATIN_OR_SCRIPT_WORD_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0370-\u052F\u0900-\u097F0-9]+")
@@ -245,7 +317,7 @@ def equalize_beat_articulation_pace(
     deadband: float = 0.016,
 ) -> dict[str, Any]:
     """Equalize a beat's voiced speaking rate to `target_voiced_cps` without distorting pauses."""
-    audio, sr = sf.read(str(source), dtype="float64")
+    audio, sr = _read_wav_f64(source)
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
     audio = audio.reshape(-1)
@@ -297,7 +369,7 @@ def equalize_beat_articulation_pace(
     assembled = np.clip(assembled, -0.995, 0.995)
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = output.with_name(f".{output.stem}.pace.{os.getpid()}.wav")
-    sf.write(str(tmp_p), assembled, sr, subtype="PCM_16")
+    _write_wav_pcm16(tmp_p, assembled, sr)
     os.replace(tmp_p, output)
     after = measure_beat_articulation(assembled, sr, text)
     return {
@@ -512,13 +584,13 @@ def equalize_episode_takes(
 
     for idx, b in enumerate(beat_specs):
         src_p = Path(b["wav_path"])
-        w, sr = sf.read(str(src_p), dtype="float64")
+        w, sr = _read_wav_f64(src_p)
         if w.ndim > 1:
             w = w.mean(axis=1)
         w, voc_info = coalesce_vocative_honorific_pause(w, sr, str(b.get("text") or ""))
         if voc_info.get("coalesced"):
             coal_p = work_dir / f"otc_{idx:03d}_vocative.wav"
-            sf.write(str(coal_p), np.clip(w, -0.995, 0.995), sr, subtype="PCM_16")
+            _write_wav_pcm16(coal_p, np.clip(w, -0.995, 0.995), sr)
             src_p = coal_p
             vocative_coalesce_receipts[str(b.get("id") or idx)] = voc_info
         effective_src_paths.append(src_p)
@@ -591,7 +663,7 @@ def equalize_episode_takes(
     ref_sr = 24000
 
     for idx, (b, p_wav) in enumerate(zip(beat_specs, paced_paths)):
-        w, sr = sf.read(str(p_wav), dtype="float64")
+        w, sr = _read_wav_f64(p_wav)
         if w.ndim > 1:
             w = w.mean(axis=1)
         w = w.reshape(-1)
@@ -657,13 +729,13 @@ def equalize_episode_takes(
         w_eq = np.clip(w_eq, -0.99, 0.99)
         eq_tmp = work_dir / f"otc_{idx:03d}_eq.wav"
         lv_out = work_dir / f"otc_{idx:03d}_final.wav"
-        sf.write(str(eq_tmp), w_eq, sr, subtype="PCM_16")
+        _write_wav_pcm16(eq_tmp, w_eq, sr)
         lv_info = audio_baseline.level_beat(eq_tmp, lv_out, target_lufs=-16.0)
         use_p = lv_out if lv_info.get("leveled") else eq_tmp
         final_paths.append(use_p)
 
         # Measure post-EQ spectral centroid & final articulation CPS
-        w_fin, sr_fin = sf.read(str(use_p), dtype="float64")
+        w_fin, sr_fin = _read_wav_f64(use_p)
         if w_fin.ndim > 1:
             w_fin = w_fin.mean(axis=1)
         m_fin = measure_beat_articulation(w_fin, sr_fin, str(b.get("text") or ""))
@@ -769,7 +841,7 @@ def apply_shared_stage_acoustics(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Apply shared wooden-stage early reflections and continuous `-58.5 dBFS` room-tone bed after loudness norm."""
-    audio, sr = sf.read(str(voice_wav), dtype="float64")
+    audio, sr = _read_wav_f64(voice_wav)
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
     audio = audio.reshape(-1)
@@ -796,7 +868,7 @@ def apply_shared_stage_acoustics(
 
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = output_wav.with_name(f".{output_wav.stem}.stage.{os.getpid()}.wav")
-    sf.write(str(tmp_p), mixed, sr, subtype="PCM_16")
+    _write_wav_pcm16(tmp_p, mixed, sr)
     os.replace(tmp_p, output_wav)
     return {
         "rt60_s": rt60,

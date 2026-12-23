@@ -117,6 +117,41 @@ class OneTakeContinuityTests(unittest.TestCase):
             self.assertGreater(tail_rms, 1e-5)
             self.assertLess(tail_rms, 1e-2)
 
+    def test_stdlib_wave_fallback_when_soundfile_missing(self) -> None:
+        sr = 24000
+        ta_arr = _synth_mock_speech_with_pause(sr, 0.55, 0.18, 0.55, f0_hz=135.0, bright_gain=0.12)
+        mie_arr = _synth_mock_speech_with_pause(sr, 0.72, 0.18, 0.72, f0_hz=180.0, bright_gain=0.35)
+        txt = "无第三方音频库时自动走标准库读写不抛空指针异常"
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            p1, p2 = d / "b1.wav", d / "b2.wav"
+            orig_sf = otc.sf
+            try:
+                otc.sf = None
+                otc._write_wav_pcm16(p1, ta_arr, sr)
+                otc._write_wav_pcm16(p2, mie_arr, sr)
+                res = otc.equalize_episode_takes(
+                    [
+                        {"id": "B01", "speaker": "host_a", "text": txt, "wav_path": p1},
+                        {"id": "B02", "speaker": "host_b", "text": txt, "wav_path": p2},
+                    ],
+                    d / "work_nosf",
+                    dual_speaker_harmonize=True,
+                )
+                self.assertEqual(len(res["wav_paths"]), 2)
+                joined = np.concatenate([otc._read_wav_f64(p)[0] for p in res["wav_paths"]] + [np.zeros(sr // 3)])
+                raw_joined = d / "joined_nosf.wav"
+                staged_out = d / "staged_nosf.wav"
+                otc._write_wav_pcm16(raw_joined, joined, sr)
+                stage_meta = otc.apply_shared_stage_acoustics(raw_joined, staged_out)
+                self.assertEqual(stage_meta["sample_rate"], sr)
+                w_st, sr_st = otc._read_wav_f64(staged_out)
+                self.assertEqual(sr_st, sr)
+                self.assertGreater(w_st.size, sr)
+            finally:
+                otc.sf = orig_sf
+
 
 if __name__ == "__main__":
     unittest.main()
