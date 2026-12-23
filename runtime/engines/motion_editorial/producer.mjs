@@ -1,12 +1,12 @@
-// Motion Editorial Engine Plugin v2.0.0 (`raw_rgba_stream`):
+// Motion Editorial Engine Plugin v2.1.0 (`raw_rgba_stream`):
 // Supports:
-//   1. Declarative `scene_deck` mode (data-driven JSON scenes via `apparatus.mjs` + `world_geo.mjs` + SRT bar)
+//   1. Declarative `scene_deck` mode (data-driven JSON scenes via `apparatus.mjs` + compliant schematic routes / GS standard map plates + SRT bar)
 //   2. Legacy `mode: "full" | "reset_shot"` (backward-compatible circadian demo)
 // Pure function of `t = frame / fps`. Strictly writes `[u32le frameIndex][RGBA]` to stdout.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { THEMES, loadSrtCues, drawDeckBackground, renderDeckScene, drawSubtitleBar, FONT } from './apparatus.mjs';
+import { THEMES, GS_APPROVAL_RE, loadSrtCues, drawDeckBackground, renderDeckScene, drawSubtitleBar, FONT } from './apparatus.mjs';
 
 const cfgPath = process.argv[2];
 if (!cfgPath) {
@@ -16,11 +16,6 @@ if (!cfgPath) {
 const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 const wbDir = path.resolve(cfg.workbench_dir || path.join(path.dirname(new URL(import.meta.url).pathname), '../../workbench'));
 const req = createRequire(path.join(wbDir, 'package.json'));
-
-const { Canvas } = req('skia-canvas');
-const rough = req('roughjs');
-const { scaleLinear } = await import(path.join(wbDir, 'node_modules/d3-scale/dist/d3-scale.mjs'));
-const { line, area, curveBasis } = await import(path.join(wbDir, 'node_modules/d3-shape/dist/d3-shape.mjs'));
 
 const W = Number(cfg.width || 1280);
 const H = Number(cfg.height || 720);
@@ -45,6 +40,29 @@ const isDeckMode = Boolean(deck && Array.isArray(deck.scenes) && deck.scenes.len
 const inset = Boolean(params.stage_inset || (deck && deck.stage_inset));
 const themeKey = String(params.theme || (deck && deck.theme) || (inset ? 'papercut_inset' : (mode === 'dark' ? 'midnight_slate' : 'editorial_ivory')));
 const theme = THEMES[themeKey] || (themeKey === 'dark' ? THEMES.midnight_slate : THEMES.editorial_ivory);
+
+// Validate fail-closed map compliance before loading heavy native modules (zero-dependency guard).
+const GS_APPROVAL_RE_EARLY = /^GS\(\d{4}\)\d+号$/;
+if (isDeckMode) {
+  for (const s of deck.scenes) {
+    if (s.kind === 'official_standard_map') {
+      const approval = String(s.approval_number || '').trim();
+      if (!GS_APPROVAL_RE_EARLY.test(approval)) {
+        throw new Error(`official_standard_map scene "${s.id || '?'}" requires valid approval_number matching /^GS\\(\\d{4}\\)\\d+号$/, got ${JSON.stringify(approval)}`);
+      }
+      const rawImg = String(s.standard_map_image || '').replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, k) => process.env[k] || '');
+      if (!rawImg || !fs.existsSync(rawImg)) {
+        throw new Error(`official_standard_map scene "${s.id || '?'}" missing standard_map_image file: ${rawImg || '(empty)'}`);
+      }
+      s._resolvedMapPath = rawImg;
+    }
+  }
+}
+
+const { Canvas, loadImage } = req('skia-canvas');
+const rough = req('roughjs');
+const { scaleLinear } = await import(path.join(wbDir, 'node_modules/d3-scale/dist/d3-scale.mjs'));
+const { line, area, curveBasis } = await import(path.join(wbDir, 'node_modules/d3-shape/dist/d3-shape.mjs'));
 
 // Optional Verbatim SRT cues
 let cues = [];
@@ -162,11 +180,18 @@ async function writeChunk(buf) {
 }
 
 async function main() {
+  if (isDeckMode) {
+    for (const s of deck.scenes) {
+      if (s.kind === 'official_standard_map' && s._resolvedMapPath) {
+        s._loadedMapImg = await loadImage(s._resolvedMapPath);
+      }
+    }
+  }
   const canvas = new Canvas(W, H);
   const ctx = canvas.getContext('2d');
   const rc = rough.canvas(canvas);
   const hdr = Buffer.alloc(4);
-  console.error(JSON.stringify({ event: 'engine_ready', engine: 'motion_editorial', version: '2.0.0', width: W, height: H, fps: FPS, frames: FRAMES, deck: isDeckMode, cues: cues.length, inset, theme: theme.id }));
+  console.error(JSON.stringify({ event: 'engine_ready', engine: 'motion_editorial', version: '2.1.0', width: W, height: H, fps: FPS, frames: FRAMES, deck: isDeckMode, cues: cues.length, inset, theme: theme.id }));
 
   for (let f = 0; f < FRAMES; f++) {
     ctx.setTransform(1, 0, 0, 1, 0, 0);

@@ -1070,6 +1070,15 @@ def detect_mid_word_punctuation_splits(
                     "snippet": f"{ctx_left}，{ctx_right}",
                     "comma_index_in_sentence": idx,
                 })
+                continue
+            phrase_hit = detect_mid_phrase_comma_split(left_p, right_p)
+            if phrase_hit is not None:
+                violations.append({
+                    "word": phrase_hit,
+                    "kind": "mid_phrase_comma_split",
+                    "snippet": f"{left_p[-6:]}，{right_p[:6]}",
+                    "comma_index_in_sentence": idx,
+                })
     return violations
 
 
@@ -1311,6 +1320,83 @@ def _is_safe_de_comma(left: str, right: str) -> bool:
     return False
 
 
+_MID_PHRASE_SAFE_RIGHT_START_RE = re.compile(
+    r"^(?:只把|只是|只有|却|但|但是|可是|而|而且|并且|并|就|才|让|使|使得|令|条件|结果|你会|你就|你能|你要|你得|你却|你只|你别|便|于是|否则|不然|然后|接着|再|还(?!剩|有|留|藏|积)|也|都|谁知|没想到|甚至|反倒|反而)"
+)
+_MID_PHRASE_VERB_END_RE = re.compile(
+    r"(?:点|洗|喝|吃|拿|买|给|看|用|带|开|做|发|打|加|配|煮|泡|贴|戴|查|测|写|记|读|说|讲|挖开|搭起|筑起|不用|不看|管发|带动|触发|换上|端起|放下|拿出|掏出|递给|塞进|涂上|抹上|剪掉|砍掉|倒入|倒进|洒上)$"
+)
+_MID_PHRASE_QUANT_RIGHT_RE = re.compile(
+    r"^(?:[杯个次张片袋瓶盒碗颗粒滴管勺口顿把双只条根套份幅件针朵支台座道处](?=[\u4e00-\u9fff]|$)|[一二两三四五六七八九十半几每]{1,3}[杯个次张片袋瓶盒碗颗粒滴管勺口顿把双只条根套份幅件针朵支台座道处米尺寸斤两克度分秒时天周月年页项条种样])"
+)
+_MID_PHRASE_DIRECT_OBJ_RE = re.compile(
+    r"^(?:台风|温水|热水|冷水|凉水|沸水|开水|盐水|糖水|茶水|奶茶|鲜奶茶|绿茶|红茶|咖啡|药|饭|面|菜|粥|汤|蛋|奶|肉|鱼|果|水)"
+)
+_MID_PHRASE_MOD_VERB_LEFT_RE = re.compile(
+    r"(?:还会|也能|就能|才能|只能|就会|才会|只会|总能|总会|不要|不能|不会|没法|无法|立刻|马上|直接|彻底|悄悄|偏偏|居然|竟然|专门|顺手|顺便)$"
+)
+_MID_PHRASE_MOD_VERB_RIGHT_RE = re.compile(
+    r"^(?:让|把|将|被|给|向|往|从|在|化作|改写|跟着|扎进|直接|触发|导致|引起|诱发|变成|成为|产生|出现|带来|造成|破坏|伤害|影响|降低|升高|减少|增加|阻断|抑制|激活|保护|修复|改善|缓解|控制|维持|保持|决定|改变|推动|带动|拉高|压低|砍掉|排掉|抽|测|查|吃|喝|睡|走|跑|看|做|写|记|贴|涂|服|停|换|戒|补|加|减)"
+)
+_MID_PHRASE_PAIRS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(r"(?:核心|基础|静息|深层|表层|局部|全身|平均|正常|理想)$"),
+        re.compile(r"^(?:体温|心率|血压|血糖|血脂|代谢|睡眠|呼吸|脉搏|血氧)"),
+    ),
+    (
+        re.compile(r"(?:恒温|低温|高温|冷水|热水|温水|浓|淡)$"),
+        re.compile(r"^(?:水浴|茶底|咖啡|奶茶|绿茶|红茶|盐水|糖水|毛巾|湿敷)"),
+    ),
+    (
+        re.compile(r"(?:血里|体内|脑里|心里|眼里|嘴里|胃里|肝里|肾里|血管里|细胞里|神经里|骨头里|皮肤里)$"),
+        re.compile(r"^(?:还剩|还有|还留|还藏|还积|正|在|就|才|已)"),
+    ),
+    (
+        re.compile(r"(?:看一眼|扫一眼|查一下|测一下)$"),
+        re.compile(r"^(?:采血时间|检查单|报告单|配料表|说明书|血压|血糖|体温|脉搏)"),
+    ),
+)
+
+
+def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
+    """Detect high-precision mechanical commas inserted inside tight verb-object, aux-verb, or modifier-noun phrases."""
+    l = (left or "").strip()
+    r = (right or "").strip()
+    if not l or not r:
+        return None
+    if not (CJK_CHAR_RE.match(l[-1]) and CJK_CHAR_RE.match(r[0])):
+        return None
+    # Guard genuine discourse pauses / continuations (e.g., `全留给自己吃，只把剔干净的`, `释放，条件是`).
+    if _MID_PHRASE_SAFE_RIGHT_START_RE.match(r):
+        return None
+    # 1. Fixed tight modifier-head / locative-state pairs
+    for l_re, r_re in _MID_PHRASE_PAIRS:
+        lm = l_re.search(l)
+        rm = r_re.match(r)
+        if lm and rm:
+            return f"{lm.group(0)}，{rm.group(0)}"
+    # 2. Modal / adverb + verb (`就能，直接改写` / `还能，在热带` / `还会，让`)
+    mm_l = _MID_PHRASE_MOD_VERB_LEFT_RE.search(l)
+    if mm_l:
+        # Exclude `你就会，...` false hits? `right` must start with a tight verb/preposition trigger
+        mm_r = _MID_PHRASE_MOD_VERB_RIGHT_RE.match(r)
+        if mm_r:
+            return f"{mm_l.group(0)}，{mm_r.group(0)}"
+    # 3. Verb + classifier/numeral/direct object (`点，杯` / `洗，四十度` / `挖开，一座` / `不用，一颗` / `管发，台风`)
+    vm = _MID_PHRASE_VERB_END_RE.search(l)
+    if vm:
+        qm = _MID_PHRASE_QUANT_RIGHT_RE.match(r)
+        if qm:
+            # Guard trailing `吃，一杯...`? `点，杯` / `喝，一杯` are real chops; keep single-char verb strict on `r`
+            return f"{vm.group(0)}，{qm.group(0)}"
+        # Avoid matching clause-final `一` or multi-clause endings like `就去，水` unless explicit 2-char verb or `洗/点/喝/吃` + direct obj
+        if len(vm.group(0)) >= 2 or vm.group(0) in ("点", "洗", "喝", "吃", "泡", "煮", "贴", "戴", "查", "测"):
+            dm = _MID_PHRASE_DIRECT_OBJ_RE.match(r)
+            if dm and not (vm.group(0) == "看" and r.startswith("水")):
+                return f"{vm.group(0)}，{dm.group(0)}"
+    return None
+
+
 def _creates_mechanical_mid_phrase_comma(left: str, right: str = "") -> bool:
     l = left.strip()
     if re.search(r"(一[件针朵只颗根条匹袋双顶面株棵座支台套份幅扇道处]|长达|干脆|用水)$", l):
@@ -1323,6 +1409,8 @@ def _creates_mechanical_mid_phrase_comma(left: str, right: str = "") -> bool:
         r"(?:竟然|居然|突然|简直|偏偏|直接|专门|根本不是|并不是|绝不是|全是|诱发|学会|看着|看到|望着|听着|逼出了|造出了|写出了|干了|搭起一座|谁敢偷学就)$",
         l,
     ):
+        return True
+    if right and detect_mid_phrase_comma_split(l, right) is not None:
         return True
     return False
 
@@ -1410,9 +1498,14 @@ def heal_zh_spoken_text(
     text: str,
     protected_terms: list[str] | None = None,
     *,
-    max_cjk: int = 24,
+    max_cjk: int = 38,
+    insert_commas: bool = False,
 ) -> str:
-    """Remove mid-word/clitic commas (`里，斯本`->`里斯本`, `最庄严，的`->`最庄严的`) & re-split >max_cjk clauses."""
+    """Remove mid-word/clitic/mid-phrase commas (`里，斯本`->`里斯本`, `点，杯`->`点杯`, `核心，体温`->`核心体温`).
+
+    By default `insert_commas=False` so TTS spoken prose is NEVER chopped with artificial
+    subtitle-width commas; subtitle wrapping runs strictly post-TTS via forced alignment.
+    """
     plain = normalize_zh_punctuation_anomalies(strip_annotations(text or "").strip())
     if not plain or cjk_count(plain) == 0:
         return plain
@@ -1463,12 +1556,15 @@ def heal_zh_spoken_text(
                     merged_parts[-1] = cur_left + nxt_p
                 else:
                     merged_parts.append(nxt_p)
-            healed_clauses = [
-                split_zh_clause_word_safe(cl, protected_terms, max_cjk=max_cjk) for cl in merged_parts if cl
-            ]
+            if insert_commas:
+                healed_clauses = [
+                    split_zh_clause_word_safe(cl, protected_terms, max_cjk=max_cjk) for cl in merged_parts if cl
+                ]
+            else:
+                healed_clauses = [cl for cl in merged_parts if cl]
             rebuilt.append("，".join(healed_clauses))
         else:
-            rebuilt.append(split_zh_clause_word_safe(tok, protected_terms, max_cjk=max_cjk))
+            rebuilt.append(split_zh_clause_word_safe(tok, protected_terms, max_cjk=max_cjk) if insert_commas else tok)
 
     res = "".join(rebuilt)
     res = re.sub(r"([，。！？；：])\s*[，。！？；：]+", r"\1", res)
@@ -2733,7 +2829,7 @@ def polish_narration_doc(
                     if preserve_spoken_text:
                         healed_text = s_orig
                     else:
-                        healed_text = heal_zh_spoken_text(s_raw, protected_terms)
+                        healed_text = heal_zh_spoken_text(s_raw, protected_terms, insert_commas=False)
                         if healed_text != s_orig:
                             stats["healed_text_units"] += 1
                         new_tts = _reconcile_tts_with_healed_text(s_raw, s_tts, healed_text)
@@ -2812,7 +2908,7 @@ def polish_narration_doc(
             if preserve_spoken_text:
                 healed_text = b_orig
             else:
-                healed_text = heal_zh_spoken_text(b_raw, protected_terms)
+                healed_text = heal_zh_spoken_text(b_raw, protected_terms, insert_commas=False)
                 if healed_text != b_orig:
                     stats["healed_text_units"] += 1
                 new_tts = _reconcile_tts_with_healed_text(b_raw, b_tts, healed_text)

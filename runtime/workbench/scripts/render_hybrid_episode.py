@@ -164,7 +164,7 @@ def render_hybrid_episode(
                     "-i", str(src_vid_path),
                     "-frames:v", str(sp["frames"]),
                     "-an",
-                    "-vf", f"scale={width}:{height},fps={fps}",
+                    "-vf", f"scale={width}:{height},fps={fps},setsar=1",
                     "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p",
                     str(seg_mp4),
                 ])
@@ -237,19 +237,19 @@ def render_hybrid_episode(
             if is_inset:
                 if not src_vid_path:
                     raise ValueError(f"Shot {shot.get('shot_id')} requests papercut_stage_inset but no valid source_video was provided")
-                # Composite 1280x556 heterogenous engine directly over original stage window,
-                # preserving the exact oak bevel, walnut apron, and verbatim subtitles at y=556..720!
-                fade_d = min(0.20, sp["duration"] * 0.12)
-                fade_out_st = max(0.05, sp["duration"] - fade_d)
+                # Physically discard y=0..render_h from source video so zero stale papercut pixels can ever leak,
+                # keeping only the oak bevel, walnut apron, and verbatim subtitles at y=render_h..height!
+                apron_h = height - render_h
+                if apron_h <= 0:
+                    raise ValueError(f"papercut_stage_inset requires inset_height ({render_h}) < height ({height})")
                 subprocess.check_call([
                     "ffmpeg", "-v", "error", "-y",
                     "-ss", f"{sp['t_start']:.6f}", "-t", f"{sp['duration']:.6f}", "-i", str(src_vid_path),
                     "-i", str(raw_mp4),
                     "-filter_complex",
-                    f"[0:v]scale={width}:{height},fps={fps}[bg];"
-                    f"[1:v]scale={width}:{render_h},fps={fps},format=rgba,"
-                    f"fade=t=in:st=0:d={fade_d:.3f}:alpha=1,fade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}:alpha=1[fg];"
-                    f"[bg][fg]overlay=0:0:shortest=1[out]",
+                    f"[0:v]scale={width}:{height},fps={fps},crop={width}:{apron_h}:0:{render_h},setsar=1[apron];"
+                    f"[1:v]scale={width}:{render_h},fps={fps},setsar=1[fg];"
+                    f"[fg][apron]vstack=inputs=2[out]",
                     "-map", "[out]", "-frames:v", str(sp["frames"]), "-an",
                     "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p",
                     str(seg_mp4),

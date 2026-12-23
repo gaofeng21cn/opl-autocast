@@ -290,6 +290,63 @@ def prompt_matches_language(prompt_text_val, target_lang, profile_lang="zh"):
     return t_prim == p_prim
 
 
+def split_zh_natural_sentences(text, tts_text_val, min_total_cjk=44):
+    """Split a long monolingual Chinese beat into natural sentence units strictly on `[。！？]` (never commas or inside quotes).
+
+    Returns a list of `(plain_sentence, tts_sentence)` tuples if the beat splits cleanly into >=2 sentences
+    (each <= 11.5s sweet spot for VoxCPM2 dual-anchor rolling continuation), otherwise returns `None`.
+    """
+    plain = (text or "").strip()
+    tts_s = (tts_text_val or plain).strip()
+    if len(re.findall(r"[\u4e00-\u9fff]", plain)) < min_total_cjk:
+        return None
+
+    def _split_top_level(src):
+        out = []
+        buf = []
+        depth = 0
+        open_q = set("“‘「『《（(")
+        close_q = set("”’」』》）)")
+        for i, ch in enumerate(src):
+            buf.append(ch)
+            if ch in open_q:
+                depth += 1
+            elif ch in close_q and depth > 0:
+                depth -= 1
+                if depth == 0 and len(buf) >= 2 and buf[-2] in "。！？":
+                    piece = "".join(buf).strip()
+                    if piece:
+                        out.append(piece)
+                    buf = []
+            elif ch in "。！？" and depth == 0:
+                if i + 1 < len(src) and src[i + 1] in close_q:
+                    continue
+                piece = "".join(buf).strip()
+                if piece:
+                    out.append(piece)
+                buf = []
+        tail = "".join(buf).strip()
+        if tail:
+            if out and len(re.findall(r"[\u4e00-\u9fff]", tail)) < 6:
+                out[-1] = out[-1] + tail
+            else:
+                out.append(tail)
+        return out
+
+    p_sents = _split_top_level(plain)
+    if len(p_sents) < 2:
+        return None
+    t_sents = _split_top_level(tts_s)
+    if len(t_sents) != len(p_sents):
+        return None
+    # Verify plain stripping matches 1:1 on each sentence
+    for ps, ts in zip(p_sents, t_sents):
+        ts_plain = re.sub(r"<([^<>|]+)\|[^<>|]+>", r"\1", ts)
+        if re.sub(r"\s+", "", ts_plain) != re.sub(r"\s+", "", ps):
+            return None
+    return list(zip(p_sents, t_sents))
+
+
 def synthesize(
     root,
     narration,
@@ -306,6 +363,7 @@ def synthesize(
     prompt_wav_override=None,
     skip_text_guard=False,
     style_id=None,
+    rolling_continuation=None,
 ):
     root = Path(root).resolve()
     output = Path(output).resolve()
@@ -472,6 +530,37 @@ def synthesize(
     if text_guard["errors"] and not skip_text_guard:
         details = "; ".join(f"{e.get('beat')}: [{e['code']}] {e['message']}" for e in text_guard["errors"][:5])
         raise ValueError(f"旁白配音前置断句/文本门禁未通过（可用 narration_text_guard.py 检查）: {details}")
+
+    eff_rolling = (
+        bool(rolling_continuation)
+        if rolling_continuation is not None
+        else bool(
+            narration_doc.get("rolling_beat_continuation")
+            or (settings.get("runtime_profile") or {}).get("rolling_beat_continuation", False)
+        )
+    )
+    if eff_rolling:
+        rt_p = dict(settings.get("runtime_profile") or {})
+        rt_p["rolling_beat_continuation"] = True
+        settings["runtime_profile"] = rt_p
+
+    effective_rows = []
+    prim_lang = str(settings.get("language") or "zh").strip().lower().split("-")[0]
+    for b in rows:
+        if eff_rolling and not b.get("segments") and prim_lang in ("zh", "cmn") and str(b.get("lang") or prim_lang).strip().lower().split("-")[0] in ("zh", "cmn"):
+            sent_pairs = split_zh_natural_sentences(str(b.get("text") or ""), tts_text(b))
+            if sent_pairs:
+                b_copy = dict(b)
+                b_copy["intra_gap_seconds"] = float(b.get("intra_gap_seconds", 0.16))
+                b_copy["segments"] = [
+                    {"id": f"s{si + 1}", "text": ps, "tts_text": ts, "lang": prim_lang}
+                    for si, (ps, ts) in enumerate(sent_pairs)
+                ]
+                effective_rows.append(b_copy)
+                continue
+        effective_rows.append(b)
+    rows = effective_rows
+
     jobs = []
     records = []
     composite_plans = {}
@@ -1067,6 +1156,7 @@ def main():
     p.add_argument("--force", action="store_true")
     p.add_argument("--skip-text-guard", action="store_true")
     p.add_argument("--style-id")
+    p.add_argument("--rolling-continuation", action="store_true", help="Enable dual-anchor rolling prosody continuation across natural Chinese sentences")
     a = p.parse_args()
     r = synthesize(
         a.workspace,
@@ -1077,6 +1167,7 @@ def main():
         a.force,
         skip_text_guard=a.skip_text_guard,
         style_id=a.style_id,
+        rolling_continuation=True if a.rolling_continuation else None,
     )
     print(
         json.dumps(
