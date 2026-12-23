@@ -46,6 +46,36 @@ _ANCHOR_SYNC_CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
 _POST_KEEPAWAKE_CACHE: dict[str, float] = {}
 
 
+
+def parse_semver_tuple(raw: Any) -> tuple[int, int, int]:
+    import re as _re
+
+    nums = [int(x) for x in _re.findall(r"\d+", str(raw or "0.0.0"))[:3]]
+    return (
+        nums[0] if len(nums) > 0 else 0,
+        nums[1] if len(nums) > 1 else 0,
+        nums[2] if len(nums) > 2 else 0,
+    )
+
+
+def sub_engines_satisfy(have: dict[str, Any] | None, required: dict[str, Any] | None) -> bool:
+    if not isinstance(required, dict) or not required:
+        return True
+    if not isinstance(have, dict) or not have:
+        return False
+    for raw_k, raw_req in required.items():
+        eng = str(raw_k or "").strip()
+        req_v = str(raw_req or "").strip()
+        if not eng or not req_v:
+            continue
+        hv = have.get(eng)
+        if hv is None and ":" in eng:
+            hv = have.get(eng.split(":", 1)[0])
+        if not hv or parse_semver_tuple(hv) < parse_semver_tuple(req_v):
+            return False
+    return True
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -655,6 +685,9 @@ def _sync_worker_and_anchors(
         cand = local_worker_py.with_name(mod_name)
         if cand.is_file():
             expected[f"{REMOTE_VOXCPM_ROOT}/{mod_name}"] = (cand, _sha256_file(cand))
+    se_cand = local_worker_py.parent.parent / "worker_sub_engines.json"
+    if se_cand.is_file():
+        expected[f"{REMOTE_VOXCPM_ROOT}/worker_sub_engines.json"] = (se_cand, _sha256_file(se_cand))
     for remote_path, local_path in local_anchor_wavs.items():
         if local_path.is_file():
             expected[remote_path] = (local_path, _sha256_file(local_path))
@@ -670,9 +703,17 @@ def _sync_worker_and_anchors(
     if isinstance(daemon_health, dict) and isinstance(daemon_health.get("runtime_files_sha256"), dict):
         rt_map = daemon_health["runtime_files_sha256"]
         anc_map = daemon_health.get("anchors_sha256") if isinstance(daemon_health.get("anchors_sha256"), dict) else {}
-        if all(
+        se_ok = True
+        if se_cand.is_file():
+            try:
+                local_se = (json.loads(se_cand.read_text(encoding="utf-8")).get("sub_engines") or {})
+                se_ok = (daemon_health.get("sub_engines") == local_se)
+            except Exception:
+                se_ok = False
+        if se_ok and all(
             (rt_map.get(Path(rp).name) if rp.endswith(".py") else anc_map.get(Path(rp).name)) == dg
             for rp, (_lp, dg) in expected.items()
+            if not rp.endswith("worker_sub_engines.json")
         ):
             with _ANCHOR_SYNC_LOCK:
                 _ANCHOR_SYNC_CACHE[cache_key] = now_mono
@@ -959,6 +1000,7 @@ def acquire_cuda_pool(
     owner_prefix: str,
     local_worker_py: Path,
     local_anchor_wavs: dict[str, Path] | None = None,
+    required_sub_engines: dict[str, str] | None = None,
     max_nodes: int = 2,
     priority: int = 450,
     ttl_seconds: int = 3600,
@@ -1050,6 +1092,9 @@ def acquire_cuda_pool(
                 if is_mps_spill or not (has_lan_screen and not lan_awake):
                     fast_d_url, fast_d_snap = _probe_voxcpm_daemon(node_id, route, timeout=0.8 if is_mps_spill else 3.5)
                     if fast_d_url and isinstance(fast_d_snap, dict) and "total_vram_mib" in fast_d_snap:
+                        if required_sub_engines and not sub_engines_satisfy(fast_d_snap.get("sub_engines"), required_sub_engines):
+                            skip_reasons.append(f"{node_id}:version_fenced")
+                            continue
                         if is_mps_spill and float(fast_d_snap.get("cpu_load1") or 0.0) >= 12.0:
                             skip_reasons.append(f"{node_id}:mps_yield_high_cpu_load")
                             continue
@@ -1433,6 +1478,7 @@ def dispatch_episode_buckets_across_pool(
     remote_wav_mapper: Callable[[str | None], str | None],
     download_dir: Path,
     shard_timeout_sec: int = 3600,
+    required_sub_engines: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Partition whole-episode buckets proportionally across leased CUDA GPUs and synthesize concurrently.
 
@@ -1529,7 +1575,8 @@ def dispatch_episode_buckets_across_pool(
             conn: http.client.HTTPConnection | None = None
             t_d0 = time.perf_counter()
             try:
-                conn = _KeepAliveHTTPConnection(p.hostname or "127.0.0.1", p.port or 18940, timeout=shard_timeout_sec)
+                conn_cls = _KeepAliveHTTPConnection if isinstance(http.client.HTTPConnection, type) else http.client.HTTPConnection
+                conn = conn_cls(p.hostname or "127.0.0.1", p.port or 18940, timeout=shard_timeout_sec)
                 conn.request(
                     "POST",
                     f"/synthesize-shard?format={req_fmt}",
@@ -1638,7 +1685,11 @@ def dispatch_episode_buckets_across_pool(
                 }
                 if tmpl_set.get("prompt_wav_path"):
                     remote_settings["prompt_wav_path"] = remote_wav_mapper(tmpl_set["prompt_wav_path"])
-            payload_doc = {**remote_settings, "beats": patched_items}
+            payload_doc = {
+                **remote_settings,
+                **({"required_sub_engines": dict(required_sub_engines)} if required_sub_engines else {}),
+                "beats": patched_items,
+            }
             daemon_payloads[s_idx] = payload_doc
             job_file = tmp_stage / f"job_shard_{node.node_id}_{s_idx}.json"
             job_file.write_text(json.dumps(payload_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

@@ -93,6 +93,7 @@ pub struct SkiaPersistentPool {
     node_bin: String,
     pool_workers: usize,
     enabled: bool,
+    hot_reloads: std::sync::atomic::AtomicU64,
     inner: Mutex<Option<PoolProcess>>,
 }
 
@@ -100,6 +101,8 @@ struct PoolProcess {
     child: Child,
     port: u16,
     warm_workers: usize,
+    manifest_sha256: String,
+    pid: Option<u32>,
 }
 
 impl SkiaPersistentPool {
@@ -109,6 +112,7 @@ impl SkiaPersistentPool {
             node_bin,
             pool_workers: pool_workers.clamp(2, 24),
             enabled,
+            hot_reloads: std::sync::atomic::AtomicU64::new(0),
             inner: Mutex::new(None),
         }
     }
@@ -117,28 +121,43 @@ impl SkiaPersistentPool {
         self.enabled
     }
 
-    pub async fn status(&self) -> (bool, usize) {
+    pub async fn status(&self) -> (bool, usize, Option<String>, u64) {
+        let reloads = self.hot_reloads.load(std::sync::atomic::Ordering::Relaxed);
         if !self.enabled {
-            return (false, 0);
+            return (false, 0, None, reloads);
         }
         let mut guard = self.inner.lock().await;
         if let Some(p) = guard.as_mut() {
             if let Ok(None) = p.child.try_wait() {
-                return (true, p.warm_workers);
+                return (true, p.warm_workers, Some(p.manifest_sha256.clone()), reloads);
             }
             *guard = None;
         }
-        (false, 0)
+        (false, 0, None, reloads)
     }
 
-    pub async fn ensure_warm_port(&self) -> Result<u16, String> {
+    pub async fn ensure_warm_port(&self, expected_manifest_sha: &str) -> Result<(u16, Option<u32>), String> {
         if !self.enabled {
             return Err("skia_pool_disabled".into());
         }
         let mut guard = self.inner.lock().await;
         if let Some(existing) = guard.as_mut() {
             if let Ok(None) = existing.child.try_wait() {
-                return Ok(existing.port);
+                if expected_manifest_sha.is_empty() || existing.manifest_sha256 == expected_manifest_sha {
+                    return Ok((existing.port, existing.pid));
+                }
+                #[cfg(unix)]
+                if let Some(pid) = existing.pid {
+                    if pid > 1 {
+                        unsafe {
+                            let _ = kill(-(pid as i32), 9);
+                            let _ = kill(pid as i32, 9);
+                        }
+                    }
+                }
+                let _ = existing.child.kill().await;
+                let _ = existing.child.wait().await;
+                self.hot_reloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             *guard = None;
         }
@@ -180,12 +199,15 @@ impl SkiaPersistentPool {
                         sink.clear();
                     }
                 });
+                let child_pid = child.id();
                 *guard = Some(PoolProcess {
                     child,
                     port,
                     warm_workers: warm,
+                    manifest_sha256: expected_manifest_sha.to_string(),
+                    pid: child_pid,
                 });
-                Ok(port)
+                Ok((port, child_pid))
             }
             _ => {
                 let _ = child.kill().await;
@@ -222,6 +244,10 @@ pub struct RenderConfig {
     pub codec: Option<String>,
     #[serde(default)]
     pub simulate_hang_ms: Option<u64>,
+    #[serde(default)]
+    pub required_sub_engines: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    pub isolated_subprocess: bool,
 }
 
 fn default_fps() -> u32 { 24 }
@@ -242,6 +268,8 @@ pub struct RenderReceipt {
     pub skia_workers_used: usize,
     pub skia_gpu_used: bool,
     pub skia_warm_pool_used: bool,
+    pub subprocess_pid: Option<u32>,
+    pub workbench_manifest_sha256: String,
     pub output: String,
     pub frames: usize,
     pub duration: f64,
@@ -466,6 +494,7 @@ pub async fn run_render_job_with_watchdog(
     cfg: &RenderConfig,
     budgeted_workers_per_job: usize,
     skia_pool: Option<&SkiaPersistentPool>,
+    workbench_manifest_sha: &str,
     timeout_dur: Duration,
 ) -> Result<RenderReceipt, String> {
     match tokio::time::timeout(
@@ -477,6 +506,7 @@ pub async fn run_render_job_with_watchdog(
             cfg,
             budgeted_workers_per_job,
             skia_pool,
+            workbench_manifest_sha,
         ),
     )
     .await
@@ -510,6 +540,7 @@ pub async fn run_render_job(
         cfg,
         workers_budget,
         None,
+        "",
         Duration::from_secs(timeout_secs.max(1)),
     )
     .await
@@ -522,6 +553,7 @@ async fn run_render_job_inner(
     cfg: &RenderConfig,
     budgeted_workers_per_job: usize,
     skia_pool: Option<&SkiaPersistentPool>,
+    workbench_manifest_sha: &str,
 ) -> Result<RenderReceipt, String> {
     let t0 = Instant::now();
     let mut pg_guard = ProcessGroupKillGuard::new();
@@ -630,16 +662,21 @@ async fn run_render_job_inner(
         s
     });
 
-    // Try warm persistent Skia pool first (0ms cold-start); fall back to one-shot `skia_raw_stream.mjs` if disabled or unavailable.
+    let force_isolated = cfg.isolated_subprocess
+        || std::env::var("OPL_RENDERD_ISOLATED_SUBPROCESS").ok().as_deref() == Some("1");
     let mut pool_stream: Option<TcpStream> = None;
-    if let Some(pool) = skia_pool.filter(|p| p.is_enabled()) {
-        if let Ok(port) = pool.ensure_warm_port().await {
-            if let Ok(mut sock) = TcpStream::connect(("127.0.0.1", port)).await {
-                let _ = sock.set_nodelay(true);
-                let mut payload = serde_json::to_vec(&stream_cfg).unwrap();
-                payload.push(b'\n');
-                if sock.write_all(&payload).await.is_ok() {
-                    pool_stream = Some(sock);
+    let mut subprocess_pid: Option<u32> = None;
+    if !force_isolated {
+        if let Some(pool) = skia_pool.filter(|p| p.is_enabled()) {
+            if let Ok((port, warm_pid)) = pool.ensure_warm_port(workbench_manifest_sha).await {
+                if let Ok(mut sock) = TcpStream::connect(("127.0.0.1", port)).await {
+                    let _ = sock.set_nodelay(true);
+                    let mut payload = serde_json::to_vec(&stream_cfg).unwrap();
+                    payload.push(b'\n');
+                    if sock.write_all(&payload).await.is_ok() {
+                        pool_stream = Some(sock);
+                        subprocess_pid = warm_pid;
+                    }
                 }
             }
         }
@@ -664,6 +701,7 @@ async fn run_render_job_inner(
         let mut producer = prod_cmd
             .spawn()
             .map_err(|e| format!("启动 Skia 帧流进程失败: {e}"))?;
+        subprocess_pid = producer.id();
         pg_guard.track(&producer);
         let p_out = producer.stdout.take().ok_or("producer stdout missing")?;
         let mut p_err = producer.stderr.take().ok_or("producer stderr missing")?;
@@ -787,6 +825,8 @@ async fn run_render_job_inner(
         skia_workers_used: workers,
         skia_gpu_used: skia_gpu_eff,
         skia_warm_pool_used: warm_pool_used,
+        subprocess_pid,
+        workbench_manifest_sha256: workbench_manifest_sha.to_string(),
         output: cfg.output.display().to_string(),
         frames: frames_written,
         duration,

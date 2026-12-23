@@ -1,0 +1,16 @@
+{
+  "schema": "opl.worker_sub_engines.v1",
+  "production_edition": "2.6",
+  "updated_at": "2026-12-23",
+  "sub_engines": {
+    "asset_engine": "2.1.0",
+    "asset_engine:clinician-pro": "2.1.0",
+    "asset_engine:dr-mie": "2.1.0",
+    "asset_engine:traveling-anthropologist": "1.4.0",
+    "package_engine": "2.5.0",
+    "qa_engine": "2.5.0",
+    "stage_engine": "2.5.0",
+    "subtitle_engine": "2.6.0",
+    "voice_engine": "2.5.0"
+  }
+}

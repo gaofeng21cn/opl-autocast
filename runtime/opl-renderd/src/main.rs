@@ -124,6 +124,140 @@ fn compute_workbench_manifest_sha256(workbench_dir: &Path) -> (String, String) {
     (format!("{:x}", agg.finalize()), pt_sha)
 }
 
+
+fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
+    let mut nums = [0u64; 3];
+    let mut count = 0usize;
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            if let Ok(v) = cur.parse::<u64>() {
+                nums[count] = v;
+                count += 1;
+                if count >= 3 {
+                    break;
+                }
+            }
+            cur.clear();
+        }
+    }
+    if count < 3 && !cur.is_empty() {
+        if let Ok(v) = cur.parse::<u64>() {
+            nums[count] = v;
+        }
+    }
+    (nums[0], nums[1], nums[2])
+}
+
+fn load_worker_sub_engines(workbench_dir: &Path) -> BTreeMap<String, String> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(env_p) = std::env::var("OPL_WORKER_SUB_ENGINES_PATH") {
+        let trimmed = env_p.trim();
+        if !trimmed.is_empty() {
+            cands.push(PathBuf::from(trimmed));
+        }
+    }
+    cands.push(workbench_dir.join("worker_sub_engines.json"));
+    cands.push(workbench_dir.join("../worker_sub_engines.json"));
+    for cp in cands {
+        if let Ok(raw) = std::fs::read_to_string(&cp) {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let target_obj = doc
+                    .get("sub_engines")
+                    .and_then(|v| v.as_object())
+                    .or_else(|| doc.as_object());
+                if let Some(obj) = target_obj {
+                    let mut out = BTreeMap::new();
+                    for (k, v) in obj {
+                        if k == "schema" || k == "production_edition" || k == "updated_at" {
+                            continue;
+                        }
+                        if let Some(sv) = v.as_str() {
+                            let s = sv.trim();
+                            if !s.is_empty() {
+                                out.insert(k.clone(), s.to_string());
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    BTreeMap::new()
+}
+
+fn check_version_fencing(
+    have: &BTreeMap<String, String>,
+    required: &BTreeMap<String, String>,
+) -> Vec<serde_json::Value> {
+    let mut lagging = Vec::new();
+    for (eng, req_ver) in required {
+        let req_trimmed = req_ver.trim();
+        if req_trimmed.is_empty() {
+            continue;
+        }
+        let have_ver = have.get(eng).or_else(|| {
+            eng.split(':')
+                .next()
+                .and_then(|base| have.get(base))
+        });
+        match have_ver {
+            Some(hv) if parse_semver_tuple(hv) >= parse_semver_tuple(req_trimmed) => {}
+            other => {
+                lagging.push(serde_json::json!({
+                    "engine": eng,
+                    "required": req_trimmed,
+                    "worker": other.cloned(),
+                }));
+            }
+        }
+    }
+    lagging
+}
+
+fn parse_required_sub_engines_value(val: Option<&serde_json::Value>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                let st = s.trim();
+                if !k.trim().is_empty() && !st.is_empty() {
+                    out.insert(k.trim().to_string(), st.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn verify_sub_engine_fence_or_409(
+    workbench_dir: &Path,
+    required: &BTreeMap<String, String>,
+) -> Result<(), (StatusCode, serde_json::Value)> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    let have = load_worker_sub_engines(workbench_dir);
+    let lagging = check_version_fencing(&have, required);
+    if !lagging.is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "ok": false,
+                "error": "version_fenced",
+                "lagging": lagging,
+                "worker_sub_engines": have,
+            }),
+        ));
+    }
+    Ok(())
+}
+
 fn detect_gpu_name() -> String {
     if cfg!(target_os = "macos") {
         if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
@@ -333,17 +467,21 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let ac_ok = !state.require_ac_power || is_ac_power_connected();
     let (cas_entries, cas_bytes) = state.cas.stats();
     let (wb_sha, pt_sha) = compute_workbench_manifest_sha256(&state.workbench_dir);
-    let (pool_warm, pool_workers) = state.skia_pool.status().await;
+    let (pool_warm, pool_workers, pool_manifest, pool_hot_reloads) = state.skia_pool.status().await;
+    let sub_engines = load_worker_sub_engines(&state.workbench_dir);
 
     Json(serde_json::json!({
         "ok": true,
         "ready": ac_ok && !draining,
         "draining": draining,
         "service": "opl-renderd",
-        "version": "0.3.0",
+        "version": "0.4.0",
         "binary_sha256": state.binary_sha256,
         "workbench_manifest_sha256": wb_sha,
         "paper_theatre_sha256": pt_sha,
+        "sub_engines": sub_engines,
+        "subprocess_mode": true,
+        "hot_reload_protocol": "manifest_pgid_respawn_v1",
         "gpu_name": state.gpu_name,
         "encoder": state.encoder_h264.name,
         "encoders": {
@@ -357,11 +495,16 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "watchdog_timeout": true,
             "graceful_drain": true,
             "skia_warm_pool": state.skia_pool.is_enabled(),
+            "version_fencing": true,
+            "manifest_hot_reload": true,
+            "short_lived_subprocess": true,
         },
         "skia_pool": {
             "enabled": state.skia_pool.is_enabled(),
             "warm": pool_warm,
             "workers": pool_workers,
+            "manifest_sha256": pool_manifest,
+            "hot_reloads": pool_hot_reloads,
         },
         "cas": {
             "entries": cas_entries,
@@ -505,6 +648,11 @@ async fn render_local_http(
     if state.require_ac_power && !is_ac_power_connected() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "portable_on_battery" }))).into_response();
     }
+    if let Some(req_se) = cfg.required_sub_engines.as_ref() {
+        if let Err((code, body)) = verify_sub_engine_fence_or_409(&state.workbench_dir, req_se) {
+            return (code, Json(body)).into_response();
+        }
+    }
     let _slot = match ActiveJobSlotGuard::acquire(&state).await {
         Ok(g) => g,
         Err((code, body)) => return (code, Json(body)).into_response(),
@@ -512,6 +660,7 @@ async fn render_local_http(
     if cfg.qa_report_out.is_none() {
         cfg.qa_report_out = Some(PathBuf::from(format!("{}.qa_inline.json", cfg.output.display())));
     }
+    let (wb_sha, _) = compute_workbench_manifest_sha256(&state.workbench_dir);
     let enc = pick_encoder(&state, cfg.codec.as_deref());
     match run_render_job_with_watchdog(
         &state.workbench_dir,
@@ -520,6 +669,7 @@ async fn render_local_http(
         &cfg,
         state.workers_per_job,
         Some(&state.skia_pool),
+        &wb_sha,
         state.job_timeout,
     )
     .await
@@ -551,6 +701,14 @@ async fn render_http(
     if state.require_ac_power && !is_ac_power_connected() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "portable_on_battery" }))).into_response();
     }
+    if let Some(hdr_str) = headers.get("x-opl-required-sub-engines").and_then(|v| v.to_str().ok()) {
+        if let Ok(hdr_val) = serde_json::from_str::<serde_json::Value>(hdr_str) {
+            let req_map = parse_required_sub_engines_value(Some(&hdr_val));
+            if let Err((code, body)) = verify_sub_engine_fence_or_409(&state.workbench_dir, &req_map) {
+                return (code, Json(body)).into_response();
+            }
+        }
+    }
 
     let _slot = match ActiveJobSlotGuard::acquire(&state).await {
         Ok(g) => g,
@@ -576,6 +734,11 @@ async fn render_http(
             }
             _ => {}
         }
+    }
+
+    let req_from_meta = parse_required_sub_engines_value(meta.get("required_sub_engines"));
+    if let Err((code, body)) = verify_sub_engine_fence_or_409(&state.workbench_dir, &req_from_meta) {
+        return (code, Json(body)).into_response();
     }
 
     let Some(tar_data) = bundle_bytes else {
@@ -683,8 +846,11 @@ async fn render_http(
         film_bundle: None,
         codec: meta["codec"].as_str().map(|s| s.to_string()),
         simulate_hang_ms: meta["simulate_hang_ms"].as_u64(),
+        required_sub_engines: if req_from_meta.is_empty() { None } else { Some(req_from_meta) },
+        isolated_subprocess: meta["isolated_subprocess"].as_bool().unwrap_or(false),
     };
 
+    let (wb_sha, _) = compute_workbench_manifest_sha256(&state.workbench_dir);
     let enc = pick_encoder(&state, cfg.codec.as_deref());
     let receipt = match run_render_job_with_watchdog(
         &state.workbench_dir,
@@ -693,6 +859,7 @@ async fn render_http(
         &cfg,
         state.workers_per_job,
         Some(&state.skia_pool),
+        &wb_sha,
         state.job_timeout,
     )
     .await
@@ -795,6 +962,7 @@ async fn main() {
             "hevc" | "h265" => &encoder_hevc,
             _ => &encoder_h264,
         };
+        let (cli_wb_sha, _) = compute_workbench_manifest_sha256(&workbench_dir);
         match run_render_job_with_watchdog(
             &workbench_dir,
             &node_bin,
@@ -802,6 +970,7 @@ async fn main() {
             &cfg,
             workers_per_job,
             None,
+            &cli_wb_sha,
             job_timeout,
         )
         .await
@@ -841,8 +1010,9 @@ async fn main() {
     ));
     if pool_enabled {
         let pool_warm_clone = Arc::clone(&skia_pool);
+        let (init_wb_sha, _) = compute_workbench_manifest_sha256(&workbench_dir);
         tokio::spawn(async move {
-            let _ = pool_warm_clone.ensure_warm_port().await;
+            let _ = pool_warm_clone.ensure_warm_port(&init_wb_sha).await;
         });
     }
 
@@ -889,7 +1059,7 @@ async fn main() {
         "{}",
         serde_json::json!({
             "event": "opl_renderd_started",
-            "version": "0.3.0",
+            "version": "0.4.0",
             "listen": listen,
             "binarySha256": binary_sha256,
             "gpuName": gpu_name,
@@ -982,6 +1152,8 @@ mod tests {
             film_bundle: None,
             codec: None,
             simulate_hang_ms: Some(10_000),
+            required_sub_engines: None,
+            isolated_subprocess: false,
         };
         let t0 = Instant::now();
         let res = run_render_job_with_watchdog(
@@ -991,11 +1163,33 @@ mod tests {
             &cfg,
             2,
             None,
+            "test_sha",
             Duration::from_millis(250),
         )
         .await;
         assert!(res.is_err());
         assert!(res.unwrap_err().starts_with("render_job_timeout:"));
         assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn semver_fencing_blocks_lagging_and_allows_upgraded_sub_engines() {
+        let mut have = BTreeMap::new();
+        have.insert("stage_engine".into(), "2.5.0".into());
+        have.insert("subtitle_engine".into(), "2.6.0".into());
+        have.insert("asset_engine".into(), "2.1.0".into());
+        have.insert("asset_engine:traveling-anthropologist".into(), "1.4.0".into());
+
+        let mut req_ok = BTreeMap::new();
+        req_ok.insert("stage_engine".into(), "2.5".into());
+        req_ok.insert("subtitle_engine".into(), "2.6.0".into());
+        req_ok.insert("asset_engine:traveling-anthropologist".into(), "1.4.0".into());
+        assert!(check_version_fencing(&have, &req_ok).is_empty());
+
+        let mut req_lag = BTreeMap::new();
+        req_lag.insert("subtitle_engine".into(), "2.7.0".into());
+        let lag = check_version_fencing(&have, &req_lag);
+        assert_eq!(lag.len(), 1);
+        assert_eq!(lag[0]["engine"], "subtitle_engine");
     }
 }

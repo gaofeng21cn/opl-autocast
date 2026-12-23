@@ -93,13 +93,79 @@ def _encode_wav_to_flac_bytes(wav_path: pathlib.Path) -> bytes:
     return buf.getvalue()
 
 
-APP = FastAPI(title="opl-voxcpm-daemon", version="1.5.0")
+APP = FastAPI(title="opl-voxcpm-daemon", version="1.6.0")
 _GPU_TELEMETRY_LOCK = threading.Lock()
 _GPU_TELEMETRY_CACHE: dict[str, Any] = {"ts": 0.0, "owned": frozenset(), "data": None}
 _HOST_VITALS_LOCK = threading.Lock()
 _HOST_VITALS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _MANIFEST_LOCK = threading.Lock()
 _MANIFEST_CACHE: dict[str, Any] = {"sig": None, "files": {}, "anchors": {}, "digest": ""}
+_SUB_ENGINES_LOCK = threading.Lock()
+_SUB_ENGINES_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+
+
+def parse_semver_tuple(raw: Any) -> tuple[int, int, int]:
+    import re as _re
+
+    nums = [int(x) for x in _re.findall(r"\d+", str(raw or "0.0.0"))[:3]]
+    return (
+        nums[0] if len(nums) > 0 else 0,
+        nums[1] if len(nums) > 1 else 0,
+        nums[2] if len(nums) > 2 else 0,
+    )
+
+
+def _load_worker_sub_engines(runtime_root: pathlib.Path) -> dict[str, str]:
+    env_p = os.environ.get("OPL_WORKER_SUB_ENGINES_PATH", "").strip()
+    cands = [
+        *([pathlib.Path(env_p).expanduser()] if env_p else []),
+        runtime_root / "worker_sub_engines.json",
+        SCRIPT_DIR.parent / "worker_sub_engines.json",
+    ]
+    target = next((p for p in cands if p.is_file()), None)
+    if target is None:
+        return {}
+    try:
+        st = target.stat()
+    except OSError:
+        return {}
+    ck = str(target.resolve())
+    with _SUB_ENGINES_LOCK:
+        hit = _SUB_ENGINES_CACHE.get(ck)
+        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            return dict(hit[2])
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    src = doc.get("sub_engines") if isinstance(doc, dict) and isinstance(doc.get("sub_engines"), dict) else doc
+    if not isinstance(src, dict):
+        return {}
+    out = {
+        str(k).strip(): str(v).strip()
+        for k, v in src.items()
+        if str(k).strip() not in ("", "schema", "production_edition", "updated_at") and isinstance(v, str) and v.strip()
+    }
+    with _SUB_ENGINES_LOCK:
+        _SUB_ENGINES_CACHE[ck] = (st.st_mtime_ns, st.st_size, dict(out))
+    return out
+
+
+def check_version_fencing(have: dict[str, str], required: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(required, dict) or not required:
+        return []
+    lagging: list[dict[str, Any]] = []
+    for raw_k, raw_req in required.items():
+        eng = str(raw_k or "").strip()
+        req_v = str(raw_req or "").strip()
+        if not eng or not req_v:
+            continue
+        have_v = have.get(eng)
+        if have_v is None and ":" in eng:
+            have_v = have.get(eng.split(":", 1)[0])
+        if not have_v or parse_semver_tuple(have_v) < parse_semver_tuple(req_v):
+            lagging.append({"engine": eng, "required": req_v, "worker": have_v})
+    return lagging
 
 
 def _is_wsl2_dxg() -> bool:
@@ -381,9 +447,10 @@ def _query_gpu_telemetry(device: str, owned_pids: set[int], *, min_interval_sec:
 
 
 class WorkerSlot:
-    def __init__(self, slot_id: int, proc: subprocess.Popen[str]) -> None:
+    def __init__(self, slot_id: int, proc: subprocess.Popen[str], manifest_sha256: str = "") -> None:
         self.slot_id = slot_id
         self.proc = proc
+        self.manifest_sha256 = manifest_sha256
         self.busy = False
         self.last_used = time.monotonic()
         self.ready_info: dict[str, Any] = {}
@@ -509,6 +576,7 @@ class WorkerPool:
         self._cond = threading.Condition(self._lock)
         self._slots: list[WorkerSlot] = []
         self._next_slot_id = 0
+        self._hot_reloads = 0
         self._last_activity = time.monotonic()
         self._active_run_dirs: dict[str, int] = {}
         self._last_gc_at = 0.0
@@ -542,9 +610,17 @@ class WorkerPool:
         files_sha, anchors_sha, manifest_sha = _compute_runtime_manifest(self.runtime_root)
         return {
             "ok": True,
-            "version": "1.5.0",
+            "version": "1.6.0",
             "host": socket.gethostname(),
             "device": self.device,
+            "sub_engines": _load_worker_sub_engines(self.runtime_root),
+            "subprocess_mode": True,
+            "hot_reload_protocol": "manifest_pgid_respawn_v1",
+            "capabilities": {
+                "version_fencing": True,
+                "manifest_hot_reload": True,
+                "short_lived_subprocess": True,
+            },
             "tts_backend": self.effective_backend,
             "requested_tts_backend": self.requested_backend,
             "backend_fallback_reason": self.backend_fallback_reason,
@@ -580,6 +656,8 @@ class WorkerPool:
         loaded, busy, pids, last_act = self._atomic_slot_state
         idle_s = max(0.0, time.monotonic() - last_act)
         snap = dict(self._cached_telemetry_base)
+        snap["sub_engines"] = _load_worker_sub_engines(self.runtime_root)
+        snap["hot_reloads"] = self._hot_reloads
         snap["workers_loaded"] = loaded
         snap["workers_busy"] = busy
         snap["worker_pids"] = list(pids)
@@ -690,7 +768,7 @@ class WorkerPool:
         self._slots = [s for s in self._slots if s.alive()]
         self._publish_atomic_slot_state_locked()
 
-    def _spawn_worker_locked(self) -> WorkerSlot:
+    def _spawn_worker_locked(self, manifest_sha256: str = "") -> WorkerSlot:
         env = dict(os.environ)
         if self.device == "cuda":
             cache_dir = pathlib.Path(env.get("TORCHINDUCTOR_CACHE_DIR") or (pathlib.Path.home() / ".cache/opl_voxcpm_inductor"))
@@ -745,7 +823,7 @@ class WorkerPool:
             bufsize=1,
         )
         log_fh.close()
-        return WorkerSlot(slot_id, proc)
+        return WorkerSlot(slot_id, proc, manifest_sha256=manifest_sha256)
 
     def _wait_ready(self, slot: WorkerSlot, timeout: float = 180.0) -> None:
         res_q: queue.Queue[str | None] = queue.Queue(maxsize=1)
@@ -773,20 +851,38 @@ class WorkerPool:
         slot.ready_info = doc
 
     def acquire_slot(self, wait_timeout: float = 3600.0) -> tuple[WorkerSlot, bool]:
-        """Acquire an idle worker (spawning lazily up to `max_workers`). Returns `(slot, newly_spawned)`."""
+        """Acquire an idle manifest-verified worker (reaping stale-code subprocesses automatically)."""
         deadline = time.monotonic() + wait_timeout
+        live_manifest_sha = _compute_runtime_manifest(self.runtime_root)[2]
         spawn_slot: WorkerSlot | None = None
+        stale_to_reap: list[WorkerSlot] = []
+        chosen_existing: WorkerSlot | None = None
         with self._cond:
             while True:
                 self._prune_dead_locked()
+                fresh_slots: list[WorkerSlot] = []
+                for s in self._slots:
+                    if not s.busy and s.manifest_sha256 and s.manifest_sha256 != live_manifest_sha:
+                        stale_to_reap.append(s)
+                        self._hot_reloads += 1
+                    else:
+                        fresh_slots.append(s)
+                if stale_to_reap:
+                    self._slots = fresh_slots
+                    self._publish_atomic_slot_state_locked()
                 for s in self._slots:
                     if not s.busy:
                         s.busy = True
+                        if not s.manifest_sha256:
+                            s.manifest_sha256 = live_manifest_sha
                         self._last_activity = time.monotonic()
                         self._publish_atomic_slot_state_locked()
-                        return s, False
+                        chosen_existing = s
+                        break
+                if chosen_existing is not None:
+                    break
                 if len(self._slots) < self.max_workers:
-                    spawn_slot = self._spawn_worker_locked()
+                    spawn_slot = self._spawn_worker_locked(manifest_sha256=live_manifest_sha)
                     spawn_slot.busy = True
                     self._slots.append(spawn_slot)
                     self._last_activity = time.monotonic()
@@ -796,6 +892,11 @@ class WorkerPool:
                 if rem <= 0:
                     raise TimeoutError("All VoxCPM2 daemon workers busy until timeout")
                 self._cond.wait(timeout=min(1.0, rem))
+
+        for stale_s in stale_to_reap:
+            stale_s.terminate(grace_sec=1.0)
+        if chosen_existing is not None:
+            return chosen_existing, False
 
         assert spawn_slot is not None
         try:
@@ -808,11 +909,16 @@ class WorkerPool:
                 self._cond.notify_all()
             raise
 
-    def release_slot(self, slot: WorkerSlot, *, failed: bool = False) -> None:
-        if failed:
+    def release_slot(self, slot: WorkerSlot, *, failed: bool = False, ephemeral: bool = False) -> None:
+        live_manifest_sha = _compute_runtime_manifest(self.runtime_root)[2]
+        stale_manifest = bool(slot.manifest_sha256 and slot.manifest_sha256 != live_manifest_sha)
+        should_reap = failed or ephemeral or stale_manifest
+        if should_reap:
             slot.terminate(grace_sec=1.0)
         with self._cond:
-            if failed or not slot.alive():
+            if stale_manifest and not failed:
+                self._hot_reloads += 1
+            if should_reap or not slot.alive():
                 self._slots = [s for s in self._slots if s is not slot]
             else:
                 slot.busy = False
@@ -913,6 +1019,21 @@ async def synthesize_shard(request: Request, format: str = Query(default="json")
 def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
     assert POOL is not None
 
+    req_sub = job.get("required_sub_engines")
+    if isinstance(req_sub, dict) and req_sub:
+        have_sub = _load_worker_sub_engines(POOL.runtime_root)
+        lagging = check_version_fencing(have_sub, req_sub)
+        if lagging:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "ok": False,
+                    "error": "version_fenced",
+                    "lagging": lagging,
+                    "worker_sub_engines": have_sub,
+                },
+            )
+
     snap = POOL.health_snapshot_nonblocking()
     if POOL.device == "cuda":
         if int(snap.get("temp_c") or 0) >= POOL.max_temp_c:
@@ -964,6 +1085,8 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
         if not receipt.get("ok"):
             raise HTTPException(status_code=500, detail=str(receipt.get("error") or "synthesis_failed"))
         receipt["worker_slot"] = slot.slot_id
+        receipt["worker_pid"] = slot.pid
+        receipt["worker_manifest_sha256"] = slot.manifest_sha256
         receipt["worker_spawned"] = spawned
         receipt["device"] = POOL.device
         receipt["tts_backend"] = POOL.effective_backend
@@ -1018,7 +1141,8 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
         raise HTTPException(status_code=500, detail=repr(exc)) from exc
     finally:
         POOL.unmark_run_dirs_active(active_dirs)
-        POOL.release_slot(slot, failed=failed)
+        ephem = bool(job.get("ephemeral_subprocess") or os.environ.get("OPL_VOXCPM_EPHEMERAL_SUBPROCESS") == "1")
+        POOL.release_slot(slot, failed=failed, ephemeral=ephem)
 
 
 class _IsolatedHealthzAndLanGuardASGI:
