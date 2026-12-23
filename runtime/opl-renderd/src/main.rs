@@ -27,7 +27,7 @@ use axum::{
 use cas::{CasStore, is_valid_sha256};
 use flate2::read::GzDecoder;
 use pipeline::{
-    EncoderInfo, RenderConfig, SkiaPersistentPool, compute_workers_per_job,
+    EncoderInfo, RenderConfig, SkiaPersistentPoolSet, compute_workers_per_job,
     default_max_jobs_for_cores, detect_best_encoder, run_render_job_with_watchdog,
 };
 use ruzstd::decoding::StreamingDecoder;
@@ -295,7 +295,7 @@ struct AppState {
     encoder_h264: EncoderInfo,
     encoder_hevc: EncoderInfo,
     cas: Arc<CasStore>,
-    skia_pool: Arc<SkiaPersistentPool>,
+    skia_pool: Arc<SkiaPersistentPoolSet>,
     semaphore: Arc<Semaphore>,
     active_jobs: AtomicUsize,
     draining: AtomicBool,
@@ -467,7 +467,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let ac_ok = !state.require_ac_power || is_ac_power_connected();
     let (cas_entries, cas_bytes) = state.cas.stats();
     let (wb_sha, pt_sha) = compute_workbench_manifest_sha256(&state.workbench_dir);
-    let (pool_warm, pool_workers, pool_manifest, pool_hot_reloads) = state.skia_pool.status().await;
+    let pool_health = state.skia_pool.status().await;
     let sub_engines = load_worker_sub_engines(&state.workbench_dir);
 
     Json(serde_json::json!({
@@ -475,7 +475,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "ready": ac_ok && !draining,
         "draining": draining,
         "service": "opl-renderd",
-        "version": "0.4.0",
+        "version": "0.5.0",
         "binary_sha256": state.binary_sha256,
         "workbench_manifest_sha256": wb_sha,
         "paper_theatre_sha256": pt_sha,
@@ -495,17 +495,13 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "watchdog_timeout": true,
             "graceful_drain": true,
             "skia_warm_pool": state.skia_pool.is_enabled(),
+            "multi_process_pool": true,
+            "unix_socket_shm": cfg!(unix),
             "version_fencing": true,
             "manifest_hot_reload": true,
             "short_lived_subprocess": true,
         },
-        "skia_pool": {
-            "enabled": state.skia_pool.is_enabled(),
-            "warm": pool_warm,
-            "workers": pool_workers,
-            "manifest_sha256": pool_manifest,
-            "hot_reloads": pool_hot_reloads,
-        },
+        "skia_pool": pool_health,
         "cas": {
             "entries": cas_entries,
             "bytes": cas_bytes,
@@ -1001,18 +997,19 @@ async fn main() {
 
     let pool_enabled = std::env::var("OPL_RENDERD_SKIA_POOL").ok().as_deref() != Some("0")
         && !args.iter().any(|a| a == "--no-skia-pool");
-    let pool_total_workers = (max_jobs * workers_per_job).clamp(2, 18);
-    let skia_pool = Arc::new(SkiaPersistentPool::new(
+    let pool_processes = max_jobs.clamp(1, 8);
+    let skia_pool = Arc::new(SkiaPersistentPoolSet::new(
         workbench_dir.clone(),
         node_bin.clone(),
-        pool_total_workers,
+        pool_processes,
+        workers_per_job,
         pool_enabled,
     ));
     if pool_enabled {
         let pool_warm_clone = Arc::clone(&skia_pool);
         let (init_wb_sha, _) = compute_workbench_manifest_sha256(&workbench_dir);
         tokio::spawn(async move {
-            let _ = pool_warm_clone.ensure_warm_port(&init_wb_sha).await;
+            pool_warm_clone.warm_all(&init_wb_sha).await;
         });
     }
 
@@ -1052,14 +1049,15 @@ async fn main() {
         .route("/render-local", post(render_local_http))
         .layer(middleware::from_fn(lan_guard_middleware))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
-        .with_state(state);
+        .with_state(Arc::clone(&state));
 
     let listener = tokio::net::TcpListener::bind(&listen).await.expect("bind failed");
+    let skia_pool_shutdown = Arc::clone(&state.skia_pool);
     eprintln!(
         "{}",
         serde_json::json!({
             "event": "opl_renderd_started",
-            "version": "0.4.0",
+            "version": "0.5.0",
             "listen": listen,
             "binarySha256": binary_sha256,
             "gpuName": gpu_name,
@@ -1068,20 +1066,39 @@ async fn main() {
             "cpuCores": cpu_cores,
             "maxJobs": max_jobs,
             "workersPerJob": workers_per_job,
+            "poolProcesses": pool_processes,
             "jobTimeoutSecs": job_timeout_secs,
             "skiaWarmPool": pool_enabled,
+            "transport": if cfg!(unix) { "unix_socket_shm" } else { "tcp_shm" },
             "casDir": cas_dir,
             "casMaxMib": cas_max_mib,
             "requireAcPower": require_ac_power,
             "lanGuard": true,
         })
     );
+    let shutdown_signal = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = sigterm.recv() => {},
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal)
     .await
     .expect("serve failed");
+    skia_pool_shutdown.shutdown_all().await;
 }
 
 #[cfg(test)]
