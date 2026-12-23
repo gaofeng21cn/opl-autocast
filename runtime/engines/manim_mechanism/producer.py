@@ -39,7 +39,7 @@ config.frame_height = FRAME_H
 
 class MechanismScene(Scene):
     def construct(self):
-        # Warm parchment sage background seamlessly matching Dr.咩 papercut theatre when `stage_inset=True`
+        # Warm parchment sage background seamlessly matching papercut theatre when `stage_inset=True`
         self.camera.background_color = "#F1EFE4" if INSET else "#080E1A"
         fg_ink = "#22302B" if INSET else WHITE
         fg_muted = "#4B5D55" if INSET else "#94A3B8"
@@ -52,7 +52,7 @@ class MechanismScene(Scene):
         card_stroke = "#7A6852" if INSET else "#475569"
 
         if INSET:
-            # Seamless oak bevel border matching Dr.咩 stage (`y=556`)
+            # Seamless oak bevel border matching papercut stage (`y=556`)
             oak_bot = Rectangle(width=FRAME_W, height=0.14, fill_color="#B28559", fill_opacity=1, stroke_width=0).move_to([0, -FRAME_H/2 + 0.07, 0])
             oak_top = Rectangle(width=FRAME_W, height=0.12, fill_color="#B28559", fill_opacity=1, stroke_width=0).move_to([0, FRAME_H/2 - 0.06, 0])
             oak_l = Rectangle(width=0.14, height=FRAME_H, fill_color="#B28559", fill_opacity=1, stroke_width=0).move_to([-FRAME_W/2 + 0.07, 0, 0])
@@ -65,7 +65,7 @@ class MechanismScene(Scene):
             hl_slow = float(JOB.get("slow_half_life_h", 10.0))
             loss_pct = float(JOB.get("sleep_loss_pct", 30.0))
             title_s = str(JOB.get("title") or "下午4点喝 200mg，半夜11点血里还剩一半在“蹦迪”")
-            kicker_s = str(JOB.get("kicker") or "Dr.咩 药代动力学图板 · 咖啡因半衰期")
+            kicker_s = str(JOB.get("kicker") or "药代动力学图板 · 咖啡因半衰期")
 
             kicker = Text(kicker_s, font=CJK_FONT, font_size=16, color=accent_col)
             kicker.to_edge(UP, buff=0.30).to_edge(LEFT, buff=0.60)

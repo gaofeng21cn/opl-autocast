@@ -1,7 +1,7 @@
 {
   "schema": "autocast_storyboard/v3",
-  "episode_id": "drmie_caffeine_hybrid_v2",
-  "title": "Dr.咩 新一代 70/30 混剪样板间：咖啡因半衰期避坑表、晨光锚点与两周睡眠日记",
+  "episode_id": "sample_caffeine_hybrid_v2",
+  "title": "新一代 70/30 混剪样板间：咖啡因半衰期避坑表、晨光锚点与两周睡眠日记",
   "engine_id": "papercut_theatre",
   "source_video": "$OPL_SOURCE_VIDEO",
   "style_id": "papercut_plus_3_mechanism_engines",
@@ -16,7 +16,7 @@
       "t_start": 0.0,
       "t_end": 15.495,
       "heading": "奶茶咖啡因开场钩子",
-      "silent_read": "保留 Dr.咩 原版立体剪纸剧场开场，讲述浓茶底奶茶的咖啡因等同两杯浓缩美式",
+      "silent_read": "保留原版立体剪纸剧场开场，讲述浓茶底奶茶的咖啡因等同两杯浓缩美式",
       "engine_override": "source_passthrough"
     },
     {
@@ -30,7 +30,7 @@
       "inset_height": 556,
       "engine_params": {
         "template": "receptor_antagonist",
-        "kicker": "Dr.咩 机理放大镜 · 神经突触剖面",
+        "kicker": "机理放大镜 · 神经突触剖面",
         "title": "咖啡因抢占困意受体，把“腺苷”挡在门外",
         "receptor_label": "A2A 困意受体",
         "ligand_a_label": "腺苷（困意分子）",
@@ -49,7 +49,7 @@
       "inset_height": 556,
       "engine_params": {
         "template": "exponential_half_life",
-        "kicker": "Dr.咩 药代动力学图板 · 咖啡因半衰期",
+        "kicker": "药代动力学图板 · 咖啡因半衰期",
         "title": "下午4点喝 200mg，半夜11点血里还剩一半",
         "c0": 200,
         "half_life_h": 7,
@@ -62,7 +62,7 @@
       "t_start": 33.830,
       "t_end": 71.724,
       "heading": "下午两点宵禁与晨光温水澡",
-      "silent_read": "保留 Dr.咩 原版立体剪纸剧场主体段，讲清下午两点宵禁、晨光十五分钟与睡前温水澡",
+      "silent_read": "保留原版立体剪纸剧场主体段，讲清下午两点宵禁、晨光十五分钟与睡前温水澡",
       "engine_override": "source_passthrough"
     },
     {
@@ -85,7 +85,7 @@
               "kind": "d3_split_compare",
               "t_start": 0.0,
               "t_end": 12.0,
-              "kicker": "Dr.咩 门诊实用清单 · 两周睡眠日记",
+              "kicker": "示例实用清单 · 两周睡眠日记",
               "title": "每天早上花 1 分钟，连记两周带给医生看",
               "checklist": [
                 { "num": "01", "label": "昨晚几点上床", "sub": "记录躺下关灯准备睡觉的时刻", "example": "23:20 关灯", "tag": "上床锚点", "color": "#B45309" },
@@ -104,7 +104,7 @@
       "t_start": 82.553,
       "t_end": 86.292,
       "heading": "温情收尾",
-      "silent_read": "回到 Dr.咩 立体剪纸剧场完成温情收束与复诊提醒",
+      "silent_read": "回到立体剪纸剧场完成温情收束与复诊提醒",
       "engine_override": "source_passthrough"
     }
   ]

@@ -220,11 +220,9 @@ def voxcpm_text(value):
 
     validate_annotations(value)
     converted = ANNOTATION.sub(replace, value)
-    # Canonical brand pronunciation: editorial/subtitle text stays "Dr.咩" / "Dr.咩Pro",
-    # while VoxCPM2 receives zero-space lowercase "doctor咩" / "doctor咩Pro" (~20ms natural
-    # labial /m/ closure, eliminating the 140ms pause produced by "Doctor 咩").
-    converted = re.sub(r"(?i)(?<![A-Za-z])Dr\.?\s*咩\s*Pro(?![A-Za-z])", "doctor咩Pro", converted)
-    converted = re.sub(r"(?i)(?<![A-Za-z])Dr\.?\s*咩", "doctor咩", converted)
+    # Declarative brand pronunciation overrides from OPL_BRAND_RULES_JSON (empty by default).
+    from brand_rules import apply_tts_brand_pronunciations
+    converted = apply_tts_brand_pronunciations(converted)
     # Preserve Latin contractions/elisions (don’t -> don't, l’osteria -> l'osteria) before stripping wrappers
     converted = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])[’‘](?=[A-Za-zÀ-ÖØ-öø-ÿ])", "'", converted)
     # Strip non-spoken orthographic quote/book-title wrappers so VoxCPM2 never stalls on 《...》 or “...”

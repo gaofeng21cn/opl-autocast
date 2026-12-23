@@ -1,6 +1,6 @@
 //! `opl-artifactd`: Lightweight zero-copy read-only media artifact gateway (:18926).
 //!
-//! Splits large binary streaming (`cas/`, `revs/`, and PUB-03 `/vault-index.json` + `/vault-tar`)
+//! Splits large binary streaming (`cas/`, `revs/`, and publisher `/vault-index.json` + `/vault-tar`)
 //! out of the Python `:18950` `matrix_state_daemon` single-writer SQLite Hub so GIL/FD contention
 //! never impacts control-plane P99 latency (`< 15ms`).
 

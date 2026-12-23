@@ -260,7 +260,7 @@ test("Visual Golden Gate (6 Mandatory Scenes): 0 bottom white bar, 0 overflow, q
   {
     const h = createGoldenStageHarness(1280, 720, "#1c332f");
     const bRect = brandMark(h.stage, {
-      text: "Dr.咩临床科普",
+      text: "Dr.星临床科普",
       ink: "#1c332f",
       accent: "#c45b45",
       paper: "#f6efe0",
@@ -283,7 +283,7 @@ test("Visual Golden Gate (6 Mandatory Scenes): 0 bottom white bar, 0 overflow, q
   {
     const h = createGoldenStageHarness(1280, 720, "#233936");
     const bRect = brandMark(h.stage, {
-      text: "田野历史观察频道 × Dr.咩",
+      text: "田野历史观察频道 × Dr.星",
       ink: "#254a48",
       accent: "#b55243",
       paper: "#f5eddc",
