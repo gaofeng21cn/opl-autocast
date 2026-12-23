@@ -20,6 +20,7 @@ from chinese_prosody_lexicon import (
     audit_timed_cues_and_srt_verbatim,
     detect_common_typos,
     detect_cross_cue_word_splits,
+    detect_mid_phrase_comma_split,
     detect_mid_word_punctuation_splits,
     find_unannotated_high_risk_polyphones,
     is_alphabetic_subtext_verbatim,
@@ -995,31 +996,31 @@ def validate_narration_beats(
                     "message": f"{bid} 与 {next_id} 存在半句强拆或条件从句落底切断，应合并为一个完整语义声段",
                 })
 
-        # 5. Soft warnings (>24 zh) & hard error (>28 zh): single-breath ceiling without forcing mid-phrase commas
+        # 5. Soft warnings (>34 zh) & hard error (>42 zh): generous natural-breath ceiling so TTS prose is never chopped for subtitles
         clauses = [c.strip() for c in re.split(r"[，。！？；：]|—+", raw_text) if c.strip()]
         has_extreme_long = False
         for cl in clauses:
             cl_zh = zh_len(cl)
             clause_lengths.append(cl_zh)
-            if cl_zh > 28 and not has_extreme_long:
+            if cl_zh > 42 and not has_extreme_long:
                 errors.append({
                     "beat": bid,
                     "code": "extreme_overlong_clause",
                     "zh_len": cl_zh,
                     "snippet": cl,
-                    "message": f"{bid} 含 {cl_zh} 字超长无标点句（>28 字会诱发模型憋气或随机劈词）；请在自然语法意群处加逗号",
+                    "message": f"{bid} 含 {cl_zh} 字超长无标点句（>42 字会诱发模型憋气或随机劈词）；请在自然语法意群处加逗号",
                 })
                 has_extreme_long = True
-            if cl_zh > 24:
+            if cl_zh > 34:
                 warnings.append({
                     "beat": bid,
                     "code": "overlong_clause",
                     "zh_len": cl_zh,
                     "snippet": cl,
-                    "message": f"{bid} 含 {cl_zh} 字较长无标点分句（建议 <=24 字，在自然语法意群处加逗号明确气口）",
+                    "message": f"{bid} 含 {cl_zh} 字较长无标点分句（建议 <=34 字，在自然语法意群处加逗号明确气口；勿为字幕行宽硬插逗号）",
                 })
 
-        # 5b. Block mechanical mid-phrase comma chopping (e.g. '一件，轻薄', '一针，一线', '长达，上千米')
+        # 5b. Block mechanical mid-phrase comma chopping (e.g. '一件，轻薄', '点，杯', '洗，四十度', '核心，体温', '血里，还剩')
         m_chop = re.search(r"(?:^|[，。！？；：])[^，。！？；：]{0,12}(一[件针朵只颗根条匹袋双顶面株棵]|长达|干脆|用水)，", raw_text)
         if m_chop:
             errors.append({
@@ -1028,6 +1029,23 @@ def validate_narration_beats(
                 "snippet": m_chop.group(0),
                 "message": f"{bid} 存在数量词或副词后机械硬切逗号 {m_chop.group(0)!r}，会诱发朗读半词喘气",
             })
+        elif "，" in raw_text:
+            for sent in re.split(r"[。！？；：、\n]+|——+", raw_text):
+                if "，" not in sent:
+                    continue
+                s_parts = sent.split("，")
+                for s_idx in range(len(s_parts) - 1):
+                    ph_hit = detect_mid_phrase_comma_split(s_parts[s_idx], s_parts[s_idx + 1])
+                    if ph_hit is not None:
+                        errors.append({
+                            "beat": bid,
+                            "code": "mechanical_mid_phrase_comma",
+                            "snippet": ph_hit,
+                            "message": f"{bid} 存在短语内部机械断词逗号 {ph_hit!r}（动宾/情态/定中劈裂），会诱发不连贯喘气",
+                        })
+                        break
+                if any(e["beat"] == bid and e["code"] == "mechanical_mid_phrase_comma" for e in errors):
+                    break
 
         if len(beats) >= 3 and 0 < zlen < 15:
             warnings.append({

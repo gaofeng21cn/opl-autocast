@@ -1,9 +1,9 @@
 {
   "schema": "opl.autocast.animation_engine.v1",
   "engine_id": "motion_editorial",
-  "semver": "2.0.0",
+  "semver": "2.1.0",
   "display_name": "Vox 信息杂志 / 手绘白板通用引擎",
-  "description": "数据驱动场景编排引擎（scene_deck）：含 6 大通用装置、风格化世界地理投影、Verbatim SRT 双语底栏字幕及 3 套主题（ivory/midnight/papercut_inset）",
+  "description": "数据驱动场景编排引擎（scene_deck）：含零海岸线抽象传播拓扑图（schematic_route_map）、Fail-Closed 官方审图号标准图展板（official_standard_map）、Verbatim SRT 双语底栏字幕及 3 套主题（ivory/midnight/papercut_inset）",
   "protocol": "raw_rgba_stream",
   "uses_skia_warm_pool": false,
   "command": ["{node}", "{engine_dir}/producer.mjs", "{config}"],

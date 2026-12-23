@@ -623,6 +623,7 @@ def synthesize_job_with_model(
     )
     job_primary_lang = str(job.get("language") or "zh").strip().lower().split("-")[0]
     auto_lang_continuation = bool(runtime_profile.get("auto_lang_continuation", True))
+    rolling_beat_continuation = bool(runtime_profile.get("rolling_beat_continuation", False))
     seed = int(job.get("seed", 1601))
     settings: dict[str, Any] = {
         "cfg_value": float(runtime_profile.get("cfg_value", 2.0)),
@@ -689,6 +690,7 @@ def synthesize_job_with_model(
         if prompt_anchor_stats.get("voiced_cps"):
             spk_accepted_cps[(default_spk_key, job_primary_lang)] = [float(prompt_anchor_stats["voiced_cps"])]
     spk_dynamic_caches: dict[tuple[str, str], dict[str, Any]] = {}
+    spk_rolling_caches: dict[tuple[str, str], dict[str, Any]] = {}
 
     beat_events: list[dict[str, Any]] = []
     total_audio_s = 0.0
@@ -759,7 +761,14 @@ def synthesize_job_with_model(
         beat_pitch_shift = float(beat_obj.get("pitch_shift_ratio", default_pitch_shift_ratio))
 
         used_dynamic_anchor = False
-        if not beat_prompt_text:
+        used_rolling_continuation = False
+        if rolling_beat_continuation and not beat_po_cont and trk_key in spk_rolling_caches:
+            # Dual-anchor rolling continuation: permanently anchor speaker identity on original
+            # studio `cur_ref_only_cache` while conditioning prosody tail on the previous sentence.
+            active_prompt_cache = spk_rolling_caches[trk_key]
+            effective_pt_for_target = str(active_prompt_cache.get("prompt_text") or "")
+            used_rolling_continuation = True
+        elif not beat_prompt_text:
             if auto_lang_continuation and trk_key in spk_dynamic_caches:
                 active_prompt_cache = spk_dynamic_caches[trk_key]
                 effective_pt_for_target = active_prompt_cache.get("prompt_text", "anchor ")
@@ -792,8 +801,11 @@ def synthesize_job_with_model(
         if cb_backend:
             call_base_settings["wave0_width"] = max(1, min(beat_max_attempts, int(beat_rt.get("wave0_width") or wave0_width_cfg)))
 
-        # Anchor-ready means this beat won't mint a new dynamic anchor cache needed by the next beat.
-        anchor_locked = bool(beat_prompt_text) or (not auto_lang_continuation) or (trk_key in spk_dynamic_caches)
+        # Anchor-ready means this beat won't mint a new dynamic/rolling cache needed by the next beat.
+        anchor_locked = (
+            (not rolling_beat_continuation)
+            and (bool(beat_prompt_text) or (not auto_lang_continuation) or (trk_key in spk_dynamic_caches))
+        )
         return {
             "beat": beat_obj,
             "model_text": model_text,
@@ -808,6 +820,8 @@ def synthesize_job_with_model(
             "beat_max_attempts": beat_max_attempts,
             "beat_pitch_shift": beat_pitch_shift,
             "used_dynamic_anchor": used_dynamic_anchor,
+            "used_rolling_continuation": used_rolling_continuation,
+            "beat_po_cont": beat_po_cont,
             "active_prompt_cache": active_prompt_cache,
             "prompt": prompt,
             "spoken_units": spoken_units,
@@ -887,6 +901,8 @@ def synthesize_job_with_model(
             beat_max_attempts = ctx["beat_max_attempts"]
             beat_pitch_shift = ctx["beat_pitch_shift"]
             used_dynamic_anchor = ctx["used_dynamic_anchor"]
+            used_rolling_continuation = ctx["used_rolling_continuation"]
+            beat_po_cont = ctx["beat_po_cont"]
             active_prompt_cache = ctx["active_prompt_cache"]
             prompt = ctx["prompt"]
             spoken_units = ctx["spoken_units"]
@@ -933,7 +949,21 @@ def synthesize_job_with_model(
 
             raw_dur_s = float(best_audio.size) / float(max(1, sample_rate))
             if (
+                rolling_beat_continuation
+                and not beat_po_cont
+                and best_feat_cpu is not None
+                and cur_ref_only_cache is not None
+                and 1.6 <= raw_dur_s <= 11.5
+                and best_penalty <= 15.0
+            ):
+                roll_anchor_txt = normalize_continuation_prompt_text(model_text)
+                roll_merged = backend.merge_prompt_cache(cur_ref_only_cache, roll_anchor_txt, best_feat_cpu)
+                if roll_merged is not None:
+                    spk_rolling_caches[trk_key] = roll_merged
+
+            if (
                 auto_lang_continuation
+                and not rolling_beat_continuation
                 and not beat_prompt_text
                 and not used_dynamic_anchor
                 and trk_key not in spk_dynamic_caches
@@ -992,6 +1022,7 @@ def synthesize_job_with_model(
                 "speaker": beat.get("speaker"),
                 "lang": beat_lang,
                 "clone_mode": active_prompt_cache.get("mode", "reference"),
+                "rolling_continuation_used": used_rolling_continuation,
                 "status": "synthesized",
                 "sample_rate": sample_rate,
                 "duration_seconds": round(final_dur_s, 3),

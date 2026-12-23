@@ -105,7 +105,7 @@ class NarrationTextGuardTests(unittest.TestCase):
             {"id": "B0" + str(i), "text": f"这是一个很短的第{i}段" if False else "简短片段一。"}
             for i in range(1, 9)
         ]
-        beats[0]["text"] = "这是一个持续超过十天而且还伴随双相再烧反复发高热的急性鼻窦炎症状。"
+        beats[0]["text"] = "这是一个持续超过十天而且还伴随双相再烧反复发高热并明显头痛乏力的急性鼻窦炎症状。"
         res = validate_narration_beats(beats, normalize=False)
         warn_codes = {w["code"] for w in res["warnings"]}
         self.assertIn("overlong_clause", warn_codes)
@@ -219,8 +219,8 @@ class NarrationTextGuardTests(unittest.TestCase):
         beats_bad = [
             {
                 "id": "B01",
-                "text": "那医院开的，盆底生物反馈神器？记住这句超长而且二十多字完全没有停顿的无标点长句测试一下吧。",
-                "tts_text": "那医院开的，盆底生物反馈神器？记住这句超长而且二十多字完全没有停顿的无标点长句测试一下吧。",
+                "text": "那医院开的，盆底生物反馈神器？记住这句超长而且整整四十多字完全没有任何自然停顿也没有标点符号切分的超长测试句用来验证硬阻断。",
+                "tts_text": "那医院开的，盆底生物反馈神器？记住这句超长而且整整四十多字完全没有任何自然停顿也没有标点符号切分的超长测试句用来验证硬阻断。",
             },
             {
                 "id": "B02",
@@ -624,6 +624,107 @@ class NarrationTextGuardTests(unittest.TestCase):
             normalize=False,
         )
         self.assertTrue(any(e["code"] == "forbidden_mie_yisheng" for e in bad_mie["errors"]))
+
+    def test_mid_phrase_comma_healing_no_artificial_split_and_rolling_continuation(self):
+        import chinese_prosody_lexicon as cpl
+        import render_narration as rn
+        import voxcpm_worker as vw
+        import numpy as np
+        import tempfile
+
+        # 1. Exact 06_caffeine + historical bad mid-phrase commas are detected & healed
+        caffeine_doc = {
+            "language": "zh",
+            "beats": [
+                {"id": "B01", "text": "只是下午三四点点，杯鲜奶茶或柠檬绿茶，为啥半夜脑子像放电影？"},
+                {"id": "B02", "text": "半夜十一点血里，还剩一百毫克在蹦迪，深睡波直接被砍掉三成。"},
+                {"id": "B04", "text": "睡前九十分钟洗，四十度温水澡或泡脚，出浴散热带动核心，体温微降触发睡意。"},
+                {"id": "B05", "text": "舞阳贾湖挖开，一座距今九千年的遗址，短短三分钟就能，直接改写认知，不用，一颗铁钉。"},
+            ],
+        }
+        polished, stats = cpl.polish_narration_doc(caffeine_doc)
+        self.assertEqual(stats["healed_text_units"], 4)
+        self.assertIn("点杯鲜奶茶", polished["beats"][0]["text"])
+        self.assertIn("血里还剩一百毫克", polished["beats"][1]["text"])
+        self.assertIn("洗四十度温水澡", polished["beats"][2]["text"])
+        self.assertIn("带动核心体温微降", polished["beats"][2]["text"])
+        self.assertIn("挖开一座", polished["beats"][3]["text"])
+        self.assertIn("就能直接改写", polished["beats"][3]["text"])
+        self.assertIn("不用一颗铁钉", polished["beats"][3]["text"])
+
+        # 2. Genuine natural discourse pauses MUST remain untouched (zero false positives)
+        natural_samples = [
+            "全留给自己吃，只把剔干净的骨头留给别人。",
+            "局长将玛丽释放，条件是她发誓不再进厨房。",
+            "把世界政区图扫一眼，你会立刻发现笔直边界。",
+        ]
+        for s in natural_samples:
+            self.assertEqual(cpl.detect_mid_word_punctuation_splits(s), [], f"false positive on: {s}")
+            self.assertEqual(cpl.heal_zh_spoken_text(s), s)
+
+        # 3. 29-char natural clause is NOT chopped with artificial commas and passes guard cleanly (0 err, 0 warn)
+        long_clause = "把下午两点后喝进肚子里的那杯浓茶底鲜奶茶彻底换成温白水。"
+        self.assertEqual(cpl.heal_zh_spoken_text(long_clause), long_clause)
+        g_res = validate_narration_beats([{"id": "B01", "text": long_clause}], normalize=False)
+        self.assertEqual(g_res["errors"], [])
+        self.assertEqual(g_res["warnings"], [])
+
+        # 4. Natural sentence splitter splits strictly on `。！？`, never commas or inside quotes
+        sents = rn.split_zh_natural_sentences(
+            "他笑着说“别急！先听我说完。”接着把咖啡杯放回桌上，再翻开第二周睡眠日记看一眼。",
+            "他笑着说“别急！先听我说完。”接着把<咖啡|KA1 FEI1>杯放回桌上，再翻开第二周睡眠日记看一眼。",
+            min_total_cjk=20,
+        )
+        self.assertIsNotNone(sents)
+        self.assertEqual(len(sents), 2)
+        self.assertIn("“别急！先听我说完。”", sents[0][0])
+        self.assertIn("<咖啡|KA1 FEI1>", sents[1][1])
+
+        # 5. Dual-anchor rolling continuation locks base reference and conditions beat 2+ on previous beat
+        class _FakeBackend:
+            backend_id = "fake_mlx"
+            sample_rate = 24000
+            def __init__(self):
+                self.calls = []
+                self.merges = []
+            def build_prompt_cache(self, *, reference_wav_path=None, prompt_text=None, prompt_wav_path=None):
+                return {"mode": "combined" if prompt_text else "reference", "reference_wav_path": reference_wav_path, "prompt_text": prompt_text}
+            def merge_prompt_cache(self, base_cache, prompt_text, pred_feat_cpu):
+                self.merges.append((base_cache.get("reference_wav_path"), base_cache.get("prompt_text"), prompt_text))
+                return {"mode": "combined", "reference_wav_path": base_cache.get("reference_wav_path"), "prompt_text": prompt_text}
+            def generate_candidates_batch(self, *, target_text, prompt_cache, candidate_seeds, candidate_cfgs, base_settings):
+                self.calls.append((target_text, dict(prompt_cache)))
+                wav = np.zeros(24000 * 3, dtype=np.float32) + 0.05
+                return [(wav, {"_wav_f32": wav, "_sr": 24000})]
+
+        with tempfile.TemporaryDirectory() as td:
+            ref = Path(td) / "ref.wav"
+            import soundfile as sf
+            sf.write(ref, np.zeros(24000 * 2, dtype=np.float32) + 0.02, 24000, format="WAV")
+            fb = _FakeBackend()
+            rep = vw.synthesize_job_with_model(
+                fb,
+                {
+                    "reference": str(ref),
+                    "prompt_text": "",
+                    "language": "zh",
+                    "runtime_profile": {"normalize": False, "f0_guard": False, "rolling_beat_continuation": True},
+                    "beats": [
+                        {"id": "B01", "text": "第一句话。", "model_text": "第一句话。", "output": str(Path(td) / "b1.wav")},
+                        {"id": "B02", "text": "第二句话。", "model_text": "第二句话。", "output": str(Path(td) / "b2.wav")},
+                        {"id": "B03", "text": "第三句话。", "model_text": "第三句话。", "output": str(Path(td) / "b3.wav")},
+                    ],
+                },
+                device="cpu",
+            )
+            self.assertEqual(len(rep["beats"]), 3)
+            self.assertFalse(rep["beats"][0]["rolling_continuation_used"])
+            self.assertTrue(rep["beats"][1]["rolling_continuation_used"])
+            self.assertTrue(rep["beats"][2]["rolling_continuation_used"])
+            for ref_p, base_pt, merged_pt in fb.merges:
+                self.assertEqual(ref_p, str(ref))
+                self.assertIsNone(base_pt)
+            self.assertEqual(fb.merges[1][2], "第二句话。")
 
 
 if __name__ == "__main__":
