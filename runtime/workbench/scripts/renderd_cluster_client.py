@@ -437,6 +437,15 @@ def _post_renderd_job(
         if he.code == 409:
             try:
                 err_doc = json.loads(he.read().decode("utf-8"))
+                if err_doc.get("error") == "version_fenced":
+                    lagging = err_doc.get("lagging") or []
+                    if out_meta is not None:
+                        out_meta["version_fenced"] = True
+                        out_meta["lagging"] = lagging
+                    with _RENDERD_HEALTH_LOCK:
+                        _RENDERD_HEALTH_CACHE.pop(node_id, None)
+                    log(f"[RENDERD FENCED {node_id}] {ep_label} lagging={lagging}; failing over to aligned node")
+                    return False, [], ""
                 missing = [str(h).lower() for h in (err_doc.get("missing") or []) if h]
                 if missing:
                     with _REMOTE_CAS_LOCK:
@@ -544,6 +553,7 @@ def render_episode_on_cluster(
 
         all_candidates = ordered if ordered == apple_nodes else (ordered + [n for n in apple_nodes if n not in ordered])
         timed_out_nodes: set[str] = set()
+        fenced_nodes: set[str] = set()
         local_renderd_tripped = False
         allow_apple_overflow = False
         if is_long_episode and remote_gpu:
@@ -555,7 +565,7 @@ def render_episode_on_cluster(
             any_busy_only = False
             online_non_tripped = 0
             for node in cur_ordered:
-                if node["node_id"] in timed_out_nodes:
+                if node["node_id"] in timed_out_nodes or node["node_id"] in fenced_nodes:
                     continue
                 ok_h, rd_url, rd_caps = _probe_node_renderd(node)
                 if not ok_h:
@@ -617,6 +627,10 @@ def render_episode_on_cluster(
                         )
                         if ok_r and out_mp4.is_file() and out_mp4.stat().st_size >= 500_000:
                             return used_nid
+                        if req_meta.get("version_fenced"):
+                            fenced_nodes.add(node["node_id"])
+                            online_non_tripped = max(0, online_non_tripped - 1)
+                            break
                         if req_meta.get("timed_out"):
                             timed_out_nodes.add(node["node_id"])
                             if node["node_id"] == "local" or any(str(ep).startswith(("127.0.0.1:", "localhost:")) for ep in (node.get("endpoints") or [])):
@@ -640,7 +654,7 @@ def render_episode_on_cluster(
                 if len(cur_ordered) < len(all_candidates):
                     allow_apple_overflow = True
                     continue
-                if timed_out_nodes:
+                if timed_out_nodes or fenced_nodes:
                     break
 
         with _LOCAL_PLAYWRIGHT_SEM:

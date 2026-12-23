@@ -661,6 +661,7 @@ def _probe_remote_gpu_and_runtime(
 RUNTIME_SYNC_MODULES: tuple[str, ...] = (
     "voxcpm_worker.py",
     "voxcpm_daemon.py",
+    "tts_backends.py",
     "_opl_audio_codec.py",
     "one_take_continuity.py",
     "chinese_prosody_lexicon.py",
@@ -722,15 +723,29 @@ def _sync_worker_and_anchors(
     if ssh_alias in ("local", "127.0.0.1"):
         import shutil as _shutil
 
-        local_rt = Path.home() / "ai/voxcpm-remote"
+        rt_from_health = ""
+        if isinstance(daemon_health, dict):
+            rt_from_health = str(daemon_health.get("runtime_root") or "").strip()
+        rt_from_env = os.environ.get("OPL_LOCAL_VOXCPM_ROOT", "").strip()
+        local_rt = (
+            Path(rt_from_health).expanduser()
+            if rt_from_health
+            else (Path(rt_from_env).expanduser() if rt_from_env else (Path.home() / "ai/voxcpm-remote"))
+        )
         local_rt.mkdir(parents=True, exist_ok=True)
         py_updated = False
-        for remote_path, (local_path, digest) in expected.items():
+        ordered_items = sorted(expected.items(), key=lambda kv: 1 if kv[0].endswith("worker_sub_engines.json") else 0)
+        for remote_path, (local_path, digest) in ordered_items:
             dst = local_rt / Path(remote_path).name
             if dst.is_file() and _sha256_file(dst) == digest:
                 continue
             if local_path.resolve() != dst.resolve():
-                _shutil.copy2(local_path, dst)
+                tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+                try:
+                    _shutil.copy2(local_path, tmp_dst)
+                    os.replace(tmp_dst, dst)
+                finally:
+                    tmp_dst.unlink(missing_ok=True)
             if dst.suffix == ".py":
                 py_updated = True
         if py_updated and daemon_url:
