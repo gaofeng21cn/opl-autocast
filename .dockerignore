@@ -1,0 +1,11 @@
+.git
+**/node_modules
+**/__pycache__
+runtime/opl-renderd/target
+*.mp4
+*.wav
+*.flac
+*.tar.gz
+*.tgz
+*.sqlite*
+.pytest_cache
