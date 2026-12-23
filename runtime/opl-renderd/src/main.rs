@@ -1178,12 +1178,12 @@ mod tests {
         have.insert("stage_engine".into(), "2.5.0".into());
         have.insert("subtitle_engine".into(), "2.6.0".into());
         have.insert("asset_engine".into(), "2.1.0".into());
-        have.insert("asset_engine:traveling-anthropologist".into(), "1.4.0".into());
+        have.insert("asset_engine:example-pack".into(), "1.4.0".into());
 
         let mut req_ok = BTreeMap::new();
         req_ok.insert("stage_engine".into(), "2.5".into());
         req_ok.insert("subtitle_engine".into(), "2.6.0".into());
-        req_ok.insert("asset_engine:traveling-anthropologist".into(), "1.4.0".into());
+        req_ok.insert("asset_engine:example-pack".into(), "1.4.0".into());
         assert!(check_version_fencing(&have, &req_ok).is_empty());
 
         let mut req_lag = BTreeMap::new();

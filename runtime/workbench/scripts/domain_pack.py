@@ -3,10 +3,11 @@
 
 Resolves `domain_pack.json` from:
 1. Explicit path or dict passed to `load_domain_pack(pack_ref)`
-2. `OPL_DOMAIN_PACK` environment variable (file path, directory containing `domain_pack.json`, or pack/package ID)
-3. Workspace `workbench.yaml` (`domain_pack` field) or `domain_pack.json` inside workspace
-4. Sibling/installed domain pack directories (e.g. `../med-autocast/domain_pack.json`)
-5. Fallback to `contracts/default_domain_pack.json` inside `opl-autocast`.
+2. `OPL_DOMAIN_PACK` or `OPL_DOMAIN_PACK_PATH` environment variables (file path, directory containing `domain_pack.json`, or pack/package ID)
+3. `OPL_PACKAGE_ROOTS_JSON` dependency root map or `OPL_PACKAGE_ID` / `OPL_EXPECTED_PACKAGE_ID`
+4. Workspace `workbench.yaml` (`domain_pack` field) or `domain_pack.json` inside workspace
+5. Sibling or versioned store domain pack directories (e.g. `../med-autocast/domain_pack.json` or `../../med-autocast/<semver>/domain_pack.json`)
+6. Fallback to `contracts/default_domain_pack.json` inside `opl-autocast`.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 try:
@@ -62,6 +64,26 @@ def _merge_defaults(raw: dict[str, Any], base_dir: Path | None = None) -> dict[s
     return merged
 
 
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+
+
+def _parse_semver_key(name: str) -> tuple[int, int, int, str]:
+    m = _SEMVER_RE.match(name)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)), name)
+    return (-1, -1, -1, name)
+
+
+def _iter_versioned_package_dirs(base_pkg_dir: Path) -> list[Path]:
+    out: list[Path] = []
+    if base_pkg_dir.is_dir():
+        out.append(base_pkg_dir)
+        children = [c for c in base_pkg_dir.iterdir() if c.is_dir()]
+        children.sort(key=lambda c: _parse_semver_key(c.name), reverse=True)
+        out.extend(children)
+    return out
+
+
 def _resolve_candidate_path(ref: str | Path, workspace: Path | None = None) -> Path | None:
     s = str(ref).strip()
     if not s:
@@ -86,10 +108,27 @@ def _resolve_candidate_path(ref: str | Path, workspace: Path | None = None) -> P
     alias_dirs = [s]
     if s in ("medical", "med", "clinical"):
         alias_dirs.append("med-autocast")
-    for name in alias_dirs:
-        sib = (ENGINE_ROOT.parent / name / "domain_pack.json").resolve()
-        if sib.is_file():
-            return sib
+
+    roots_raw = os.environ.get("OPL_PACKAGE_ROOTS_JSON", "").strip()
+    if roots_raw:
+        try:
+            roots_map = json.loads(roots_raw)
+        except Exception:
+            roots_map = None
+        if isinstance(roots_map, dict):
+            for name in alias_dirs:
+                mapped = roots_map.get(name)
+                if isinstance(mapped, str) and mapped.strip():
+                    mp = Path(mapped.strip()).expanduser()
+                    if (mp / "domain_pack.json").is_file():
+                        return (mp / "domain_pack.json").resolve()
+
+    for parent in ENGINE_ROOT.parents[:4]:
+        for name in alias_dirs:
+            for pkg_dir in _iter_versioned_package_dirs(parent / name):
+                cand = (pkg_dir / "domain_pack.json").resolve()
+                if cand.is_file():
+                    return cand
     return None
 
 
@@ -106,12 +145,14 @@ def load_domain_pack(
     refs_to_try: list[str | Path] = []
     if pack_ref is not None and str(pack_ref).strip():
         refs_to_try.append(pack_ref)
-    env_ref = os.environ.get("OPL_DOMAIN_PACK", "").strip()
-    if env_ref:
-        refs_to_try.append(env_ref)
-    env_pkg = os.environ.get("OPL_PACKAGE_ID", "").strip()
-    if env_pkg and env_pkg != "opl-autocast":
-        refs_to_try.append(env_pkg)
+    for env_key in ("OPL_DOMAIN_PACK", "OPL_DOMAIN_PACK_PATH"):
+        env_ref = os.environ.get(env_key, "").strip()
+        if env_ref:
+            refs_to_try.append(env_ref)
+    for pkg_key in ("OPL_PACKAGE_ID", "OPL_EXPECTED_PACKAGE_ID"):
+        env_pkg = os.environ.get(pkg_key, "").strip()
+        if env_pkg and env_pkg != "opl-autocast":
+            refs_to_try.append(env_pkg)
 
     if workspace is not None:
         ws = Path(workspace).resolve()

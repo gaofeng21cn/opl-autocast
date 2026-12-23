@@ -26,14 +26,14 @@ class TestVoxCpmFencingAndHotReload(unittest.TestCase):
             "voice_engine": "2.5.0",
             "subtitle_engine": "2.6.0",
             "asset_engine": "2.1.0",
-            "asset_engine:traveling-anthropologist": "1.4.0",
+            "asset_engine:example-pack": "1.4.0",
         }
         self.assertEqual(
             vd.check_version_fencing(have, {"voice_engine": "2.5", "subtitle_engine": "2.6.0"}),
             [],
         )
         self.assertEqual(
-            vd.check_version_fencing(have, {"asset_engine:traveling-anthropologist": "1.4.0"}),
+            vd.check_version_fencing(have, {"asset_engine:example-pack": "1.4.0"}),
             [],
         )
         lag = vd.check_version_fencing(have, {"subtitle_engine": "2.7.0"})
