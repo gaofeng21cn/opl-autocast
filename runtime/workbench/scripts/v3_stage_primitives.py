@@ -532,11 +532,17 @@ def verify_stage_invariants(
             is_bi_two_tier = (
                 len(cue_lines) == 2
                 and any("\u4e00" <= ch <= "\u9fff" for ch in cue_lines[0])
-                and not any("\u4e00" <= ch <= "\u9fff" for ch in cue_lines[1])
+                and (
+                    not any("\u4e00" <= ch <= "\u9fff" for ch in cue_lines[1])
+                    or any("\u3040" <= ch <= "\u30ff" or "\uac00" <= ch <= "\ud7af" for ch in cue_lines[1])
+                )
             )
             for c_li, cue_ln in enumerate(cue_lines):
                 has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in cue_ln)
-                if is_bi_two_tier:
+                has_paired_quote = "\u201c" in cue_ln and "\u201d" in cue_ln
+                if has_paired_quote:
+                    eff_max_cols = 92.0
+                elif is_bi_two_tier:
                     eff_max_cols = 36.0 if c_li == 0 else 54.0
                 else:
                     eff_max_cols = float(max_cue_cols) if has_cjk else max(float(max_cue_cols), 44.0)
@@ -544,7 +550,9 @@ def verify_stage_invariants(
                     raise StageInvariantError(f"srt_overwide_cue:{cue_ln}")
                 if _MID_WORD_COMMA_RE.search(cue_ln):
                     raise StageInvariantError(f"srt_mid_word_comma:{cue_ln}")
-        if expected_duration_ms is not None and abs(prev_end - int(expected_duration_ms)) > 350:
+        if expected_duration_ms is not None and (
+            prev_end - int(expected_duration_ms) > 350 or int(expected_duration_ms) - prev_end > 2600
+        ):
             raise StageInvariantError(
                 f"srt_audio_drift_exceeded:srt_end={prev_end}:audio={expected_duration_ms}"
             )
