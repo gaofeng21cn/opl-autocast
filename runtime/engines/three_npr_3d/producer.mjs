@@ -100,7 +100,7 @@ function drawCallout(pos, title, sub, color, dy = -34, dx = 14) {
 
 function drawFrameBorderAndHeader(kicker, title, badgeTxt, badgeCol) {
   if (INSET) {
-    // Seamless oak bevel frame matching Dr.咩 papercut stage (rgb(178,133,89) at y=556)
+    // Seamless oak bevel frame matching papercut stage (rgb(178,133,89) at y=556)
     hctx.fillStyle = '#B28559';
     hctx.fillRect(0, H - 12, W, 12);
     hctx.fillRect(0, 0, 12, H);
@@ -232,7 +232,7 @@ if (TEMPLATE === 'receptor_antagonist') {
     renderer.render(scene, camera);
     hctx.clearRect(0, 0, W, H);
     drawFrameBorderAndHeader(
-      PARAMS.kicker || 'Dr.咩 机理放大镜 · 神经突触剖面',
+      PARAMS.kicker || '机理放大镜 · 神经突触剖面',
       PARAMS.title || '咖啡因抢占困意受体，把“腺苷”挡在门外',
       dockP > 0.45 ? (PARAMS.badge_text || '困意信号被强行拦截') : '等待腺苷结合...',
       dockP > 0.45 ? '#0284C7' : '#B45309'

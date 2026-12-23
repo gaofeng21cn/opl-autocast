@@ -254,7 +254,7 @@ export function drawDeckBackground(ctx, W, H, theme, globalProgress, inset) {
     ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
   }
   if (inset) {
-    // Seamless oak bevel frame matching Dr.咩 papercut stage (`rgb(178,133,89)` at y=556)
+    // Seamless oak bevel frame matching papercut stage (`rgb(178,133,89)` at y=556)
     ctx.fillStyle = '#B28559';
     ctx.fillRect(0, H - 12, W, 12);
     ctx.fillRect(0, 0, 12, H);
@@ -264,7 +264,7 @@ export function drawDeckBackground(ctx, W, H, theme, globalProgress, inset) {
     ctx.strokeStyle = '#7A5B3E';
     ctx.lineWidth = 2;
     ctx.strokeRect(12, 10, W - 24, H - 22);
-    // Persistent compact Dr.咩 badge top-right for brand continuity
+    // Persistent compact badge top-right for visual continuity (parameterizable via theme.badgeLabel)
     ctx.fillStyle = 'rgba(255, 253, 247, 0.94)';
     ctx.strokeStyle = '#B28559';
     ctx.lineWidth = 2;
@@ -276,7 +276,7 @@ export function drawDeckBackground(ctx, W, H, theme, globalProgress, inset) {
     ctx.fillStyle = '#3B2C22';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('Dr.咩 · 科普板', W - 111, 45);
+    ctx.fillText(theme.badgeLabel || '科普图板', W - 111, 45);
     ctx.textAlign = 'left';
   }
   ctx.fillStyle = theme.rule;
