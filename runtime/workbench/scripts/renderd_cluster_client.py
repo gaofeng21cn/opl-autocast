@@ -488,6 +488,15 @@ def render_episode_on_cluster(
     on_lease_node_update: Callable[[str | None, str], None] | None = None,
 ) -> str:
     """Render MP4 via online `opl-renderd` cluster with single-attempt 504/timeout circuit breaking."""
+    import v3_batch_lease_gate as _v3_gate
+
+    _v3_gate.enforce_v3_lease_for_batch(
+        scope="cluster_render",
+        episode_count=1,
+        episode_tag=f"{series_id}:{ep_label}",
+        lease_id=lease_id,
+        allow_campaign_driver=False,
+    )
     lease_cb = on_lease_node_update or update_v3_remediation_lease_node
     eligible_nodes = [
         n for n in CLUSTER_NODES
