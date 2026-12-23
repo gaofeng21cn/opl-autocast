@@ -1,0 +1,13 @@
+{
+  "profile_id": "manim_mechanism_v1",
+  "reference_width": 1280,
+  "reference_height": 720,
+  "stage_crop": [40, 40, 1240, 680],
+  "zone_bounds": [
+    [40, 80, 440, 660],
+    [440, 80, 840, 660],
+    [840, 80, 1240, 660]
+  ],
+  "bottom_strip_check": null,
+  "active_motion_threshold": 1.2
+}

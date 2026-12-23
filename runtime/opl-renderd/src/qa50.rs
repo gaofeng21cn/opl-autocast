@@ -90,6 +90,105 @@ pub struct ZoneDensity {
     pub right: f64,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BottomStripRule {
+    pub strip_y0: usize,
+    pub strip_y1: usize,
+    pub ref_y0: usize,
+    pub ref_y1: usize,
+    #[serde(default = "default_strip_min_lum")]
+    pub min_lum: f64,
+    #[serde(default = "default_strip_min_delta")]
+    pub min_delta: f64,
+}
+
+fn default_strip_min_lum() -> f64 { 165.0 }
+fn default_strip_min_delta() -> f64 { 75.0 }
+fn default_ref_width() -> usize { 1280 }
+fn default_ref_height() -> usize { 720 }
+fn default_motion_threshold() -> f64 { 2.2 }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct QaProfile {
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default = "default_ref_width")]
+    pub reference_width: usize,
+    #[serde(default = "default_ref_height")]
+    pub reference_height: usize,
+    #[serde(default = "default_full_stage_crop")]
+    pub stage_crop: [usize; 4],
+    #[serde(default)]
+    pub zone_bounds: Option<[[usize; 4]; 3]>,
+    #[serde(default)]
+    pub bottom_strip_check: Option<BottomStripRule>,
+    #[serde(default = "default_motion_threshold")]
+    pub active_motion_threshold: f64,
+}
+
+fn default_full_stage_crop() -> [usize; 4] { [40, 40, 1240, 680] }
+
+impl QaProfile {
+    pub fn papercut_default() -> Self {
+        Self {
+            profile_id: Some("papercut_theatre_v1".into()),
+            reference_width: 1280,
+            reference_height: 720,
+            stage_crop: [STAGE_X0, STAGE_Y0, STAGE_X1, STAGE_Y1],
+            zone_bounds: Some([
+                [76, 116, 456, 516],
+                [456, 116, 824, 516],
+                [824, 116, 1204, 516],
+            ]),
+            bottom_strip_check: Some(BottomStripRule {
+                strip_y0: 704,
+                strip_y1: 720,
+                ref_y0: 580,
+                ref_y1: 645,
+                min_lum: 165.0,
+                min_delta: 75.0,
+            }),
+            active_motion_threshold: 2.2,
+        }
+    }
+
+    pub fn full_frame_default(profile_id: &str) -> Self {
+        Self {
+            profile_id: Some(format!("{profile_id}_full_frame")),
+            reference_width: 1280,
+            reference_height: 720,
+            stage_crop: [40, 40, 1240, 680],
+            zone_bounds: Some([
+                [40, 80, 440, 640],
+                [440, 80, 840, 640],
+                [840, 80, 1240, 640],
+            ]),
+            bottom_strip_check: None,
+            active_motion_threshold: 1.5,
+        }
+    }
+
+    pub fn scale_rect(&self, r: [usize; 4], width: usize, height: usize) -> (usize, usize, usize, usize) {
+        let rw = self.reference_width.max(1) as f64;
+        let rh = self.reference_height.max(1) as f64;
+        let sx = width as f64 / rw;
+        let sy = height as f64 / rh;
+        let x0 = ((r[0] as f64 * sx).round() as usize).min(width);
+        let y0 = ((r[1] as f64 * sy).round() as usize).min(height);
+        let x1 = ((r[2] as f64 * sx).round() as usize).min(width).max(x0);
+        let y1 = ((r[3] as f64 * sy).round() as usize).min(height).max(y0);
+        (x0, y0, x1, y1)
+    }
+
+    pub fn scale_y_pair(&self, y0: usize, y1: usize, height: usize) -> (usize, usize) {
+        let rh = self.reference_height.max(1) as f64;
+        let sy = height as f64 / rh;
+        let a = ((y0 as f64 * sy).round() as usize).min(height);
+        let b = ((y1 as f64 * sy).round() as usize).min(height).max(a);
+        (a, b)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Qa50Telemetry {
     pub sampled_shots: usize,
@@ -100,10 +199,13 @@ pub struct Qa50Telemetry {
     pub blank_strip_violations: usize,
     pub per_shot_motion_l1: Vec<f64>,
     pub qa_compute_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qa_profile_id: Option<String>,
 }
 
 pub struct Qa50Accumulator {
     plan: QaSamplePlan,
+    profile: QaProfile,
     width: usize,
     height: usize,
     // Store only down-cropped RGB bytes for stage/apron analysis to keep RAM bounded (SE-R5).
@@ -123,10 +225,11 @@ const STAGE_Y0: usize = 96;
 const STAGE_Y1: usize = 540;
 
 impl Qa50Accumulator {
-    pub fn new(plan: QaSamplePlan, width: usize, height: usize) -> Self {
+    pub fn new(plan: QaSamplePlan, width: usize, height: usize, profile: QaProfile) -> Self {
         let n = plan.shot_ids.len();
         Self {
             plan,
+            profile,
             width,
             height,
             early_stage: vec![None; n],
@@ -152,11 +255,7 @@ impl Qa50Accumulator {
         if rgba.len() < self.width * self.height * 4 {
             return;
         }
-        let sx0 = STAGE_X0.min(self.width);
-        let sx1 = STAGE_X1.min(self.width);
-        let sy0 = STAGE_Y0.min(self.height);
-        let sy1 = STAGE_Y1.min(self.height);
-
+        let (sx0, sy0, sx1, sy1) = self.profile.scale_rect(self.profile.stage_crop, self.width, self.height);
         let stage_rgb = extract_rgb_crop(rgba, self.width, sx0, sy0, sx1, sy1);
 
         for (slot, is_late) in slots {
@@ -166,22 +265,34 @@ impl Qa50Accumulator {
                 }
                 self.early_stage[slot] = Some(stage_rgb.clone());
             } else {
-                // Bottom walnut apron check (y=704..720 vs y=580..645)
-                if self.height >= 720 {
-                    let bot_lum = mean_rgb_luma_rows(rgba, self.width, 704, 720);
-                    let apron_lum = mean_rgb_luma_rows(rgba, self.width, 580, 645);
-                    if bot_lum > 165.0 && (bot_lum - apron_lum) > 75.0 {
-                        self.blank_strip_violations += 1;
+                // Optional bottom strip check (e.g., papercut walnut apron vs unexpected white leak).
+                if let Some(ref strip) = self.profile.bottom_strip_check {
+                    let (by0, by1) = self.profile.scale_y_pair(strip.strip_y0, strip.strip_y1, self.height);
+                    let (ry0, ry1) = self.profile.scale_y_pair(strip.ref_y0, strip.ref_y1, self.height);
+                    if by1 > by0 && ry1 > ry0 {
+                        let bot_lum = mean_rgb_luma_rows(rgba, self.width, by0, by1);
+                        let ref_lum = mean_rgb_luma_rows(rgba, self.width, ry0, ry1);
+                        if bot_lum > strip.min_lum && (bot_lum - ref_lum) > strip.min_delta {
+                            self.blank_strip_violations += 1;
+                        }
                     }
                 }
                 if let Some(early) = &self.early_stage[slot] {
                     self.motion_deltas[slot] = Some(mean_abs_diff(&stage_rgb, early));
                 }
-                // Zone edge densities matching anti_ppt_gate (y=116..516, x=76..456 / 456..824 / 824..1204)
-                if self.width >= 1204 && self.height >= 516 {
-                    self.left_densities[slot] = Some(zone_edge_density(rgba, self.width, 76, 116, 456, 516));
-                    self.center_densities[slot] = Some(zone_edge_density(rgba, self.width, 456, 116, 824, 516));
-                    self.right_densities[slot] = Some(zone_edge_density(rgba, self.width, 824, 116, 1204, 516));
+                if let Some(ref zones) = self.profile.zone_bounds {
+                    let (lx0, ly0, lx1, ly1) = self.profile.scale_rect(zones[0], self.width, self.height);
+                    let (cx0, cy0, cx1, cy1) = self.profile.scale_rect(zones[1], self.width, self.height);
+                    let (rx0, ry0, rx1, ry1) = self.profile.scale_rect(zones[2], self.width, self.height);
+                    if lx1 > lx0 + 2 && ly1 > ly0 + 2 {
+                        self.left_densities[slot] = Some(zone_edge_density(rgba, self.width, lx0, ly0, lx1, ly1));
+                    }
+                    if cx1 > cx0 + 2 && cy1 > cy0 + 2 {
+                        self.center_densities[slot] = Some(zone_edge_density(rgba, self.width, cx0, cy0, cx1, cy1));
+                    }
+                    if rx1 > rx0 + 2 && ry1 > ry0 + 2 {
+                        self.right_densities[slot] = Some(zone_edge_density(rgba, self.width, rx0, ry0, rx1, ry1));
+                    }
                 }
                 if capture_grid {
                     self.thumbs[slot] = Some(make_rgb_thumb(rgba, self.width, self.height, 640, 360));
@@ -194,10 +305,11 @@ impl Qa50Accumulator {
     pub fn finalize(&self, out_grid_jpg: Option<&Path>, compute_ms: f64) -> Qa50Telemetry {
         let motion_vals: Vec<f64> = self.motion_deltas.iter().filter_map(|v| *v).collect();
         let mean_motion = mean_f64(&motion_vals);
+        let threshold = self.profile.active_motion_threshold;
         let active_frac = if motion_vals.is_empty() {
             0.0
         } else {
-            motion_vals.iter().filter(|&&d| d >= 2.2).count() as f64 / motion_vals.len() as f64
+            motion_vals.iter().filter(|&&d| d >= threshold).count() as f64 / motion_vals.len() as f64
         };
 
         let mut inter_diffs = Vec::new();
@@ -251,6 +363,7 @@ impl Qa50Accumulator {
             blank_strip_violations: self.blank_strip_violations,
             per_shot_motion_l1: motion_vals.into_iter().map(round3).collect(),
             qa_compute_ms: round3(compute_ms),
+            qa_profile_id: self.profile.profile_id.clone(),
         }
     }
 }

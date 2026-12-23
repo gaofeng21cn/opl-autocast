@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Unit tests for pluggable animation engine registry, storyboard/v3 validation, and hybrid framing."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "runtime/workbench/scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from engine_registry import discover_engines  # noqa: E402
+from render_hybrid_episode import compute_shot_frame_spans  # noqa: E402
+from validate_paper_theatre_storyboard import validate  # noqa: E402
+
+
+class AnimationEnginePluginTests(unittest.TestCase):
+    def test_discovers_all_seven_builtin_plugins(self) -> None:
+        engines = discover_engines(probe_runtime=False)
+        expected = {
+            "papercut_theatre",
+            "motion_editorial",
+            "soft_rig_2d",
+            "manim_mechanism",
+            "three_npr_3d",
+            "blender_gp3",
+            "hybrid_flf_broll",
+        }
+        self.assertTrue(expected.issubset(set(engines.keys())), f"missing: {expected - set(engines.keys())}")
+        self.assertEqual(engines["papercut_theatre"]["protocol"], "raw_rgba_stream")
+        self.assertTrue(engines["papercut_theatre"]["uses_skia_warm_pool"])
+        self.assertEqual(engines["manim_mechanism"]["protocol"], "clip_render")
+        self.assertEqual(engines["blender_gp3"]["protocol"], "clip_render")
+
+    def test_discovers_external_plugin_via_env_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_dir = Path(tmp) / "custom_svg_ink"
+            ext_dir.mkdir()
+            (ext_dir / "engine.manifest.json").write_text(
+                json.dumps({
+                    "schema": "opl.autocast.animation_engine.v1",
+                    "engine_id": "custom_svg_ink",
+                    "semver": "0.2.0",
+                    "protocol": "raw_rgba_stream",
+                    "required_capabilities": ["node"],
+                    "future_extension_key": {"enabled": True},
+                }),
+                encoding="utf-8",
+            )
+            prev = os.environ.get("OPL_ENGINE_PLUGIN_PATHS")
+            os.environ["OPL_ENGINE_PLUGIN_PATHS"] = tmp
+            try:
+                engines = discover_engines(probe_runtime=False)
+            finally:
+                if prev is None:
+                    os.environ.pop("OPL_ENGINE_PLUGIN_PATHS", None)
+                else:
+                    os.environ["OPL_ENGINE_PLUGIN_PATHS"] = prev
+            self.assertIn("custom_svg_ink", engines)
+            self.assertEqual(engines["custom_svg_ink"]["semver"], "0.2.0")
+
+    def test_validate_storyboard_v3_and_v2_compat(self) -> None:
+        demo_v3 = REPO_ROOT / "runtime/engines/demos/storyboard_hybrid_v3.json"
+        res_v3 = validate(demo_v3)
+        self.assertEqual(res_v3["status"], "passed", res_v3.get("errors"))
+        self.assertEqual(res_v3["schema"], "autocast_storyboard/v3")
+        self.assertEqual(len(res_v3["engines_used"]), 5)
+
+        v2_sample = REPO_ROOT / "runtime/workbench/templates/animation/paper_theatre/preproduction/storyboard.json"
+        if v2_sample.is_file():
+            res_v2 = validate(v2_sample)
+            self.assertEqual(res_v2["schema"], "autocast_storyboard/v2")
+            self.assertEqual(res_v2["status"], "passed", res_v2.get("errors"))
+
+    def test_compute_shot_frame_spans_zero_drift(self) -> None:
+        shots = [
+            {"shot_id": "a", "t_start": 0.0, "t_end": 4.4},
+            {"shot_id": "b", "t_start": 4.4, "t_end": 9.4},
+            {"shot_id": "c", "t_start": 9.4, "t_end": 14.6},
+            {"shot_id": "d", "t_start": 14.6, "t_end": 19.6},
+            {"shot_id": "e", "t_start": 19.6, "t_end": 23.3},
+        ]
+        total_frames = 559
+        spans = compute_shot_frame_spans(shots, total_frames, 24)
+        self.assertEqual(sum(s["frames"] for s in spans), total_frames)
+        self.assertEqual(spans[0]["frame_start"], 0)
+        self.assertEqual(spans[-1]["frame_end"], total_frames)
+
+
+if __name__ == "__main__":
+    unittest.main()

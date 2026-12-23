@@ -1,0 +1,15 @@
+{
+  "schema": "opl.autocast.animation_engine.v1",
+  "engine_id": "three_npr_3d",
+  "semver": "1.0.0",
+  "display_name": "Three.js NPR 3D 剖面卡通渲染引擎",
+  "description": "WebGL Toon/Cel 着色 + 反向壳手绘描边 + 3D 眼球→SCN→松果体解剖通路 + 600+ 蓝光光子粒子场，本地二进制 WS 零 base64 传帧",
+  "protocol": "raw_rgba_stream",
+  "uses_skia_warm_pool": false,
+  "command": ["{node}", "{engine_dir}/producer.mjs", "{config}"],
+  "styles": ["three_npr_3d", "parallax_2_5d", "particle_field", "scientific_diagram"],
+  "required_capabilities": ["node", "playwright_webgl", "ws"],
+  "optional_capabilities": [],
+  "qa_profile": "qa_profile.json",
+  "maturity": "beta"
+}

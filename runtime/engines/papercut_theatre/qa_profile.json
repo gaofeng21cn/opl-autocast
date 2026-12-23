@@ -1,0 +1,20 @@
+{
+  "profile_id": "papercut_theatre_v1",
+  "reference_width": 1280,
+  "reference_height": 720,
+  "stage_crop": [68, 96, 1212, 540],
+  "zone_bounds": [
+    [76, 116, 456, 516],
+    [456, 116, 824, 516],
+    [824, 116, 1204, 516]
+  ],
+  "bottom_strip_check": {
+    "strip_y0": 704,
+    "strip_y1": 720,
+    "ref_y0": 580,
+    "ref_y1": 645,
+    "min_lum": 165.0,
+    "min_delta": 75.0
+  },
+  "active_motion_threshold": 2.2
+}

@@ -10,6 +10,7 @@
 //! - Persistent warm Node Skia Worker Pool + local NVMe content-addressed static asset CAS
 
 mod cas;
+mod engines;
 mod pipeline;
 mod qa50;
 #[cfg(feature = "native-vello")]
@@ -469,16 +470,19 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let (wb_sha, pt_sha) = compute_workbench_manifest_sha256(&state.workbench_dir);
     let pool_health = state.skia_pool.status().await;
     let sub_engines = load_worker_sub_engines(&state.workbench_dir);
+    let engine_registry = engines::EngineRegistry::discover(&state.workbench_dir, &state.node_bin);
+    let engines_map = engine_registry.to_health_map();
 
     Json(serde_json::json!({
         "ok": true,
         "ready": ac_ok && !draining,
         "draining": draining,
         "service": "opl-renderd",
-        "version": "0.5.0",
+        "version": "0.6.0",
         "binary_sha256": state.binary_sha256,
         "workbench_manifest_sha256": wb_sha,
         "paper_theatre_sha256": pt_sha,
+        "engines": engines_map,
         "sub_engines": sub_engines,
         "subprocess_mode": true,
         "hot_reload_protocol": "manifest_pgid_respawn_v1",
@@ -500,6 +504,9 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "version_fencing": true,
             "manifest_hot_reload": true,
             "short_lived_subprocess": true,
+            "pluggable_engines": true,
+            "clip_render_protocol": true,
+            "parameterized_qa_profile": true,
         },
         "skia_pool": pool_health,
         "cas": {
@@ -844,6 +851,9 @@ async fn render_http(
         simulate_hang_ms: meta["simulate_hang_ms"].as_u64(),
         required_sub_engines: if req_from_meta.is_empty() { None } else { Some(req_from_meta) },
         isolated_subprocess: meta["isolated_subprocess"].as_bool().unwrap_or(false),
+        engine_id: meta["engine_id"].as_str().map(|s| s.to_string()),
+        engine_params: meta.get("engine_params").cloned(),
+        qa_profile: meta.get("qa_profile").and_then(|v| serde_json::from_value(v.clone()).ok()),
     };
 
     let (wb_sha, _) = compute_workbench_manifest_sha256(&state.workbench_dir);
@@ -1057,7 +1067,7 @@ async fn main() {
         "{}",
         serde_json::json!({
             "event": "opl_renderd_started",
-            "version": "0.5.0",
+            "version": "0.6.0",
             "listen": listen,
             "binarySha256": binary_sha256,
             "gpuName": gpu_name,
@@ -1171,6 +1181,9 @@ mod tests {
             simulate_hang_ms: Some(10_000),
             required_sub_engines: None,
             isolated_subprocess: false,
+            engine_id: None,
+            engine_params: None,
+            qa_profile: None,
         };
         let t0 = Instant::now();
         let res = run_render_job_with_watchdog(
@@ -1208,5 +1221,211 @@ mod tests {
         let lag = check_version_fencing(&have, &req_lag);
         assert_eq!(lag.len(), 1);
         assert_eq!(lag[0]["engine"], "subtitle_engine");
+    }
+
+    #[test]
+    fn engine_registry_discovers_builtin_and_external_plugins() {
+        let tmp = std::env::temp_dir().join(format!("opl_eng_test_{}", uuid::Uuid::new_v4().simple()));
+        let wb = tmp.join("workbench");
+        let ext = tmp.join("ext_plugins/demo_custom");
+        std::fs::create_dir_all(&wb).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("engine.manifest.json"),
+            serde_json::json!({
+                "schema": "opl.autocast.animation_engine.v1",
+                "engine_id": "demo_custom",
+                "semver": "1.2.3",
+                "protocol": "raw_rgba_stream",
+                "command": ["{node}", "{engine_dir}/producer.mjs", "{config}"],
+                "required_capabilities": ["node"],
+                "unknown_future_field": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let reg = engines::EngineRegistry::discover_with_extra(&wb, "node", &[tmp.join("ext_plugins")]);
+        assert!(reg.get("papercut_theatre").is_some());
+        let custom = reg.get("demo_custom").expect("external plugin discovered");
+        assert_eq!(custom.manifest.semver, "1.2.3");
+        assert_eq!(custom.manifest.protocol, "raw_rgba_stream");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn qa_profile_papercut_vs_full_frame_parity() {
+        let w = 640usize;
+        let h = 360usize;
+        let mut rgba = vec![20u8; w * h * 4];
+        // Paint bottom strip bright white to trigger papercut bottom_strip_check only.
+        for y in 352..360 {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                rgba[idx] = 250;
+                rgba[idx + 1] = 250;
+                rgba[idx + 2] = 250;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let score = qa50::ScoreDoc {
+            duration: 2.0,
+            _fps: Some(24),
+            shots: vec![qa50::ScoreShot { id: "s1".into(), start: 0.0, end: 2.0 }],
+        };
+        let plan = qa50::QaSamplePlan::from_score(&score, 24, 48);
+        let mut acc_pc = qa50::Qa50Accumulator::new(plan.clone(), w, h, qa50::QaProfile::papercut_default());
+        let mut acc_ff = qa50::Qa50Accumulator::new(plan, w, h, qa50::QaProfile::full_frame_default("manim"));
+        for f in 0..48 {
+            acc_pc.ingest_rgba_frame(f, &rgba, false);
+            acc_ff.ingest_rgba_frame(f, &rgba, false);
+        }
+        assert!(acc_pc.finalize(None, 0.0).blank_strip_violations >= 1);
+        assert_eq!(acc_ff.finalize(None, 0.0).blank_strip_violations, 0);
+    }
+
+    #[tokio::test]
+    async fn raw_rgba_stream_custom_plugin_e2e() {
+        let tmp = std::env::temp_dir().join(format!("opl_raw_e2e_{}", uuid::Uuid::new_v4().simple()));
+        let wb = tmp.join("workbench");
+        let eng = tmp.join("engines/tiny_raw");
+        std::fs::create_dir_all(&wb).unwrap();
+        std::fs::create_dir_all(&eng).unwrap();
+        let prod = eng.join("producer.mjs");
+        std::fs::write(
+            &prod,
+            r#"
+import fs from 'node:fs';
+const cfg = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const hdr = Buffer.alloc(4);
+const frameBuf = Buffer.alloc(cfg.width * cfg.height * 4);
+for (let f = 0; f < cfg.frames; f++) {
+  hdr.writeUInt32LE(f, 0);
+  const v = (f * 20) & 255;
+  for (let i = 0; i < frameBuf.length; i += 4) {
+    frameBuf[i] = v; frameBuf[i+1] = 80; frameBuf[i+2] = 180; frameBuf[i+3] = 255;
+  }
+  process.stdout.write(hdr);
+  process.stdout.write(frameBuf);
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            eng.join("engine.manifest.json"),
+            serde_json::json!({
+                "schema": "opl.autocast.animation_engine.v1",
+                "engine_id": "tiny_raw",
+                "semver": "0.1.0",
+                "protocol": "raw_rgba_stream",
+                "command": ["{node}", "{engine_dir}/producer.mjs", "{config}"],
+                "required_capabilities": ["node"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let audio = tmp.join("sil.wav");
+        let out = tmp.join("out.mp4");
+        let st = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "0.5", audio.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let enc = EncoderInfo { name: "libx264".into(), args: vec!["-c:v".into(), "libx264".into(), "-pix_fmt".into(), "yuv420p".into()] };
+        let cfg = RenderConfig {
+            project_root: tmp.clone(),
+            audio,
+            output: out.clone(),
+            fps: 12,
+            width: 320,
+            height: 180,
+            clean: true,
+            skia_workers: Some(1),
+            skia_gpu: false,
+            qa_grid_out: None,
+            qa_report_out: None,
+            film_bundle: None,
+            codec: None,
+            simulate_hang_ms: None,
+            required_sub_engines: None,
+            isolated_subprocess: true,
+            engine_id: Some("tiny_raw".into()),
+            engine_params: None,
+            qa_profile: None,
+        };
+        let receipt = run_render_job_with_watchdog(&wb, "node", &enc, &cfg, 1, None, "sha", Duration::from_secs(20)).await.unwrap();
+        assert_eq!(receipt.engine_id, "tiny_raw");
+        assert_eq!(receipt.engine_protocol, "raw_rgba_stream");
+        assert!(out.is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn clip_render_plugin_e2e() {
+        let tmp = std::env::temp_dir().join(format!("opl_clip_e2e_{}", uuid::Uuid::new_v4().simple()));
+        let wb = tmp.join("workbench");
+        let eng = tmp.join("engines/tiny_clip");
+        std::fs::create_dir_all(&wb).unwrap();
+        std::fs::create_dir_all(&eng).unwrap();
+        let prod = eng.join("producer.py");
+        std::fs::write(
+            &prod,
+            r#"
+import json, subprocess, sys
+cfg = json.load(open(sys.argv[1]))
+subprocess.check_call([
+    "ffmpeg", "-v", "error", "-y",
+    "-f", "lavfi", "-i", f"testsrc2=size={cfg['width']}x{cfg['height']}:rate={cfg['fps']}",
+    "-t", str(cfg["duration"]), "-c:v", "libx264", "-pix_fmt", "yuv420p", cfg["clip_out"]
+])
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            eng.join("engine.manifest.json"),
+            serde_json::json!({
+                "schema": "opl.autocast.animation_engine.v1",
+                "engine_id": "tiny_clip",
+                "semver": "0.1.0",
+                "protocol": "clip_render",
+                "command": ["{python}", "{engine_dir}/producer.py", "{config}"],
+                "required_capabilities": ["python3", "ffmpeg"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let audio = tmp.join("sil.wav");
+        let out = tmp.join("out.mp4");
+        let st = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "0.5", audio.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let enc = EncoderInfo { name: "libx264".into(), args: vec!["-c:v".into(), "libx264".into(), "-pix_fmt".into(), "yuv420p".into()] };
+        let cfg = RenderConfig {
+            project_root: tmp.clone(),
+            audio,
+            output: out.clone(),
+            fps: 12,
+            width: 320,
+            height: 180,
+            clean: true,
+            skia_workers: Some(1),
+            skia_gpu: false,
+            qa_grid_out: None,
+            qa_report_out: None,
+            film_bundle: None,
+            codec: None,
+            simulate_hang_ms: None,
+            required_sub_engines: None,
+            isolated_subprocess: true,
+            engine_id: Some("tiny_clip".into()),
+            engine_params: None,
+            qa_profile: None,
+        };
+        let receipt = run_render_job_with_watchdog(&wb, "node", &enc, &cfg, 1, None, "sha", Duration::from_secs(20)).await.unwrap();
+        assert_eq!(receipt.engine_id, "tiny_clip");
+        assert_eq!(receipt.engine_protocol, "clip_render");
+        assert!(out.is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

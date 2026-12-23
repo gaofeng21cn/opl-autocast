@@ -1,0 +1,15 @@
+{
+  "schema": "opl.autocast.animation_engine.v1",
+  "engine_id": "soft_rig_2d",
+  "semver": "1.0.0",
+  "display_name": "2D 软骨变形 + 弹簧物理角色引擎",
+  "description": "对标 Rive / Rev2D 范式：连续贝塞尔脊柱、闭式欠阻尼弹簧物理（衣角/发丝/道具弹性回弹）、微表情状态机与实时冷暖双光源反射",
+  "protocol": "raw_rgba_stream",
+  "uses_skia_warm_pool": false,
+  "command": ["{node}", "{engine_dir}/producer.mjs", "{config}"],
+  "styles": ["soft_rig_2d", "character_rig", "flat_cutout"],
+  "required_capabilities": ["node", "skia_canvas"],
+  "optional_capabilities": [],
+  "qa_profile": "qa_profile.json",
+  "maturity": "beta"
+}

@@ -1,0 +1,13 @@
+{
+  "profile_id": "motion_editorial_v1",
+  "reference_width": 1280,
+  "reference_height": 720,
+  "stage_crop": [40, 40, 1240, 680],
+  "zone_bounds": [
+    [48, 80, 432, 640],
+    [432, 80, 848, 640],
+    [848, 80, 1232, 640]
+  ],
+  "bottom_strip_check": null,
+  "active_motion_threshold": 1.6
+}

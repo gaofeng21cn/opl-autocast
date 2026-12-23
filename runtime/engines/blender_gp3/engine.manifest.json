@@ -1,0 +1,15 @@
+{
+  "schema": "opl.autocast.animation_engine.v1",
+  "engine_id": "blender_gp3",
+  "semver": "1.0.0",
+  "display_name": "Blender 5.3 GP3 + Geometry Nodes 2.5D 绘本引擎",
+  "description": "程序化 3D 夜景景箱 + EEVEE 暖冷光影景深 + Geometry Nodes 螺旋光波粒子 + Grease Pencil 3 手绘线稿描边",
+  "protocol": "clip_render",
+  "uses_skia_warm_pool": false,
+  "command": ["{python}", "{engine_dir}/producer.py", "{config}"],
+  "styles": ["blender_gp3", "paper_popup", "parallax_2_5d"],
+  "required_capabilities": ["python3", "blender_bpy", "ffmpeg"],
+  "optional_capabilities": [],
+  "qa_profile": "qa_profile.json",
+  "maturity": "experimental"
+}
