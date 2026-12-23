@@ -59,7 +59,7 @@ Standard installation pairs automatically with [OPL AutoCast Assets](https://git
 
 - [Documentation Index](docs/README.md)
 - [Production Policy](agent/policies/production-policy.md)
-- [Workspace & Content-Matrix Adapter](docs/workspace-adapter.md)
+- [Workspace & Content-Matrix Adapter](docs/workspace-adapter.md) · [Containers & Cloud Run](docs/CONTAINER_AND_CLOUD_RUN.md)
 - [Current Capabilities & Verification Scope](docs/status.md) · [AGENTS.md](AGENTS.md)
 
 ## License

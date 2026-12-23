@@ -65,7 +65,7 @@ python3 runtime/cli/opl_autocast_ctl.py scaffold-episode \
 - [制作政策](agent/policies/production-policy.md)：原典考据、镜头节奏、视听门禁与公私资产边界。
 - [立体剪纸剧场技法](runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md)：Canvas2D 舞台、叠化与原典微注规范。
 - [三层专名不断词与声学门禁](runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md)：多音字、书名号与字幕切行校验。
-- [工作台与矩阵适配](docs/workspace-adapter.md) · [当前能力与验证范围](docs/status.md) · [AGENTS.md](AGENTS.md)
+- [工作台与矩阵适配](docs/workspace-adapter.md) · [容器与 Cloud Run 部署](docs/CONTAINER_AND_CLOUD_RUN.md) · [当前能力与验证范围](docs/status.md) · [AGENTS.md](AGENTS.md)
 
 ## 许可
 

@@ -29,7 +29,7 @@ try:
 except ModuleNotFoundError:
     np = None  # type: ignore
 
-VALID_TTS_BACKENDS: tuple[str, ...] = ("auto", "pytorch_legacy", "nano_vllm", "mlx", "vllm_omni")
+VALID_TTS_BACKENDS: tuple[str, ...] = ("auto", "pytorch_legacy", "nano_vllm", "mlx", "vllm_omni", "openai_compat")
 _PROBE_MODULES: tuple[str, ...] = (
     "torch",
     "voxcpm",
@@ -113,6 +113,7 @@ def probe_tts_backends(python_exe: str | Path | None = None) -> dict[str, Any]:
     nano_vllm_ok = bool(has_nanovllm_pkg and specs.get("flash_attn"))
     mlx_ok = bool(sys.platform == "darwin" and specs.get("mlx") and specs.get("mlx_audio"))
     vllm_omni_ok = bool(specs.get("vllm") or os.environ.get("OPL_VLLM_OMNI_URL", "").strip())
+    openai_compat_ok = bool(os.environ.get("OPL_TTS_API_URL", "").strip())
 
     available = []
     if pytorch_ok:
@@ -123,6 +124,8 @@ def probe_tts_backends(python_exe: str | Path | None = None) -> dict[str, Any]:
         available.append("mlx")
     if vllm_omni_ok:
         available.append("vllm_omni")
+    if openai_compat_ok:
+        available.append("openai_compat")
 
     nano_missing = []
     if not has_nanovllm_pkg:
@@ -146,6 +149,10 @@ def probe_tts_backends(python_exe: str | Path | None = None) -> dict[str, Any]:
             "vllm_omni": {
                 "ready": vllm_omni_ok,
                 "missing_wheels": [] if vllm_omni_ok else ["vllm"],
+            },
+            "openai_compat": {
+                "ready": openai_compat_ok,
+                "missing_wheels": [] if openai_compat_ok else ["OPL_TTS_API_URL"],
             },
         },
     }
@@ -180,6 +187,8 @@ def resolve_effective_tts_backend(
             return ("auto", "mlx", None)
         if device.startswith("cuda") and "nano_vllm" in avail:
             return ("auto", "nano_vllm", None)
+        if "openai_compat" in avail:
+            return ("auto", "openai_compat", None)
         return ("auto", "pytorch_legacy", None)
 
     if req in avail:
@@ -705,6 +714,152 @@ class MlxAudioTTSBackend:
             out.append((wav, {"_wav_f32": wav, "_sr": self.sample_rate}))
             if hasattr(mx, "clear_cache"):
                 mx.clear_cache()
+        return out
+
+
+class OpenAICompatTTSBackend:
+    """Zero-GPU HTTP TTS backend compatible with OpenAI `/v1/audio/speech` endpoints."""
+
+    backend_id = "openai_compat"
+
+    def __init__(
+        self,
+        *,
+        api_url: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        voice: str | None = None,
+        sample_rate: int = 24000,
+        timeout_sec: float = 60.0,
+    ) -> None:
+        resolved_url = (api_url if api_url is not None else os.environ.get("OPL_TTS_API_URL", "")).strip()
+        if not resolved_url:
+            raise ValueError("openai_compat TTS backend requires OPL_TTS_API_URL")
+        self.api_url = resolved_url
+        self.api_key = (api_key if api_key is not None else os.environ.get("OPL_TTS_API_KEY", "")).strip()
+        self.model = (model if model is not None else os.environ.get("OPL_TTS_API_MODEL", "tts-1")).strip() or "tts-1"
+        self.voice = (voice if voice is not None else os.environ.get("OPL_TTS_API_VOICE", "alloy")).strip() or "alloy"
+        self.sample_rate = int(sample_rate)
+        self.timeout_sec = max(5.0, float(timeout_sec))
+        self.optimized = True
+        self.load_seconds = 0.0
+
+    def build_prompt_cache(
+        self,
+        *,
+        reference_wav_path: str | None = None,
+        prompt_text: str | None = None,
+        prompt_wav_path: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "mode": "cloud_api",
+            "reference_wav_path": reference_wav_path,
+            "prompt_wav_path": prompt_wav_path,
+            "prompt_text": (prompt_text or "").strip() or None,
+        }
+
+    def merge_prompt_cache(
+        self,
+        base_cache: dict[str, Any],
+        prompt_text: str,
+        pred_feat_cpu: Any,
+    ) -> dict[str, Any] | None:
+        _ = pred_feat_cpu
+        out = dict(base_cache)
+        if prompt_text and prompt_text.strip():
+            out["prompt_text"] = prompt_text.strip()
+        return out
+
+    @staticmethod
+    def _decode_audio_bytes(raw_bytes: bytes, default_sr: int) -> tuple[Any, int]:
+        import struct
+        import subprocess
+        import wave
+
+        if raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
+            try:
+                import soundfile as sf  # type: ignore
+
+                arr, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=False)
+                if np is not None:
+                    a = np.asarray(arr, dtype=np.float32)
+                    if a.ndim > 1:
+                        a = np.mean(a, axis=1)
+                    return a, int(sr)
+            except Exception:
+                pass
+            with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                sr = wf.getframerate()
+                nch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                frames = wf.readframes(wf.getnframes())
+            if sw == 2:
+                vals = struct.unpack(f"<{len(frames) // 2}h", frames)
+                samples = [v / 32768.0 for v in vals]
+            elif sw == 4:
+                vals = struct.unpack(f"<{len(frames) // 4}i", frames)
+                samples = [v / 2147483648.0 for v in vals]
+            elif sw == 1:
+                samples = [(b - 128) / 128.0 for b in frames]
+            else:
+                raise ValueError(f"unsupported_wav_sample_width:{sw}")
+            if nch > 1:
+                samples = [sum(samples[i : i + nch]) / nch for i in range(0, len(samples), nch)]
+            if np is not None:
+                return np.asarray(samples, dtype=np.float32), int(sr)
+            return samples, int(sr)
+
+        # Fallback: decode arbitrary codec (mp3/ogg/flac/m4a) via ffmpeg to mono PCM16 WAV.
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", "pipe:0", "-ac", "1", "-ar", str(default_sr), "-f", "wav", "pipe:1"],
+            input=raw_bytes,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        return OpenAICompatTTSBackend._decode_audio_bytes(proc.stdout, default_sr)
+
+    def generate_candidates_batch(
+        self,
+        *,
+        target_text: str,
+        prompt_cache: dict[str, Any],
+        candidate_seeds: list[int],
+        candidate_cfgs: list[float],
+        base_settings: dict[str, Any],
+    ) -> list[tuple[Any, Any]]:
+        import json
+        from urllib import request as urlrequest
+
+        _ = (prompt_cache, candidate_cfgs)
+        out: list[tuple[Any, Any]] = []
+        voice = str(base_settings.get("voice") or self.voice)
+        model = str(base_settings.get("model") or self.model)
+        speed = base_settings.get("speed")
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        for _seed in candidate_seeds:
+            payload: dict[str, Any] = {
+                "model": model,
+                "input": target_text,
+                "voice": voice,
+                "response_format": "wav",
+            }
+            if speed is not None:
+                payload["speed"] = float(speed)
+            req = urlrequest.Request(
+                self.api_url,
+                data=json.dumps(payload).encode("utf-8"),
+                method="POST",
+                headers=headers,
+            )
+            with urlrequest.urlopen(req, timeout=self.timeout_sec) as resp:
+                raw_bytes = resp.read()
+            wav_arr, sr = self._decode_audio_bytes(raw_bytes, self.sample_rate)
+            self.sample_rate = sr
+            out.append((wav_arr, {"_wav_f32": wav_arr, "_sr": sr}))
         return out
 
 

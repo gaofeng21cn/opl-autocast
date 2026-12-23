@@ -65,17 +65,47 @@ fn is_trusted_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn lan_guard_middleware(req: Request, next: Next) -> Response {
-    if let Some(ci) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        if !is_trusted_lan_ip(ci.0.ip()) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "ok": false, "error": "forbidden_non_lan_peer" })),
-            )
-                .into_response();
+async fn lan_guard_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.allow_cloud_proxy {
+        if let Some(ci) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+            if !is_trusted_lan_ip(ci.0.ip()) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "ok": false, "error": "forbidden_non_lan_peer" })),
+                )
+                    .into_response();
+            }
         }
     }
     next.run(req).await
+}
+
+fn resolve_listen_addr(
+    cli_listen: Option<String>,
+    env_listen: Option<String>,
+    env_port: Option<String>,
+) -> String {
+    if let Some(v) = cli_listen.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return v;
+    }
+    if let Some(v) = env_listen.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return v;
+    }
+    if let Some(p) = env_port.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return format!("0.0.0.0:{p}");
+    }
+    "0.0.0.0:18930".into()
+}
+
+fn validate_cloud_proxy_config(allow_cloud_proxy: bool, auth_token: &Option<String>) -> Result<(), String> {
+    if allow_cloud_proxy && auth_token.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Err("OPL_RENDERD_ALLOW_CLOUD_PROXY=1 requires non-empty OPL_RENDERD_TOKEN".into());
+    }
+    Ok(())
 }
 
 fn sha256_file_hex(path: &Path) -> Option<String> {
@@ -310,6 +340,7 @@ struct AppState {
     total_frames: AtomicU64,
     total_timeouts: AtomicU64,
     auth_token: Option<String>,
+    allow_cloud_proxy: bool,
 }
 
 struct ActiveJobSlotGuard {
@@ -992,7 +1023,11 @@ async fn main() {
         return;
     }
 
-    let listen = parse_arg(&args, "--listen").unwrap_or_else(|| "0.0.0.0:18930".into());
+    let listen = resolve_listen_addr(
+        parse_arg(&args, "--listen"),
+        std::env::var("OPL_RENDERD_LISTEN").ok(),
+        std::env::var("PORT").ok(),
+    );
     let cas_dir = parse_arg(&args, "--cas-dir")
         .map(PathBuf::from)
         .or_else(|| std::env::var("OPL_RENDERD_CAS_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from))
@@ -1003,7 +1038,19 @@ async fn main() {
         .unwrap_or(10240);
     let cas = Arc::new(CasStore::new(cas_dir.clone(), cas_max_mib.saturating_mul(1024 * 1024)));
     let require_ac_power = std::env::var("OPL_REQUIRE_AC_POWER").ok().as_deref() == Some("1");
-    let auth_token = std::env::var("OPL_RENDERD_TOKEN").ok().filter(|s| !s.is_empty());
+    let auth_token = std::env::var("OPL_RENDERD_TOKEN").ok().filter(|s| !s.trim().is_empty());
+    let allow_cloud_proxy = matches!(
+        std::env::var("OPL_RENDERD_ALLOW_CLOUD_PROXY")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    );
+    if let Err(err) = validate_cloud_proxy_config(allow_cloud_proxy, &auth_token) {
+        eprintln!("{err}");
+        std::process::exit(2);
+    }
 
     let pool_enabled = std::env::var("OPL_RENDERD_SKIA_POOL").ok().as_deref() != Some("0")
         && !args.iter().any(|a| a == "--no-skia-pool");
@@ -1048,6 +1095,7 @@ async fn main() {
         total_frames: AtomicU64::new(0),
         total_timeouts: AtomicU64::new(0),
         auth_token,
+        allow_cloud_proxy,
     });
 
     let app = Router::new()
@@ -1057,7 +1105,7 @@ async fn main() {
         .route("/cas/missing", post(cas_missing))
         .route("/render", post(render_http))
         .route("/render-local", post(render_local_http))
-        .layer(middleware::from_fn(lan_guard_middleware))
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), lan_guard_middleware))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
         .with_state(Arc::clone(&state));
 
@@ -1141,6 +1189,24 @@ mod tests {
         assert!(is_trusted_lan_ip(IpAddr::V6(std::net::Ipv4Addr::new(100, 64, 0, 2).to_ipv6_mapped())));
         assert!(!is_trusted_lan_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_trusted_lan_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn resolve_listen_addr_respects_cloud_run_port_precedence() {
+        assert_eq!(resolve_listen_addr(None, None, None), "0.0.0.0:18930");
+        assert_eq!(resolve_listen_addr(None, None, Some("8080".into())), "0.0.0.0:8080");
+        assert_eq!(
+            resolve_listen_addr(None, Some("127.0.0.1:19000".into()), Some("8080".into())),
+            "127.0.0.1:19000"
+        );
+        assert_eq!(
+            resolve_listen_addr(Some("127.0.0.1:19001".into()), Some("127.0.0.1:19000".into()), Some("8080".into())),
+            "127.0.0.1:19001"
+        );
+        assert!(validate_cloud_proxy_config(false, &None).is_ok());
+        assert!(validate_cloud_proxy_config(true, &None).is_err());
+        assert!(validate_cloud_proxy_config(true, &Some("   ".into())).is_err());
+        assert!(validate_cloud_proxy_config(true, &Some("secret-token".into())).is_ok());
     }
 
     #[test]
