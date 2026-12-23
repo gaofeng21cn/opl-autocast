@@ -40,7 +40,7 @@ else:
 MED_AUTOCAST_ROOT = WORKSPACE_ROOT / "med-autocast"
 OPL_ASSETS_ROOT = WORKSPACE_ROOT / "opl-autocast-assets"
 MED_ASSETS_ROOT = WORKSPACE_ROOT / "med-autocast-assets"
-MATRIX_ROOT = WORKSPACE_ROOT / "opl-ops-content-matrix"
+MATRIX_ROOT = Path(os.environ.get("OPL_MATRIX_DATA_ROOT") or os.environ.get("OPL_MATRIX_REPO_ROOT") or str(WORKSPACE_ROOT / "content-matrix")).expanduser()
 GSV_ROOT = MATRIX_ROOT / "studios/general-science-video"
 MSV_ROOT = MATRIX_ROOT / "studios/med-science-video"
 
@@ -2383,15 +2383,20 @@ def sync_v2_kit_into_project(project_dir: Path) -> None:
 
 
 def ensure_host_rig_present(project_dir: Path, is_medical: bool) -> str:
-    """Return relative import path `./anthropologist-rig.json` or `./dr-mie-rig.json` inside `src/`."""
+    """Return relative import path for the configured host rig JSON inside `src/`."""
+    from brand_rules import get_host_rig_file
     src_dir = project_dir / "src"
     if is_medical:
-        rig_file = src_dir / "dr-mie-rig.json"
+        rig_name = get_host_rig_file("medical-host-rig.json")
+        rig_file = src_dir / rig_name
         if not rig_file.is_file():
-            donor = next(MSV_ROOT.glob("productions/*/*/v1/src/dr-mie-rig.json"), None)
+            existing = next((p for p in sorted(src_dir.glob("*-rig.json")) if p.name != "anthropologist-rig.json"), None)
+            if existing is not None:
+                return f"./{existing.name}"
+            donor = next(MSV_ROOT.glob(f"productions/*/*/v1/src/{rig_name}"), None)
             if donor:
                 shutil.copy2(donor, rig_file)
-        return "./dr-mie-rig.json"
+        return f"./{rig_name}"
     else:
         rig_file = src_dir / "anthropologist-rig.json"
         if not rig_file.is_file():
@@ -2468,7 +2473,9 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
     if not score_p.is_file():
         raise FileNotFoundError(f"score.json not found in {pdir}")
 
-    is_medical = "med-science-video" in pdir.as_posix() or (pdir / "src/dr-mie-rig.json").is_file()
+    from brand_rules import get_host_rig_file
+    _med_rig = get_host_rig_file("medical-host-rig.json")
+    is_medical = "med-science-video" in pdir.as_posix() or (pdir / "src" / _med_rig).is_file()
     score_doc = json.loads(score_p.read_text(encoding="utf-8"))
     nar_p = next((pdir / r for r in ("preproduction/narration.json", "narration.json") if (pdir / r).is_file()), pdir / "preproduction/narration.json")
     nar_doc = json.loads(nar_p.read_text(encoding="utf-8")) if nar_p.is_file() else {}

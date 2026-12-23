@@ -12,7 +12,7 @@ function discoverSiblingNodeDepsDirs(): string[] {
   const workspaceParent = path.resolve(root, "../../../../../..");
   const matrixCache = path.join(
     workspaceParent,
-    "opl-ops-content-matrix/studios/general-science-video/.cache/node-deps",
+    "content-matrix/studios/general-science-video/.cache/node-deps",
   );
   try {
     for (const entry of fs.readdirSync(matrixCache)) {

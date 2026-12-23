@@ -41,8 +41,7 @@ CLAUSE_SOFT_CONT_RE = re.compile(r"^(一旦|千万别|要防|说明|提示|再|�
 MIXED_ORDINAL_RE = re.compile(r"；\s*第[二三四五六七八九十]")
 UNANNOTATED_ASCII_RE = re.compile(r"[A-Za-z]+")
 UNANNOTATED_DIGIT_RE = re.compile(r"\d+")
-CANONICAL_DR_MIE_ASCII_RE = re.compile(r"(?i)(?<![A-Za-z])Dr\.?\s*咩(?:\s*Pro(?![A-Za-z]))?")
-FORBIDDEN_MIE_YISHENG_RE = re.compile(r"咩医生")
+from brand_rules import get_brand_honorific_patterns, get_forbidden_aliases
 EXTERNAL_RECORDING_CLICHE_RE = re.compile(
     r"(请听[^，。！？；：]{0,16}"
     r"|(?:外语|母语|双语|三语|四语|多语|法语|德语|俄语|西语|西班牙语|意语|意大利语|日语|韩语|葡语|葡萄牙语|英语|英文|拉丁语|文献|档案|史料|纪录片|宣言|报告)[^，。！？；：]{0,6}原声"
@@ -619,13 +618,14 @@ def validate_narration_beats(
                     "snippet": typo_hit["snippet"],
                     "message": f"{bid} 字幕或标题含常见错别字“{typo_hit['wrong']}”（{typo_hit['snippet']!r}），应写作“{typo_hit['expected']}”",
                 })
-            if FORBIDDEN_MIE_YISHENG_RE.search(b_meta):
-                errors.append({
-                    "beat": bid,
-                    "code": "forbidden_mie_yisheng",
-                    "snippet": b_meta[:48],
-                    "message": f"{bid} 字幕或标题含禁用称谓“咩医生”，请统一使用账号标准名“Dr.咩”（配音引擎自动连读作 doctor咩）",
-                })
+            for fb in get_forbidden_aliases():
+                if fb["regex"].search(b_meta):
+                    errors.append({
+                        "beat": bid,
+                        "code": fb["code"],
+                        "snippet": b_meta[:48],
+                        "message": fb["message"] or f"{bid} 字幕或标题含禁用称谓，请统一使用账号标准名“{fb['canonical']}”",
+                    })
         for b_sub in beat_meta_texts[2:]:
             m_cliche = EXTERNAL_RECORDING_CLICHE_RE.search(b_sub)
             if m_cliche:
@@ -762,13 +762,14 @@ def validate_narration_beats(
                 "message": f"{bid} 旁白含常见错别字“{typo_hit['wrong']}”（{typo_hit['snippet']!r}），应写作“{typo_hit['expected']}”",
             })
 
-        if FORBIDDEN_MIE_YISHENG_RE.search(raw_text) or FORBIDDEN_MIE_YISHENG_RE.search(tts):
-            errors.append({
-                "beat": bid,
-                "code": "forbidden_mie_yisheng",
-                "snippet": raw_text[:48],
-                "message": f"{bid} 旁白含禁用称谓“咩医生”，请统一使用账号标准名“Dr.咩”（配音引擎自动连读作 doctor咩）",
-            })
+        for fb in get_forbidden_aliases():
+            if fb["regex"].search(raw_text) or fb["regex"].search(tts):
+                errors.append({
+                    "beat": bid,
+                    "code": fb["code"],
+                    "snippet": raw_text[:48],
+                    "message": fb["message"] or f"{bid} 旁白含禁用称谓，请统一使用账号标准名“{fb['canonical']}”",
+                })
 
         m_raw_cliche = EXTERNAL_RECORDING_CLICHE_RE.search(raw_text)
         if m_raw_cliche:
@@ -949,7 +950,9 @@ def validate_narration_beats(
         # 3. Unannotated digits/ASCII inside Chinese text when normalize=False
         if not normalize and zlen > 0:
             unannotated = mask_annotated_spans(tts)
-            unannotated_ascii_src = CANONICAL_DR_MIE_ASCII_RE.sub("咩", unannotated)
+            unannotated_ascii_src = unannotated
+            for pat in get_brand_honorific_patterns():
+                unannotated_ascii_src = pat.sub("", unannotated_ascii_src)
             bad_digits = UNANNOTATED_DIGIT_RE.findall(unannotated)
             bad_ascii = [] if allow_embedded_latin else UNANNOTATED_ASCII_RE.findall(unannotated_ascii_src)
             if bad_digits or bad_ascii:

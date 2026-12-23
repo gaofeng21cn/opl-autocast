@@ -124,7 +124,6 @@ export function imprint(s: Stage, brand: Brand, x: number, y: number) {
 const HANGING_END = new Set(["的", "了", "和", "与", "或", "在", "把", "让", "是", "并", "仍", "才", "不", "很", "更", "就", "得", "地", "被", "给"]);
 const HANGING_START = new Set(["的", "了", "着", "过", "吗", "呢", "啊", "呀", "而"]);
 export const PROTECTED_ZH_TERMS: string[] = [
-  "Dr.咩",
   "骨盆韧带", "耻骨联合", "盆底肌", "骨盆", "盆底", "耻骨", "维生素D", "维生素",
   "免疫球蛋白", "抗组胺药", "肾上腺素", "处方药",
   "克诺索斯", "普罗米修斯", "吉尔伽美什", "奥林匹斯", "圣托里尼", "波托西", "马尼拉",
@@ -205,8 +204,8 @@ export function wordBoundaries(raw: string): Set<number> {
   } else {
     for (let i = 1; i < raw.length; i++) bounds.add(i);
   }
-  // Keep ASCII/numeric tokens, Dr.咩, and critical proper nouns intact even across segmenter boundaries
-  for (const m of raw.matchAll(/Dr\.?\s*咩|[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*/gi)) {
+  // Keep ASCII/numeric tokens and critical proper nouns intact even across segmenter boundaries
+  for (const m of raw.matchAll(/[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*/gi)) {
     const st = m.index ?? 0;
     const en = st + m[0].length;
     for (let pos = st + 1; pos < en; pos++) bounds.delete(pos);

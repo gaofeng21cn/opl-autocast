@@ -555,75 +555,94 @@ class NarrationTextGuardTests(unittest.TestCase):
         clean_rep = validate_narration_beats(clean_beats, normalize=False, language="en")
         self.assertEqual(clean_rep["errors"], [])
 
-    def test_canonical_dr_mie_doctor_pronunciation_and_blocks_mie_yisheng(self):
+    def test_declarative_brand_rules_pronunciation_and_forbidden_aliases(self):
+        import os
+        import brand_rules as br
         import chinese_prosody_lexicon as cpl
         import one_take_continuity as otc
         import render_narration as rn
         import numpy as np
 
-        # 1. "Dr.咩" passes narration_text_guard cleanly without <...|...> markup
-        ok_beats = [
-            {
-                "id": "B01",
-                "text": "今天特邀Dr.咩和田野中的人类学家一起联合会诊。",
-                "cues": ["今天特邀Dr.咩", "和田野中的人类学家一起联合会诊"],
-            }
-        ]
-        rep_ok = validate_narration_beats(ok_beats, normalize=False)
-        self.assertEqual(rep_ok["errors"], [])
+        sample_rules = {
+            "brand_terms": ["Dr.星Pro", "Dr.星"],
+            "forbidden_aliases": [
+                {"pattern": "星医生", "canonical": "Dr.星", "code": "forbidden_brand_alias"}
+            ],
+            "tts_pronunciations": [
+                {"pattern": r"(?i)(?<![A-Za-z])Dr\.?\s*星\s*Pro(?![A-Za-z])", "replacement": "doctor星Pro"},
+                {"pattern": r"(?i)(?<![A-Za-z])Dr\.?\s*星", "replacement": "doctor星"},
+            ],
+            "vocative_head_patterns": [
+                r"(?i)^(?P<prefix>[诶哎喂嗨噢哦呀嗯哈嘿，,、\s]{0,6}|(?:大家好[，,、\s]*)?(?:我是|欢迎来到|今天|但|这里是)\s*)(?:Dr\.?|Doctor)\s*星(?:\s*Pro)?"
+            ],
+        }
+        prev_env = os.environ.get("OPL_BRAND_RULES_JSON")
+        os.environ["OPL_BRAND_RULES_JSON"] = json.dumps(sample_rules, ensure_ascii=False)
+        br._cached_rules.cache_clear()
+        try:
+            ok_beats = [
+                {
+                    "id": "B01",
+                    "text": "今天特邀Dr.星和田野中的人类学家一起联合会诊。",
+                    "cues": ["今天特邀Dr.星", "和田野中的人类学家一起联合会诊"],
+                }
+            ]
+            rep_ok = validate_narration_beats(ok_beats, normalize=False)
+            self.assertEqual(rep_ok["errors"], [])
 
-        # 2. voxcpm_text expands "Dr.咩" -> seamless "doctor咩" (zero space) & "Dr.咩Pro" -> "doctor咩Pro"
-        self.assertEqual(
-            rn.voxcpm_text("今天特邀Dr.咩和Dr.咩Pro、田野中的人类学家一起<会诊|HUI4 ZHEN3>。"),
-            "今天特邀doctor咩和doctor咩Pro、田野中的人类学家一起{hui4}{zhen3}。",
-        )
+            self.assertEqual(
+                rn.voxcpm_text("今天特邀Dr.星和Dr.星Pro、田野中的人类学家一起<会诊|HUI4 ZHEN3>。"),
+                "今天特邀doctor星和doctor星Pro、田野中的人类学家一起{hui4}{zhen3}。",
+            )
 
-        # 2b. DSP safeguard coalesces any accidental mid-name pause inside vocative opener ("Dr.咩，...")
-        t1 = np.sin(2 * np.pi * 180.0 * (np.arange(int(0.35 * 24000)) / 24000.0)).astype(np.float32) * 0.25
-        gap = np.zeros(int(0.14 * 24000), dtype=np.float32)
-        t2 = np.sin(2 * np.pi * 210.0 * (np.arange(int(0.22 * 24000)) / 24000.0)).astype(np.float32) * 0.25
-        post_comma = np.zeros(int(0.22 * 24000), dtype=np.float32)
-        body = np.sin(2 * np.pi * 165.0 * (np.arange(int(0.80 * 24000)) / 24000.0)).astype(np.float32) * 0.25
-        synth_wav = np.concatenate([t1, gap, t2, post_comma, body])
-        coalesced, did_fix = otc.coalesce_vocative_honorific_pause(
-            synth_wav, 24000, "Dr.咩，每到阴冷潮湿的秋冬，法国就会整村整镇地爆发一种怪症。"
-        )
-        self.assertTrue(did_fix)
-        self.assertLess(len(coalesced), len(synth_wav) - int(0.08 * 24000))
+            t1 = np.sin(2 * np.pi * 180.0 * (np.arange(int(0.35 * 24000)) / 24000.0)).astype(np.float32) * 0.25
+            gap = np.zeros(int(0.14 * 24000), dtype=np.float32)
+            t2 = np.sin(2 * np.pi * 210.0 * (np.arange(int(0.22 * 24000)) / 24000.0)).astype(np.float32) * 0.25
+            post_comma = np.zeros(int(0.22 * 24000), dtype=np.float32)
+            body = np.sin(2 * np.pi * 165.0 * (np.arange(int(0.80 * 24000)) / 24000.0)).astype(np.float32) * 0.25
+            synth_wav = np.concatenate([t1, gap, t2, post_comma, body])
+            coalesced, did_fix = otc.coalesce_vocative_honorific_pause(
+                synth_wav, 24000, "Dr.星，每到阴冷潮湿的秋冬，法国就会整村整镇地爆发一种怪症。"
+            )
+            self.assertTrue(did_fix["coalesced"])
+            self.assertLess(len(coalesced), len(synth_wav) - int(0.08 * 24000))
 
-        # 3. chinese_prosody_lexicon protects "Dr.咩", "田野中的人类学家", "整村整镇", quote commas, & typos
-        bad_split = cpl.detect_cross_cue_word_splits(["今天特邀Dr.", "咩一起来拆解"])
-        self.assertTrue(any("Dr.咩" in v["word"] for v in bad_split))
-        bad_ta_split = cpl.detect_cross_cue_word_splits(["跟着田野中的", "人类学家看田野"])
-        self.assertTrue(any("田野中的人类学家" in v["word"] for v in bad_ta_split))
-        healed_co06 = cpl.heal_zh_spoken_text(
-            "Dr.咩，每到阴冷潮湿的秋冬，法国和莱茵河谷就会整，村整镇地爆发一种怪症！很多人还信奉“眼不见为净，开水煮煮就杀菌了”。"
-        )
-        self.assertIn("整村整镇地爆发一种怪症", healed_co06)
-        self.assertIn("“眼不见为净，开水煮煮就杀菌了”", healed_co06)
-        healed_parallel = cpl.heal_zh_spoken_text("当年有敷草药膏的，有泡温泉水的，偏偏全，是无用功。")
-        self.assertIn("有敷草药膏的，有泡温泉水的", healed_parallel)
-        self.assertIn("偏偏全是无用功", healed_parallel)
+            bad_split = cpl.detect_cross_cue_word_splits(["今天特邀Dr.", "星一起来拆解"])
+            self.assertTrue(any("Dr.星" in v["word"] for v in bad_split))
+            bad_ta_split = cpl.detect_cross_cue_word_splits(["跟着田野中的", "人类学家看田野"])
+            self.assertTrue(any("田野中的人类学家" in v["word"] for v in bad_ta_split))
+            healed_co06 = cpl.heal_zh_spoken_text(
+                "Dr.星，每到阴冷潮湿的秋冬，法国和莱茵河谷就会整，村整镇地爆发一种怪症！很多人还信奉“眼不见为净，开水煮煮就杀菌了”。"
+            )
+            self.assertIn("整村整镇地爆发一种怪症", healed_co06)
+            self.assertIn("“眼不见为净，开水煮煮就杀菌了”", healed_co06)
+            healed_parallel = cpl.heal_zh_spoken_text("当年有敷草药膏的，有泡温泉水的，偏偏全，是无用功。")
+            self.assertIn("有敷草药膏的，有泡温泉水的", healed_parallel)
+            self.assertIn("偏偏全是无用功", healed_parallel)
 
-        # 4. Typo detection & healing (`份量` -> `分量`, `阀值` -> `阈值`)
-        typo_rep = validate_narration_beats(
-            [{"id": "B01", "text": "这份调查问卷的份量极重，直接刷新了抗震设计阀值。"}],
-            normalize=False,
-        )
-        self.assertTrue(any(e["code"] == "common_typo_detected" for e in typo_rep["errors"]))
-        polished_typo, t_stats = cpl.polish_narration_doc(
-            {"language": "zh", "beats": [{"id": "B01", "text": "这份调查问卷的份量极重，刷新了抗震阀值。"}]}
-        )
-        self.assertEqual(t_stats["typos_fixed"], 2)
-        self.assertIn("分量", polished_typo["beats"][0]["text"])
-        self.assertIn("阈值", polished_typo["beats"][0]["text"])
+            typo_rep = validate_narration_beats(
+                [{"id": "B01", "text": "这份调查问卷的份量极重，直接刷新了抗震设计阀值。"}],
+                normalize=False,
+            )
+            self.assertTrue(any(e["code"] == "common_typo_detected" for e in typo_rep["errors"]))
+            polished_typo, t_stats = cpl.polish_narration_doc(
+                {"language": "zh", "beats": [{"id": "B01", "text": "这份调查问卷的份量极重，刷新了抗震阀值。"}]}
+            )
+            self.assertEqual(t_stats["typos_fixed"], 2)
+            self.assertIn("分量", polished_typo["beats"][0]["text"])
+            self.assertIn("阈值", polished_typo["beats"][0]["text"])
 
-        # 5. "咩医生" is strictly blocked in both narration text and subtitle metadata
-        bad_mie = validate_narration_beats(
-            [{"id": "B01", "text": "大家好我是咩医生，今天聊聊血铅。"}],
-            normalize=False,
-        )
-        self.assertTrue(any(e["code"] == "forbidden_mie_yisheng" for e in bad_mie["errors"]))
+            bad_alias = validate_narration_beats(
+                [{"id": "B01", "text": "大家好我是星医生，今天聊聊血铅。"}],
+                normalize=False,
+            )
+            self.assertTrue(any(e["code"] == "forbidden_brand_alias" for e in bad_alias["errors"]))
+        finally:
+            if prev_env is None:
+                os.environ.pop("OPL_BRAND_RULES_JSON", None)
+            else:
+                os.environ["OPL_BRAND_RULES_JSON"] = prev_env
+            br._cached_rules.cache_clear()
 
 
 if __name__ == "__main__":

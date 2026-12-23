@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Declarative brand-rule loader for opl-autocast (zero hardcoded personal identities).
+
+Rules are supplied at runtime via `OPL_BRAND_RULES_JSON` (inline JSON string or
+path to a JSON file) or via a DomainPack manifest's `brand_rules` section.
+When unset, defaults are empty so the public engine stays 100% creator-agnostic.
+
+Expected JSON shape:
+{
+  "brand_terms": ["BrandName", "BrandNamePro"],
+  "forbidden_aliases": [
+    {"pattern": "OldAlias", "canonical": "BrandName", "code": "forbidden_brand_alias"}
+  ],
+  "tts_pronunciations": [
+    {"pattern": "(?i)(?<![A-Za-z])Brand\\.Name(?![A-Za-z])", "replacement": "brandname"}
+  ],
+  "vocative_head_patterns": [
+    "(?i)^(?P<prefix>...)(?:Brand)"
+  ],
+  "host_rig_file": "medical-host-rig.json"
+}
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+
+def _load_raw_rules(raw_env: str) -> dict[str, Any]:
+    val = (raw_env or "").strip()
+    if not val:
+        return {}
+    if val.startswith("{"):
+        try:
+            doc = json.loads(val)
+            return doc if isinstance(doc, dict) else {}
+        except Exception:
+            return {}
+    p = Path(val).expanduser()
+    if p.is_file():
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            return doc if isinstance(doc, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+@lru_cache(maxsize=8)
+def _cached_rules(raw_env: str) -> dict[str, Any]:
+    return _load_raw_rules(raw_env)
+
+
+def get_brand_rules() -> dict[str, Any]:
+    return _cached_rules(os.environ.get("OPL_BRAND_RULES_JSON", ""))
+
+
+def get_brand_terms() -> tuple[str, ...]:
+    rules = get_brand_rules()
+    raw = rules.get("brand_terms") or []
+    return tuple(str(x).strip() for x in raw if str(x).strip())
+
+
+def get_brand_honorific_patterns() -> tuple[re.Pattern[str], ...]:
+    pats: list[re.Pattern[str]] = []
+    for term in sorted(get_brand_terms(), key=len, reverse=True):
+        pats.append(re.compile(re.escape(term), re.IGNORECASE))
+    for p in get_brand_rules().get("honorific_patterns") or []:
+        if isinstance(p, str) and p.strip():
+            try:
+                pats.append(re.compile(p))
+            except re.error:
+                pass
+    return tuple(pats)
+
+
+def get_forbidden_aliases() -> tuple[dict[str, Any], ...]:
+    out: list[dict[str, Any]] = []
+    for row in get_brand_rules().get("forbidden_aliases") or []:
+        if isinstance(row, dict) and row.get("pattern"):
+            try:
+                out.append({
+                    "regex": re.compile(str(row["pattern"])),
+                    "canonical": str(row.get("canonical") or ""),
+                    "code": str(row.get("code") or "forbidden_brand_alias"),
+                    "message": str(row.get("message") or ""),
+                })
+            except re.error:
+                pass
+    return tuple(out)
+
+
+def apply_tts_brand_pronunciations(text: str) -> str:
+    out = text
+    for row in get_brand_rules().get("tts_pronunciations") or []:
+        if isinstance(row, dict) and row.get("pattern") and "replacement" in row:
+            try:
+                out = re.sub(str(row["pattern"]), str(row["replacement"]), out)
+            except re.error:
+                pass
+    return out
+
+
+def get_vocative_head_patterns() -> tuple[re.Pattern[str], ...]:
+    out: list[re.Pattern[str]] = []
+    for p in get_brand_rules().get("vocative_head_patterns") or []:
+        if isinstance(p, str) and p.strip():
+            try:
+                out.append(re.compile(p))
+            except re.error:
+                pass
+    return tuple(out)
+
+
+def get_host_rig_file(default: str = "medical-host-rig.json") -> str:
+    env_rig = os.environ.get("OPL_MEDICAL_HOST_RIG_FILE", "").strip()
+    if env_rig:
+        return env_rig
+    rule_rig = str(get_brand_rules().get("host_rig_file") or "").strip()
+    return rule_rig or default

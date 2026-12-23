@@ -425,11 +425,6 @@ def apply_fir_filter(audio: np.ndarray, fir: np.ndarray) -> np.ndarray:
     return np.convolve(audio, fir, mode="same")
 
 
-_VOCATIVE_DR_MIE_HEAD_RE = re.compile(
-    r"(?i)^(?P<prefix>[诶哎喂嗨噢哦呀嗯哈嘿，,、\s]{0,6}|(?:大家好[，,、\s]*)?(?:我是|欢迎来到|今天|但|这里是)\s*)(?:Dr\.?|Doctor)\s*咩(?:\s*Pro)?"
-)
-
-
 def coalesce_vocative_honorific_pause(
     audio: np.ndarray,
     sr: int,
@@ -438,14 +433,20 @@ def coalesce_vocative_honorific_pause(
     max_allowed_gap_ms: float = 26.0,
     target_gap_ms: float = 12.0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Compact any stochastic intra-name gap (>26ms) between 'doctor' and '咩' in vocative/greeting openings (`Dr.咩，...`, `我是Dr.咩...`, `欢迎来到Dr.咩Pro...`)."""
+    """Compact any stochastic intra-name gap (>26ms) in vocative/greeting openings matching configured brand patterns."""
+    from brand_rules import get_vocative_head_patterns
     arr = np.asarray(audio, dtype=np.float64).reshape(-1)
     clean_txt = _BRACE_NOTE_RE.sub("", str(text or "")).strip()
-    m_head = _VOCATIVE_DR_MIE_HEAD_RE.match(clean_txt)
+    m_head = None
+    for pat in get_vocative_head_patterns():
+        m_head = pat.match(clean_txt)
+        if m_head is not None:
+            break
     if arr.size < int(0.45 * sr) or sr <= 0 or m_head is None:
         return arr, {"coalesced": False}
 
-    prefix_cjk = len(_CJK_CHAR_RE.findall(m_head.group("prefix") or ""))
+    prefix_txt = m_head.group("prefix") if "prefix" in m_head.re.groupindex else ""
+    prefix_cjk = len(_CJK_CHAR_RE.findall(prefix_txt or ""))
     extra_s = max(0, prefix_cjk - 1) * 0.22 if prefix_cjk > 1 else 0.0
     scan_end = min(arr.size, int(round((1.38 + extra_s + (0.20 if prefix_cjk >= 2 else 0.0)) * sr)))
     sub = arr[:scan_end]
@@ -471,7 +472,7 @@ def coalesce_vocative_honorific_pause(
         dur_a_s = (en_a - st_a) / float(sr)
         dur_b_s = (en_b - st_b) / float(sr)
         gap_ms = ((en_p - st_p) / float(sr)) * 1000.0
-        # "doctor" (or greeting + "doctor") spans before "咩" (>=0.10s), with any spurious internal gap 27..250ms
+        # Opening honorific span (>=0.10s) with spurious internal gap 27..250ms
         if rel_lo <= rel_gap_start_s <= rel_hi and 0.16 <= dur_a_s <= dur_a_hi and dur_b_s >= 0.10 and max_allowed_gap_ms < gap_ms <= 250.0:
             keep_samples = max(4, int(round((target_gap_ms / 1000.0) * sr)))
             half_keep = keep_samples // 2
