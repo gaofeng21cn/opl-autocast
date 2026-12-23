@@ -1387,10 +1387,10 @@ _MID_PHRASE_DIRECT_OBJ_RE = re.compile(
     r"^(?:台风|温水|热水|冷水|凉水|沸水|开水|盐水|糖水|茶水|奶茶|鲜奶茶|绿茶|红茶|咖啡|药|饭|面|菜|粥|汤|蛋|奶|肉|鱼|果|水)"
 )
 _MID_PHRASE_MOD_VERB_LEFT_RE = re.compile(
-    r"(?:还会|也能|就能|才能|只能|就会|才会|只会|总能|总会|不要|不能|不会|没法|无法|立刻|马上|直接|彻底|悄悄|偏偏|居然|竟然|专门|顺手|顺便)$"
+    r"(?:还会|也能|就能|才能|只能|就会|才会|只会|总能|总会|不要|不能|不会|没法|无法|立刻|马上|直接|彻底|悄悄|偏偏|居然|竟然|专门|顺手|顺便|已经|正在|曾经|一直|始终|永远|连续|持续|反复|轻轻|慢慢|缓缓|渐渐|逐渐|恰恰|恰好|正好|刚好|仍能|仍然|依然|必须|务必|尽量|统统|几乎|简直|都不|全都|全靠|不曾|从未|从来|不再|别再|千万别|一定别|完全)$"
 )
 _MID_PHRASE_MOD_VERB_RIGHT_RE = re.compile(
-    r"^(?:让|把|将|被|给|向|往|从|在|化作|改写|跟着|扎进|直接|触发|导致|引起|诱发|变成|成为|产生|出现|带来|造成|破坏|伤害|影响|降低|升高|减少|增加|阻断|抑制|激活|保护|修复|改善|缓解|控制|维持|保持|决定|改变|推动|带动|拉高|压低|砍掉|排掉|抽|测|查|吃|喝|睡|走|跑|看|做|写|记|贴|涂|服|停|换|戒|补|加|减)"
+    r"^(?:让|把|将|被|给|向|往|从|在|对|和|由|靠|用|以|化作|改写|跟着|扎进|直接|触发|导致|引起|诱发|变成|成为|产生|出现|带来|造成|破坏|伤害|影响|降低|升高|减少|增加|阻断|抑制|激活|保护|修复|改善|缓解|控制|维持|保持|决定|改变|推动|带动|拉高|压低|砍掉|排掉|抽|测|查|吃|喝|睡|走|跑|看|做|写|记|贴|涂|服|停|换|戒|补|加|减|不许|不清|不褪色|不得|不(?!然|过|仅|但|只|管|论)|别|先|再|立刻|马上|严格|进入|移动|呼吸|翻转|拉长|偷懒|亮明|超过|缓缓|剧烈|一刀切|只拍|瞎去|避开|重点|同时|信|是|有|都|能|会|几|两|三|四|五|六|七|八|九|十|一两)"
 )
 _MID_PHRASE_PAIRS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     (
@@ -1412,6 +1412,37 @@ _MID_PHRASE_PAIRS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
 )
 
 
+_MID_PHRASE_QUAN_EXCLUDE_RE = re.compile(
+    r"(?:安全|完全|不全|健全|保全|周全|齐全|成全|两全|十全|大全|瓦全|顾全|万全|双全|拍全|看全|看得全|收全|集全|找全|记全|补全|长全)$"
+)
+_MID_PHRASE_QUAN_RIGHT_RE = re.compile(
+    r"^(?:靠|凭|由|用|是|都|把|被|在|不|没|归|给|看|听|吃|喝|干|做|包|卖|买|押|压|砸|投|花|烧|写|记|画|造|修|建|打|切|掏|阴|阳|绿|红)"
+)
+_MID_PHRASE_DOU_EXCLUDE_RE = re.compile(
+    r"(?:首都|成都|大都|古都|京都|国都|帝都|迁都|建都|定都|陪都|故都|旧都|新都|东都|西都|南都|北都|中都|上都|元大都|盐都|花都|雾都|魔都|商都)$"
+)
+_MID_PHRASE_DOU_RIGHT_RE = re.compile(
+    r"^(?:不|没|别|要|得|能|会|在|把|将|被|有|是|靠|用|按|向|往|从|给|让|叫|成|变|化|走|跑|飞|吃|喝|看|听|说|写|做|打|带|拿|买|换|改|发|生|死|活|爱|怕|信|懂|知|想|愿|敢|肯|必须|可以|各自)"
+)
+_MID_PHRASE_BU_EXCLUDE_RE = re.compile(
+    r"(?:要|莫|岂|好|行|对|成|中|是|难|安|冷|热|干|湿|甜|酸|咸|辣|苦|痛|疼)不$"
+)
+_MID_PHRASE_BU_BAD_RIGHT_RE = re.compile(r"^(?:然|过|你|我|他|她|它|这|那|咱们|大家|否则)")
+_MID_PHRASE_MEI_EXCLUDE_RE = re.compile(r"(?:沉|淹|埋|吞|出|隐|覆|搓|回|好|完|了|掉)没$")
+_MID_PHRASE_MEI_RIGHT_RE = re.compile(
+    r"^(?:赌|吃|喝|买|卖|看|听|说|做|打|写|记|去|来|走|跑|睡|醒|见|找|死|病|变|超|事|有|法|用|准|错|够|完|人|钱|必要|办法|关系|问题|咬)"
+)
+_MID_PHRASE_CENG_RIGHT_RE = re.compile(
+    r"^(?:把|将|被|给|在|向|往|从|打|说|写|去|来|做|看|听|用|有|是|经|亲|多|一|为|让|带|拿|买|卖|死|活|想|问|提|派|救|杀|建|造|画|吃|喝|到|住|坐|跑|走)"
+)
+_MID_PHRASE_AN_EXCLUDE_RE = re.compile(
+    r"(?:往下|往上|向[下上]|轻|重|点|长|短|一|不|揉|推|拒|压|捏|拍|按|手|指|别|乱|瞎)按$"
+)
+_MID_PHRASE_AN_RIGHT_RE = re.compile(
+    r"^(?:完全|广岛|证据|出生|医嘱|标准|规定|规则|比例|重量|剂量|年龄|时间|顺序|步骤|流程|方案|指南|要求|习惯|常理|规律|概率|人数|页码|年份|月份|日期|级别|分级|类型|症状|指标|部位|颜色|大小|长度|高度|宽度|速度|周期|批次|类别|科室|地区|国家|民族|语言|姓氏|字母|数字|量|照)"
+)
+
+
 def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
     """Detect high-precision mechanical commas inserted inside tight verb-object, aux-verb, or modifier-noun phrases."""
     l = (left or "").strip()
@@ -1420,6 +1451,13 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
         return None
     if not (CJK_CHAR_RE.match(l[-1]) and CJK_CHAR_RE.match(r[0])):
         return None
+    # Special case before generic `都` discourse guard: `全，都是` / `几乎，都有`
+    if l.endswith("全") and not _MID_PHRASE_QUAN_EXCLUDE_RE.search(l):
+        qm = _MID_PHRASE_QUAN_RIGHT_RE.match(r)
+        if qm:
+            return f"全，{qm.group(0)}"
+    if l.endswith("几乎") and r.startswith("都"):
+        return "几乎，都"
     # Guard genuine discourse pauses / continuations (e.g., `全留给自己吃，只把剔干净的`, `释放，条件是`).
     if _MID_PHRASE_SAFE_RIGHT_START_RE.match(r):
         return None
@@ -1429,14 +1467,32 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
         rm = r_re.match(r)
         if lm and rm:
             return f"{lm.group(0)}，{rm.group(0)}"
-    # 2. Modal / adverb + verb (`就能，直接改写` / `还能，在热带` / `还会，让`)
+    # 2. Modal / adverb + verb (`就能，直接改写` / `还能，在热带` / `还会，让` / `连续，几百年`)
     mm_l = _MID_PHRASE_MOD_VERB_LEFT_RE.search(l)
     if mm_l:
-        # Exclude `你就会，...` false hits? `right` must start with a tight verb/preposition trigger
         mm_r = _MID_PHRASE_MOD_VERB_RIGHT_RE.match(r)
         if mm_r:
             return f"{mm_l.group(0)}，{mm_r.group(0)}"
-    # 3. Verb + classifier/numeral/direct object (`点，杯` / `洗，四十度` / `挖开，一座` / `不用，一颗` / `管发，台风`)
+    # 3. Single-char independent function words / adverbs / prepositions (`都，要` / `都不，信` / `没，赌完` / `曾，打过` / `按，完全相同`)
+    if l.endswith("都") and not _MID_PHRASE_DOU_EXCLUDE_RE.search(l):
+        dm = _MID_PHRASE_DOU_RIGHT_RE.match(r)
+        if dm:
+            return f"都，{dm.group(0)}"
+    if l.endswith("不") and len(l) >= 2 and not _MID_PHRASE_BU_EXCLUDE_RE.search(l) and not _MID_PHRASE_BU_BAD_RIGHT_RE.match(r):
+        return f"{l[-2:]}，{r[:2]}"
+    if l.endswith("没") and not _MID_PHRASE_MEI_EXCLUDE_RE.search(l):
+        mm = _MID_PHRASE_MEI_RIGHT_RE.match(r)
+        if mm:
+            return f"没，{mm.group(0)}"
+    if l.endswith("曾"):
+        cm = _MID_PHRASE_CENG_RIGHT_RE.match(r)
+        if cm:
+            return f"曾，{cm.group(0)}"
+    if l.endswith("按") and not _MID_PHRASE_AN_EXCLUDE_RE.search(l):
+        am = _MID_PHRASE_AN_RIGHT_RE.match(r)
+        if am:
+            return f"按，{am.group(0)}"
+    # 4. Verb + classifier/numeral/direct object (`点，杯` / `洗，四十度` / `挖开，一座` / `不用，一颗` / `管发，台风`)
     vm = _MID_PHRASE_VERB_END_RE.search(l)
     if vm:
         qm = _MID_PHRASE_QUANT_RIGHT_RE.match(r)

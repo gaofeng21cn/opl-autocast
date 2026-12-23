@@ -735,6 +735,54 @@ class NarrationTextGuardTests(unittest.TestCase):
                 self.assertIsNone(base_pt)
             self.assertEqual(fb.merges[1][2], "第二句话。")
 
+    def test_function_word_and_adverb_comma_guard_round2(self):
+        import chinese_prosody_lexicon as cpl
+
+        must_heal = [
+            ("百万玛雅人全，靠溶洞坍塌。", "百万玛雅人全靠溶洞坍塌。"),
+            ("墨卡托地图都，不得不偷偷调整。", "墨卡托地图都不得不偷偷调整。"),
+            ("为什么都，要发明游戏。", "为什么都要发明游戏。"),
+            ("库斯托起初都不，信她。", "库斯托起初都不信她。"),
+            ("那场没，赌完的金币。", "那场没赌完的金币。"),
+            ("那里曾，打过激烈海战。", "那里曾打过激烈海战。"),
+            ("间距也按，完全相同倍数。", "间距也按完全相同倍数。"),
+            ("被地摊书按，广岛报道篡改。", "被地摊书按广岛报道篡改。"),
+            ("所以甲其实已经，把四分之三攥住。", "所以甲其实已经把四分之三攥住。"),
+            ("巴比伦人连续，几百年攒下泥板。", "巴比伦人连续几百年攒下泥板。"),
+            ("修一道永远，不许越界的墙。", "修一道永远不许越界的墙。"),
+            ("阿提拉恰恰，在迎娶新娘。", "阿提拉恰恰在迎娶新娘。"),
+            ("头顶五百米轻轻，呼吸摆动。", "头顶五百米轻轻呼吸摆动。"),
+            ("疫苗全，都是预防性疫苗。", "疫苗全都是预防性疫苗。"),
+            ("每个人几乎，都有二十颗痣。", "每个人几乎都有二十颗痣。"),
+        ]
+        for broken, expected in must_heal:
+            self.assertTrue(
+                cpl.detect_mid_word_punctuation_splits(broken),
+                f"expected hit on: {broken}",
+            )
+            self.assertEqual(cpl.heal_zh_spoken_text(broken), expected)
+
+        must_keep = [
+            "回到日常，慢慢调整作息。",
+            "世事无常，早点准备方案。",
+            "不久便在风浪中沉没，迅速被埋住。",
+            "黎把地往下按，史称绝地天通。",
+            "先抓紧车把，再慢慢刹车。",
+            "湿疹遵医嘱短涂安全，别乱用偏方。",
+            "帝国首都，尼尼微出土了泥板。",
+            "出现多频繁，以及有没有药物。",
+            "跑道起降时刻已经，饱和未来。",
+            "显著升高仍持续，也要尽快联系医疗人员。",
+            "红底须药师指导且肾功能不全，促排酸药不合适。",
+        ]
+        for s in must_keep:
+            self.assertEqual(
+                cpl.detect_mid_word_punctuation_splits(s),
+                [],
+                f"false positive on: {s}",
+            )
+            self.assertEqual(cpl.heal_zh_spoken_text(s), s)
+
 
 if __name__ == "__main__":
     unittest.main()
