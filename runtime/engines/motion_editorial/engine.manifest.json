@@ -1,0 +1,15 @@
+{
+  "schema": "opl.autocast.animation_engine.v1",
+  "engine_id": "motion_editorial",
+  "semver": "1.0.0",
+  "display_name": "Vox 信息杂志 / 手绘白板引擎",
+  "description": "程序化信息图、Rough.js 固定种子手绘线条、D3 动态曲线与 Excalidraw Magic Move 状态迁移",
+  "protocol": "raw_rgba_stream",
+  "uses_skia_warm_pool": false,
+  "command": ["{node}", "{engine_dir}/producer.mjs", "{config}"],
+  "styles": ["motion_editorial", "whiteboard", "line_art", "scientific_diagram", "kinetic_type"],
+  "required_capabilities": ["node", "skia_canvas", "roughjs", "d3"],
+  "optional_capabilities": [],
+  "qa_profile": "qa_profile.json",
+  "maturity": "beta"
+}

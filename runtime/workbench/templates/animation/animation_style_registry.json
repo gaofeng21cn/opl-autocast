@@ -1,8 +1,19 @@
 {
   "surface_kind": "medical_video_animation_style_registry",
-  "version": "medical-video-animation-style-registry.v1",
-  "owner": "med-autocast",
+  "version": "medical-video-animation-style-registry.v2",
+  "owner": "opl-autocast",
   "default_style_id": "papercut_theatre",
+  "default_engine_id": "papercut_theatre",
+  "engine_plugins_ref": "runtime/engines/*/engine.manifest.json",
+  "engine_plugins": [
+    {"engine_id": "papercut_theatre", "protocol": "raw_rgba_stream", "maturity": "production"},
+    {"engine_id": "motion_editorial", "protocol": "raw_rgba_stream", "maturity": "beta"},
+    {"engine_id": "soft_rig_2d", "protocol": "raw_rgba_stream", "maturity": "beta"},
+    {"engine_id": "manim_mechanism", "protocol": "clip_render", "maturity": "beta"},
+    {"engine_id": "three_npr_3d", "protocol": "raw_rgba_stream", "maturity": "beta"},
+    {"engine_id": "blender_gp3", "protocol": "clip_render", "maturity": "experimental"},
+    {"engine_id": "hybrid_flf_broll", "protocol": "raw_rgba_stream", "maturity": "experimental"}
+  ],
   "selection_policy": {
     "user_may_choose_style_id": true,
     "style_selection_is_advisory": true,

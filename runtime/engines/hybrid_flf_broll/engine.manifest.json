@@ -1,0 +1,15 @@
+{
+  "schema": "opl.autocast.animation_engine.v1",
+  "engine_id": "hybrid_flf_broll",
+  "semver": "1.0.0",
+  "display_name": "水墨/水彩混合关键帧 + 矢量 HUD 引擎",
+  "description": "AI 生成有机氛围底图（支持 ComfyUI FLF2V 或无字关键帧图板多景深呼吸过渡）+ 100% 确定性 Skia 矢量标注前景，杜绝文字幻觉",
+  "protocol": "raw_rgba_stream",
+  "uses_skia_warm_pool": false,
+  "command": ["{node}", "{engine_dir}/producer.mjs", "{config}"],
+  "styles": ["hybrid_flf_broll", "watercolor_ink", "risograph"],
+  "required_capabilities": ["node", "skia_canvas"],
+  "optional_capabilities": ["comfyui_local"],
+  "qa_profile": "qa_profile.json",
+  "maturity": "experimental"
+}

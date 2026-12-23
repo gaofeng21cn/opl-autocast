@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AutoCast Pluggable Multi-Engine Storyboard v3 Contract",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema",
+    "episode_id",
+    "title",
+    "shots"
+  ],
+  "properties": {
+    "schema": {
+      "const": "autocast_storyboard/v3"
+    },
+    "series_id": {
+      "type": "string"
+    },
+    "episode_id": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "engine_id": {
+      "type": "string",
+      "default": "papercut_theatre",
+      "description": "Default animation engine plugin ID for shots without engine_override."
+    },
+    "style_id": {
+      "type": "string",
+      "description": "Requested visual style ID (advisory, open to new creative styles)."
+    },
+    "aspect_ratio": {
+      "type": "string",
+      "default": "16:9"
+    },
+    "width": {
+      "type": "integer",
+      "default": 1280
+    },
+    "height": {
+      "type": "integer",
+      "default": 720
+    },
+    "fps": {
+      "type": "integer",
+      "default": 24
+    },
+    "language_mode": {
+      "type": "string",
+      "enum": ["zh_or_multilingual", "pure_en", "multilingual"]
+    },
+    "engine_params": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "shots": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "shot_id",
+          "silent_read"
+        ],
+        "properties": {
+          "shot_id": { "type": "string" },
+          "t_start": { "type": "number", "minimum": 0 },
+          "t_end": { "type": "number", "minimum": 0 },
+          "heading": { "type": "string" },
+          "visual_thesis": { "type": "string" },
+          "visual_mechanism": { "type": "string" },
+          "silent_read": { "type": "string", "minLength": 8 },
+          "camera_intent": { "type": "string" },
+          "engine_override": { "type": "string" },
+          "style_override": { "type": "string" },
+          "engine_params": { "type": "object", "additionalProperties": true }
+        }
+      }
+    }
+  }
+}

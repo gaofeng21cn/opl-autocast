@@ -1,0 +1,22 @@
+{
+  "schema": "opl.autocast.animation_engine.v1",
+  "engine_id": "papercut_theatre",
+  "semver": "2.6.0",
+  "display_name": "2.5头身立体剪纸剧场",
+  "description": "默认主产能引擎：多层卡纸景深剧场、骨架木偶角色与 Skia 常驻热池极速渲染",
+  "protocol": "raw_rgba_stream",
+  "uses_skia_warm_pool": true,
+  "command": ["{node}", "{workbench_dir}/scripts/skia_raw_stream.mjs", "{config}"],
+  "styles": ["papercut_theatre", "papercut_theatre_en", "paper_collage"],
+  "required_capabilities": ["node", "skia_canvas"],
+  "optional_capabilities": [],
+  "qa_profile": "qa_profile.json",
+  "maturity": "production",
+  "digest_paths": [
+    "../../workbench/scripts/skia_raw_stream.mjs",
+    "../../workbench/scripts/skia_frame_worker.mjs",
+    "../../workbench/scripts/skia_persistent_pool.mjs",
+    "../../workbench/templates/animation/paper_theatre/package.json",
+    "../../workbench/templates/animation/paper_theatre/src/kit"
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "schema": "autocast_storyboard/v3",
+  "episode_id": "blue_light_hybrid_demo",
+  "title": "深夜刷手机，蓝光如何一步步偷走你的深度睡眠？（5 引擎混剪 Demo）",
+  "engine_id": "papercut_theatre",
+  "style_id": "hybrid_multi_engine",
+  "aspect_ratio": "16:9",
+  "width": 1280,
+  "height": 720,
+  "fps": 24,
+  "language_mode": "zh_or_multilingual",
+  "shots": [
+    {
+      "shot_id": "s01_hook",
+      "t_start": 0.0,
+      "t_end": 4.4,
+      "heading": "关灯刷手机的瞬间",
+      "visual_thesis": "冷蓝屏幕光照亮人物倦容，对比温暖月光窗户形成强情绪钩子",
+      "silent_read": "角色靠在床上举起发光手机，蓝光锥照亮脸庞与眨动瞳孔，头发与围巾随动作弹性摆动",
+      "camera_intent": "medium_push",
+      "engine_override": "soft_rig_2d",
+      "engine_params": { "mode": "hook_shot" }
+    },
+    {
+      "shot_id": "s02_pathway",
+      "t_start": 4.4,
+      "t_end": 9.4,
+      "heading": "3D 视觉通路与光子流",
+      "visual_thesis": "用非真实感卡通描边 3D 剖面直观呈现蓝光如何击中 SCN 核心",
+      "silent_read": "650 颗蓝色光子沿 3D 样条曲线从手机穿过半透明眼球，汇聚至闪烁的 SCN 并压暗松果体",
+      "camera_intent": "orbit_zoom",
+      "engine_override": "three_npr_3d",
+      "engine_params": { "mode": "pathway_shot" }
+    },
+    {
+      "shot_id": "s03_melatonin",
+      "t_start": 9.4,
+      "t_end": 14.6,
+      "heading": "褪黑素曲线压制与推迟",
+      "visual_thesis": "用 ManimCE 数学变形把抽象的生理延迟变成肉眼可见的相位差",
+      "silent_read": "绿色自然褪黑素曲线变形为蓝色低矮曲线，红色双箭头标出峰值推迟九十分钟",
+      "camera_intent": "locked_diagram",
+      "engine_override": "manim_mechanism",
+      "engine_params": { "mode": "curve_shot" }
+    },
+    {
+      "shot_id": "s04_reset",
+      "t_start": 14.6,
+      "t_end": 19.6,
+      "heading": "睡前 30 分钟复位方案",
+      "visual_thesis": "信息杂志风清单配合 D3 实时回弹曲线，交付清晰可执行的行动步骤",
+      "silent_read": "三条手绘编号清单依次滑入划线，箭头指向右侧褪黑素曲线由蓝转琥珀金平滑回弹",
+      "camera_intent": "editorial_reveal",
+      "engine_override": "motion_editorial",
+      "engine_params": { "mode": "reset_shot", "theme": "dark" }
+    },
+    {
+      "shot_id": "s05_outro",
+      "t_start": 19.6,
+      "t_end": 24.0,
+      "heading": "暖灯与水彩意境收尾",
+      "visual_thesis": "有机水墨水彩氛围图板叠加精准昼夜时间轴，温和收束全片",
+      "silent_read": "冷蓝水彩画面如呼吸般过渡至琥珀暖灯月夜，金色光尘飘浮，底部时间轴抵达 23:30 深度入睡",
+      "camera_intent": "slow_drift",
+      "engine_override": "hybrid_flf_broll",
+      "engine_params": {
+        "mode": "outro_shot",
+        "plate_start": "$OPL_DEMO_ASSETS_DIR/plate_blue_night.png",
+        "plate_end": "$OPL_DEMO_ASSETS_DIR/plate_amber_sleep.png"
+      }
+    }
+  ]
+}

@@ -8,7 +8,8 @@
 //! - Per-job `tokio::time::timeout` + Unix process-group `SIGKILL` reaper (`ProcessGroupKillGuard`)
 //! - Zero-decode inline 50-pt visual QA (`qa50.rs`) -> hardware H.264/HEVC MP4.
 
-use crate::qa50::{Qa50Accumulator, Qa50Telemetry, QaSamplePlan, ScoreDoc};
+use crate::engines::{DEFAULT_ENGINE_ID, EngineRegistry};
+use crate::qa50::{Qa50Accumulator, Qa50Telemetry, QaProfile, QaSamplePlan, ScoreDoc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -492,6 +493,12 @@ pub struct RenderConfig {
     pub required_sub_engines: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     pub isolated_subprocess: bool,
+    #[serde(default)]
+    pub engine_id: Option<String>,
+    #[serde(default)]
+    pub engine_params: Option<serde_json::Value>,
+    #[serde(default)]
+    pub qa_profile: Option<QaProfile>,
 }
 
 fn default_fps() -> u32 { 24 }
@@ -508,6 +515,9 @@ pub struct EncoderInfo {
 pub struct RenderReceipt {
     pub status: String,
     pub render_engine: String,
+    pub engine_id: String,
+    pub engine_semver: String,
+    pub engine_protocol: String,
     pub video_encoder: String,
     pub skia_workers_used: usize,
     pub skia_gpu_used: bool,
@@ -831,6 +841,30 @@ async fn run_render_job_inner(
     let frames = ((duration * fps as f64).ceil() as usize).max(1);
     let frame_bytes = (width as usize) * (height as usize) * 4;
 
+    let target_engine_id = cfg
+        .engine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ENGINE_ID);
+    let registry = EngineRegistry::discover(workbench_dir, node_bin);
+    let plugin = registry
+        .get(target_engine_id)
+        .cloned()
+        .ok_or_else(|| format!("unknown_engine: {target_engine_id}"))?;
+    if !plugin.available {
+        return Err(format!(
+            "engine_unavailable: {target_engine_id} missing capabilities: {:?}",
+            plugin.missing_capabilities
+        ));
+    }
+    let engine_semver = plugin.manifest.semver.clone();
+    let engine_protocol = plugin.manifest.protocol.clone();
+    let effective_qa_profile = cfg
+        .qa_profile
+        .clone()
+        .unwrap_or_else(|| plugin.qa_profile.clone());
+
     let score_path = cfg.project_root.join("score.json");
     let score_doc: ScoreDoc = if score_path.is_file() {
         let txt = std::fs::read_to_string(&score_path).map_err(|e| format!("读 score.json 失败: {e}"))?;
@@ -839,12 +873,13 @@ async fn run_render_job_inner(
         ScoreDoc { duration, _fps: Some(fps), shots: Vec::new() }
     };
     let qa_plan = QaSamplePlan::from_score(&score_doc, fps, frames);
-    let mut qa_acc = Qa50Accumulator::new(qa_plan, width as usize, height as usize);
+    let mut qa_acc = Qa50Accumulator::new(qa_plan, width as usize, height as usize, effective_qa_profile);
 
     if let Some(parent) = cfg.output.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败: {e}"))?;
     }
     let temp_mp4 = cfg.output.with_extension(format!("renderd.{}.mp4", uuid::Uuid::new_v4().simple()));
+    let temp_clip = cfg.output.with_extension(format!("clip.{}.mp4", uuid::Uuid::new_v4().simple()));
     let cfg_tmp = cfg.output.with_extension(format!("stream.{}.json", uuid::Uuid::new_v4().simple()));
 
     let workers = cfg
@@ -861,17 +896,29 @@ async fn run_render_job_inner(
         });
     let skia_gpu_eff = cfg.skia_gpu || std::env::var("OPL_SKIA_GPU").ok().as_deref() == Some("1");
 
-    let stream_cfg = serde_json::json!({
+    let mut stream_cfg = serde_json::json!({
         "project_root": cfg.project_root,
         "film_bundle": cfg.film_bundle.as_deref().unwrap_or("dist/film.js"),
         "width": width,
         "height": height,
         "fps": fps,
         "frames": frames,
+        "duration": duration,
         "clean": cfg.clean,
         "skia_workers": workers,
         "skia_gpu": skia_gpu_eff,
+        "engine_id": target_engine_id,
+        "engine_params": cfg.engine_params.clone().unwrap_or_else(|| serde_json::json!({})),
+        "workbench_dir": workbench_dir,
+        "engine_dir": plugin.engine_dir,
+        "score_path": if score_path.is_file() { Some(score_path.clone()) } else { None },
+        "output_dir": cfg.output.parent().map(|p| p.to_path_buf()),
     });
+    if engine_protocol == "clip_render" {
+        if let Some(obj) = stream_cfg.as_object_mut() {
+            obj.insert("clip_out".into(), serde_json::json!(temp_clip));
+        }
+    }
 
     let mut ff_cmd = Command::new("ffmpeg");
     ff_cmd.args([
@@ -908,10 +955,14 @@ async fn run_render_job_inner(
 
     let force_isolated = cfg.isolated_subprocess
         || std::env::var("OPL_RENDERD_ISOLATED_SUBPROCESS").ok().as_deref() == Some("1");
+    let can_use_warm_pool = plugin.manifest.uses_skia_warm_pool
+        && engine_protocol == "raw_rgba_stream"
+        && target_engine_id == DEFAULT_ENGINE_ID
+        && !force_isolated;
     let mut pool_lease: Option<PoolSlotLease<'_>> = None;
     let mut pool_stream: Option<Box<dyn AsyncBidirectional>> = None;
     let mut subprocess_pid: Option<u32> = None;
-    if !force_isolated {
+    if can_use_warm_pool {
         if let Some(pool) = skia_pool.filter(|p| p.is_enabled()) {
             if let Ok(lease) = pool.acquire_slot(workbench_manifest_sha).await {
                 let conn: Option<Box<dyn AsyncBidirectional>> = match &lease.endpoint {
@@ -946,33 +997,118 @@ async fn run_render_job_inner(
     let mut oneshot_producer: Option<Child> = None;
     let mut oneshot_err_task = None;
     let mut oneshot_stdout = None;
+    let mut clip_mode = false;
 
     if !warm_pool_used {
         std::fs::write(&cfg_tmp, serde_json::to_vec(&stream_cfg).unwrap())
             .map_err(|e| format!("写入 stream 配置失败: {e}"))?;
-        let producer_script = workbench_dir.join("scripts/skia_raw_stream.mjs");
-        let mut prod_cmd = Command::new(node_bin);
-        prod_cmd
-            .arg(&producer_script)
-            .arg(&cfg_tmp)
-            .env("RAYON_NUM_THREADS", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_isolated_process_group(&mut prod_cmd);
-        let mut producer = prod_cmd
-            .spawn()
-            .map_err(|e| format!("启动 Skia 帧流进程失败: {e}"))?;
-        subprocess_pid = producer.id();
-        pg_guard.track(&producer);
-        let p_out = producer.stdout.take().ok_or("producer stdout missing")?;
-        let mut p_err = producer.stderr.take().ok_or("producer stderr missing")?;
-        oneshot_err_task = Some(tokio::spawn(async move {
-            let mut s = String::new();
-            let _ = p_err.read_to_string(&mut s).await;
-            s
-        }));
-        oneshot_stdout = Some(p_out);
-        oneshot_producer = Some(producer);
+        let resolved_cmd = EngineRegistry::resolve_command(&plugin, workbench_dir, node_bin, &cfg_tmp)?;
+        if engine_protocol == "clip_render" {
+            clip_mode = true;
+            let mut clip_cmd = Command::new(&resolved_cmd[0]);
+            if resolved_cmd.len() > 1 {
+                clip_cmd.args(&resolved_cmd[1..]);
+            }
+            clip_cmd
+                .env("RAYON_NUM_THREADS", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_isolated_process_group(&mut clip_cmd);
+            let mut clip_child = clip_cmd
+                .spawn()
+                .map_err(|e| format!("启动 clip_render 引擎 {target_engine_id} 失败: {e}"))?;
+            subprocess_pid = clip_child.id();
+            pg_guard.track(&clip_child);
+            let mut c_out = clip_child.stdout.take().ok_or("clip stdout missing")?;
+            let mut c_err = clip_child.stderr.take().ok_or("clip stderr missing")?;
+            let out_drain = tokio::spawn(async move {
+                let mut s = String::new();
+                let _ = c_out.read_to_string(&mut s).await;
+                s
+            });
+            let err_drain = tokio::spawn(async move {
+                let mut s = String::new();
+                let _ = c_err.read_to_string(&mut s).await;
+                s
+            });
+            let clip_status = clip_child
+                .wait()
+                .await
+                .map_err(|e| format!("等待 clip_render 引擎 {target_engine_id} 失败: {e}"))?;
+            let c_out_s = out_drain.await.unwrap_or_default();
+            let c_err_s = err_drain.await.unwrap_or_default();
+            if !clip_status.success() || !temp_clip.is_file() {
+                let _ = ffmpeg.kill().await;
+                let _ = std::fs::remove_file(&temp_mp4);
+                let _ = std::fs::remove_file(&temp_clip);
+                let _ = std::fs::remove_file(&cfg_tmp);
+                return Err(format!(
+                    "clip_render 引擎 {target_engine_id} 失败 ({clip_status}): stderr={} stdout={}",
+                    c_err_s.trim().chars().take(1200).collect::<String>(),
+                    c_out_s.trim().chars().take(600).collect::<String>()
+                ));
+            }
+            // Decode clip_out into raw RGBA frames through the exact same QA50 + hardware encoder pipeline.
+            let mut dec_cmd = Command::new("ffmpeg");
+            dec_cmd.args(["-v", "error", "-i"]);
+            dec_cmd.arg(&temp_clip);
+            dec_cmd.args([
+                "-vf",
+                &format!("scale={width}:{height}:flags=lanczos,fps={fps},tpad=stop_mode=clone:stop_duration=2"),
+                "-frames:v",
+                &frames.to_string(),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "pipe:1",
+            ]);
+            dec_cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            configure_isolated_process_group(&mut dec_cmd);
+            let mut decoder = dec_cmd
+                .spawn()
+                .map_err(|e| format!("启动 clip 解码器失败: {e}"))?;
+            pg_guard.track(&decoder);
+            let d_out = decoder.stdout.take().ok_or("decoder stdout missing")?;
+            let mut d_err = decoder.stderr.take().ok_or("decoder stderr missing")?;
+            oneshot_err_task = Some(tokio::spawn(async move {
+                let mut s = String::new();
+                let _ = d_err.read_to_string(&mut s).await;
+                s
+            }));
+            oneshot_stdout = Some(d_out);
+            oneshot_producer = Some(decoder);
+        } else if engine_protocol == "raw_rgba_stream" {
+            let mut prod_cmd = Command::new(&resolved_cmd[0]);
+            if resolved_cmd.len() > 1 {
+                prod_cmd.args(&resolved_cmd[1..]);
+            }
+            prod_cmd
+                .env("RAYON_NUM_THREADS", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_isolated_process_group(&mut prod_cmd);
+            let mut producer = prod_cmd
+                .spawn()
+                .map_err(|e| format!("启动帧流引擎 {target_engine_id} 失败: {e}"))?;
+            subprocess_pid = producer.id();
+            pg_guard.track(&producer);
+            let p_out = producer.stdout.take().ok_or("producer stdout missing")?;
+            let mut p_err = producer.stderr.take().ok_or("producer stderr missing")?;
+            oneshot_err_task = Some(tokio::spawn(async move {
+                let mut s = String::new();
+                let _ = p_err.read_to_string(&mut s).await;
+                s
+            }));
+            oneshot_stdout = Some(p_out);
+            oneshot_producer = Some(producer);
+        } else {
+            let _ = ffmpeg.kill().await;
+            let _ = std::fs::remove_file(&temp_mp4);
+            let _ = std::fs::remove_file(&cfg_tmp);
+            return Err(format!("不支持的引擎协议: {engine_protocol}"));
+        }
     }
 
     // Asynchronous double-buffered frame pipeline with bounded 4-slot pre-allocated buffer pool:
@@ -1007,16 +1143,21 @@ async fn run_render_job_inner(
             Ok::<usize, String>(frames)
         })
     } else if let Some(mut prod_stdout) = oneshot_stdout {
+        let is_clip = clip_mode;
         tokio::spawn(async move {
             let mut hdr = [0u8; 4];
             for done in 0..frames {
                 let Some(mut buf) = free_rx.recv().await else {
                     break;
                 };
-                if let Err(e) = prod_stdout.read_exact(&mut hdr).await {
-                    return Err(format!("读取帧头失败 (done={done}/{frames}): {e}"));
-                }
-                let frame_id = u32::from_le_bytes(hdr) as usize;
+                let frame_id = if is_clip {
+                    done
+                } else {
+                    if let Err(e) = prod_stdout.read_exact(&mut hdr).await {
+                        return Err(format!("读取帧头失败 (done={done}/{frames}): {e}"));
+                    }
+                    u32::from_le_bytes(hdr) as usize
+                };
                 if let Err(e) = prod_stdout.read_exact(&mut buf).await {
                     return Err(format!("读取帧像素失败 (frame={frame_id}): {e}"));
                 }
@@ -1070,6 +1211,7 @@ async fn run_render_job_inner(
 
     drop(ff_stdin);
     let _ = std::fs::remove_file(&cfg_tmp);
+    let _ = std::fs::remove_file(&temp_clip);
 
     let mut prod_err = String::new();
     if let Some(mut producer) = oneshot_producer {
@@ -1118,13 +1260,20 @@ async fn run_render_job_inner(
     std::fs::rename(&temp_mp4, &cfg.output).map_err(|e| format!("原子落盘 MP4 失败: {e}"))?;
     let elapsed_sec = t0.elapsed().as_secs_f64();
 
+    let render_engine_label = if warm_pool_used {
+        "rust-opl-renderd+skia-warm-pool".to_string()
+    } else if target_engine_id == DEFAULT_ENGINE_ID {
+        "rust-opl-renderd+skia".to_string()
+    } else {
+        format!("rust-opl-renderd+{target_engine_id}")
+    };
+
     Ok(RenderReceipt {
         status: "rendered".into(),
-        render_engine: if warm_pool_used {
-            "rust-opl-renderd+skia-warm-pool".into()
-        } else {
-            "rust-opl-renderd+skia".into()
-        },
+        render_engine: render_engine_label,
+        engine_id: target_engine_id.to_string(),
+        engine_semver,
+        engine_protocol,
         video_encoder: encoder.name.clone(),
         skia_workers_used: workers,
         skia_gpu_used: skia_gpu_eff,
