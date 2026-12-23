@@ -1494,6 +1494,8 @@ def dispatch_episode_buckets_across_pool(
     download_dir: Path,
     shard_timeout_sec: int = 3600,
     required_sub_engines: dict[str, str] | None = None,
+    state_hub_lease_id: str | None = None,
+    state_hub_campaign_id: str | None = None,
 ) -> dict[str, Any]:
     """Partition whole-episode buckets proportionally across leased CUDA GPUs and synthesize concurrently.
 
@@ -1501,6 +1503,16 @@ def dispatch_episode_buckets_across_pool(
     Whole episodes are kept contiguous inside a single worker shard so 4D cross-sentence acoustic
     continuity is strictly preserved.
     """
+    import v3_batch_lease_gate as _v3_gate
+
+    _v3_gate.enforce_v3_lease_for_batch(
+        scope="cuda_tts",
+        episode_count=max(1, len(episode_groups)),
+        episode_tag=str(wave_slug or "cuda_wave"),
+        lease_id=state_hub_lease_id,
+        campaign_id=state_hub_campaign_id,
+        allow_campaign_driver=True,
+    )
     if not pool.nodes:
         raise RuntimeError("FleetCudaLeasePool has no active nodes")
     download_dir.mkdir(parents=True, exist_ok=True)
@@ -1893,6 +1905,8 @@ def stream_episodes_dag(
     max_render_workers: int = 9,
     max_inflight_queue: int = 12,
     fail_fast: bool = False,
+    state_hub_lease_id: str | None = None,
+    state_hub_campaign_id: str | None = None,
 ) -> dict[str, Any]:
     """Bounded async single-episode streaming DAG executor (Std 2.5 SSOT Pillar 1 §二.3).
 
@@ -1903,9 +1917,19 @@ def stream_episodes_dag(
     enters an idle CUDA/MPS voice slot.
     """
     import queue as _q
+    import v3_batch_lease_gate as _v3_gate
 
     if not episodes:
         return {"total": 0, "completed": [], "errors": []}
+
+    _v3_gate.enforce_v3_lease_for_batch(
+        scope="episodes_dag",
+        episode_count=len(episodes),
+        episode_tag=repr(episodes[0])[:120],
+        lease_id=state_hub_lease_id,
+        campaign_id=state_hub_campaign_id,
+        allow_campaign_driver=True,
+    )
 
     v_workers = max(1, min(int(max_voice_workers), len(episodes)))
     r_workers = max(1, int(max_render_workers))
