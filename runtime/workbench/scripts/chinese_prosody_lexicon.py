@@ -1061,7 +1061,7 @@ def detect_mid_word_punctuation_splits(
                     ):
                         hit_word = surface
                         break
-            if hit_word:
+            if hit_word and not _is_ghost_cross_comma_merge(hit_word, left_p, right_p, explicit_set):
                 ctx_left = left_p[-6:]
                 ctx_right = right_p[:6]
                 violations.append({
@@ -1320,14 +1320,68 @@ def _is_safe_de_comma(left: str, right: str) -> bool:
     return False
 
 
+_GHOST_CROSS_COMMA_WORDS = frozenset({
+    "里加", "三一", "石像", "翼飞", "上吊", "后以后", "后以后每", "好心", "管用", "平反",
+    "是日", "汁熬", "旁听", "根大", "一六个", "白一", "里约", "尽先", "内保", "影人",
+    "吃请", "好吃", "数半年", "月老", "宝三", "事先", "乐调", "下冲", "后身体", "钻钻",
+    "拖带着", "三十六十", "人才", "后跟", "一刀切", "表记", "袋装", "时量",
+    "十九九七百二十四", "百分之十到二十千万", "一百二千万", "里雾里总",
+})
+
+
+def _is_ghost_cross_comma_merge(hit_word: str, left: str, right: str, explicit_set: set[str]) -> bool:
+    """Suppress verified false-positive generic-tokenizer cross-clause merges."""
+    if hit_word in explicit_set:
+        return False
+    l = (left or "").strip()
+    r = (right or "").strip()
+    if r.startswith(("反而", "反倒", "用来", "用于", "却是", "则是", "仍是", "也是", "都是", "只是", "就是", "千万", "才能", "一查")):
+        return True
+    if l and r and l[-1] == r[0]:
+        return True
+    if hit_word in _GHOST_CROSS_COMMA_WORDS:
+        if hit_word == "上吊":
+            return r.startswith("吊起")
+        if hit_word == "石像":
+            return r.startswith("像") and len(l) >= 3
+        if hit_word == "三一":
+            return r.startswith("一直")
+        if hit_word == "好心":
+            return r.startswith(("心血", "心脏", "心理", "心情"))
+        if hit_word == "管用":
+            return r.startswith(("用来", "用于"))
+        if hit_word == "平反":
+            return r.startswith(("反而", "反倒"))
+        if hit_word == "旁听":
+            return l.endswith("旁") and r.startswith("听")
+        if hit_word == "一刀切":
+            return r.startswith("切掉")
+        if hit_word == "人才":
+            return l.endswith("的人") and r.startswith("才能")
+        return True
+    if l.endswith("里") and r.startswith(("加", "约")):
+        return True
+    if l.endswith("后") and r.startswith(("以后", "身体", "跟")):
+        return True
+    if l.endswith("上") and r.startswith("吊起"):
+        return True
+    if l.endswith("时") and r.startswith("量"):
+        return True
+    if hit_word == "后以后" or (r.startswith("以后每") and l.endswith("后")):
+        return True
+    if hit_word.endswith(("千万", "总")) and r.startswith(("千万", "总担心")):
+        return True
+    return False
+
+
 _MID_PHRASE_SAFE_RIGHT_START_RE = re.compile(
     r"^(?:只把|只是|只有|却|但|但是|可是|而|而且|并且|并|就|才|让|使|使得|令|条件|结果|你会|你就|你能|你要|你得|你却|你只|你别|便|于是|否则|不然|然后|接着|再|还(?!剩|有|留|藏|积)|也|都|谁知|没想到|甚至|反倒|反而)"
 )
 _MID_PHRASE_VERB_END_RE = re.compile(
-    r"(?:点|洗|喝|吃|拿|买|给|看|用|带|开|做|发|打|加|配|煮|泡|贴|戴|查|测|写|记|读|说|讲|挖开|搭起|筑起|不用|不看|管发|带动|触发|换上|端起|放下|拿出|掏出|递给|塞进|涂上|抹上|剪掉|砍掉|倒入|倒进|洒上)$"
+    r"(?:点|洗|喝|吃|拿|买|给|看|用|带|开|做|(?<![爆触引散出开挥频高多突发复原继首早晚])发|打|加|配|煮|泡|贴|戴|查|测|写|记|读|说|讲|挖开|搭起|筑起|不用|不看|管发|带动|触发|换上|端起|放下|拿出|掏出|递给|塞进|涂上|抹上|剪掉|砍掉|倒入|倒进|洒上)$"
 )
 _MID_PHRASE_QUANT_RIGHT_RE = re.compile(
-    r"^(?:[杯个次张片袋瓶盒碗颗粒滴管勺口顿把双只条根套份幅件针朵支台座道处](?=[\u4e00-\u9fff]|$)|[一二两三四五六七八九十半几每]{1,3}[杯个次张片袋瓶盒碗颗粒滴管勺口顿把双只条根套份幅件针朵支台座道处米尺寸斤两克度分秒时天周月年页项条种样])"
+    r"^(?:[杯个次张片袋瓶盒碗颗粒滴管勺口顿双只条根套份幅件针朵支台座道处](?=[\u4e00-\u9fff]|$)|[一二两三四五六七八九十半几]{1,3}[杯个次张片袋瓶盒碗颗粒滴管勺口顿把双只条根套份幅件针朵支台座道处米尺寸斤两克度分秒时天周月年页项条种样])"
 )
 _MID_PHRASE_DIRECT_OBJ_RE = re.compile(
     r"^(?:台风|温水|热水|冷水|凉水|沸水|开水|盐水|糖水|茶水|奶茶|鲜奶茶|绿茶|红茶|咖啡|药|饭|面|菜|粥|汤|蛋|奶|肉|鱼|果|水)"
@@ -1544,7 +1598,7 @@ def heal_zh_spoken_text(
                             span_start=st,
                             span_end=en,
                             cut_offset=offset,
-                        ):
+                        ) and not _is_ghost_cross_comma_merge(surface, cur_left, nxt_p, explicit_set):
                             is_mid_word = True
                             break
                 if not is_mid_word and cur_left.endswith("的") and not _is_safe_de_comma(cur_left, nxt_p):

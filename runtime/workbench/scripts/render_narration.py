@@ -531,21 +531,26 @@ def synthesize(
         details = "; ".join(f"{e.get('beat')}: [{e['code']}] {e['message']}" for e in text_guard["errors"][:5])
         raise ValueError(f"旁白配音前置断句/文本门禁未通过（可用 narration_text_guard.py 检查）: {details}")
 
-    eff_rolling = (
-        bool(rolling_continuation)
-        if rolling_continuation is not None
-        else bool(
-            narration_doc.get("rolling_beat_continuation")
-            or (settings.get("runtime_profile") or {}).get("rolling_beat_continuation", False)
-        )
+    prim_lang = str(settings.get("language") or "zh").strip().lower().split("-")[0]
+    has_multilingual_segments = any(
+        isinstance(b.get("segments"), list) and b.get("segments")
+        for b in rows
     )
+    if rolling_continuation is not None:
+        eff_rolling = bool(rolling_continuation)
+    elif "rolling_beat_continuation" in narration_doc:
+        eff_rolling = bool(narration_doc["rolling_beat_continuation"])
+    elif "rolling_beat_continuation" in (settings.get("runtime_profile") or {}):
+        eff_rolling = bool((settings.get("runtime_profile") or {})["rolling_beat_continuation"])
+    else:
+        # voice_engine 2.7.0 default: enable dual-anchor rolling prosody continuation for monolingual Chinese.
+        eff_rolling = (prim_lang in ("zh", "cmn")) and (not has_multilingual_segments)
     if eff_rolling:
         rt_p = dict(settings.get("runtime_profile") or {})
         rt_p["rolling_beat_continuation"] = True
         settings["runtime_profile"] = rt_p
 
     effective_rows = []
-    prim_lang = str(settings.get("language") or "zh").strip().lower().split("-")[0]
     for b in rows:
         if eff_rolling and not b.get("segments") and prim_lang in ("zh", "cmn") and str(b.get("lang") or prim_lang).strip().lower().split("-")[0] in ("zh", "cmn"):
             sent_pairs = split_zh_natural_sentences(str(b.get("text") or ""), tts_text(b))
@@ -1094,6 +1099,8 @@ def synthesize(
         "source": str(Path(narration).resolve()),
         "author_profile": str(profile),
         "backend": backend,
+        "voice_engine": "2.7.0",
+        "voice_rolling_continuation_v27": eff_rolling,
         "baseline": settings,
         "duration": round(actual_duration, 6),
         "audio": str(normalized),
@@ -1156,8 +1163,10 @@ def main():
     p.add_argument("--force", action="store_true")
     p.add_argument("--skip-text-guard", action="store_true")
     p.add_argument("--style-id")
-    p.add_argument("--rolling-continuation", action="store_true", help="Enable dual-anchor rolling prosody continuation across natural Chinese sentences")
+    p.add_argument("--rolling-continuation", action="store_true", help="Force-enable dual-anchor rolling prosody continuation across natural Chinese sentences (default ON for zh in voice_engine 2.7.0)")
+    p.add_argument("--no-rolling-continuation", action="store_true", help="Disable dual-anchor rolling prosody continuation")
     a = p.parse_args()
+    rc_opt = False if a.no_rolling_continuation else (True if a.rolling_continuation else None)
     r = synthesize(
         a.workspace,
         a.narration,
@@ -1167,7 +1176,7 @@ def main():
         a.force,
         skip_text_guard=a.skip_text_guard,
         style_id=a.style_id,
-        rolling_continuation=True if a.rolling_continuation else None,
+        rolling_continuation=rc_opt,
     )
     print(
         json.dumps(

@@ -1,6 +1,6 @@
 {
   "schema": "opl.worker_sub_engines.v1",
-  "production_edition": "2.6",
+  "production_edition": "2.7",
   "updated_at": "2026-12-23",
   "sub_engines": {
     "asset_engine": "2.1.0",
@@ -10,6 +10,6 @@
     "qa_engine": "2.5.0",
     "stage_engine": "2.6.0",
     "subtitle_engine": "2.6.0",
-    "voice_engine": "2.5.0"
+    "voice_engine": "2.7.0"
   }
 }
