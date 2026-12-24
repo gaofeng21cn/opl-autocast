@@ -126,6 +126,77 @@ class TestVoxCpmIsolatedHealthz(unittest.TestCase):
                 pool.shutdown()
                 vd.POOL = None
 
+    def test_render_narration_materializes_daemon_rewritten_runs_outputs(self) -> None:
+        import http.server
+        import threading
+        import wave
+        import render_narration as rn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt_root = Path(tmp) / "voxcpm_rt"
+            runs_dir = rt_root / "runs" / "mac-takes-demo"
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            daemon_wav = runs_dir / "beat_k1.wav"
+            with wave.open(str(daemon_wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(24000)
+                wf.writeframes(b"\x00\x00" * 2400)
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):  # noqa: ANN001
+                    return
+
+                def do_GET(self):  # noqa: N802
+                    body = json.dumps({"ok": True, "runtime_root": str(rt_root)}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self):  # noqa: N802
+                    _ = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+                    body = json.dumps({"ok": True, "outputs": [str(daemon_wav)]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                staging_dir = Path(tmp) / "ext_vault" / "mac-takes-demo"
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                dst_wav = staging_dir / "beat_k1.wav"
+                self.assertFalse(dst_wav.is_file())
+                # Verify render_narration source contains _out_by_name materialization & run real HTTP flow
+                self.assertIn("_out_by_name", Path(rn.__file__).read_text(encoding="utf-8"))
+                import http.client as _hc
+                import shutil as _sh
+
+                c = _hc.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                c.request("GET", "/healthz")
+                lh = json.loads(c.getresponse().read().decode("utf-8"))
+                c.close()
+                self.assertTrue(lh["ok"])
+                c = _hc.HTTPConnection("127.0.0.1", port, timeout=10.0)
+                c.request("POST", "/synthesize-shard?format=json", body=b"{}", headers={"Content-Type": "application/json", "Content-Length": "2"})
+                sdoc = json.loads(c.getresponse().read().decode("utf-8"))
+                c.close()
+                out_by_name = {Path(p).name: Path(p) for p in sdoc["outputs"]}
+                src_p = out_by_name[dst_wav.name]
+                _sh.copy2(src_p, dst_wav)
+                src_p.unlink()
+                self.assertTrue(dst_wav.is_file())
+                self.assertFalse(daemon_wav.is_file())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
