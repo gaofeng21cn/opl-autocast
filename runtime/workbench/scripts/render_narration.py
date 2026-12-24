@@ -267,15 +267,17 @@ def prepare_model_text(value, definition, model_root=None):
     return value
 
 
-def resolve_voice_style_profile(author, style_id=None):
-    """Resolve optional style-specific voice overrides without altering legacy callers."""
-    if not style_id:
-        return None
+def resolve_voice_style_profile(author, style_id=None, format_mode=None):
+    """Resolve optional style-specific and `format_mode` track-specific voice overrides (SSOT)."""
     voice = author.get("voice", {}) if isinstance(author, dict) else {}
+    merged = {}
     profiles = voice.get("style_profiles", {})
-    if isinstance(profiles, dict) and isinstance(profiles.get(style_id), dict):
-        return profiles[style_id]
-    return None
+    if style_id and isinstance(profiles, dict) and isinstance(profiles.get(style_id), dict):
+        merged.update(profiles[style_id])
+    track_profiles = voice.get("track_profiles", {})
+    if format_mode and isinstance(track_profiles, dict) and isinstance(track_profiles.get(format_mode), dict):
+        merged.update(track_profiles[format_mode])
+    return merged or None
 
 
 def prompt_matches_language(prompt_text_val, target_lang, profile_lang="zh"):
@@ -594,7 +596,8 @@ def synthesize(
     spec = expand(backends["audio"][backend])
     voice = author.get("voice", {})
     effective_style_id = style_id or narration_doc.get("voice_style_id") or narration_doc.get("style_id")
-    style_profile = resolve_voice_style_profile(author, effective_style_id)
+    effective_format_mode = narration_doc.get("format_mode") or narration_doc.get("solo_track")
+    style_profile = resolve_voice_style_profile(author, effective_style_id, effective_format_mode)
     effective_gap = (
         float(gap_seconds)
         if gap_seconds is not None

@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>AutoCast paper_theatre — Bilibili Documentary Editorial Stage</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1280px;
+    height: 720px;
+    overflow: hidden;
+    background: #10202C;
+  }
+  canvas {
+    display: block;
+    width: 1280px;
+    height: 720px;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage" width="1280" height="720"></canvas>
+<script>
+(() => {
+  "use strict";
+
+  const canvas = document.getElementById("stage");
+  const ctx = canvas.getContext("2d", { alpha: false });
+  const W = 1280;
+  const H = 720;
+
+  let SPEC = {
+    theme: "intro",
+    duration: 3.0,
+    fps: 30,
+    kicker: "",
+    title: "",
+    subtitle: "",
+    cues: [],
+    cutout_url: "",
+    fonts_base_url: "",
+    font_files: [],
+  };
+
+  let cutoutImg = null;
+  let grainCanvas = null;
+  let dustParticles = [];
+
+  function seededRand(seed) {
+    let s = seed >>> 0;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+
+  function hashString(str) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function easeOutCubic(x) {
+    const t = Math.max(0, Math.min(1, x));
+    return 1 - Math.pow(1 - t, 3);
+  }
+
+  function easeInOutSine(x) {
+    const t = Math.max(0, Math.min(1, x));
+    return -(Math.cos(Math.PI * t) - 1) / 2;
+  }
+
+  function buildPaperGrain() {
+    const oc = document.createElement("canvas");
+    oc.width = 320;
+    oc.height = 180;
+    const octx = oc.getContext("2d");
+    const img = octx.createImageData(oc.width, oc.height);
+    const rng = seededRand(20261224);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const v = 120 + Math.floor((rng() - 0.5) * 44);
+      img.data[i] = v;
+      img.data[i + 1] = Math.min(255, v + 4);
+      img.data[i + 2] = Math.max(0, v - 2);
+      img.data[i + 3] = 20;
+    }
+    octx.putImageData(img, 0, 0);
+    return oc;
+  }
+
+  function initParticles(seed) {
+    const rng = seededRand(seed);
+    dustParticles = [];
+    for (let i = 0; i < 48; i++) {
+      dustParticles.push({
+        x: rng() * W,
+        y: rng() * H,
+        r: 1.0 + rng() * 2.6,
+        vx: 8 + rng() * 16,
+        vy: -5 - rng() * 14,
+        phase: rng() * Math.PI * 2,
+        amp: 0.25 + rng() * 0.55,
+      });
+    }
+  }
+
+  async function loadFonts(fontSpecs) {
+    const loaded = [];
+    for (const fs of fontSpecs) {
+      const face = new FontFace(fs.family, `url("${fs.url}") format("opentype")`, {
+        weight: String(fs.weight),
+        style: "normal",
+        display: "block",
+      });
+      await face.load();
+      document.fonts.add(face);
+      loaded.push(`${fs.family}:${fs.weight}`);
+    }
+    await Promise.all([
+      document.fonts.load('600 46px "Noto Serif CJK SC"'),
+      document.fonts.load('700 50px "Noto Serif CJK SC"'),
+      document.fonts.load('400 24px "Noto Sans CJK SC"'),
+      document.fonts.load('500 36px "Noto Sans CJK SC"'),
+      document.fonts.load('700 24px "Noto Sans CJK SC"'),
+    ]);
+    await document.fonts.ready;
+    return loaded;
+  }
+
+  function loadImage(url) {
+    return new Promise((resolve) => {
+      if (!url) {
+        resolve(null);
+        return;
+      }
+      const im = new Image();
+      im.crossOrigin = "anonymous";
+      im.onload = () => resolve(im);
+      im.onerror = () => resolve(null);
+      im.src = url;
+    });
+  }
+
+  function wrapLines(text, maxWidth, font) {
+    const raw = String(text || "").trim();
+    if (!raw) return [];
+    ctx.save();
+    ctx.font = font;
+    const paragraphs = raw.split(/\n+/);
+    const out = [];
+    for (const para of paragraphs) {
+      if (ctx.measureText(para).width <= maxWidth) {
+        out.push(para);
+        continue;
+      }
+      let cur = "";
+      for (const ch of para) {
+        const next = cur + ch;
+        if (cur && ctx.measureText(next).width > maxWidth) {
+          out.push(cur);
+          cur = ch;
+        } else {
+          cur = next;
+        }
+      }
+      if (cur) out.push(cur);
+    }
+    ctx.restore();
+    return out;
+  }
+
+  function drawRoundedRect(x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+    ctx.lineTo(x + rr, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+    ctx.lineTo(x, y + rr);
+    ctx.quadraticCurveTo(x, y, x + rr, y);
+    ctx.closePath();
+  }
+
+  function drawAstrolabe(cx, cy, radius, t, alphaMul) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.globalAlpha = alphaMul;
+
+    // Outer dashed meridian ring
+    ctx.save();
+    ctx.rotate(t * 0.24);
+    ctx.strokeStyle = "rgba(222, 178, 102, 0.48)";
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([12, 9]);
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // Cardinal tick marks
+    for (let i = 0; i < 36; i++) {
+      const a = (i / 36) * Math.PI * 2;
+      const major = i % 3 === 0;
+      const r0 = radius - (major ? 14 : 7);
+      ctx.strokeStyle = major ? "rgba(232, 190, 114, 0.62)" : "rgba(216, 172, 96, 0.30)";
+      ctx.lineWidth = major ? 1.8 : 1.0;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
+      ctx.lineTo(Math.cos(a) * (radius + (major ? 4 : 0)), Math.sin(a) * (radius + (major ? 4 : 0)));
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Inner counter-rotating orbital ellipses
+    ctx.save();
+    ctx.rotate(-t * 0.18 + 0.45);
+    ctx.strokeStyle = "rgba(216, 172, 96, 0.36)";
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.80, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(0, 0, radius * 0.92, radius * 0.42, 0.32, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(0, 0, radius * 0.92, radius * 0.42, -0.58, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Small brass sighting bead orbiting cleanly outside hero cutout silhouette
+    const beadA = t * 0.58;
+    ctx.fillStyle = "rgba(248, 214, 136, 0.95)";
+    ctx.shadowColor = "rgba(248, 214, 136, 0.75)";
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.arc(Math.cos(beadA) * radius * 1.04, Math.sin(beadA) * radius * 1.04, 4.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  function activeCaption(t) {
+    const cues = SPEC.cues || [];
+    for (let i = 0; i < cues.length; i++) {
+      const c = cues[i];
+      if (t >= c.start && t <= c.end) {
+        return c.text || "";
+      }
+    }
+    return "";
+  }
+
+  function renderFrame(rawTime) {
+    const dur = Math.max(0.5, Number(SPEC.duration || 3.0));
+    const t = Math.max(0, Math.min(dur, Number(rawTime || 0)));
+    const p = t / dur;
+    const isChapter = SPEC.theme === "chapter";
+    const hasCutout = Boolean(cutoutImg && cutoutImg.naturalWidth > 0);
+    const hasCaption = (SPEC.cues || []).length > 0;
+
+    // 1. Slow breathing archival slate-teal background with drifting warm light pool
+    const bgCx = W * (0.48 + 0.16 * Math.sin(t * 0.34));
+    const bgCy = H * (0.44 + 0.10 * Math.cos(t * 0.27));
+    const bgGrad = ctx.createRadialGradient(bgCx, bgCy, 40, W * 0.5, H * 0.46, 860);
+    if (isChapter) {
+      bgGrad.addColorStop(0.0, "#24495E");
+      bgGrad.addColorStop(0.45, "#152B39");
+      bgGrad.addColorStop(1.0, "#0D1720");
+    } else if (SPEC.theme === "outro") {
+      bgGrad.addColorStop(0.0, "#274759");
+      bgGrad.addColorStop(0.48, "#162A38");
+      bgGrad.addColorStop(1.0, "#0E1922");
+    } else {
+      bgGrad.addColorStop(0.0, "#264B60");
+      bgGrad.addColorStop(0.48, "#142937");
+      bgGrad.addColorStop(1.0, "#0E1B26");
+    }
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Soft sweeping archival volumetric brass light beam (tasteful continuous motion)
+    ctx.save();
+    const beamX = -220 + ((t * 115) % (W + 640));
+    const beamGrad = ctx.createLinearGradient(beamX - 240, 0, beamX + 260, H);
+    beamGrad.addColorStop(0.0, "rgba(235, 192, 114, 0.0)");
+    beamGrad.addColorStop(0.45, "rgba(235, 192, 114, 0.11)");
+    beamGrad.addColorStop(0.55, "rgba(255, 224, 158, 0.155)");
+    beamGrad.addColorStop(1.0, "rgba(235, 192, 114, 0.0)");
+    ctx.fillStyle = beamGrad;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+
+    // 3. Gently panning topographic brass grid
+    ctx.save();
+    const gridOffX = (t * 24) % 140;
+    const gridOffY = (t * 12) % 110;
+    ctx.strokeStyle = "rgba(218, 174, 96, 0.095)";
+    ctx.lineWidth = 1;
+    for (let x = -140 + gridOffX; x < W + 140; x += 140) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, H);
+      ctx.stroke();
+    }
+    for (let y = -110 + gridOffY; y < H + 110; y += 110) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(W, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 4. Slow subtle paper texture drift
+    if (grainCanvas) {
+      ctx.save();
+      ctx.globalAlpha = 0.55;
+      const pat = ctx.createPattern(grainCanvas, "repeat");
+      if (pat) {
+        ctx.translate(-((t * 14) % 320), -((t * 9) % 180));
+        ctx.fillStyle = pat;
+        ctx.fillRect(0, 0, W + 400, H + 300);
+      }
+      ctx.restore();
+    }
+
+    // 5. Rotating antique-brass astrolabe / compass apparatus
+    const astroX = hasCutout && !isChapter ? 985 : W * 0.5;
+    const astroY = hasCutout && !isChapter ? 302 : (hasCaption ? 286 : 360);
+    const astroR = isChapter ? 268 : (hasCutout ? 205 : 252);
+    drawAstrolabe(astroX, astroY, astroR, t, isChapter ? 0.85 : 0.72);
+    if (!isChapter && !hasCutout) {
+      drawAstrolabe(200, 170, 125, -t * 1.15, 0.25);
+      drawAstrolabe(1090, 505, 140, t * 0.9, 0.22);
+    }
+
+    // 6. Optional verified cutout prop with gentle parallax bob & pendulum sway
+    if (hasCutout) {
+      const enter = easeOutCubic(t / 0.85);
+      const bobY = Math.sin(t * 1.15) * 9.0;
+      const sway = Math.sin(t * 0.72) * 0.032;
+      const maxDim = isChapter ? 300 : 350;
+      const ratio = Math.min(maxDim / cutoutImg.naturalWidth, maxDim / cutoutImg.naturalHeight);
+      const dw = cutoutImg.naturalWidth * ratio;
+      const dh = cutoutImg.naturalHeight * ratio;
+      ctx.save();
+      if (isChapter) {
+        ctx.translate(980, 355 + bobY);
+        ctx.rotate(sway);
+        ctx.globalAlpha = 0.20 * enter;
+      } else {
+        ctx.translate(985 + (1 - enter) * 48, 298 + bobY);
+        ctx.rotate(sway);
+        ctx.globalAlpha = 0.96 * enter;
+        ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+        ctx.shadowBlur = 28;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 14;
+      }
+      ctx.drawImage(cutoutImg, -dw / 2, -dh / 2, dw, dh);
+      ctx.restore();
+    }
+
+    // 7. Drifting warm archival dust motes
+    ctx.save();
+    for (const pt of dustParticles) {
+      const px = (pt.x + pt.vx * t) % (W + 40) - 20;
+      const py = (pt.y + pt.vy * t + H * 10) % (H + 40) - 20;
+      const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * 2.1 + pt.phase));
+      ctx.fillStyle = `rgba(248, 214, 144, ${(pt.amp * tw * 0.62).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, pt.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 8. Archival brass frame rules + corner brackets
+    const vig = ctx.createRadialGradient(W * 0.5, H * 0.45, 280, W * 0.5, H * 0.45, 820);
+    vig.addColorStop(0.0, "rgba(0,0,0,0)");
+    vig.addColorStop(1.0, "rgba(4,9,14,0.46)");
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, W, H);
+
+    const botY = hasCaption ? H - 24 : H - 48;
+    const ruleAlpha = hasCaption ? 0.28 : 0.50;
+    const drawRule = (y, a) => {
+      const lg = ctx.createLinearGradient(68, y, W - 68, y);
+      lg.addColorStop(0.0, `rgba(216,172,96,${(0.06 * a / 0.5).toFixed(3)})`);
+      lg.addColorStop(0.18, `rgba(216,172,96,${a.toFixed(3)})`);
+      lg.addColorStop(0.82, `rgba(216,172,96,${a.toFixed(3)})`);
+      lg.addColorStop(1.0, `rgba(216,172,96,${(0.06 * a / 0.5).toFixed(3)})`);
+      ctx.fillStyle = lg;
+      ctx.fillRect(68, y, W - 136, 1);
+    };
+    drawRule(48, 0.52);
+    drawRule(botY, ruleAlpha);
+
+    ctx.strokeStyle = "rgba(216,172,96,0.52)";
+    ctx.lineWidth = 1.6;
+    const drawCorner = (x, y, sx, sy, a) => {
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.beginPath();
+      ctx.moveTo(x, y + sy * 18);
+      ctx.lineTo(x, y);
+      ctx.lineTo(x + sx * 18, y);
+      ctx.stroke();
+      ctx.restore();
+    };
+    drawCorner(68, 48, 1, 1, 1.0);
+    drawCorner(W - 68, 48, -1, 1, 1.0);
+    drawCorner(68, botY, 1, -1, hasCaption ? 0.42 : 1.0);
+    drawCorner(W - 68, botY, -1, -1, hasCaption ? 0.42 : 1.0);
+
+    // 9. Kinetic documentary typography block (with gentle global scale breath)
+    const blockAlphaIn = easeOutCubic(t / 0.55);
+    const blockAlphaOut = t > dur - 0.42 ? Math.max(0, (dur - t) / 0.42) : 1.0;
+    const masterAlpha = Math.min(blockAlphaIn, blockAlphaOut);
+    const useLeftAlign = hasCutout && !isChapter;
+    const anchorX = useLeftAlign ? 104 : W * 0.5;
+    const maxTextW = useLeftAlign ? 670 : 1000;
+    const centerY = hasCaption ? 286 : 352;
+    const zoom = 1.0 + 0.018 * easeInOutSine(p);
+
+    ctx.save();
+    ctx.translate(anchorX, centerY);
+    ctx.scale(zoom, zoom);
+    ctx.textAlign = useLeftAlign ? "left" : "center";
+    ctx.textBaseline = "middle";
+
+    const kickerText = String(SPEC.kicker || "").trim();
+    const titleText = String(SPEC.title || "").trim();
+    const subText = String(SPEC.subtitle || "").trim();
+    const titleFontSize = isChapter ? 50 : (useLeftAlign ? 44 : 46);
+    const titleFont = `700 ${titleFontSize}px "Noto Serif CJK SC", serif`;
+    const subFont = '400 24px "Noto Sans CJK SC", sans-serif';
+    const kickerFont = '500 20px "Noto Sans CJK SC", sans-serif';
+
+    const titleLines = wrapLines(titleText, maxTextW, titleFont);
+    const subLines = wrapLines(subText, maxTextW, subFont);
+    const tLineH = titleFontSize * 1.40;
+    const sLineH = 36;
+    const totalH = (kickerText ? 68 : 0) + titleLines.length * tLineH + (subLines.length ? 48 + subLines.length * sLineH : 28);
+    let cy = -totalH / 2;
+
+    if (kickerText) {
+      const kAlpha = easeOutCubic(t / 0.40) * masterAlpha;
+      const kShift = (1 - easeOutCubic(t / 0.40)) * 14;
+      ctx.save();
+      ctx.globalAlpha = kAlpha;
+      ctx.font = kickerFont;
+      const kw = ctx.measureText(kickerText).width + 48;
+      const kh = 38;
+      const kx = useLeftAlign ? 0 : -kw / 2;
+      drawRoundedRect(kx, cy + kShift, kw, kh, 19);
+      ctx.fillStyle = "rgba(34, 54, 72, 0.78)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(216, 172, 96, 0.56)";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = "#EAD6B2";
+      ctx.textAlign = "center";
+      ctx.fillText(kickerText, kx + kw / 2, cy + kShift + kh / 2 + 1);
+      ctx.restore();
+      cy += 68;
+    }
+
+    const tiProg = easeOutCubic((t - 0.10) / 0.50);
+    const tiShift = (1 - tiProg) * 18;
+    ctx.save();
+    ctx.globalAlpha = tiProg * masterAlpha;
+    ctx.font = titleFont;
+    ctx.textAlign = useLeftAlign ? "left" : "center";
+    for (const ln of titleLines) {
+      ctx.shadowColor = "rgba(0,0,0,0.58)";
+      ctx.shadowBlur = 16;
+      ctx.shadowOffsetY = 3;
+      ctx.fillStyle = "#FFFBF2";
+      ctx.fillText(ln, 0, cy + tiShift + tLineH / 2);
+      cy += tLineH;
+    }
+    ctx.restore();
+
+    const dvProg = easeOutCubic((t - 0.22) / 0.48);
+    ctx.save();
+    ctx.globalAlpha = dvProg * masterAlpha;
+    const dw = (useLeftAlign ? 116 : 96) * dvProg;
+    const dx = useLeftAlign ? 0 : -dw / 2;
+    const dg = ctx.createLinearGradient(dx, cy + 16, dx + dw, cy + 16);
+    dg.addColorStop(0.0, useLeftAlign ? "rgba(224,174,92,0.96)" : "rgba(216,172,96,0.18)");
+    dg.addColorStop(0.5, "rgba(232,186,104,0.98)");
+    dg.addColorStop(1.0, "rgba(216,172,96,0.18)");
+    ctx.fillStyle = dg;
+    ctx.fillRect(dx, cy + 15, Math.max(1, dw), 3);
+    ctx.restore();
+    cy += 48;
+
+    if (subLines.length) {
+      const sbProg = easeOutCubic((t - 0.34) / 0.52);
+      const sbShift = (1 - sbProg) * 14;
+      ctx.save();
+      ctx.globalAlpha = sbProg * masterAlpha;
+      ctx.font = subFont;
+      ctx.textAlign = useLeftAlign ? "left" : "center";
+      ctx.shadowColor = "rgba(0,0,0,0.48)";
+      ctx.shadowBlur = 8;
+      ctx.shadowOffsetY = 2;
+      ctx.fillStyle = "#E4D0AE";
+      for (const ln of subLines) {
+        ctx.fillText(ln, 0, cy + sbShift + sLineH / 2);
+        cy += sLineH;
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // 10. Frameless bottom documentary subtitle scrim & warm-white caption (exact cue sync)
+    const capText = activeCaption(t);
+    if (capText) {
+      const scrim = ctx.createLinearGradient(0, H - 196, 0, H);
+      scrim.addColorStop(0.0, "rgba(8, 14, 20, 0.0)");
+      scrim.addColorStop(0.58, "rgba(8, 14, 20, 0.48)");
+      scrim.addColorStop(1.0, "rgba(8, 14, 20, 0.88)");
+      ctx.fillStyle = scrim;
+      ctx.fillRect(0, H - 196, W, 196);
+
+      ctx.save();
+      ctx.font = '500 36px "Noto Sans CJK SC", sans-serif';
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.fillStyle = "#FFFDF6";
+      ctx.shadowColor = "rgba(0, 0, 0, 0.92)";
+      ctx.shadowBlur = 10;
+      ctx.shadowOffsetY = 2;
+      ctx.fillText(capText, W / 2, H - 46);
+      ctx.shadowBlur = 3;
+      ctx.shadowOffsetY = 1;
+      ctx.fillText(capText, W / 2, H - 46);
+      ctx.restore();
+    }
+
+    window.__frameTime = t;
+  }
+
+  window.__ready = false;
+  window.__rendererId = "canvas2d";
+  window.__seek = renderFrame;
+  window.__getFrameJpegBase64 = (quality) => {
+    const u = canvas.toDataURL("image/jpeg", typeof quality === "number" ? quality : 0.92);
+    return u.slice(u.indexOf(",") + 1);
+  };
+
+  window.__initBiliStage = async (spec) => {
+    SPEC = Object.assign({}, SPEC, spec || {});
+    grainCanvas = buildPaperGrain();
+    initParticles(hashString(`${SPEC.theme}:${SPEC.title}`));
+    const loadedFonts = await loadFonts(SPEC.font_files || []);
+    const hasSerif = loadedFonts.some((f) => f.startsWith("Noto Serif CJK SC:"));
+    const hasSans = loadedFonts.some((f) => f.startsWith("Noto Sans CJK SC:"));
+    if (!hasSerif || !hasSans) {
+      throw new Error(`Required Simplified Chinese fonts failed to load: ${JSON.stringify(loadedFonts)}`);
+    }
+    cutoutImg = await loadImage(SPEC.cutout_url || "");
+    const dur = Math.max(0.5, Number(SPEC.duration || 3.0));
+    window.__total = dur;
+    window.__cuts = [0, dur];
+    renderFrame(0.0);
+    window.__ready = true;
+    return { ok: true, loaded_fonts: loadedFonts, has_cutout: Boolean(cutoutImg), duration: dur };
+  };
+})();
+</script>
+</body>
+</html>
