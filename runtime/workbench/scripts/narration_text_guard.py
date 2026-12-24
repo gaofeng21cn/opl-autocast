@@ -507,7 +507,42 @@ def strip_annotations(text: str) -> str:
 
 
 def mask_annotated_spans(text: str) -> str:
-    return ANNOTATION_RE.sub("", text)
+    return ANNOTATION_RE.sub(" ", text)
+
+
+def _extract_unannotated_plain_streams(tts: str) -> tuple[str, str]:
+    """Map `tts` back onto `strip_annotations(tts)` while preserving per-character annotation & brand-exemption masks."""
+    plain_chars: list[str] = []
+    is_annotated: list[bool] = []
+    last = 0
+    for m_ann in ANNOTATION_RE.finditer(tts):
+        if m_ann.start() > last:
+            chunk = tts[last : m_ann.start()]
+            plain_chars.extend(chunk)
+            is_annotated.extend([False] * len(chunk))
+        word = m_ann.group(1)
+        plain_chars.extend(word)
+        is_annotated.extend([True] * len(word))
+        last = m_ann.end()
+    if last < len(tts):
+        tail = tts[last:]
+        plain_chars.extend(tail)
+        is_annotated.extend([False] * len(tail))
+    plain = "".join(plain_chars)
+    is_brand_exempt = [False] * len(plain)
+    for pat in get_brand_honorific_patterns():
+        for m_br in pat.finditer(plain):
+            for idx_b in range(m_br.start(), m_br.end()):
+                is_brand_exempt[idx_b] = True
+    digit_stream = "".join(
+        " " if (is_annotated[i] or is_brand_exempt[i]) else ch
+        for i, ch in enumerate(plain)
+    )
+    ascii_stream = "".join(
+        " " if (is_annotated[i] or is_brand_exempt[i]) else ch
+        for i, ch in enumerate(plain)
+    )
+    return digit_stream, ascii_stream
 
 
 def _validate_foreign_unit(
@@ -950,11 +985,8 @@ def validate_narration_beats(
 
         # 3. Unannotated digits/ASCII inside Chinese text when normalize=False
         if not normalize and zlen > 0:
-            unannotated = mask_annotated_spans(tts)
-            unannotated_ascii_src = unannotated
-            for pat in get_brand_honorific_patterns():
-                unannotated_ascii_src = pat.sub("", unannotated_ascii_src)
-            bad_digits = UNANNOTATED_DIGIT_RE.findall(unannotated)
+            unannotated_digit_src, unannotated_ascii_src = _extract_unannotated_plain_streams(tts)
+            bad_digits = UNANNOTATED_DIGIT_RE.findall(unannotated_digit_src)
             bad_ascii = [] if allow_embedded_latin else UNANNOTATED_ASCII_RE.findall(unannotated_ascii_src)
             if bad_digits or bad_ascii:
                 errors.append({

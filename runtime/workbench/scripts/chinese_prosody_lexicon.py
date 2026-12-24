@@ -1659,7 +1659,7 @@ def split_zh_clause_word_safe(
         if left[-1] == "了" and starts_with_bare_enclitic(right) is None and not right.startswith("解"):
             score += 10.0
         if left[-1] == "、":
-            score += 16.0
+            score += 34.0
         if score > best_score:
             best_score = score
             best_pos = pos
@@ -1751,10 +1751,21 @@ def heal_zh_spoken_text(
                     split_zh_clause_word_safe(cl, protected_terms, max_cjk=max_cjk) for cl in merged_parts if cl
                 ]
             else:
-                healed_clauses = [cl for cl in merged_parts if cl]
+                healed_clauses = [
+                    split_zh_clause_word_safe(cl, protected_terms, max_cjk=min(max_cjk, 38))
+                    if cjk_count(cl) > 42
+                    else cl
+                    for cl in merged_parts
+                    if cl
+                ]
             rebuilt.append("，".join(healed_clauses))
         else:
-            rebuilt.append(split_zh_clause_word_safe(tok, protected_terms, max_cjk=max_cjk) if insert_commas else tok)
+            if insert_commas:
+                rebuilt.append(split_zh_clause_word_safe(tok, protected_terms, max_cjk=max_cjk))
+            elif cjk_count(tok) > 42:
+                rebuilt.append(split_zh_clause_word_safe(tok, protected_terms, max_cjk=min(max_cjk, 38)))
+            else:
+                rebuilt.append(tok)
 
     res = "".join(rebuilt)
     res = re.sub(r"([，。！？；：])\s*[，。！？；：]+", r"\1", res)

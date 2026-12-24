@@ -94,6 +94,33 @@ def get_forbidden_aliases() -> tuple[dict[str, Any], ...]:
     return tuple(out)
 
 
+def _build_dr_honorific_tts_patterns() -> tuple[re.Pattern[str], ...]:
+    """Build annotation-tolerant `Dr.` -> `doctor` expansion patterns for configured `Dr.*` brand terms."""
+    pats: list[re.Pattern[str]] = []
+    for term in sorted(get_brand_terms(), key=len, reverse=True):
+        m = re.match(r"(?i)^dr\.?\s*(.+)$", term.strip())
+        if not m:
+            continue
+        stem = m.group(1).strip()
+        if not stem:
+            continue
+        parts: list[str] = []
+        for ch in stem:
+            if "\u3400" <= ch <= "\u9fff":
+                esc = re.escape(ch)
+                parts.append(rf"(?:{esc}|<{esc}\|[^<>|]+>)")
+            elif ch.isspace():
+                parts.append(r"\s*")
+            else:
+                parts.append(re.escape(ch))
+        tail_guard = r"(?![A-Za-z])" if stem[-1].isascii() and stem[-1].isalpha() else ""
+        try:
+            pats.append(re.compile(rf"(?i)(?<![A-Za-z])Dr\.?\s*(?=\s*{''.join(parts)}{tail_guard})"))
+        except re.error:
+            pass
+    return tuple(pats)
+
+
 def apply_tts_brand_pronunciations(text: str) -> str:
     out = text
     for row in get_brand_rules().get("tts_pronunciations") or []:
@@ -102,6 +129,8 @@ def apply_tts_brand_pronunciations(text: str) -> str:
                 out = re.sub(str(row["pattern"]), str(row["replacement"]), out)
             except re.error:
                 pass
+    for dr_pat in _build_dr_honorific_tts_patterns():
+        out = dr_pat.sub("doctor", out)
     return out
 
 
