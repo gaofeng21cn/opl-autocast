@@ -1,13 +1,13 @@
 {
   "schema": "opl.worker_sub_engines.v1",
-  "production_edition": "2.7",
-  "updated_at": "2026-12-23",
+  "production_edition": "2.8",
+  "updated_at": "2026-12-24",
   "sub_engines": {
     "asset_engine": "2.1.0",
     "package_engine": "2.5.0",
     "qa_engine": "2.5.0",
     "stage_engine": "2.6.0",
     "subtitle_engine": "2.6.0",
-    "voice_engine": "2.7.0"
+    "voice_engine": "2.8.0"
   }
 }

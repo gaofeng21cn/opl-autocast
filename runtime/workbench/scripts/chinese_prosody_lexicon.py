@@ -810,6 +810,14 @@ def ends_with_dangling_proclitic(left_str: str, right_str: str, *, is_comma_boun
     m_loc = BOUND_LOC_VERB_END_RE.search(l)
     if m_loc and r.startswith("在"):
         return m_loc.group(0) + "在"
+    if re.search(r"(?:百分之|千分之|万分之)$", l) and re.match(
+        r"^[零一二三四五六七八九十百千万亿两半\d]", r
+    ):
+        return l[-3:] + r[:1]
+    if re.search(r"[零一二三四五六七八九十百千万两]点$", l) and re.match(
+        r"^[零一二三四五六七八九\d]", r
+    ):
+        return l[-2:] + r[:1]
     if re.search(r"[零一二三四五六七八九十百千万亿两半]$", l) and re.match(
         r"^(?:到|至|比)[零一二三四五六七八九十百千万亿两半\d]", r
     ):
@@ -845,12 +853,14 @@ def ends_with_dangling_proclitic(left_str: str, right_str: str, *, is_comma_boun
 def iter_protected_word_spans(
     plain_text: str,
     protected_terms: list[str] | None = None,
+    *,
+    include_clitics: bool = True,
 ) -> list[tuple[int, int, str]]:
     """Return merged lexical & structural multi-character spans `(start, end, surface)` over `plain_text`.
 
     Uses 3-tier segmentation (`jieba` HMM=False -> macOS CoreFoundation ICU -> domain fallback) over
     each maximal CJK run, overlaid with book titles/quotes, middle-dot foreign names, numeral+quantifiers,
-    numeric ranges, domain compounds, and syntactic enclitic/proclitic attachments.
+    numeric ranges, domain compounds, and (when `include_clitics=True`) syntactic enclitic/proclitic attachments.
     """
     if not plain_text:
         return []
@@ -898,16 +908,17 @@ def iter_protected_word_spans(
 
     # 4. Syntactic clitic cohesion: bind detached enclitics (`的/了/着/过/得/们/吗/呢`) to left host
     # and degree proclitics (`最/更/极`) to right adjective/verb
-    for idx_t, (st, en, w) in enumerate(cjk_word_tokens):
-        if idx_t > 0:
-            p_st, p_en, _pw = cjk_word_tokens[idx_t - 1]
-            if p_en == st and starts_with_bare_enclitic(plain_text[st:]) is not None:
-                spans.append((max(p_st, st - 2), st + 1, plain_text[max(p_st, st - 2) : st + 1]))
-        if idx_t + 1 < len(cjk_word_tokens):
-            n_st, n_en, _nw = cjk_word_tokens[idx_t + 1]
-            if en == n_st and ends_with_dangling_proclitic(plain_text[:en], plain_text[n_st:]) is not None:
-                r_bound = min(n_en, n_st + 2)
-                spans.append((max(st, en - 1), r_bound, plain_text[max(st, en - 1) : r_bound]))
+    if include_clitics:
+        for idx_t, (st, en, w) in enumerate(cjk_word_tokens):
+            if idx_t > 0:
+                p_st, p_en, _pw = cjk_word_tokens[idx_t - 1]
+                if p_en == st and starts_with_bare_enclitic(plain_text[st:]) is not None:
+                    spans.append((max(p_st, st - 2), st + 1, plain_text[max(p_st, st - 2) : st + 1]))
+            if idx_t + 1 < len(cjk_word_tokens):
+                n_st, n_en, _nw = cjk_word_tokens[idx_t + 1]
+                if en == n_st and ends_with_dangling_proclitic(plain_text[:en], plain_text[n_st:]) is not None:
+                    r_bound = min(n_en, n_st + 2)
+                    spans.append((max(st, en - 1), r_bound, plain_text[max(st, en - 1) : r_bound]))
 
     # 5. Protect middle-dot transliterated name joints (`路易·巴斯德`, `纳因·辛格`) via adjacent token spans
     by_end = {en: (st, en, w) for st, en, w in cjk_word_tokens}
@@ -956,7 +967,11 @@ def _boundary_leaves_dangling_chars(
     span_end: int | None = None,
     cut_offset: int | None = None,
 ) -> bool:
-    """Distinguish true word splits (`自|己`, `发|明`, `公|厕`, `古罗|马`) from cross-clause overlaps (`契约|一三五一年`, `铜唱片|刻满`)."""
+    """Distinguish true word splits (`自|己`, `发|明`, `公|厕`, `不存|在`, `方|向`) from cross-clause overlaps (`契约|一三五一年`, `铜唱片|刻满`).
+
+    Critically evaluates side sub-spans with `include_clitics=False` so synthetic clitic cohesion on `right_str`
+    (such as `在...`, `向...`, `学得`) never suppresses a genuine lexical word split (`存在`, `方向`, `上学`).
+    """
     if word in explicit_set or PERSONA_ROLE_COMPOUND_RE.fullmatch(word):
         return True
     left_tail_m = re.search(r"[\u4e00-\u9fff]{1,12}$", left_str)
@@ -965,7 +980,7 @@ def _boundary_leaves_dangling_chars(
     right_k = (span_end - cut_offset) if (cut_offset is not None and span_end is not None) else None
     if left_tail_m:
         l_sub = left_tail_m.group(0)
-        l_spans = iter_protected_word_spans(l_sub, protected_terms)
+        l_spans = iter_protected_word_spans(l_sub, protected_terms, include_clitics=False)
         if left_k is not None:
             l_boundary = len(l_sub) - left_k
             if any(st < l_boundary < en for st, en, _ in l_spans):
@@ -974,7 +989,7 @@ def _boundary_leaves_dangling_chars(
             return False
     if right_head_m:
         r_sub = right_head_m.group(0)
-        r_spans = iter_protected_word_spans(r_sub, protected_terms)
+        r_spans = iter_protected_word_spans(r_sub, protected_terms, include_clitics=False)
         if right_k is not None:
             if any(st < right_k < en for st, en, _ in r_spans):
                 return False
@@ -1386,10 +1401,10 @@ _MID_PHRASE_DIRECT_OBJ_RE = re.compile(
     r"^(?:台风|温水|热水|冷水|凉水|沸水|开水|盐水|糖水|茶水|奶茶|鲜奶茶|绿茶|红茶|咖啡|药|饭|面|菜|粥|汤|蛋|奶|肉|鱼|果|水)"
 )
 _MID_PHRASE_MOD_VERB_LEFT_RE = re.compile(
-    r"(?:还会|也能|就能|才能|只能|就会|才会|只会|总能|总会|不要|不能|不会|没法|无法|立刻|马上|直接|彻底|悄悄|偏偏|居然|竟然|专门|顺手|顺便|已经|正在|曾经|一直|始终|永远|连续|持续|反复|轻轻|慢慢|缓缓|渐渐|逐渐|恰恰|恰好|正好|刚好|仍能|仍然|依然|必须|务必|尽量|统统|几乎|简直|都不|全都|全靠|不曾|从未|从来|不再|别再|千万别|一定别|完全)$"
+    r"(?:还会|也能|就能|才能|只能|就会|才会|只会|总能|总会|不要|不能|不会|没法|无法|立刻|马上|直接|彻底|悄悄|偏偏|居然|竟然|专门|顺手|顺便|已经|正在|曾经|一直|始终|永远|连续|持续|反复|轻轻|慢慢|缓缓|渐渐|逐渐|恰恰|恰好|正好|刚好|仍能|仍然|依然|必须|务必|尽量|统统|几乎|简直|都不|全都|全靠|不曾|从未|从来|不再|别再|千万别|一定别|完全|普遍|共同|暗中|公然|强行|重新|亲自)$"
 )
 _MID_PHRASE_MOD_VERB_RIGHT_RE = re.compile(
-    r"^(?:让|把|将|被|给|向|往|从|在|对|和|由|靠|用|以|化作|改写|跟着|扎进|直接|触发|导致|引起|诱发|变成|成为|产生|出现|带来|造成|破坏|伤害|影响|降低|升高|减少|增加|阻断|抑制|激活|保护|修复|改善|缓解|控制|维持|保持|决定|改变|推动|带动|拉高|压低|砍掉|排掉|抽|测|查|吃|喝|睡|走|跑|看|做|写|记|贴|涂|服|停|换|戒|补|加|减|不许|不清|不褪色|不得|不(?!然|过|仅|但|只|管|论)|别|先|再|立刻|马上|严格|进入|移动|呼吸|翻转|拉长|偷懒|亮明|超过|缓缓|剧烈|一刀切|只拍|瞎去|避开|重点|同时|信|是|有|都|能|会|几|两|三|四|五|六|七|八|九|十|一两)"
+    r"^(?:让|把|将|被|给|向|往|从|在|对|和|由|靠|用|以|化作|改写|跟着|扎进|直接|触发|导致|引起|诱发|变成|成为|产生|出现|带来|造成|破坏|伤害|影响|降低|升高|减少|增加|阻断|抑制|激活|保护|修复|改善|缓解|控制|维持|保持|决定|改变|推动|带动|拉高|压低|砍掉|排掉|居住|定居|生活|迁徙|散布|分布|流传|保留|保存|使用|采用|抽|测|查|吃|喝|睡|走|跑|看|做|写|记|贴|涂|服|停|换|戒|补|加|减|不许|不清|不褪色|不得|不(?!然|过|仅|但|只|管|论)|别|先|再|立刻|马上|严格|进入|移动|呼吸|翻转|拉长|偷懒|亮明|超过|缓缓|剧烈|一刀切|只拍|瞎去|避开|重点|同时|信|是|有|都|能|会|几|两|三|四|五|六|七|八|九|十|一两)"
 )
 _MID_PHRASE_PAIRS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     (
@@ -1408,6 +1423,31 @@ _MID_PHRASE_PAIRS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"(?:看一眼|扫一眼|查一下|测一下)$"),
         re.compile(r"^(?:采血时间|检查单|报告单|配料表|说明书|血压|血糖|体温|脉搏)"),
     ),
+    (
+        re.compile(r"(?:原住|土著|游牧|农耕|定居|山地|深山|边疆)$"),
+        re.compile(r"^(?:氏族|部落|部族|先民|民族|族群|居民)"),
+    ),
+    (
+        re.compile(r"(?:一[位名个群批]|这位|那位)[^，。！？；：]{1,12}$"),
+        re.compile(r"^(?:政治家|历史学家|人类学家|考古学家|天文学家|科学家|哲学家|神学家|思想家|民俗学家|语言学家|医学家|航海家|探险家|银行家)"),
+    ),
+)
+_MID_PHRASE_ASPECT_VERB_LE_RE = re.compile(
+    r"(?:披上|穿上|戴上|换上|涂上|抹上|贴上|挂上|套上|盖上|搭起|筑起|挖开|拿出|掏出|端起|放下|塞进|倒入|倒进|立下|写下|留下|埋下|造出|逼出|吞下|喝下|吃下|买下|拍下|记下|攒下|省下)了$"
+)
+_MID_PHRASE_NUM_QUANT_STRICT_RE = re.compile(
+    r"^[一二两三四五六七八九十半几]{1,2}[件个座只条把双顶套身张片块粒颗滴杯碗盒瓶袋份幅道处层批群支队具尊根朵株棵口名位项种样][\u4e00-\u9fff]"
+)
+_MID_PHRASE_PUSHED_ONTO_RE = re.compile(r"(?:推上了|送上了|坐上了|站上了|走上了|踏上了|登上了)$")
+_MID_PHRASE_REL_CLAUSE_VERB_RE = re.compile(
+    r"(?:一[头只位名个群批套段篇部场桩次种]|这段|那段|这套|那套|这位|那位|这头|那头)[^，。！？；：]{0,8}"
+    r"(?:偷袭|袭击|讨伐|斩杀|击败|打败|推翻|颠覆|还原|揭开|揭露|改写|抹黑|妖魔化|镇压|征服|统领|率领|执掌|垄断|掌控|守护|保卫|拯救|摧毁|毁灭)$"
+)
+_MID_PHRASE_TITLE_NAME_LEFT_RE = re.compile(
+    r"(?:学家|学者|教授|博士|医师|医生|作家|画家|画师|名将|将军|天皇|大名|武士|首相|大臣|神官|僧侣|大师)[\u4e00-\u9fff]{2}$"
+)
+_MID_PHRASE_TITLE_NAME_RIGHT_RE = re.compile(
+    r"^[\u4e00-\u9fff]{2}(?:踏勘|发现|指出|提出|记载|考证|研究|统计|走遍|翻开|写下|留下|率领|统领|讨伐|斩杀)"
 )
 
 
@@ -1440,6 +1480,9 @@ _MID_PHRASE_AN_EXCLUDE_RE = re.compile(
 _MID_PHRASE_AN_RIGHT_RE = re.compile(
     r"^(?:完全|广岛|证据|出生|医嘱|标准|规定|规则|比例|重量|剂量|年龄|时间|顺序|步骤|流程|方案|指南|要求|习惯|常理|规律|概率|人数|页码|年份|月份|日期|级别|分级|类型|症状|指标|部位|颜色|大小|长度|高度|宽度|速度|周期|批次|类别|科室|地区|国家|民族|语言|姓氏|字母|数字|量|照)"
 )
+_MID_PHRASE_GAI_EXCLUDE_RE = re.compile(
+    r"(?:修改|更改|篡改|整改|悔改|批改|删改|涂改|劳改|医改|教改|房改|土改|不改|未改|难改)$"
+)
 
 
 def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
@@ -1450,6 +1493,17 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
         return None
     if not (CJK_CHAR_RE.match(l[-1]) and CJK_CHAR_RE.match(r[0])):
         return None
+    # 0. Orphan 1-char CJK syllable severed right before `、` or clause stop (`虎皮，裤、`, `软，帽、`, `迷，糊、`, `妖，化`)
+    if (len(r) == 1 or (len(r) >= 2 and r[1] == "、")) and len(l) >= 1:
+        r_ch = r[0]
+        if (
+            r_ch not in "吗呢吧啊呀哦噢嗯哼唉呸咦嘿哈哟呐哩嘛罢啦呗"
+            and not re.search(
+                r"(?:第[一二三四五六七八九十]|其[一二三四]|方法|如下|包括|例如|比如|洋葱|大蒜|生姜|辣椒)$",
+                l,
+            )
+        ):
+            return f"{l[-2:]}，{r_ch}"
     # Special case before generic `都` discourse guard: `全，都是` / `几乎，都有`
     if l.endswith("全") and not _MID_PHRASE_QUAN_EXCLUDE_RE.search(l):
         qm = _MID_PHRASE_QUAN_RIGHT_RE.match(r)
@@ -1465,14 +1519,14 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
         lm = l_re.search(l)
         rm = r_re.match(r)
         if lm and rm:
-            return f"{lm.group(0)}，{rm.group(0)}"
-    # 2. Modal / adverb + verb (`就能，直接改写` / `还能，在热带` / `还会，让` / `连续，几百年`)
+            return f"{lm.group(0)[-4:]}，{rm.group(0)[:4]}"
+    # 2. Modal / adverb + verb (`就能，直接改写` / `还能，在热带` / `还会，让` / `普遍，居住`)
     mm_l = _MID_PHRASE_MOD_VERB_LEFT_RE.search(l)
     if mm_l:
         mm_r = _MID_PHRASE_MOD_VERB_RIGHT_RE.match(r)
         if mm_r:
             return f"{mm_l.group(0)}，{mm_r.group(0)}"
-    # 3. Single-char independent function words / adverbs / prepositions (`都，要` / `都不，信` / `没，赌完` / `曾，打过` / `按，完全相同`)
+    # 3. Single-char independent function words / adverbs / prepositions (`都，要` / `都不，信` / `没，赌完` / `曾，打过` / `按，完全相同` / `改，信`)
     if l.endswith("都") and not _MID_PHRASE_DOU_EXCLUDE_RE.search(l):
         dm = _MID_PHRASE_DOU_RIGHT_RE.match(r)
         if dm:
@@ -1491,14 +1545,41 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
         am = _MID_PHRASE_AN_RIGHT_RE.match(r)
         if am:
             return f"按，{am.group(0)}"
-    # 4. Verb + classifier/numeral/direct object (`点，杯` / `洗，四十度` / `挖开，一座` / `不用，一颗` / `管发，台风`)
+    if (
+        l.endswith("改")
+        and len(l) >= 2
+        and not _MID_PHRASE_GAI_EXCLUDE_RE.search(l)
+        and re.match(r"^(?:信|穿|用|吃|喝|称|叫|名|姓|宗|行|嫁|道|走|乘|坐|住|睡|烧|服|涂|贴|打|做|写|读|讲|说|选|拜|奉|祀|葬)", r)
+    ):
+        return f"改，{r[:1]}"
+    # 4. Verb + classifier/numeral/direct object (`点，杯` / `挖开，一座` / `披上了，一件` / `推上了，率领`)
+    am_le = _MID_PHRASE_ASPECT_VERB_LE_RE.search(l)
+    if am_le and _MID_PHRASE_NUM_QUANT_STRICT_RE.match(r):
+        return f"{am_le.group(0)}，{r[:2]}"
+    pm_on = _MID_PHRASE_PUSHED_ONTO_RE.search(l)
+    if pm_on and re.match(r"^(?:率领|统领|执掌|统治|审判|断头|最高|终极|历史|世界)", r):
+        return f"{pm_on.group(0)}，{r[:2]}"
+    # 5. Severed relative clause `一头/这段...V，[Obj]的[Head]` or `[Subj]，[V]的[Head]` (`吐白丝偷袭，名将源赖光的` / `桃太郎，讨伐的红脸恶鬼`)
+    rm_rel = _MID_PHRASE_REL_CLAUSE_VERB_RE.search(l)
+    if rm_rel and not r.startswith(("了", "着", "过")) and re.match(r"^[\u4e00-\u9fff]{2,14}的[\u4e00-\u9fff]", r):
+        return f"{rm_rel.group(0)[-2:]}，{r[:2]}"
+    if (
+        2 <= len(l) <= 14
+        and not l.endswith(("的", "了", "着", "过", "是", "有"))
+        and re.match(
+            r"^(?:讨伐|斩杀|描绘|记载|供奉|歌颂|崇拜|封印|镇压|率领|统领|建造|留下|写下)的[\u4e00-\u9fff]{2}",
+            r,
+        )
+    ):
+        return f"{l[-2:]}，{r[:3]}"
+    # 6. Severed 2+2 full name after profession/title (`民俗学家若尾，五雄踏勘...`)
+    if _MID_PHRASE_TITLE_NAME_LEFT_RE.search(l) and _MID_PHRASE_TITLE_NAME_RIGHT_RE.match(r):
+        return f"{l[-2:]}，{r[:2]}"
     vm = _MID_PHRASE_VERB_END_RE.search(l)
     if vm:
         qm = _MID_PHRASE_QUANT_RIGHT_RE.match(r)
         if qm:
-            # Guard trailing `吃，一杯...`? `点，杯` / `喝，一杯` are real chops; keep single-char verb strict on `r`
             return f"{vm.group(0)}，{qm.group(0)}"
-        # Avoid matching clause-final `一` or multi-clause endings like `就去，水` unless explicit 2-char verb or `洗/点/喝/吃` + direct obj
         if len(vm.group(0)) >= 2 or vm.group(0) in ("点", "洗", "喝", "吃", "泡", "煮", "贴", "戴", "查", "测"):
             dm = _MID_PHRASE_DIRECT_OBJ_RE.match(r)
             if dm and not (vm.group(0) == "看" and r.startswith("水")):
