@@ -227,9 +227,11 @@ def voxcpm_text(value):
         )
 
     validate_annotations(value)
-    converted = ANNOTATION.sub(replace, value)
     # Declarative brand pronunciation overrides from OPL_BRAND_RULES_JSON (empty by default).
+    # Run before ANNOTATION.sub as well so `Dr.<字|PINYIN>Pro` expands `Dr.` -> `doctor` cleanly.
     from brand_rules import apply_tts_brand_pronunciations
+    pre_brand = apply_tts_brand_pronunciations(value)
+    converted = ANNOTATION.sub(replace, pre_brand)
     converted = apply_tts_brand_pronunciations(converted)
     # Preserve Latin contractions/elisions (don’t -> don't, l’osteria -> l'osteria) before stripping wrappers
     converted = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])[’‘](?=[A-Za-zÀ-ÖØ-öø-ÿ])", "'", converted)
