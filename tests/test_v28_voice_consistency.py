@@ -65,7 +65,12 @@ class TestV28VoiceConsistency(unittest.TestCase):
             "tail_f0_med": 119.5,
             "intra_timbre_max_dist": 0.08,
         }
-        pen_ok, reas_ok = vw.score_f0_guard(steady_metrics, 120.0, limits, prev_tail_f0_med=120.2)
+        pen_ok, reas_ok = vw.score_f0_guard(
+            steady_metrics,
+            120.0,
+            limits,
+            prev_stats={"f0_med": 120.2, "tail_f0_med": 120.2},
+        )
         self.assertEqual(pen_ok, 0.0, f"Steady metrics should have 0 penalty: {reas_ok}")
 
         collapsed_metrics = {
@@ -76,7 +81,12 @@ class TestV28VoiceConsistency(unittest.TestCase):
             "head_f0_med": 152.0,
             "intra_timbre_max_dist": 0.36,
         }
-        pen_bad, reas_bad = vw.score_f0_guard(collapsed_metrics, 120.0, limits, prev_tail_f0_med=118.0)
+        pen_bad, reas_bad = vw.score_f0_guard(
+            collapsed_metrics,
+            120.0,
+            limits,
+            prev_stats={"f0_med": 118.0, "tail_f0_med": 118.0},
+        )
         self.assertGreater(pen_bad, 35.0)
         self.assertTrue(any("intra_span=" in r for r in reas_bad))
         self.assertTrue(any("seam_jump=" in r for r in reas_bad))

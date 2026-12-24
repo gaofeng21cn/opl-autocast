@@ -19,7 +19,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - stdlib-only CI runner
+    np = None  # type: ignore[assignment]
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
