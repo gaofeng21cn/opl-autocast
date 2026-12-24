@@ -94,9 +94,8 @@ class AnimationEnginePluginTests(unittest.TestCase):
 
     def test_v2_pilot_configs_and_versions(self) -> None:
         engines = discover_engines(probe_runtime=False)
-        self.assertEqual(engines["motion_editorial"]["semver"], "2.1.0")
-        for eid in ("manim_mechanism", "three_npr_3d"):
-            self.assertEqual(engines[eid]["semver"], "2.0.0")
+        for eid in ("motion_editorial", "manim_mechanism", "three_npr_3d"):
+            self.assertEqual(engines[eid]["semver"], "3.0.0")
 
         # Compliance: hand-drawn world polygons MUST stay deleted from motion_editorial
         self.assertFalse((REPO_ROOT / "runtime/engines/motion_editorial/world_geo.mjs").exists())
@@ -109,12 +108,12 @@ class AnimationEnginePluginTests(unittest.TestCase):
         self.assertIn("GS_APPROVAL_RE", app_src)
         self.assertIn("official_standard_map requires valid approval_number", app_src)
 
-        # Hybrid inset compositor MUST use crop + vstack (physically zero leak), never alpha fade over [bg]
+        # Legacy hybrid inset branch MUST keep crop + vstack (physically zero leak), never alpha fade over [bg]
         hybrid_src = (REPO_ROOT / "runtime/workbench/scripts/render_hybrid_episode.py").read_text(encoding="utf-8")
         self.assertIn("vstack=inputs=2", hybrid_src)
         self.assertIn("crop={width}:{apron_h}:0:{render_h}", hybrid_src)
         self.assertNotIn("fade=t=out", hybrid_src)
-        self.assertNotIn("overlay=0:0", hybrid_src)
+        self.assertIn("stage_chrome.mjs", hybrid_src)
 
         deck_path = REPO_ROOT / "runtime/engines/demos/track_a_cha_vs_tea_deck.json"
         deck = json.loads(deck_path.read_text(encoding="utf-8"))

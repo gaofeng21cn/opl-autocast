@@ -203,6 +203,7 @@ async function handleJobSocket(sock, cfg) {
   const fps = Number(cfg.fps || 24);
   const frames = Math.max(1, Number(cfg.frames || 1));
   const clean = Boolean(cfg.clean);
+  const timeOffsetSec = Number(cfg.time_offset_sec ?? 0) || 0;
   const useGpu = cfg.skia_gpu === true || process.env.OPL_SKIA_GPU === '1';
   const wantWorkers = Math.max(1, Math.min(frames, Math.min(totalWorkers, Number(cfg.skia_workers || totalWorkers))));
   const jobId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -362,6 +363,7 @@ async function handleJobSocket(sock, cfg) {
               fps,
               useGpu,
               clean,
+              timeOffsetSec,
               shmBuffer: shmEntry ? shmEntry.sab : null,
               frameBytes,
             });

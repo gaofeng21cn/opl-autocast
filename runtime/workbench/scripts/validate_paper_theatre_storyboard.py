@@ -8,16 +8,32 @@ import json
 import sys
 from pathlib import Path
 
-import yaml
+try:
+    import yaml  # type: ignore
+except ImportError:  # pragma: no cover
+    yaml = None
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+SHARED_ENGINES_DIR = SCRIPT_DIR.parents[1] / "engines" / "shared"
+for _p in (SCRIPT_DIR, SHARED_ENGINES_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from engine_registry import DEFAULT_ENGINE_ID, discover_engines
+from theme_tokens import (
+    SandboxPathError,
+    is_safe_relative_script_ref,
+    load_director_routing,
+    resolve_sandboxed_script_path,
+    resolve_shot_engine,
+)
 
 REQUIRED_V3_ROOT = ["schema", "episode_id", "title", "shots"]
 REQUIRED_V3_SHOT = ["shot_id", "silent_read"]
+
+ALLOWED_CHROME_PRESETS = {"papercut_walnut", "editorial_clean", "clinical_minimal", "none", "legacy_inset"}
+ALLOWED_CHROME_MODES = {"external", "legacy_inset", "none"}
+ALLOWED_TRANSITION_TYPES = {"cut", "fade", "wipeleft", "slideleft", "smoothleft"}
 
 REQUIRED_V2_ROOT = ["schema", "episode_id", "title", "shots"]
 REQUIRED_V2_SHOT = [
@@ -44,14 +60,50 @@ def missing(value: dict, keys: list[str], prefix: str) -> list[str]:
     return [f"{prefix}.{key}" for key in keys if key not in value or value[key] in (None, "", [], {})]
 
 
+def _infer_project_root(storyboard_path: Path) -> Path:
+    parent = storyboard_path.parent
+    if parent.name == "preproduction":
+        return parent.parent
+    return parent
+
+
+def _validate_script_ref(
+    raw_ref: object,
+    field_label: str,
+    project_root: Path,
+    engine_dir: Path | None,
+    errors: list[str],
+) -> None:
+    if raw_ref is None or raw_ref == "":
+        return
+    if not isinstance(raw_ref, str) or not is_safe_relative_script_ref(raw_ref):
+        errors.append(f"{field_label} '{raw_ref}' violates relative path sandbox (no '..', '~', or absolute paths)")
+        return
+    try:
+        resolve_sandboxed_script_path(raw_ref, project_root, engine_dir, must_exist=False)
+    except SandboxPathError as exc:
+        errors.append(f"{field_label} failed sandbox check: {exc}")
+
+
 def validate_v3(data: dict, path: Path) -> dict:
     errors: list[str] = []
     warnings: list[str] = []
     errors.extend(missing(data, REQUIRED_V3_ROOT, "root"))
     default_engine = str(data.get("engine_id") or DEFAULT_ENGINE_ID).strip() or DEFAULT_ENGINE_ID
     registry = discover_engines(probe_runtime=False)
+    routes = load_director_routing()
+    project_root = _infer_project_root(path)
+
     if default_engine not in registry:
         errors.append(f"root.engine_id '{default_engine}' is not registered in engine_registry")
+
+    chrome_preset = data.get("chrome_preset")
+    if chrome_preset is not None:
+        if not isinstance(chrome_preset, str) or chrome_preset not in ALLOWED_CHROME_PRESETS:
+            errors.append(f"root.chrome_preset '{chrome_preset}' must be one of {sorted(ALLOWED_CHROME_PRESETS)}")
+
+    if "theme_tokens" in data and data["theme_tokens"] is not None and not isinstance(data["theme_tokens"], dict):
+        errors.append("root.theme_tokens must be a mapping")
 
     shots = data.get("shots")
     if not isinstance(shots, list) or not shots:
@@ -62,36 +114,143 @@ def validate_v3(data: dict, path: Path) -> dict:
     papercut_shots: list[dict] = []
     prev_t_end: float | None = None
     for index, shot in enumerate(shots):
+        prefix = f"root.shots[{index}]"
         if not isinstance(shot, dict):
-            errors.append(f"root.shots[{index}] must be a mapping")
+            errors.append(f"{prefix} must be a mapping")
             continue
-        errors.extend(missing(shot, REQUIRED_V3_SHOT, f"root.shots[{index}]"))
+        errors.extend(missing(shot, REQUIRED_V3_SHOT, prefix))
         sr = str(shot.get("silent_read") or "").strip()
         if len(sr) < 8:
-            errors.append(f"root.shots[{index}].silent_read must be >=8 chars")
-        eff_eng = str(shot.get("engine_override") or default_engine).strip() or default_engine
+            errors.append(f"{prefix}.silent_read must be >=8 chars")
+
+        vkind = shot.get("visual_kind")
+        if vkind is not None and vkind != "":
+            if not isinstance(vkind, str) or vkind.strip() not in routes:
+                errors.append(f"{prefix}.visual_kind '{vkind}' is not defined in director_routing.json")
+
+        eff_eng = resolve_shot_engine(
+            shot,
+            root_engine_id=default_engine,
+            engines_availability=None,
+            routes=routes,
+        )
+        eng_dir: Path | None = None
         if eff_eng not in ("source_passthrough", "passthrough"):
             if eff_eng not in registry:
-                errors.append(f"root.shots[{index}].engine_override '{eff_eng}' is not registered in engine_registry")
-            elif not registry[eff_eng]["available"]:
-                warnings.append(
-                    f"root.shots[{index}] engine '{eff_eng}' missing capabilities: {registry[eff_eng]['missing_capabilities']}"
-                )
+                errors.append(f"{prefix} resolved engine '{eff_eng}' is not registered in engine_registry")
+            else:
+                eng_dir = Path(registry[eff_eng]["engine_dir"])
+                if not registry[eff_eng]["available"]:
+                    warnings.append(
+                        f"{prefix} engine '{eff_eng}' missing capabilities: {registry[eff_eng]['missing_capabilities']}"
+                    )
         used_engines.append(eff_eng)
         if eff_eng == DEFAULT_ENGINE_ID:
             papercut_shots.append(shot)
+
+        chrome_mode = shot.get("chrome_mode")
+        if chrome_mode is not None:
+            if not isinstance(chrome_mode, str) or chrome_mode not in ALLOWED_CHROME_MODES:
+                errors.append(f"{prefix}.chrome_mode '{chrome_mode}' must be one of {sorted(ALLOWED_CHROME_MODES)}")
+
+        if "theme_tokens" in shot and shot["theme_tokens"] is not None and not isinstance(shot["theme_tokens"], dict):
+            errors.append(f"{prefix}.theme_tokens must be a mapping")
+
+        # Validate sandboxed script references on shot, engine_params, and scene_deck custom_modules
+        _validate_script_ref(shot.get("scene_script"), f"{prefix}.scene_script", project_root, eng_dir, errors)
+        ep = shot.get("engine_params")
+        if ep is not None and not isinstance(ep, dict):
+            errors.append(f"{prefix}.engine_params must be a mapping")
+        elif isinstance(ep, dict):
+            _validate_script_ref(ep.get("scene_script"), f"{prefix}.engine_params.scene_script", project_root, eng_dir, errors)
+            sdeck = ep.get("scene_deck")
+            if isinstance(sdeck, dict) and isinstance(sdeck.get("scenes"), list):
+                for s_idx, sc in enumerate(sdeck["scenes"]):
+                    if isinstance(sc, dict) and sc.get("kind") == "custom_module":
+                        mpath = sc.get("module_path")
+                        if not mpath:
+                            errors.append(f"{prefix}.engine_params.scene_deck.scenes[{s_idx}].module_path is required for custom_module")
+                        else:
+                            _validate_script_ref(
+                                mpath,
+                                f"{prefix}.engine_params.scene_deck.scenes[{s_idx}].module_path",
+                                project_root,
+                                eng_dir,
+                                errors,
+                            )
+
+        # Validate overlays[]
+        overlays = shot.get("overlays")
+        if overlays is not None:
+            if not isinstance(overlays, list):
+                errors.append(f"{prefix}.overlays must be a list")
+            else:
+                for ov_idx, ov in enumerate(overlays):
+                    ov_prefix = f"{prefix}.overlays[{ov_idx}]"
+                    if not isinstance(ov, dict):
+                        errors.append(f"{ov_prefix} must be a mapping")
+                        continue
+                    ov_eid = str(ov.get("engine_id") or "").strip()
+                    if not ov_eid:
+                        errors.append(f"{ov_prefix}.engine_id is required")
+                        ov_eng_dir = None
+                    elif ov_eid not in registry:
+                        errors.append(f"{ov_prefix}.engine_id '{ov_eid}' is not registered in engine_registry")
+                        ov_eng_dir = None
+                    else:
+                        ov_eng_dir = Path(registry[ov_eid]["engine_dir"])
+                        used_engines.append(ov_eid)
+                    _validate_script_ref(ov.get("scene_script"), f"{ov_prefix}.scene_script", project_root, ov_eng_dir, errors)
+                    ov_ep = ov.get("engine_params")
+                    if isinstance(ov_ep, dict):
+                        _validate_script_ref(
+                            ov_ep.get("scene_script"),
+                            f"{ov_prefix}.engine_params.scene_script",
+                            project_root,
+                            ov_eng_dir,
+                            errors,
+                        )
+                    if "t_offset" in ov and ov["t_offset"] is not None:
+                        try:
+                            if float(ov["t_offset"]) < 0.0:
+                                errors.append(f"{ov_prefix}.t_offset must be >= 0")
+                        except (TypeError, ValueError):
+                            errors.append(f"{ov_prefix}.t_offset must be numeric")
+                    if "duration" in ov and ov["duration"] is not None:
+                        try:
+                            if float(ov["duration"]) <= 0.0:
+                                errors.append(f"{ov_prefix}.duration must be > 0")
+                        except (TypeError, ValueError):
+                            errors.append(f"{ov_prefix}.duration must be numeric")
+
+        # Validate transition_in
+        trans = shot.get("transition_in")
+        if trans is not None:
+            if not isinstance(trans, dict):
+                errors.append(f"{prefix}.transition_in must be a mapping")
+            else:
+                ttype = str(trans.get("type") or "").strip()
+                if ttype not in ALLOWED_TRANSITION_TYPES:
+                    errors.append(f"{prefix}.transition_in.type '{ttype}' must be one of {sorted(ALLOWED_TRANSITION_TYPES)}")
+                if "duration" in trans and trans["duration"] is not None:
+                    try:
+                        tdur = float(trans["duration"])
+                        if tdur < 0.0 or tdur > 0.5:
+                            errors.append(f"{prefix}.transition_in.duration ({tdur}) must be within [0.0, 0.5]")
+                    except (TypeError, ValueError):
+                        errors.append(f"{prefix}.transition_in.duration must be numeric")
 
         if "t_start" in shot or "t_end" in shot:
             try:
                 ts = float(shot.get("t_start", 0.0))
                 te = float(shot.get("t_end", 0.0))
                 if te <= ts:
-                    errors.append(f"root.shots[{index}] t_end ({te}) must exceed t_start ({ts})")
+                    errors.append(f"{prefix} t_end ({te}) must exceed t_start ({ts})")
                 if prev_t_end is not None and ts < prev_t_end - 1e-3:
-                    errors.append(f"root.shots[{index}] t_start ({ts}) overlaps previous t_end ({prev_t_end})")
+                    errors.append(f"{prefix} t_start ({ts}) overlaps previous t_end ({prev_t_end})")
                 prev_t_end = te
             except (TypeError, ValueError):
-                errors.append(f"root.shots[{index}] t_start/t_end must be numeric")
+                errors.append(f"{prefix} t_start/t_end must be numeric")
 
     # Apply papercut-specific staging checks strictly to papercut_theatre shots when >=4 papercut shots exist.
     if len(papercut_shots) >= 4:
@@ -116,7 +275,7 @@ def validate_v3(data: dict, path: Path) -> dict:
         "shots": len(shots),
         "warnings": warnings,
         "errors": errors,
-        "note": "Validates pluggable multi-engine storyboard/v3 contract with engine-scoped rules.",
+        "note": "Validates pluggable multi-engine storyboard/v3 contract with engine-scoped rules and path sandboxing.",
     }
 
 

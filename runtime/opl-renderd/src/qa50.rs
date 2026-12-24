@@ -81,6 +81,46 @@ impl QaSamplePlan {
     pub fn needs_frame(&self, frame: usize) -> bool {
         self.frame_to_slots.contains_key(&frame)
     }
+
+    pub fn from_score_window(
+        score: &ScoreDoc,
+        fps: u32,
+        total_frames: usize,
+        time_offset_sec: f64,
+        window_duration: f64,
+    ) -> Self {
+        if time_offset_sec.abs() <= 1e-9 {
+            return Self::from_score(score, fps, total_frames);
+        }
+        let win_end = time_offset_sec + window_duration.max(0.05);
+        let mut local_shots = Vec::new();
+        for sh in &score.shots {
+            if sh.end > time_offset_sec + 0.02 && sh.start < win_end - 0.02 {
+                let ls = (sh.start - time_offset_sec).max(0.0);
+                let le = (sh.end - time_offset_sec).min(window_duration);
+                if le > ls + 0.02 {
+                    local_shots.push(ScoreShot {
+                        id: sh.id.clone(),
+                        start: ls,
+                        end: le,
+                    });
+                }
+            }
+        }
+        if local_shots.is_empty() && window_duration > 0.0 {
+            local_shots.push(ScoreShot {
+                id: "slice_0".into(),
+                start: 0.0,
+                end: window_duration,
+            });
+        }
+        let local_doc = ScoreDoc {
+            duration: window_duration,
+            _fps: Some(fps),
+            shots: local_shots,
+        };
+        Self::from_score(&local_doc, fps, total_frames)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,6 +205,18 @@ impl QaProfile {
             ]),
             bottom_strip_check: None,
             active_motion_threshold: 1.5,
+        }
+    }
+
+    pub fn transparent_overlay_default() -> Self {
+        Self {
+            profile_id: Some("transparent_overlay_v1".into()),
+            reference_width: 1280,
+            reference_height: 720,
+            stage_crop: [40, 40, 1240, 680],
+            zone_bounds: None,
+            bottom_strip_check: None,
+            active_motion_threshold: 0.2,
         }
     }
 

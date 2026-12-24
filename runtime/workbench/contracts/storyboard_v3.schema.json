@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "AutoCast Pluggable Multi-Engine Storyboard v3 Contract",
+  "title": "AutoCast Pluggable Multi-Engine Storyboard v3 Contract (v3.1 Compatible Extensions)",
   "type": "object",
   "additionalProperties": true,
   "required": [
@@ -25,11 +25,39 @@
     "engine_id": {
       "type": "string",
       "default": "papercut_theatre",
-      "description": "Default animation engine plugin ID for shots without engine_override."
+      "description": "Default animation engine plugin ID for shots without engine_override or visual_kind."
     },
     "style_id": {
       "type": "string",
       "description": "Requested visual style ID (advisory, open to new creative styles)."
+    },
+    "theme_preset": {
+      "type": "string",
+      "description": "Shared theme_tokens/v1 preset ID (e.g. papercut_warm, editorial_ivory, clinical_slate, midnight_cosmos; extensible)."
+    },
+    "theme_tokens": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Partial override for palette, typography, or layout design tokens."
+    },
+    "chrome_preset": {
+      "type": "string",
+      "enum": [
+        "papercut_walnut",
+        "editorial_clean",
+        "clinical_minimal",
+        "none",
+        "legacy_inset"
+      ],
+      "description": "Top-level unified stage chrome preset applied by render_hybrid_episode v3."
+    },
+    "subtitles_srt": {
+      "type": "string",
+      "description": "Path to SRT subtitle file (supports $ENV expansion)."
+    },
+    "cues_path": {
+      "type": "string",
+      "description": "Path to JSON file containing a cues[] array (e.g. score.json with text/subtext/evidence_ref)."
     },
     "aspect_ratio": {
       "type": "string",
@@ -72,10 +100,59 @@
           "heading": { "type": "string" },
           "visual_thesis": { "type": "string" },
           "visual_mechanism": { "type": "string" },
+          "visual_kind": {
+            "type": "string",
+            "description": "Semantic visual route key resolved via runtime/engines/shared/director_routing.json."
+          },
           "silent_read": { "type": "string", "minLength": 8 },
           "camera_intent": { "type": "string" },
           "engine_override": { "type": "string" },
           "style_override": { "type": "string" },
+          "scene_script": {
+            "type": "string",
+            "description": "Project-relative custom scene script (.py or .mjs), subject to fail-closed sandbox check."
+          },
+          "chrome_mode": {
+            "type": "string",
+            "enum": ["external", "legacy_inset", "none"]
+          },
+          "theme_tokens": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "overlays": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "required": ["engine_id"],
+              "properties": {
+                "engine_id": { "type": "string" },
+                "scene_script": { "type": "string" },
+                "engine_params": { "type": "object", "additionalProperties": true },
+                "z_index": { "type": "number", "default": 1 },
+                "t_offset": { "type": "number", "minimum": 0, "default": 0 },
+                "duration": { "type": "number", "exclusiveMinimum": 0 },
+                "blend": { "type": "string", "default": "normal" }
+              }
+            }
+          },
+          "transition_in": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": ["cut", "fade", "wipeleft", "slideleft", "smoothleft"]
+              },
+              "duration": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 0.5
+              }
+            }
+          },
           "engine_params": { "type": "object", "additionalProperties": true }
         }
       }

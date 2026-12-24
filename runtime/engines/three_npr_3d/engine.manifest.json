@@ -1,9 +1,9 @@
 {
   "schema": "opl.autocast.animation_engine.v1",
   "engine_id": "three_npr_3d",
-  "semver": "2.0.0",
-  "display_name": "Three.js NPR 3D 剖面卡通通用引擎",
-  "description": "WebGL Toon/Cel 着色 + 反向壳手绘描边 + 参数化模板库（optic_pathway / receptor_antagonist）+ stage_inset 剪纸舞台内嵌支持",
+  "semver": "3.0.0",
+  "display_name": "Three.js NPR 3D 可编程剖面卡通引擎",
+  "description": "可编程 WebGL Toon/Cel 着色宿主 + /sdk.mjs 薄 SDK + 内置模板库（optic_pathway / receptor_antagonist）+ 真实 RGBA Alpha 透明流 + 可选 BrowserContext 热池",
   "protocol": "raw_rgba_stream",
   "uses_skia_warm_pool": false,
   "command": ["{node}", "{engine_dir}/producer.mjs", "{config}"],
@@ -11,5 +11,5 @@
   "required_capabilities": ["node", "playwright_webgl", "ws"],
   "optional_capabilities": [],
   "qa_profile": "qa_profile.json",
-  "maturity": "production_beta"
+  "maturity": "production"
 }

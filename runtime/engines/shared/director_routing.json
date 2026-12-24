@@ -1,0 +1,11 @@
+{
+  "schema": "opl.director_routing.v1",
+  "routes": {
+    "papercut_story": ["papercut_theatre"],
+    "editorial_infographic": ["motion_editorial"],
+    "editorial_route_map": ["motion_editorial"],
+    "math_dynamics": ["manim_mechanism", "motion_editorial"],
+    "3d_cutaway": ["three_npr_3d", "motion_editorial"],
+    "soft_rig_explainer": ["soft_rig_2d", "motion_editorial"]
+  }
+}

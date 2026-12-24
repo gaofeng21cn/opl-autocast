@@ -1,0 +1,142 @@
+{
+  "schema": "opl.theme_tokens.v1",
+  "default_preset": "papercut_warm",
+  "presets": {
+    "papercut_warm": {
+      "preset_id": "papercut_warm",
+      "palette": {
+        "bg0": "#F1EFE4",
+        "bg1": "#E6E0CE",
+        "ink": "#22302B",
+        "muted": "#4B5D55",
+        "accent": "#C2593F",
+        "accent2": "#0F766E",
+        "alert": "#DC2626",
+        "card": "#FFFDF7",
+        "card_stroke": "#7A6852",
+        "bevel": "#B28559",
+        "bevel_stroke": "#7A5B3E",
+        "apron0": "#63432B",
+        "apron1": "#4C321E",
+        "badge_bg": "#2B1E14",
+        "badge_stroke": "#D4A359"
+      },
+      "typography": {
+        "font_cjk": "PingFang SC",
+        "font_latin": "Inter",
+        "font_mono": "JetBrains Mono"
+      },
+      "layout": {
+        "width": 1280,
+        "height": 720,
+        "stage_height": 556,
+        "apron_height": 164,
+        "padding_x": 42,
+        "evidence_pill_y": 606,
+        "subtitle_y": 666
+      }
+    },
+    "editorial_ivory": {
+      "preset_id": "editorial_ivory",
+      "palette": {
+        "bg0": "#F6F1E5",
+        "bg1": "#EAE0CC",
+        "ink": "#182642",
+        "muted": "#4B5B76",
+        "accent": "#D9483B",
+        "accent2": "#0369A1",
+        "alert": "#DC2626",
+        "card": "#FFFDF7",
+        "card_stroke": "#1B2A4A",
+        "bevel": "#C5B89D",
+        "bevel_stroke": "#8A7E66",
+        "apron0": "#1A263E",
+        "apron1": "#111A2D",
+        "badge_bg": "#182642",
+        "badge_stroke": "#D9B272"
+      },
+      "typography": {
+        "font_cjk": "PingFang SC",
+        "font_latin": "Inter",
+        "font_mono": "JetBrains Mono"
+      },
+      "layout": {
+        "width": 1280,
+        "height": 720,
+        "stage_height": 556,
+        "apron_height": 164,
+        "padding_x": 48,
+        "evidence_pill_y": 606,
+        "subtitle_y": 666
+      }
+    },
+    "clinical_slate": {
+      "preset_id": "clinical_slate",
+      "palette": {
+        "bg0": "#F4F7FA",
+        "bg1": "#E6ECF3",
+        "ink": "#0F1E36",
+        "muted": "#475569",
+        "accent": "#0284C7",
+        "accent2": "#0F766E",
+        "alert": "#DC2626",
+        "card": "#FFFFFF",
+        "card_stroke": "#94A3B8",
+        "bevel": "#CBD5E1",
+        "bevel_stroke": "#64748B",
+        "apron0": "#0F1F38",
+        "apron1": "#0A1528",
+        "badge_bg": "#0F2942",
+        "badge_stroke": "#38BDF8"
+      },
+      "typography": {
+        "font_cjk": "PingFang SC",
+        "font_latin": "Inter",
+        "font_mono": "JetBrains Mono"
+      },
+      "layout": {
+        "width": 1280,
+        "height": 720,
+        "stage_height": 556,
+        "apron_height": 164,
+        "padding_x": 44,
+        "evidence_pill_y": 606,
+        "subtitle_y": 666
+      }
+    },
+    "midnight_cosmos": {
+      "preset_id": "midnight_cosmos",
+      "palette": {
+        "bg0": "#0A1020",
+        "bg1": "#111C35",
+        "ink": "#F1F5F9",
+        "muted": "#94A3B8",
+        "accent": "#38BDF8",
+        "accent2": "#F59E0B",
+        "alert": "#F87171",
+        "card": "#16233B",
+        "card_stroke": "#475569",
+        "bevel": "#334155",
+        "bevel_stroke": "#64748B",
+        "apron0": "#070D19",
+        "apron1": "#050912",
+        "badge_bg": "#0F1A2E",
+        "badge_stroke": "#60A5FA"
+      },
+      "typography": {
+        "font_cjk": "PingFang SC",
+        "font_latin": "Inter",
+        "font_mono": "JetBrains Mono"
+      },
+      "layout": {
+        "width": 1280,
+        "height": 720,
+        "stage_height": 556,
+        "apron_height": 164,
+        "padding_x": 44,
+        "evidence_pill_y": 606,
+        "subtitle_y": 666
+      }
+    }
+  }
+}
