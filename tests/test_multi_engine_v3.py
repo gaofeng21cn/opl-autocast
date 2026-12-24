@@ -735,6 +735,42 @@ class MultiEngineV3Tests(unittest.TestCase):
         self.assertAlmostEqual(transitions[1]["offset_sec"], 4.0, places=5)
         self.assertAlmostEqual(transitions[2]["offset_sec"], 8.0, places=5)
 
+    def test_09_cluster_engines_union_and_aligned_sdk_headers(self) -> None:
+        import renderd_cluster_client as rcc
+        from theme_tokens import resolve_shot_engine
+
+        nodes = [
+            {"node_id": "local-mac", "max_slots": 1, "endpoints": ["127.0.0.1:18931"], "is_apple_coretext": True, "_rank": 2},
+            {"node_id": "remote-gpu", "max_slots": 2, "endpoints": ["10.0.0.8:18930"], "is_apple_coretext": False, "_rank": 1},
+        ]
+
+        def fake_probe(node):
+            if node["node_id"] == "local-mac":
+                return True, "http://127.0.0.1:18931", {"_engines": {"papercut_theatre": {"available": True}, "three_npr_3d": {"available": False}}}
+            return True, "http://10.0.0.8:18930", {"_engines": {"papercut_theatre": {"available": True}, "three_npr_3d": {"available": True}}}
+
+        with (
+            mock.patch.object(rcc, "CLUSTER_NODES", nodes),
+            mock.patch.object(rcc, "_probe_node_renderd", side_effect=fake_probe),
+        ):
+            union = rcc.probe_cluster_engines_union()
+
+        self.assertTrue(union["three_npr_3d"]["available"])
+        self.assertEqual(union["three_npr_3d"]["nodes"], ["remote-gpu"])
+        picked = resolve_shot_engine(
+            {"shot_id": "S3", "visual_kind": "3d_cutaway"},
+            root_engine_id="papercut_theatre",
+            engines_availability=union,
+        )
+        self.assertEqual(picked, "three_npr_3d")
+
+        manim_sdk = (REPO_ROOT / "runtime/engines/manim_mechanism/opl_manim_sdk.py").read_text(encoding="utf-8")
+        self.assertIn('0.38 if self.chrome_mode == "legacy_inset" else 0.52', manim_sdk)
+        three_sdk = (REPO_ROOT / "runtime/engines/three_npr_3d/sdk.mjs").read_text(encoding="utf-8")
+        self.assertIn("isLegacyInset ? 44 : 54", three_sdk)
+        self.assertIn("isLegacyInset ? 82 : 98", three_sdk)
+        self.assertIn("opts.chromeMode === 'legacy_inset' ? 124 : 132", three_sdk)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -172,16 +172,17 @@ class OplMechanismScene(Scene):
         *,
         kicker_color: str | None = None,
         title_color: str | None = None,
-        top_buff: float = 0.34,
+        top_buff: float | None = None,
         left_buff: float = 0.62,
     ) -> VGroup:
+        eff_top_buff = top_buff if top_buff is not None else (0.38 if self.chrome_mode == "legacy_inset" else 0.52)
         k_mob = self.cjk_text(
             kicker,
             font_size=16,
             color=kicker_color or self.palette.get("accent", "#C2593F"),
             weight=BOLD,
         )
-        k_mob.to_edge(UP, buff=top_buff).to_edge(LEFT, buff=left_buff)
+        k_mob.to_edge(UP, buff=eff_top_buff).to_edge(LEFT, buff=left_buff)
         t_size = 27 if self.chrome_mode == "legacy_inset" else 29
         t_mob = self.cjk_text(
             title,

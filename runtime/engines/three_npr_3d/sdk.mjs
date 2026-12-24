@@ -112,7 +112,7 @@ export function drawCallout(hctx, pos, title, sub, color, opts = {}) {
   hctx.fill();
 
   const lx = Math.max(28, Math.min(W - cardW - 24, pos.x + dx));
-  const ly = Math.max(114, Math.min(stageH - 34, pos.y + dy));
+  const ly = Math.max(opts.chromeMode === 'legacy_inset' ? 124 : 132, Math.min(stageH - 34, pos.y + dy));
   hctx.strokeStyle = color;
   hctx.lineWidth = 2.2;
   hctx.beginPath();
@@ -170,15 +170,21 @@ export function drawHeader(hctx, kicker, title, badge, tokens = {}, opts = {}) {
     hctx.fillRect(0, 0, W, 114);
   }
 
+  const layout = tokens.layout || {};
+  const isLegacyInset = chromeMode === 'legacy_inset';
+  const kickerY = Number(layout.header_kicker_y ?? (isLegacyInset ? 44 : 54));
+  const titleY = Number(layout.header_title_y ?? (isLegacyInset ? 82 : 98));
+  const badgeY = isLegacyInset ? 28 : 38;
+
   if (kicker) {
     hctx.fillStyle = pal.accent || (darkTheme ? '#60A5FA' : '#C2593F');
     hctx.font = `800 15px ${fontStack}`;
-    hctx.fillText(String(kicker), padX, 42);
+    hctx.fillText(String(kicker), padX, kickerY);
   }
   if (title) {
     hctx.fillStyle = pal.ink || (darkTheme ? '#F8FAFC' : '#22302B');
-    hctx.font = `900 ${chromeMode === 'legacy_inset' ? 28 : 31}px ${fontStack}`;
-    hctx.fillText(String(title), padX, 80, W - padX * 2 - (badge ? 290 : 0));
+    hctx.font = `900 ${isLegacyInset ? 28 : 31}px ${fontStack}`;
+    hctx.fillText(String(title), padX, titleY, W - padX * 2 - (badge ? 290 : 0));
   }
   const badgeText = typeof badge === 'string' ? badge : (badge?.text || '');
   const badgeCol = (typeof badge === 'object' && badge?.color) || opts.badgeColor || pal.accent2 || '#0284C7';
@@ -188,14 +194,14 @@ export function drawHeader(hctx, kicker, title, badge, tokens = {}, opts = {}) {
     hctx.strokeStyle = badgeCol;
     hctx.lineWidth = 2.4;
     hctx.beginPath();
-    hctx.roundRect(W - 312, 28, 268, 50, 10);
+    hctx.roundRect(W - 312, badgeY, 268, 50, 10);
     hctx.fill();
     hctx.stroke();
     hctx.fillStyle = badgeCol;
     hctx.font = `800 17px ${fontStack}`;
     hctx.textAlign = 'center';
     hctx.textBaseline = 'middle';
-    hctx.fillText(String(badgeText), W - 178, 53, 248);
+    hctx.fillText(String(badgeText), W - 178, badgeY + 25, 248);
     hctx.restore();
   }
   hctx.restore();

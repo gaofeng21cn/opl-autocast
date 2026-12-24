@@ -236,6 +236,38 @@ def get_cached_node_engines(node_id: str, rd_caps: dict[str, Any] | None = None)
         return dict(_RENDERD_ENGINES_CACHE.get(node_id) or {})
 
 
+def probe_cluster_engines_union() -> dict[str, dict[str, Any]]:
+    """Aggregate `/healthz` `engines` availability across all online cluster nodes.
+
+    An engine is marked `available: True` if ANY online node reports it available,
+    preventing unnecessary `visual_kind` downgrade when only a remote node hosts an engine.
+    """
+    union: dict[str, dict[str, Any]] = {}
+    for node in CLUSTER_NODES:
+        nid = node["node_id"]
+        ok_h, _rd_url, rd_caps = _probe_node_renderd(node)
+        if not ok_h:
+            continue
+        eng_map = get_cached_node_engines(nid, rd_caps)
+        for eid, info in eng_map.items():
+            if not isinstance(info, dict):
+                continue
+            prev = union.get(eid)
+            is_avail = bool(info.get("available") is True)
+            if prev is None:
+                entry = dict(info)
+                entry["available"] = is_avail
+                entry["nodes"] = [nid] if is_avail else []
+                union[eid] = entry
+            else:
+                if is_avail:
+                    prev["available"] = True
+                    nodes_list = prev.setdefault("nodes", [])
+                    if nid not in nodes_list:
+                        nodes_list.append(nid)
+    return union
+
+
 def node_supports_engine_request(
     node_id: str,
     rd_caps: dict[str, Any],

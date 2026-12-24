@@ -709,7 +709,12 @@ def render_hybrid_episode(
     src_vid_path = Path(src_vid_raw) if src_vid_raw and Path(src_vid_raw).is_file() else None
 
     local_registry = discover_engines(probe_runtime=True)
-    avail_engines = probe_renderd_engines(renderd_url) if dispatch_mode == "local" else None
+    if dispatch_mode == "local":
+        avail_engines = probe_renderd_engines(renderd_url)
+    else:
+        import renderd_cluster_client as _rcc_probe
+
+        avail_engines = _rcc_probe.probe_cluster_engines_union() or None
     if not avail_engines:
         avail_engines = local_registry
     routes = load_director_routing()
