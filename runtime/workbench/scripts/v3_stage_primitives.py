@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import struct
 import sys
+import threading
 import time
 import uuid
 from typing import Any, Callable
@@ -185,18 +186,308 @@ def _normalize_segments(episode_spec: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+RULE195_VALIDATOR_VER = "rule195-validator/v1"
+_RULE195_DISCOVERY_TTL_SEC = 5.0
+_AUDIT_CLAUSE_SPLIT_RE = re.compile(r"[。！？!?\n]+")
+_DEFAULT_PROHIBITED_SHA256 = _canonical_sha256(_DEFAULT_PROHIBITED_TERMS)
+_STAGE_CACHE_LOCK = threading.Lock()
+_RULE195_PACK_FILE_CACHE: dict[str, tuple[int, int, tuple[int, ...], str, str, dict[str, Any]]] = {}
+_RULE195_PACK_DISCOVERY_CACHE: dict[tuple[str, str], tuple[float, tuple[int, int] | None, tuple[Path | None, str, str, dict[str, Any]]]] = {}
+_RULE195_COMPILED_AUDIT_CACHE: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+_DOMAIN_PACK_CACHE: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
+
+
+def _reset_rule195_caches_for_tests() -> None:
+    with _STAGE_CACHE_LOCK:
+        _RULE195_PACK_FILE_CACHE.clear()
+        _RULE195_PACK_DISCOVERY_CACHE.clear()
+        _RULE195_COMPILED_AUDIT_CACHE.clear()
+        _DOMAIN_PACK_CACHE.clear()
+
+
+def _parse_policy_version_key(ver_str: Any) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver_str or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _get_cached_rule195_file_entry(cand: Path) -> tuple[tuple[int, ...], str, str, dict[str, Any]] | None:
+    try:
+        st = cand.stat()
+    except OSError:
+        return None
+    key = str(cand)
+    with _STAGE_CACHE_LOCK:
+        hit = _RULE195_PACK_FILE_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            return (hit[2], hit[3], hit[4], hit[5])
+    try:
+        raw = cand.read_bytes()
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    ver = str(doc.get("version") or "")
+    ver_key = _parse_policy_version_key(ver)
+    sha = hashlib.sha256(raw).hexdigest()
+    with _STAGE_CACHE_LOCK:
+        if len(_RULE195_PACK_FILE_CACHE) > 64:
+            _RULE195_PACK_FILE_CACHE.clear()
+        _RULE195_PACK_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, ver_key, sha, ver, doc)
+    return (ver_key, sha, ver, doc)
+
+
+def _discover_active_rule195_pack(domain_pack: dict[str, Any] | None = None) -> tuple[Path | None, str, str, dict[str, Any]]:
+    now_m = time.monotonic()
+    env_p = os.environ.get("OPL_RULE195_PACK_PATH", "").strip()
+    dp_comp = str((domain_pack or {}).get("resolved_compliance_pack_path") or (domain_pack or {}).get("compliance_pack_path") or "").strip()
+    cache_key = (env_p, dp_comp)
+    with _STAGE_CACHE_LOCK:
+        hit = _RULE195_PACK_DISCOVERY_CACHE.get(cache_key)
+    if hit is not None and now_m < hit[0]:
+        cached_sig, cached_res = hit[1], hit[2]
+        cached_p = cached_res[0]
+        if cached_p is None:
+            return cached_res
+        try:
+            st = cached_p.stat()
+            if (st.st_mtime_ns, st.st_size) == cached_sig:
+                return cached_res
+        except OSError:
+            pass
+
+    if env_p:
+        cand_env = Path(env_p).expanduser()
+        ent_env = _get_cached_rule195_file_entry(cand_env)
+        if ent_env is not None:
+            _vk, sha_e, ver_e, doc_e = ent_env
+            res_env = (cand_env, sha_e, ver_e or "custom", doc_e)
+            try:
+                est = cand_env.stat()
+                with _STAGE_CACHE_LOCK:
+                    _RULE195_PACK_DISCOVERY_CACHE[cache_key] = (now_m + _RULE195_DISCOVERY_TTL_SEC, (est.st_mtime_ns, est.st_size), res_env)
+            except OSError:
+                pass
+            return res_env
+
+    candidates: list[Path] = []
+    if dp_comp:
+        candidates.append(Path(dp_comp).expanduser())
+    repo_root = SCRIPT_DIR.parents[2]
+    candidates.append(repo_root / "compliance_packs" / "xiaohongshu_rule195.json")
+    candidates.append(repo_root.parent / "app" / "rednote-steward" / "compliance_packs" / "xiaohongshu_rule195.json")
+    scored: list[tuple[tuple[int, ...], Path, str, str, dict[str, Any]]] = []
+    seen_paths: set[str] = set()
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            key_p = str(cand.resolve())
+        except OSError:
+            key_p = str(cand)
+        if key_p in seen_paths:
+            continue
+        seen_paths.add(key_p)
+        ent = _get_cached_rule195_file_entry(cand)
+        if ent is not None:
+            vk, sha, ver, doc = ent
+            scored.append((vk, cand, sha, ver, doc))
+    if scored:
+        scored.sort(key=lambda item: item[0])
+        _, best_p, best_sha, best_ver, best_doc = scored[-1]
+        res_best = (best_p, best_sha, best_ver, best_doc)
+        best_sig: tuple[int, int] | None = None
+        try:
+            bst = best_p.stat()
+            best_sig = (bst.st_mtime_ns, bst.st_size)
+        except OSError:
+            pass
+        with _STAGE_CACHE_LOCK:
+            if len(_RULE195_PACK_DISCOVERY_CACHE) > 64:
+                _RULE195_PACK_DISCOVERY_CACHE.clear()
+            _RULE195_PACK_DISCOVERY_CACHE[cache_key] = (now_m + _RULE195_DISCOVERY_TTL_SEC, best_sig, res_best)
+        return res_best
+    res_fb: tuple[Path | None, str, str, dict[str, Any]] = (None, _DEFAULT_PROHIBITED_SHA256, "builtin-fallback", {})
+    with _STAGE_CACHE_LOCK:
+        if len(_RULE195_PACK_DISCOVERY_CACHE) > 64:
+            _RULE195_PACK_DISCOVERY_CACHE.clear()
+        _RULE195_PACK_DISCOVERY_CACHE[cache_key] = (now_m + _RULE195_DISCOVERY_TTL_SEC, None, res_fb)
+    return res_fb
+
+
+def _get_compiled_rule195_audit_plan(
+    pack_doc: dict[str, Any],
+    extra_terms: tuple[str, ...],
+    *,
+    cache_tag: str = "",
+) -> dict[str, Any]:
+    eff_tag = cache_tag or (_canonical_sha256(pack_doc) if pack_doc else "empty")
+    ck = (eff_tag, extra_terms)
+    with _STAGE_CACHE_LOCK:
+        hit = _RULE195_COMPILED_AUDIT_CACHE.get(ck)
+        if hit is not None:
+            return hit
+    terms: list[str] = list(extra_terms)
+    for k in ("hard_prohibited_terms", "prohibited_terms"):
+        raw_t = pack_doc.get(k)
+        if isinstance(raw_t, list):
+            terms.extend(str(x) for x in raw_t if str(x).strip())
+    r195 = pack_doc.get("shared_rule195_rules")
+    if not terms and not isinstance(r195, dict):
+        terms.extend(_DEFAULT_PROHIBITED_TERMS)
+
+    inhalant_re: re.Pattern[str] | None = None
+    ctrl_re: re.Pattern[str] | None = None
+    rec_re: re.Pattern[str] | None = None
+    sup_re: re.Pattern[str] | None = None
+    pre_re: re.Pattern[str] | None = None
+    suf_re: re.Pattern[str] | None = None
+    direct_res: list[re.Pattern[str]] = []
+    if isinstance(r195, dict):
+        inh = r195.get("inhalant_slang")
+        if isinstance(inh, dict) and inh.get("pattern"):
+            fl_i = re.IGNORECASE if "i" in str(inh.get("flags") or "").lower() else 0
+            inhalant_re = re.compile(str(inh["pattern"]), fl_i)
+        ctrl = r195.get("controlled_substance")
+        rec = r195.get("recreational_abuse")
+        if isinstance(ctrl, dict) and isinstance(rec, dict) and ctrl.get("pattern") and rec.get("pattern"):
+            fl_c = re.IGNORECASE if "i" in str(ctrl.get("flags") or "").lower() else 0
+            fl_r = re.IGNORECASE if "i" in str(rec.get("flags") or "").lower() else 0
+            ctrl_re = re.compile(str(ctrl["pattern"]), fl_c)
+            rec_re = re.compile(str(rec["pattern"]), fl_r)
+        sup = r195.get("medical_superlative")
+        if isinstance(sup, dict) and sup.get("pattern"):
+            fl_s = re.IGNORECASE if "i" in str(sup.get("flags") or "").lower() else 0
+            sup_re = re.compile(str(sup["pattern"]), fl_s)
+            pre_re = re.compile(str(sup.get("debunk_prefix_pattern") or "^$"))
+            suf_re = re.compile(str(sup.get("debunk_suffix_pattern") or "^$"))
+        for dr in r195.get("direct_rules") or []:
+            if isinstance(dr, dict) and dr.get("pattern"):
+                fl_d = re.IGNORECASE if "i" in str(dr.get("flags") or "").lower() else 0
+                direct_res.append(re.compile(str(dr["pattern"]), fl_d))
+
+    plan = {
+        "terms": tuple(dict.fromkeys(t for t in terms if t)),
+        "inhalant_re": inhalant_re,
+        "ctrl_re": ctrl_re,
+        "rec_re": rec_re,
+        "sup_re": sup_re,
+        "pre_re": pre_re,
+        "suf_re": suf_re,
+        "direct_res": tuple(direct_res),
+    }
+    with _STAGE_CACHE_LOCK:
+        if len(_RULE195_COMPILED_AUDIT_CACHE) > 64:
+            _RULE195_COMPILED_AUDIT_CACHE.clear()
+        _RULE195_COMPILED_AUDIT_CACHE[ck] = plan
+    return plan
+
+
+def _audit_rule195_pack_violations(
+    text: str,
+    pack_doc: dict[str, Any],
+    extra_terms: tuple[str, ...] = (),
+    *,
+    cache_tag: str = "",
+) -> list[str]:
+    cleaned = _strip_tts_annotations(str(text or ""))
+    if not cleaned.strip():
+        return []
+    plan = _get_compiled_rule195_audit_plan(pack_doc, extra_terms, cache_tag=cache_tag)
+    hits: list[str] = []
+    seen: set[str] = set()
+    for term in plan["terms"]:
+        if term in cleaned and term not in seen:
+            seen.add(term)
+            hits.append(term)
+    inh_re = plan["inhalant_re"]
+    if inh_re is not None:
+        for m in inh_re.finditer(cleaned):
+            tok = m.group(0)
+            if tok not in seen:
+                seen.add(tok)
+                hits.append(tok)
+    c_re = plan["ctrl_re"]
+    r_re = plan["rec_re"]
+    if c_re is not None and r_re is not None:
+        for clause in _AUDIT_CLAUSE_SPLIT_RE.split(cleaned):
+            cm = c_re.search(clause)
+            if cm and r_re.search(clause) and cm.group(0) not in seen:
+                seen.add(cm.group(0))
+                hits.append(cm.group(0))
+    s_re = plan["sup_re"]
+    if s_re is not None:
+        pre_re = plan["pre_re"]
+        suf_re = plan["suf_re"]
+        for m in s_re.finditer(cleaned):
+            prefix = cleaned[max(0, m.start() - 22) : m.start()]
+            suffix = cleaned[m.end() : min(len(cleaned), m.end() + 14)]
+            if not pre_re.search(prefix) and not suf_re.search(suffix) and m.group(0) not in seen:
+                seen.add(m.group(0))
+                hits.append(m.group(0))
+    for d_re in plan["direct_res"]:
+        for m in d_re.finditer(cleaned):
+            if m.group(0) not in seen:
+                seen.add(m.group(0))
+                hits.append(m.group(0))
+    return hits
+
+
+def compute_compliance_digest(
+    *,
+    policy_sha256: str,
+    title: str,
+    xhs_title: str,
+    evaluated_files_sha256: dict[str, str],
+    validator_ver: str = RULE195_VALIDATOR_VER,
+) -> str:
+    payload = {
+        "policy_sha256": str(policy_sha256 or ""),
+        "validator_ver": str(validator_ver or RULE195_VALIDATOR_VER),
+        "titles": {
+            "title": str(title or ""),
+            "xhs_title": str(xhs_title or ""),
+        },
+        "files": {str(k): str(v) for k, v in sorted((evaluated_files_sha256 or {}).items())},
+    }
+    return "v3:comp:" + _canonical_sha256(payload)[:32]
+
+
 def _load_compliance_prohibited_terms(domain_pack: dict[str, Any] | None) -> tuple[str, ...]:
     if domain_pack:
         comp_p = domain_pack.get("resolved_compliance_pack_path") or domain_pack.get("compliance_pack_path")
-        if comp_p and Path(comp_p).is_file():
-            try:
-                doc = json.loads(Path(comp_p).read_text(encoding="utf-8"))
+        if comp_p:
+            ent = _get_cached_rule195_file_entry(Path(comp_p))
+            if ent is not None:
+                doc = ent[3]
                 terms = doc.get("hard_prohibited_terms") or doc.get("prohibited_terms") or []
                 if isinstance(terms, list) and terms:
                     return tuple(str(t) for t in terms if str(t).strip())
-            except Exception:
-                pass
     return _DEFAULT_PROHIBITED_TERMS
+
+
+def _load_domain_pack_cached(pack_ref: str | Path | dict[str, Any] | None) -> dict[str, Any] | None:
+    if not pack_ref:
+        return None
+    if isinstance(pack_ref, dict):
+        return _dp.load_domain_pack(pack_ref)
+    now_m = time.monotonic()
+    ck = (
+        str(pack_ref),
+        os.environ.get("OPL_DOMAIN_PACK", "").strip(),
+        os.environ.get("OPL_DOMAIN_PACK_PATH", "").strip(),
+        os.environ.get("OPL_PACKAGE_ROOTS_JSON", "").strip(),
+    )
+    with _STAGE_CACHE_LOCK:
+        hit = _DOMAIN_PACK_CACHE.get(ck)
+        if hit is not None and now_m < hit[0]:
+            return hit[1]
+    loaded = _dp.load_domain_pack(pack_ref)
+    with _STAGE_CACHE_LOCK:
+        if len(_DOMAIN_PACK_CACHE) > 64:
+            _DOMAIN_PACK_CACHE.clear()
+        _DOMAIN_PACK_CACHE[ck] = (now_m + _RULE195_DISCOVERY_TTL_SEC, loaded)
+    return loaded
 
 
 def compile_effective_digest(
@@ -207,9 +498,12 @@ def compile_effective_digest(
     lexicon: dict[str, str] | None = None,
     typo_map: dict[str, str] | None = None,
     target_sub_engines: dict[str, str] | None = None,
+    policy_sha256: str | None = None,
+    evaluated_files_sha256: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Contract A `compile_effective_digest(episode_spec, stage?, domain_pack?) -> DigestResult`."""
-    resolved_pack = _dp.load_domain_pack(domain_pack or episode_spec.get("domain_pack_id") or None) if (domain_pack or episode_spec.get("domain_pack_id")) else None
+    raw_dp_ref = domain_pack or episode_spec.get("domain_pack_id") or None
+    resolved_pack = _load_domain_pack_cached(raw_dp_ref) if raw_dp_ref else None
     raw_sub = target_sub_engines if target_sub_engines is not None else episode_spec.get("target_sub_engines")
     eff_sub = {str(k): str(v).strip() for k, v in raw_sub.items() if str(k).strip() and str(v).strip()} if isinstance(raw_sub, dict) else {}
     segments = _normalize_segments(episode_spec)
@@ -341,12 +635,32 @@ def compile_effective_digest(
             full_subtitle,
         ]
     )
-    prohibited_terms = tuple(episode_spec.get("prohibited_terms") or _load_compliance_prohibited_terms(resolved_pack))
-    violations = [term for term in prohibited_terms if term and term in combined_surface]
+    _, active_policy_sha, active_policy_rev, active_pack_doc = _discover_active_rule195_pack(resolved_pack)
+    explicit_terms = tuple(str(t) for t in (episode_spec.get("prohibited_terms") or ()) if str(t).strip())
+    if not explicit_terms and not active_pack_doc:
+        explicit_terms = _load_compliance_prohibited_terms(resolved_pack)
+    violations = _audit_rule195_pack_violations(
+        combined_surface,
+        active_pack_doc,
+        extra_terms=explicit_terms,
+        cache_tag=active_policy_sha,
+    )
     compliance_ok = 0 if violations else 1
-    compliance_digest = "v3:compliance:" + _canonical_sha256(
-        {"surface_sha": _canonical_sha256(combined_surface), "violations": violations}
-    )[:24]
+    eff_policy_sha = str(policy_sha256 or episode_spec.get("policy_sha256") or active_policy_sha)
+    raw_eval_files = evaluated_files_sha256 if evaluated_files_sha256 is not None else episode_spec.get("evaluated_files_sha256")
+    if isinstance(raw_eval_files, dict) and raw_eval_files:
+        eff_eval_files = {str(k): str(v) for k, v in sorted(raw_eval_files.items())}
+    else:
+        eff_eval_files = {
+            "virtual_copy_sha256": _canonical_sha256(str(episode_spec.get("copy_text") or "")),
+            "virtual_subtitle_sha256": _canonical_sha256(full_subtitle),
+        }
+    compliance_digest = compute_compliance_digest(
+        policy_sha256=eff_policy_sha,
+        title=str(episode_spec.get("title") or ""),
+        xhs_title=str(episode_spec.get("xhs_title") or ""),
+        evaluated_files_sha256=eff_eval_files,
+    )
 
     stage_digests = {
         "audio": audio_digest,
@@ -371,6 +685,8 @@ def compile_effective_digest(
         "matched_typo_count": len(matched_typos),
         "compliance_ok": compliance_ok,
         "compliance_digest": compliance_digest,
+        "compliance_policy_sha256": eff_policy_sha,
+        "compliance_policy_rev": active_policy_rev,
         "compliance_violations": violations,
     }
     if stage is not None:

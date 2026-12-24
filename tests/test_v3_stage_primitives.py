@@ -89,6 +89,78 @@ class TestV3StagePrimitives(unittest.TestCase):
             with self.assertRaises(v3p.StageInvariantError):
                 v3p.verify_stage_invariants("cover", bad_cov)
 
+    def test_v32_policy_digest_lineage_keeps_media_stage_digests_orthogonal(self) -> None:
+        ep = self._sample_spec("现代麻醉安全与脉搏血氧监测")
+        ep["xhs_title"] = "现代麻醉监测演进"
+        d1 = v3p.compile_effective_digest(
+            ep,
+            policy_sha256="a" * 64,
+            evaluated_files_sha256={"小红书文案.txt": "1" * 64, "subtitles.srt": "2" * 64},
+        )
+        d2 = v3p.compile_effective_digest(
+            ep,
+            policy_sha256="b" * 64,
+            evaluated_files_sha256={"小红书文案.txt": "1" * 64, "subtitles.srt": "2" * 64},
+        )
+        self.assertTrue(d1["compliance_digest"].startswith("v3:comp:"))
+        self.assertEqual(len(d1["compliance_digest"]), len("v3:comp:") + 32)
+        self.assertNotEqual(d1["compliance_digest"], d2["compliance_digest"])
+        # Policy pack upgrade must NEVER invalidate audio/srt/video/cover stage digests!
+        self.assertEqual(d1["stage_digests"], d2["stage_digests"])
+
+        bad_ep = self._sample_spec("早期集市吸笑气的危险示范")
+        d_bad = v3p.compile_effective_digest(bad_ep)
+        self.assertEqual(d_bad["compliance_ok"], 0)
+        self.assertIn("笑气", d_bad["compliance_violations"])
+
+    def test_v32b_rule195_pack_cache_and_precompiled_regex_hot_path(self) -> None:
+        import json as _json
+        import os as _os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            pack_p = Path(td) / "xiaohongshu_rule195.json"
+            pack_p.write_text(
+                _json.dumps(
+                    {
+                        "version": "2026.12.24-rev1.7",
+                        "prohibited_terms": ["测试禁词Alpha"],
+                        "shared_rule195_rules": {
+                            "inhalant_slang": {"pattern": "笑气", "flags": "g"},
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            v3p._reset_rule195_caches_for_tests()
+            ep = self._sample_spec("严谨循证科普无违规")
+            with mock.patch.dict(_os.environ, {"OPL_RULE195_PACK_PATH": str(pack_p)}, clear=False):
+                d1 = v3p.compile_effective_digest(ep)
+                self.assertEqual(d1["compliance_policy_rev"], "2026.12.24-rev1.7")
+                self.assertEqual(d1["compliance_ok"], 1)
+                with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("unexpected disk read_bytes")):
+                    for _ in range(25):
+                        dn = v3p.compile_effective_digest(ep)
+                        self.assertEqual(dn["compliance_digest"], d1["compliance_digest"])
+                pack_p.write_text(
+                    _json.dumps(
+                        {
+                            "version": "2026.12.25-rev1.8",
+                            "prohibited_terms": ["循证科普", "扩充字节避免同长"],
+                            "shared_rule195_rules": {
+                                "inhalant_slang": {"pattern": "笑气", "flags": "g"},
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                d2 = v3p.compile_effective_digest(ep)
+                self.assertEqual(d2["compliance_policy_rev"], "2026.12.25-rev1.8")
+                self.assertEqual(d2["compliance_ok"], 0)
+            v3p._reset_rule195_caches_for_tests()
+
 
 if __name__ == "__main__":
     unittest.main()
