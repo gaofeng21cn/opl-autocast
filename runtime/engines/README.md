@@ -6,6 +6,8 @@ Every subdirectory containing `engine.manifest.json` is auto-discovered by both:
 
 External independent engine repositories can also be mounted without modifying core code via `OPL_ENGINE_PLUGIN_PATHS=/path/to/plugins_a:/path/to/plugins_b`.
 
+For the authoritative `v3.0` evolution contract (custom scene script hosting, thin SDKs, `theme_tokens/v1`, unified stage chrome & Alpha compositor, `time_offset_sec` slicing, and cluster parallel dispatch), see [../../docs/MULTI_ENGINE_ANIMATION_ARCHITECTURE_SSOT.md](../../docs/MULTI_ENGINE_ANIMATION_ARCHITECTURE_SSOT.md).
+
 ## Two Universal Protocols
 
 1. **`raw_rgba_stream`**: Producer prints strictly `[u32le frameIndex][W*H*4 RGBA bytes]` to `stdout` (logs to `stderr`). Piped straight into `opl-renderd`'s 4-slot double buffer -> parameterized inline `Qa50Accumulator` -> hardware encoder (`h264_videotoolbox` / `hevc_nvenc`).
