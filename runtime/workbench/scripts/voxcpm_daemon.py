@@ -93,7 +93,7 @@ def _encode_wav_to_flac_bytes(wav_path: pathlib.Path) -> bytes:
     return buf.getvalue()
 
 
-APP = FastAPI(title="opl-voxcpm-daemon", version="1.6.0")
+APP = FastAPI(title="opl-voxcpm-daemon", version="1.7.0")
 _GPU_TELEMETRY_LOCK = threading.Lock()
 _GPU_TELEMETRY_CACHE: dict[str, Any] = {"ts": 0.0, "owned": frozenset(), "data": None}
 _HOST_VITALS_LOCK = threading.Lock()
@@ -349,6 +349,40 @@ def _query_host_vitals(*, min_interval_sec: float = 20.0) -> dict[str, Any]:
     return out
 
 
+def _expand_owned_with_descendants(owned_pids: set[int]) -> set[int]:
+    """Include child GPU engine processes (e.g. `nanovllm_voxcpm` spawned worker) in `owned_pids`."""
+    if not owned_pids:
+        return set()
+    expanded = set(owned_pids)
+    proc_dir = pathlib.Path("/proc")
+    if proc_dir.is_dir():
+        children_by_ppid: dict[int, list[int]] = {}
+        try:
+            for entry in os.scandir(proc_dir):
+                if not entry.name.isdigit():
+                    continue
+                pid_i = int(entry.name)
+                try:
+                    stat_txt = (proc_dir / entry.name / "stat").read_text(encoding="utf-8", errors="ignore")
+                    rparen = stat_txt.rfind(")")
+                    if rparen > 0:
+                        fields = stat_txt[rparen + 2 :].split()
+                        if len(fields) >= 2 and fields[1].isdigit():
+                            children_by_ppid.setdefault(int(fields[1]), []).append(pid_i)
+                except OSError:
+                    continue
+            frontier = list(owned_pids)
+            while frontier:
+                cur = frontier.pop()
+                for ch in children_by_ppid.get(cur, ()):
+                    if ch not in expanded:
+                        expanded.add(ch)
+                        frontier.append(ch)
+        except OSError:
+            pass
+    return expanded
+
+
 def _query_gpu_telemetry(device: str, owned_pids: set[int], *, min_interval_sec: float = 25.0) -> dict[str, Any]:
     if device == "mps":
         vitals = _query_host_vitals(min_interval_sec=min_interval_sec)
@@ -372,11 +406,12 @@ def _query_gpu_telemetry(device: str, owned_pids: set[int], *, min_interval_sec:
         }
 
     now_m = time.monotonic()
-    owned_key = frozenset(owned_pids)
+    owned_tree = _expand_owned_with_descendants(owned_pids)
+    owned_key = frozenset(owned_tree)
     with _GPU_TELEMETRY_LOCK:
         cached = _GPU_TELEMETRY_CACHE.get("data")
         age = now_m - float(_GPU_TELEMETRY_CACHE.get("ts") or 0.0)
-        eff_ttl = min_interval_sec if owned_pids else max(min_interval_sec, 45.0)
+        eff_ttl = min_interval_sec if owned_tree else max(min_interval_sec, 45.0)
         if isinstance(cached, dict) and age < eff_ttl and _GPU_TELEMETRY_CACHE.get("owned") == owned_key:
             return dict(cached)
     info: dict[str, Any] = {
@@ -431,7 +466,7 @@ def _query_gpu_telemetry(device: str, owned_pids: set[int], *, min_interval_sec:
                     continue
                 pid = int(cols[0])
                 mem = int(float(cols[1])) if cols[1].replace(".", "", 1).isdigit() else 0
-                if pid in owned_pids:
+                if pid in owned_tree:
                     worker_mib += mem
                 else:
                     foreign_mib += mem
@@ -447,14 +482,42 @@ def _query_gpu_telemetry(device: str, owned_pids: set[int], *, min_interval_sec:
 
 
 class WorkerSlot:
-    def __init__(self, slot_id: int, proc: subprocess.Popen[str], manifest_sha256: str = "") -> None:
+    """Single persistent `voxcpm_worker.py --daemon-worker` subprocess supporting async `req_id` stream multiplexing."""
+
+    def __init__(
+        self,
+        slot_id: int,
+        proc: subprocess.Popen[str],
+        manifest_sha256: str = "",
+        *,
+        max_streams: int = 1,
+    ) -> None:
         self.slot_id = slot_id
         self.proc = proc
         self.manifest_sha256 = manifest_sha256
-        self.busy = False
+        self.max_streams = max(1, int(max_streams))
+        self.inflight = 0
+        self.draining = False
+        self.initializing = False
         self.last_used = time.monotonic()
         self.ready_info: dict[str, Any] = {}
         self.io_lock = threading.Lock()
+        self._router_lock = threading.Lock()
+        self._pending: dict[str, queue.Queue[dict[str, Any] | BaseException]] = {}
+        self._reader_started = False
+        self._reader_thread: threading.Thread | None = None
+
+    @property
+    def busy(self) -> bool:
+        return self.inflight > 0
+
+    @busy.setter
+    def busy(self, val: bool) -> None:
+        if val:
+            if self.inflight <= 0:
+                self.inflight = 1
+        else:
+            self.inflight = 0
 
     @property
     def pid(self) -> int:
@@ -463,38 +526,97 @@ class WorkerSlot:
     def alive(self) -> bool:
         return self.proc.poll() is None
 
-    def send_and_recv(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
-        with self.io_lock:
-            if not self.alive() or self.proc.stdin is None or self.proc.stdout is None:
-                raise RuntimeError(f"worker slot {self.slot_id} dead")
-            self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            self.proc.stdin.flush()
-            res_q: queue.Queue[str | None] = queue.Queue(maxsize=1)
+    def start_stdout_router(self) -> None:
+        with self._router_lock:
+            if self._reader_started:
+                return
+            self._reader_started = True
+            self._reader_thread = threading.Thread(
+                target=self._stdout_router_loop,
+                name=f"voxcpm-slot-{self.slot_id}-router",
+                daemon=True,
+            )
+            self._reader_thread.start()
 
-            def _reader() -> None:
-                try:
-                    line = self.proc.stdout.readline()  # type: ignore[union-attr]
-                    res_q.put(line)
-                except Exception:
-                    res_q.put(None)
-
-            th = threading.Thread(target=_reader, daemon=True)
-            th.start()
+    def _stdout_router_loop(self) -> None:
+        stdout = self.proc.stdout
+        if stdout is None:
+            return
+        while True:
             try:
-                line = res_q.get(timeout=timeout)
+                line = stdout.readline()
+            except Exception as exc:
+                self._fail_all_pending(RuntimeError(f"worker slot {self.slot_id} stdout read error: {exc!r}"))
+                return
+            if not line:
+                self._fail_all_pending(RuntimeError(f"worker slot {self.slot_id} EOF"))
+                return
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                doc = json.loads(raw)
+            except Exception as exc:
+                print(f"[voxcpm-daemon slot-{self.slot_id}] bad worker JSON frame: {exc!r}", flush=True)
+                continue
+            rid = str(doc.get("req_id") or "")
+            wait_q: queue.Queue[dict[str, Any] | BaseException] | None = None
+            with self._router_lock:
+                if rid and rid in self._pending:
+                    wait_q = self._pending.pop(rid)
+                elif not rid and len(self._pending) == 1:
+                    # Backwards-compatible routing for legacy single-stream test mocks omitting `req_id`.
+                    _sole_k, wait_q = next(iter(self._pending.items()))
+                    self._pending.pop(_sole_k, None)
+            if wait_q is not None:
+                wait_q.put(doc)
+
+    def _fail_all_pending(self, err: BaseException) -> None:
+        with self._router_lock:
+            waiters = list(self._pending.values())
+            self._pending.clear()
+        for wq in waiters:
+            try:
+                wq.put_nowait(err)
+            except queue.Full:
+                pass
+
+    def send_and_recv(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if not self.alive() or self.proc.stdin is None or self.proc.stdout is None:
+            raise RuntimeError(f"worker slot {self.slot_id} dead")
+        self.start_stdout_router()
+        req_id = str(payload.get("req_id") or uuid.uuid4().hex[:12])
+        wire_payload = dict(payload)
+        wire_payload["req_id"] = req_id
+        res_q: queue.Queue[dict[str, Any] | BaseException] = queue.Queue(maxsize=1)
+        with self._router_lock:
+            self._pending[req_id] = res_q
+        try:
+            encoded = json.dumps(wire_payload, ensure_ascii=False) + "\n"
+            with self.io_lock:
+                if not self.alive() or self.proc.stdin is None:
+                    raise RuntimeError(f"worker slot {self.slot_id} dead")
+                self.proc.stdin.write(encoded)
+                self.proc.stdin.flush()
+            try:
+                res = res_q.get(timeout=timeout)
             except queue.Empty as exc:
                 raise TimeoutError(f"worker slot {self.slot_id} timed out after {timeout:.0f}s") from exc
-            if not line:
-                raise RuntimeError(f"worker slot {self.slot_id} EOF")
-            return json.loads(line)
+            if isinstance(res, BaseException):
+                raise res
+            return res
+        finally:
+            with self._router_lock:
+                self._pending.pop(req_id, None)
 
     def terminate(self, grace_sec: float = 2.5) -> None:
         if not self.alive():
             return
         try:
-            if self.proc.stdin and not self.proc.stdin.closed:
-                self.proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
-                self.proc.stdin.flush()
+            with self.io_lock:
+                if self.proc.stdin and not self.proc.stdin.closed:
+                    self.proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
+                    self.proc.stdin.flush()
         except Exception:
             pass
         try:
@@ -538,10 +660,13 @@ class WorkerPool:
         device: str = "cuda",
         requested_backend: str = "auto",
         max_workers: int,
+        streams_per_worker: int = 0,
         optimize: bool,
         nice_increment: int = 0,
         idle_unload_sec: float,
         max_temp_c: int,
+        soft_throttle_temp_c: int = 79,
+        soft_resume_temp_c: int = 74,
         yield_foreign_vram_mib: int,
         reject_foreign_vram_mib: int,
         runs_ttl_hours: float = 24.0,
@@ -562,10 +687,19 @@ class WorkerPool:
             _tts_backends.resolve_effective_tts_backend(requested_backend, device=self.device, probe=self.tts_probe)
         )
         self.max_workers = max(1, int(max_workers))
+        auto_streams = (
+            2
+            if (self.device.startswith("cuda") and self.effective_backend in ("nano_vllm", "vllm_omni", "openai_compat"))
+            else 1
+        )
+        self.streams_per_worker = max(1, int(streams_per_worker)) if int(streams_per_worker) > 0 else auto_streams
         self.optimize = False if device == "mps" else bool(optimize)
         self.nice_increment = int(nice_increment)
         self.idle_unload_sec = float(idle_unload_sec)
         self.max_temp_c = int(max_temp_c)
+        self.soft_throttle_temp_c = int(soft_throttle_temp_c)
+        self.soft_resume_temp_c = min(int(soft_resume_temp_c), self.soft_throttle_temp_c - 1)
+        self._thermal_throttled = False
         self.yield_foreign_vram_mib = int(yield_foreign_vram_mib)
         self.reject_foreign_vram_mib = int(reject_foreign_vram_mib)
         self.runs_ttl_hours = float(runs_ttl_hours)
@@ -583,9 +717,18 @@ class WorkerPool:
         self._last_gc_report: dict[str, Any] = {"reclaimed_mib": 0.0, "removed_dirs": 0}
         self._stop = threading.Event()
 
-        # Lock-free atomic state tuple: (workers_loaded, workers_busy, worker_pids_tuple, last_activity_mono)
+        # Lock-free atomic state tuple:
+        # (workers_loaded, workers_busy, streams_busy, streams_max, worker_pids_tuple, last_activity_mono)
         # Read directly by `/healthz` with ZERO shared lock with `_lock` or `WorkerSlot.io_lock`.
-        self._atomic_slot_state: tuple[int, int, tuple[int, ...], float] = (0, 0, (), self._last_activity)
+        init_smax = self.max_workers * self.effective_streams_per_worker()
+        self._atomic_slot_state: tuple[int, int, int, int, tuple[int, ...], float] = (
+            0,
+            0,
+            0,
+            init_smax,
+            (),
+            self._last_activity,
+        )
         self._cached_telemetry_base: dict[str, Any] = self._sample_telemetry_unlocked(())
 
         self._healthz_thread = threading.Thread(
@@ -597,20 +740,59 @@ class WorkerPool:
         self._healthz_thread.start()
         self._watchdog.start()
 
+    def effective_streams_per_worker(self) -> int:
+        return 1 if self._thermal_throttled else self.streams_per_worker
+
+    def update_thermal_throttle(self, temp_c: int) -> bool:
+        """Dynamic `79°C -> 74°C` hysteresis stepping dual-stream concurrency down `2 -> 1` before `82°C` hard cutoff."""
+        if not self.device.startswith("cuda") or self.streams_per_worker <= 1:
+            return False
+        changed = False
+        if not self._thermal_throttled and temp_c >= self.soft_throttle_temp_c:
+            self._thermal_throttled = True
+            changed = True
+            print(
+                f"[voxcpm-daemon thermal] GPU temp {temp_c}C >= {self.soft_throttle_temp_c}C; "
+                f"soft-throttling streams {self.streams_per_worker} -> 1",
+                flush=True,
+            )
+        elif self._thermal_throttled and temp_c > 0 and temp_c <= self.soft_resume_temp_c:
+            self._thermal_throttled = False
+            changed = True
+            print(
+                f"[voxcpm-daemon thermal] GPU temp {temp_c}C <= {self.soft_resume_temp_c}C; "
+                f"resuming multi-stream concurrency ({self.streams_per_worker})",
+                flush=True,
+            )
+        if changed:
+            with self._cond:
+                self._publish_atomic_slot_state_locked()
+                self._cond.notify_all()
+        return self._thermal_throttled
+
     def _publish_atomic_slot_state_locked(self) -> None:
         alive_slots = [s for s in self._slots if s.alive()]
         loaded = len(alive_slots)
-        busy = sum(1 for s in alive_slots if s.busy)
+        workers_busy = sum(1 for s in alive_slots if s.inflight > 0)
+        streams_busy = sum(s.inflight for s in alive_slots)
+        per_slot_cap = self.effective_streams_per_worker()
+        non_draining = [s for s in alive_slots if not s.draining]
+        streams_max = (
+            sum(min(per_slot_cap, s.max_streams) for s in non_draining)
+            + max(0, self.max_workers - len(non_draining)) * per_slot_cap
+        )
         pids = tuple(sorted(s.pid for s in alive_slots))
-        self._atomic_slot_state = (loaded, busy, pids, self._last_activity)
+        self._atomic_slot_state = (loaded, workers_busy, streams_busy, max(1, streams_max), pids, self._last_activity)
 
     def _sample_telemetry_unlocked(self, owned_pids: tuple[int, ...]) -> dict[str, Any]:
         gpu = _query_gpu_telemetry(self.device, set(owned_pids))
+        if self.device.startswith("cuda"):
+            self.update_thermal_throttle(int(gpu.get("temp_c") or 0))
         vitals = _query_host_vitals()
         files_sha, anchors_sha, manifest_sha = _compute_runtime_manifest(self.runtime_root)
         return {
             "ok": True,
-            "version": "1.6.0",
+            "version": "1.7.0",
             "host": socket.gethostname(),
             "device": self.device,
             "runtime_root": str(self.runtime_root),
@@ -622,6 +804,8 @@ class WorkerPool:
                 "version_fencing": True,
                 "manifest_hot_reload": True,
                 "short_lived_subprocess": True,
+                "single_process_multi_stream": self.streams_per_worker > 1,
+                "thermal_soft_throttle": self.device.startswith("cuda") and self.streams_per_worker > 1,
             },
             "tts_backend": self.effective_backend,
             "requested_tts_backend": self.requested_backend,
@@ -629,6 +813,9 @@ class WorkerPool:
             "available_tts_backends": self.tts_probe.get("available_backends", []),
             "tts_capabilities": self.tts_probe.get("capabilities", {}),
             "workers_max": self.max_workers,
+            "streams_per_worker": self.streams_per_worker,
+            "soft_throttle_temp_c": self.soft_throttle_temp_c,
+            "soft_resume_temp_c": self.soft_resume_temp_c,
             "optimize": self.optimize,
             "idle_unload_sec": self.idle_unload_sec,
             "formats": ["json", "tar", "tar-flac"],
@@ -648,14 +835,14 @@ class WorkerPool:
     def _healthz_light_loop(self) -> None:
         while not self._stop.wait(self.healthz_refresh_sec):
             try:
-                _loaded, _busy, pids, _last_act = self._atomic_slot_state
+                _loaded, _wbusy, _sbusy, _smax, pids, _last_act = self._atomic_slot_state
                 self._cached_telemetry_base = self._sample_telemetry_unlocked(pids)
             except Exception as exc:
                 print(f"[voxcpm-daemon healthz-light] warn: {exc!r}", flush=True)
 
     def health_snapshot_nonblocking(self) -> dict[str, Any]:
         """Zero-lock O(1) healthz snapshot combining live atomic slot counters with background telemetry."""
-        loaded, busy, pids, last_act = self._atomic_slot_state
+        loaded, w_busy, s_busy, s_max, pids, last_act = self._atomic_slot_state
         idle_s = max(0.0, time.monotonic() - last_act)
         snap = dict(self._cached_telemetry_base)
         sub_eng = _load_worker_sub_engines(self.runtime_root)
@@ -664,7 +851,12 @@ class WorkerPool:
         snap["owned_sub_engines"] = {"voice_engine": sub_eng["voice_engine"]} if "voice_engine" in sub_eng else {}
         snap["hot_reloads"] = self._hot_reloads
         snap["workers_loaded"] = loaded
-        snap["workers_busy"] = busy
+        snap["workers_busy"] = w_busy
+        snap["streams_per_worker"] = self.streams_per_worker
+        snap["effective_streams_per_worker"] = self.effective_streams_per_worker()
+        snap["streams_max"] = s_max
+        snap["streams_busy"] = s_busy
+        snap["thermal_throttled"] = self._thermal_throttled
         snap["worker_pids"] = list(pids)
         snap["idle_seconds"] = round(idle_s, 1)
         return snap
@@ -794,6 +986,7 @@ class WorkerPool:
         env.setdefault("MKL_NUM_THREADS", "4")
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         env.setdefault("PYTHONUNBUFFERED", "1")
+        env["OPL_VOXCPM_STREAMS_PER_WORKER"] = str(self.streams_per_worker)
 
         slot_id = self._next_slot_id
         self._next_slot_id += 1
@@ -810,6 +1003,8 @@ class WorkerPool:
             self.effective_backend,
             "--optimize",
             "1" if self.optimize else "0",
+            "--max-streams",
+            str(self.streams_per_worker),
         ]
         cmd = ["/usr/bin/nice", "-n", str(self.nice_increment), *base_cmd] if self.nice_increment > 0 and pathlib.Path("/usr/bin/nice").is_file() else base_cmd
         log_path = pathlib.Path(f"/tmp/opl-voxcpm-worker-{self.device}-{slot_id}.log")
@@ -828,7 +1023,12 @@ class WorkerPool:
             bufsize=1,
         )
         log_fh.close()
-        return WorkerSlot(slot_id, proc, manifest_sha256=manifest_sha256)
+        return WorkerSlot(
+            slot_id,
+            proc,
+            manifest_sha256=manifest_sha256,
+            max_streams=self.streams_per_worker,
+        )
 
     def _wait_ready(self, slot: WorkerSlot, timeout: float = 180.0) -> None:
         res_q: queue.Queue[str | None] = queue.Queue(maxsize=1)
@@ -854,9 +1054,12 @@ class WorkerPool:
             slot.terminate(grace_sec=1.0)
             raise RuntimeError(f"voxcpm worker slot {slot.slot_id} unexpected init frame: {doc}")
         slot.ready_info = doc
+        if doc.get("max_streams") is not None:
+            slot.max_streams = max(1, min(self.streams_per_worker, int(doc["max_streams"])))
+        slot.start_stdout_router()
 
     def acquire_slot(self, wait_timeout: float = 3600.0) -> tuple[WorkerSlot, bool]:
-        """Acquire an idle manifest-verified worker (reaping stale-code subprocesses automatically)."""
+        """Acquire a stream lease on a manifest-verified worker (multiplexing up to `effective_streams_per_worker`)."""
         deadline = time.monotonic() + wait_timeout
         live_manifest_sha = _compute_runtime_manifest(self.runtime_root)[2]
         spawn_slot: WorkerSlot | None = None
@@ -867,35 +1070,46 @@ class WorkerPool:
                 self._prune_dead_locked()
                 fresh_slots: list[WorkerSlot] = []
                 for s in self._slots:
-                    if not s.busy and s.manifest_sha256 and s.manifest_sha256 != live_manifest_sha:
-                        stale_to_reap.append(s)
-                        self._hot_reloads += 1
-                    else:
-                        fresh_slots.append(s)
+                    is_stale = bool(s.manifest_sha256 and s.manifest_sha256 != live_manifest_sha)
+                    if is_stale:
+                        if s.inflight == 0 and not s.initializing:
+                            stale_to_reap.append(s)
+                            self._hot_reloads += 1
+                            continue
+                        # Graceful drain: allow in-flight sibling stream(s) to finish without accepting new requests.
+                        s.draining = True
+                    fresh_slots.append(s)
                 if stale_to_reap:
                     self._slots = fresh_slots
                     self._publish_atomic_slot_state_locked()
-                for s in self._slots:
-                    if not s.busy:
-                        s.busy = True
-                        if not s.manifest_sha256:
-                            s.manifest_sha256 = live_manifest_sha
-                        self._last_activity = time.monotonic()
-                        self._publish_atomic_slot_state_locked()
-                        chosen_existing = s
-                        break
-                if chosen_existing is not None:
+
+                per_worker_cap = self.effective_streams_per_worker()
+                candidates = [
+                    s
+                    for s in self._slots
+                    if not s.initializing and not s.draining and s.inflight < min(per_worker_cap, s.max_streams)
+                ]
+                if candidates:
+                    candidates.sort(key=lambda s: (s.inflight / max(1, min(per_worker_cap, s.max_streams)), s.slot_id))
+                    chosen_existing = candidates[0]
+                    chosen_existing.inflight += 1
+                    if not chosen_existing.manifest_sha256:
+                        chosen_existing.manifest_sha256 = live_manifest_sha
+                    self._last_activity = time.monotonic()
+                    self._publish_atomic_slot_state_locked()
                     break
+
                 if len(self._slots) < self.max_workers:
                     spawn_slot = self._spawn_worker_locked(manifest_sha256=live_manifest_sha)
-                    spawn_slot.busy = True
+                    spawn_slot.initializing = True
+                    spawn_slot.inflight = 1
                     self._slots.append(spawn_slot)
                     self._last_activity = time.monotonic()
                     self._publish_atomic_slot_state_locked()
                     break
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    raise TimeoutError("All VoxCPM2 daemon workers busy until timeout")
+                    raise TimeoutError("All VoxCPM2 daemon worker streams busy until timeout")
                 self._cond.wait(timeout=min(1.0, rem))
 
         for stale_s in stale_to_reap:
@@ -906,6 +1120,10 @@ class WorkerPool:
         assert spawn_slot is not None
         try:
             self._wait_ready(spawn_slot)
+            with self._cond:
+                spawn_slot.initializing = False
+                self._publish_atomic_slot_state_locked()
+                self._cond.notify_all()
             return spawn_slot, True
         except Exception:
             with self._cond:
@@ -917,20 +1135,25 @@ class WorkerPool:
     def release_slot(self, slot: WorkerSlot, *, failed: bool = False, ephemeral: bool = False) -> None:
         live_manifest_sha = _compute_runtime_manifest(self.runtime_root)[2]
         stale_manifest = bool(slot.manifest_sha256 and slot.manifest_sha256 != live_manifest_sha)
-        should_reap = failed or ephemeral or stale_manifest
-        if should_reap:
-            slot.terminate(grace_sec=1.0)
+        to_terminate: WorkerSlot | None = None
         with self._cond:
-            if stale_manifest and not failed:
-                self._hot_reloads += 1
-            if should_reap or not slot.alive():
+            slot.inflight = max(0, slot.inflight - 1)
+            slot.last_used = time.monotonic()
+            if stale_manifest or ephemeral or failed:
+                slot.draining = True
+            if failed or not slot.alive():
                 self._slots = [s for s in self._slots if s is not slot]
-            else:
-                slot.busy = False
-                slot.last_used = time.monotonic()
+                to_terminate = slot
+            elif slot.draining and slot.inflight == 0:
+                if stale_manifest:
+                    self._hot_reloads += 1
+                self._slots = [s for s in self._slots if s is not slot]
+                to_terminate = slot
             self._last_activity = time.monotonic()
             self._publish_atomic_slot_state_locked()
             self._cond.notify_all()
+        if to_terminate is not None:
+            to_terminate.terminate(grace_sec=1.0)
 
     def unload(self, *, force: bool = False) -> dict[str, Any]:
         to_kill: list[WorkerSlot] = []
@@ -938,9 +1161,10 @@ class WorkerPool:
             self._prune_dead_locked()
             keep: list[WorkerSlot] = []
             for s in self._slots:
-                if force or not s.busy:
+                if force or (s.inflight == 0 and not s.initializing):
                     to_kill.append(s)
                 else:
+                    s.draining = True
                     keep.append(s)
             self._slots = keep
             self._publish_atomic_slot_state_locked()
@@ -964,8 +1188,13 @@ class WorkerPool:
                     if not self._slots:
                         continue
                     owned = self._owned_pids_locked()
-                    any_busy = any(s.busy for s in self._slots)
+                    any_busy = any(s.inflight > 0 or s.initializing for s in self._slots)
                     idle_s = now_mono - self._last_activity
+                if self.device == "cuda":
+                    gpu = _query_gpu_telemetry(self.device, owned)
+                    self.update_thermal_throttle(int(gpu.get("temp_c") or 0))
+                else:
+                    gpu = {}
                 if any_busy:
                     continue
                 if idle_s >= self.idle_unload_sec:
@@ -973,7 +1202,6 @@ class WorkerPool:
                     self.unload(force=False)
                     continue
                 if self.device == "cuda":
-                    gpu = _query_gpu_telemetry(self.device, owned)
                     if int(gpu.get("foreign_vram_mib") or 0) > self.yield_foreign_vram_mib:
                         print(f"[voxcpm-daemon watchdog] foreign VRAM {gpu['foreign_vram_mib']} MiB > {self.yield_foreign_vram_mib}; yielding GPU", flush=True)
                         self.unload(force=False)
@@ -1217,10 +1445,26 @@ def main() -> None:
     default_w = "1" if (_is_wsl2_dxg() or sys.platform == "darwin") else "2"
     default_opt = "0" if sys.platform == "darwin" else "1"
     ap.add_argument("--workers", type=int, default=int(os.environ.get("OPL_VOXCPM_WORKERS", default_w)))
+    ap.add_argument(
+        "--streams-per-worker",
+        type=int,
+        default=int(os.environ.get("OPL_VOXCPM_STREAMS_PER_WORKER", "0")),
+        help="Concurrent synthesis streams multiplexed per worker subprocess (0 = auto: 2 on CUDA nano_vllm, 1 on MPS/legacy)",
+    )
     ap.add_argument("--optimize", type=int, default=int(os.environ.get("OPL_VOXCPM_OPTIMIZE", default_opt)))
     ap.add_argument("--nice", type=int, default=int(os.environ.get("OPL_VOXCPM_NICE", "10" if sys.platform == "darwin" else "0")))
     ap.add_argument("--idle-unload-sec", type=float, default=float(os.environ.get("OPL_VOXCPM_IDLE_UNLOAD_SEC", "600" if sys.platform == "darwin" else "180")))
     ap.add_argument("--max-temp-c", type=int, default=82)
+    ap.add_argument(
+        "--soft-throttle-temp-c",
+        type=int,
+        default=int(os.environ.get("OPL_VOXCPM_SOFT_THROTTLE_TEMP_C", "79")),
+    )
+    ap.add_argument(
+        "--soft-resume-temp-c",
+        type=int,
+        default=int(os.environ.get("OPL_VOXCPM_SOFT_RESUME_TEMP_C", "74")),
+    )
     ap.add_argument("--yield-foreign-vram-mib", type=int, default=4096)
     ap.add_argument("--reject-foreign-vram-mib", type=int, default=6144)
     ap.add_argument("--runs-ttl-hours", type=float, default=float(os.environ.get("OPL_VOXCPM_RUNS_TTL_HOURS", "24")))
@@ -1249,10 +1493,13 @@ def main() -> None:
         device=eff_device,
         requested_backend=args.backend,
         max_workers=eff_workers,
+        streams_per_worker=args.streams_per_worker,
         optimize=eff_opt,
         nice_increment=args.nice,
         idle_unload_sec=args.idle_unload_sec,
         max_temp_c=args.max_temp_c,
+        soft_throttle_temp_c=args.soft_throttle_temp_c,
+        soft_resume_temp_c=args.soft_resume_temp_c,
         yield_foreign_vram_mib=args.yield_foreign_vram_mib,
         reject_foreign_vram_mib=args.reject_foreign_vram_mib,
         runs_ttl_hours=args.runs_ttl_hours,

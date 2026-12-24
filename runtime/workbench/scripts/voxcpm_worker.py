@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+import concurrent.futures as _cf
 import json
 import math
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -36,6 +38,8 @@ _BRACE_ANNOTATION_RE = re.compile(r"\{[^}]*\}")
 _CJK_UNIT_RE = re.compile(r"[\u3400-\u9fff]")
 _WORD_UNIT_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0370-\u052F\u0900-\u097F0-9]+")
 PROMPT_CACHE_LRU_MAX = 12
+_PROMPT_LRU_GLOBAL_LOCK = threading.RLock()
+_PROMPT_LRU_INFLIGHT: dict[tuple[int, tuple[Any, ...]], threading.Event] = {}
 
 
 def normalize_continuation_prompt_text(prompt_text: str | None) -> str:
@@ -640,49 +644,77 @@ def _lru_get_prompt_bundle(
     ref_sig = _file_sig(reference)
     pw_sig = _file_sig(prompt_wav) if (prompt_text and prompt_wav) else None
     key = (ref_sig, pw_sig, prompt_text if (prompt_text and prompt_wav) else "", bool(prompt_only_continuation))
-    cached = lru.get(key)
-    if cached is not None:
-        lru.move_to_end(key)
-        return cached, True
+    flight_key = (id(lru), key)
 
-    ref_audio, ref_sr = sf_mod.read(reference, dtype="float32")
-    ref_stats = measure_waveform_acoustics(ref_audio, int(ref_sr))
-    ref_f0_med = ref_stats.get("f0_med")
-    prompt_anchor_stats: dict[str, Any] | None = None
-    if prompt_wav and Path(prompt_wav).is_file() and os.path.abspath(prompt_wav) != os.path.abspath(reference):
-        p_audio, p_sr = sf_mod.read(prompt_wav, dtype="float32")
-        prompt_anchor_stats = measure_waveform_acoustics(
-            p_audio,
-            int(p_sr),
-            spoken_units=estimate_spoken_units(prompt_text) if prompt_text else None,
-        )
-        # Keep true speaker F0 anchor from `reference` when using Two-Stage Style-Anchor (`prompt_only_continuation`),
-        # so an expressive style anchor never shifts the speaker's F0 guard range away from their true voice!
-        if prompt_anchor_stats.get("f0_med") and not prompt_only_continuation:
-            ref_f0_med = prompt_anchor_stats["f0_med"]
+    while True:
+        with _PROMPT_LRU_GLOBAL_LOCK:
+            cached = lru.get(key)
+            if cached is not None:
+                lru.move_to_end(key)
+                return cached, True
+            wait_ev = _PROMPT_LRU_INFLIGHT.get(flight_key)
+            if wait_ev is None:
+                own_ev = threading.Event()
+                _PROMPT_LRU_INFLIGHT[flight_key] = own_ev
+                break
+        # Another stream is encoding this cold speaker anchor right now; await singleflight completion.
+        wait_ev.wait(timeout=120.0)
+        with _PROMPT_LRU_GLOBAL_LOCK:
+            cached = lru.get(key)
+            if cached is not None:
+                lru.move_to_end(key)
+                return cached, True
+            if _PROMPT_LRU_INFLIGHT.get(flight_key) is wait_ev:
+                # Timed out waiting on stuck builder; fall through to encode independently.
+                own_ev = threading.Event()
+                _PROMPT_LRU_INFLIGHT[flight_key] = own_ev
+                break
 
-    build_pc = model.build_prompt_cache if hasattr(model, "build_prompt_cache") else model.tts_model.build_prompt_cache
-    if prompt_text and prompt_wav:
-        ref_only_prompt_cache = build_pc(reference_wav_path=reference)
-        if prompt_only_continuation:
-            prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=prompt_wav)
+    try:
+        ref_audio, ref_sr = sf_mod.read(reference, dtype="float32")
+        ref_stats = measure_waveform_acoustics(ref_audio, int(ref_sr))
+        ref_f0_med = ref_stats.get("f0_med")
+        prompt_anchor_stats: dict[str, Any] | None = None
+        if prompt_wav and Path(prompt_wav).is_file() and os.path.abspath(prompt_wav) != os.path.abspath(reference):
+            p_audio, p_sr = sf_mod.read(prompt_wav, dtype="float32")
+            prompt_anchor_stats = measure_waveform_acoustics(
+                p_audio,
+                int(p_sr),
+                spoken_units=estimate_spoken_units(prompt_text) if prompt_text else None,
+            )
+            # Keep true speaker F0 anchor from `reference` when using Two-Stage Style-Anchor (`prompt_only_continuation`),
+            # so an expressive style anchor never shifts the speaker's F0 guard range away from their true voice!
+            if prompt_anchor_stats.get("f0_med") and not prompt_only_continuation:
+                ref_f0_med = prompt_anchor_stats["f0_med"]
+
+        build_pc = model.build_prompt_cache if hasattr(model, "build_prompt_cache") else model.tts_model.build_prompt_cache
+        if prompt_text and prompt_wav:
+            ref_only_prompt_cache = build_pc(reference_wav_path=reference)
+            if prompt_only_continuation:
+                prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=prompt_wav)
+            else:
+                prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=prompt_wav, reference_wav_path=reference)
         else:
-            prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=prompt_wav, reference_wav_path=reference)
-    else:
-        prompt_cache = build_pc(reference_wav_path=reference)
-        ref_only_prompt_cache = prompt_cache
+            prompt_cache = build_pc(reference_wav_path=reference)
+            ref_only_prompt_cache = prompt_cache
 
-    bundle = {
-        "prompt_cache": prompt_cache,
-        "ref_only_prompt_cache": ref_only_prompt_cache,
-        "ref_f0_med": ref_f0_med,
-        "ref_stats": ref_stats,
-        "prompt_anchor_stats": prompt_anchor_stats or ref_stats,
-    }
-    lru[key] = bundle
-    while len(lru) > PROMPT_CACHE_LRU_MAX:
-        lru.popitem(last=False)
-    return bundle, False
+        bundle = {
+            "prompt_cache": prompt_cache,
+            "ref_only_prompt_cache": ref_only_prompt_cache,
+            "ref_f0_med": ref_f0_med,
+            "ref_stats": ref_stats,
+            "prompt_anchor_stats": prompt_anchor_stats or ref_stats,
+        }
+        with _PROMPT_LRU_GLOBAL_LOCK:
+            lru[key] = bundle
+            while len(lru) > PROMPT_CACHE_LRU_MAX:
+                lru.popitem(last=False)
+        return bundle, False
+    finally:
+        with _PROMPT_LRU_GLOBAL_LOCK:
+            if _PROMPT_LRU_INFLIGHT.get(flight_key) is own_ev:
+                _PROMPT_LRU_INFLIGHT.pop(flight_key, None)
+        own_ev.set()
 
 
 def _sync_device(torch_mod: Any, device: str) -> None:
@@ -725,6 +757,9 @@ def synthesize_job_with_model(
         raise ValueError("Cached VoxCPM generation requires normalize=false")
 
     backend = model if hasattr(model, "generate_candidates_batch") else _tts_backends.PyTorchLegacyTTSBackend(model, device=device, optimized=optimized, load_seconds=load_seconds)
+    # Skip redundant parent-process CUDA sync when backend runs out-of-process (`nano_vllm`) or non-PyTorch (`mlx`/`openai_compat`),
+    # avoiding an extra ~400 MiB WSL2 `/dev/dxg` WDDM CUDA context inside the worker dispatcher process.
+    need_torch_sync = backend.backend_id == "pytorch_legacy"
 
     lru = prompt_cache_lru if prompt_cache_lru is not None else OrderedDict()
     reference = job["reference"]
@@ -764,7 +799,8 @@ def synthesize_job_with_model(
     ref_only_prompt_cache = pc_bundle["ref_only_prompt_cache"]
     ref_f0_med = pc_bundle["ref_f0_med"]
     prompt_anchor_stats = pc_bundle["prompt_anchor_stats"]
-    _sync_device(torch, device)
+    if need_torch_sync:
+        _sync_device(torch, device)
 
     f0_guard_enabled = bool(runtime_profile.get("f0_guard", True))
     f0_limits = resolve_f0_guard_limits(ref_f0_med, runtime_profile)
@@ -1131,9 +1167,10 @@ def synthesize_job_with_model(
 
             output = Path(beat["output"])
             output.parent.mkdir(parents=True, exist_ok=True)
-            tmp_out = output.with_name(f".{output.stem}.tmp.{os.getpid()}{output.suffix}")
+            tid = threading.get_ident()
+            tmp_out = output.with_name(f".{output.stem}.tmp.{os.getpid()}.{tid}{output.suffix}")
             if abs(beat_pitch_shift - 1.0) > 1e-4:
-                raw_out = output.with_name(f".{output.stem}.raw{output.suffix}")
+                raw_out = output.with_name(f".{output.stem}.raw.{os.getpid()}.{tid}{output.suffix}")
                 sf.write(raw_out, best_audio, sample_rate, format="WAV")
                 tempo = 1.0 / beat_pitch_shift
                 filt = f"asetrate={sample_rate}*{beat_pitch_shift:.8f},aresample={sample_rate},atempo={tempo:.8f}"
@@ -1154,7 +1191,8 @@ def synthesize_job_with_model(
                 rerolled_count += 1
             outputs_written.append(str(output))
             del best_audio, best_feat_cpu
-            _sync_device(torch, device)
+            if need_torch_sync:
+                _sync_device(torch, device)
 
             per_beat_sec = (batch_gen_elapsed / len(group_ctxs)) + (time.perf_counter() - t_b) if len(group_ctxs) > 1 else (time.perf_counter() - t_b)
             b_evt = {
@@ -1209,6 +1247,8 @@ def _load_backend_for_job(
     device: str,
     num_beats: int,
     requested_backend: str = "auto",
+    *,
+    max_streams: int = 1,
 ) -> tuple[_tts_backends.TTSBackend, bool, float, str | None]:
     _req_b, eff_b, fallback_reason = _tts_backends.resolve_effective_tts_backend(
         requested_backend or runtime_profile.get("tts_backend"),
@@ -1221,6 +1261,7 @@ def _load_backend_for_job(
             model_root,
             device=device,
             inference_timesteps=int(runtime_profile.get("inference_timesteps", 10)),
+            max_streams=max(1, int(max_streams)),
         )
         return b_nv, True, b_nv.load_seconds, fallback_reason
     if eff_b == "mlx":
@@ -1252,13 +1293,23 @@ def _load_backend_for_job(
     )
 
 
-def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool, requested_backend: str = "auto") -> None:
+def _run_daemon_worker_loop(
+    model_root: str,
+    device: str,
+    optimize_flag: bool,
+    requested_backend: str = "auto",
+    *,
+    max_streams: int = 0,
+) -> None:
     proto_out = sys.stdout
     sys.stdout = sys.stderr
+    write_lock = threading.Lock()
 
     def send(obj: dict[str, Any]) -> None:
-        proto_out.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        proto_out.flush()
+        encoded = json.dumps(obj, ensure_ascii=False) + "\n"
+        with write_lock:
+            proto_out.write(encoded)
+            proto_out.flush()
 
     use_opt_hint = bool(optimize_flag and device.startswith("cuda") and _has_c_compiler())
     if use_opt_hint and _is_wsl2_dxg():
@@ -1266,13 +1317,18 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool, r
     if optimize_flag and device.startswith("cuda") and not use_opt_hint:
         print("[voxcpm_worker] WARN: no C compiler (gcc/cc/clang) found; daemon worker running eager", file=sys.stderr, flush=True)
 
+    req_streams = int(max_streams or int(os.environ.get("OPL_VOXCPM_STREAMS_PER_WORKER", "0") or 0))
+    target_streams_hint = req_streams if req_streams > 0 else (2 if device.startswith("cuda") else 1)
     backend, use_opt, load_s, fallback_reason = _load_backend_for_job(
         model_root,
         {"optimize": use_opt_hint},
         device,
         10,
         requested_backend=requested_backend,
+        max_streams=target_streams_hint,
     )
+    supports_multi = bool(getattr(backend, "supports_concurrent_streams", False))
+    eff_streams = max(1, target_streams_hint) if supports_multi else 1
     lru: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
     send({
         "event": "ready",
@@ -1281,9 +1337,39 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool, r
         "tts_backend": backend.backend_id,
         "backend_fallback_reason": fallback_reason,
         "optimize": use_opt,
+        "max_streams": eff_streams,
+        "supports_concurrent_streams": supports_multi,
         "load_seconds": round(load_s, 3),
     })
 
+    inflight_lock = threading.Lock()
+    inflight_count = 0
+
+    def _exec_synth(req_id_val: Any, job_doc: dict[str, Any]) -> None:
+        nonlocal inflight_count
+        try:
+            receipt = synthesize_job_with_model(
+                backend,
+                job_doc,
+                device=device,
+                prompt_cache_lru=lru,
+                emit_fn=None,
+                load_seconds=0.0,
+                optimized=use_opt,
+            )
+            send({"event": "done", "req_id": req_id_val, "receipt": receipt})
+        except Exception as exc:
+            import traceback
+            send({
+                "event": "done",
+                "req_id": req_id_val,
+                "receipt": {"ok": False, "error": repr(exc), "traceback": traceback.format_exc()[-1500:]},
+            })
+        finally:
+            with inflight_lock:
+                inflight_count = max(0, inflight_count - 1)
+
+    stream_pool = _cf.ThreadPoolExecutor(max_workers=eff_streams, thread_name_prefix="voxcpm-stream")
     try:
         for line in sys.stdin:
             raw = line.strip()
@@ -1295,40 +1381,40 @@ def _run_daemon_worker_loop(model_root: str, device: str, optimize_flag: bool, r
                 send({"event": "error", "error": f"bad_json: {exc}"})
                 continue
             cmd = req.get("cmd")
+            req_id = req.get("req_id")
             if cmd == "shutdown":
-                send({"event": "bye"})
+                stream_pool.shutdown(wait=True)
+                send({"event": "bye", "req_id": req_id})
                 break
             if cmd == "ping":
-                send({"event": "pong", "pid": os.getpid(), "tts_backend": backend.backend_id, "cache_entries": len(lru)})
+                with _PROMPT_LRU_GLOBAL_LOCK:
+                    cache_n = len(lru)
+                with inflight_lock:
+                    cur_in = inflight_count
+                send({
+                    "event": "pong",
+                    "req_id": req_id,
+                    "pid": os.getpid(),
+                    "tts_backend": backend.backend_id,
+                    "max_streams": eff_streams,
+                    "inflight_streams": cur_in,
+                    "cache_entries": cache_n,
+                })
                 continue
             if cmd == "clear_cache":
-                lru.clear()
-                send({"event": "cleared"})
+                with _PROMPT_LRU_GLOBAL_LOCK:
+                    lru.clear()
+                send({"event": "cleared", "req_id": req_id})
                 continue
             if cmd == "synthesize":
-                req_id = req.get("req_id")
                 job = req.get("job") or {}
-                try:
-                    receipt = synthesize_job_with_model(
-                        backend,
-                        job,
-                        device=device,
-                        prompt_cache_lru=lru,
-                        emit_fn=None,
-                        load_seconds=0.0,
-                        optimized=use_opt,
-                    )
-                    send({"event": "done", "req_id": req_id, "receipt": receipt})
-                except Exception as exc:
-                    import traceback
-                    send({
-                        "event": "done",
-                        "req_id": req_id,
-                        "receipt": {"ok": False, "error": repr(exc), "traceback": traceback.format_exc()[-1500:]},
-                    })
+                with inflight_lock:
+                    inflight_count += 1
+                stream_pool.submit(_exec_synth, req_id, job)
             else:
-                send({"event": "error", "error": f"unknown_cmd: {cmd}"})
+                send({"event": "error", "req_id": req_id, "error": f"unknown_cmd: {cmd}"})
     finally:
+        stream_pool.shutdown(wait=True)
         if hasattr(backend, "close"):
             backend.close()
 
@@ -1341,12 +1427,19 @@ def main() -> None:
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--backend", choices=_tts_backends.VALID_TTS_BACKENDS, default=os.environ.get("OPL_TTS_BACKEND", "auto"))
     parser.add_argument("--optimize", type=int, default=1)
+    parser.add_argument("--max-streams", type=int, default=int(os.environ.get("OPL_VOXCPM_STREAMS_PER_WORKER", "0") or 0))
     args = parser.parse_args()
 
     if args.daemon_worker:
         if not args.model_root:
             raise SystemExit("--model-root is required with --daemon-worker")
-        _run_daemon_worker_loop(args.model_root, args.device, bool(args.optimize), requested_backend=args.backend)
+        _run_daemon_worker_loop(
+            args.model_root,
+            args.device,
+            bool(args.optimize),
+            requested_backend=args.backend,
+            max_streams=args.max_streams,
+        )
         return
 
     if not args.job:

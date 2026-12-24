@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Protocol
 
@@ -206,6 +207,7 @@ class TTSBackend(Protocol):
     sample_rate: int
     optimized: bool
     load_seconds: float
+    supports_concurrent_streams: bool
 
     def build_prompt_cache(
         self,
@@ -237,6 +239,7 @@ class PyTorchLegacyTTSBackend:
     """Production PyTorch/Triton VoxCPM2 backend with intra-batch candidate `f0_max_retries` support."""
 
     backend_id = "pytorch_legacy"
+    supports_concurrent_streams = False
 
     def __init__(self, model: Any, *, device: str, optimized: bool, load_seconds: float) -> None:
         self.model = model
@@ -244,6 +247,7 @@ class PyTorchLegacyTTSBackend:
         self.optimized = optimized
         self.load_seconds = load_seconds
         self.sample_rate = int(model.tts_model.sample_rate)
+        self._infer_lock = threading.RLock()
 
     def build_prompt_cache(
         self,
@@ -259,7 +263,8 @@ class PyTorchLegacyTTSBackend:
             kwargs["prompt_wav_path"] = prompt_wav_path
         if reference_wav_path:
             kwargs["reference_wav_path"] = reference_wav_path
-        return self.model.tts_model.build_prompt_cache(**kwargs)
+        with self._infer_lock:
+            return self.model.tts_model.build_prompt_cache(**kwargs)
 
     def merge_prompt_cache(
         self,
@@ -268,7 +273,8 @@ class PyTorchLegacyTTSBackend:
         pred_feat_cpu: Any,
     ) -> dict[str, Any] | None:
         if hasattr(self.model.tts_model, "merge_prompt_cache") and pred_feat_cpu is not None:
-            return self.model.tts_model.merge_prompt_cache(base_cache, prompt_text, pred_feat_cpu)
+            with self._infer_lock:
+                return self.model.tts_model.merge_prompt_cache(base_cache, prompt_text, pred_feat_cpu)
         return None
 
     def generate_candidates_batch(
@@ -282,52 +288,67 @@ class PyTorchLegacyTTSBackend:
     ) -> list[tuple[np.ndarray, Any]]:
         import torch
 
-        results: list[tuple[np.ndarray, Any]] = []
-        tts_m = self.model.tts_model
-        # If underlying model exposes native batched prompt-cache generation, invoke once for all K candidates
-        if len(candidate_seeds) > 1 and hasattr(tts_m, "generate_batch_with_prompt_cache"):
-            batch_out = tts_m.generate_batch_with_prompt_cache(
-                target_texts=[target_text] * len(candidate_seeds),
-                prompt_cache=prompt_cache,
-                seeds=candidate_seeds,
-                cfg_values=candidate_cfgs,
-                **{k: v for k, v in base_settings.items() if k != "cfg_value"},
-            )
-            for wav, pred_feat in batch_out:
-                audio = wav.squeeze(0).detach().cpu().numpy()
-                feat_cpu = pred_feat.detach().cpu() if pred_feat is not None else None
-                results.append((audio, feat_cpu))
-            return results
-
-        with torch.inference_mode():
-            for seed_val, cfg_val in zip(candidate_seeds, candidate_cfgs):
-                call_settings = dict(base_settings)
-                call_settings["cfg_value"] = cfg_val
-                torch.manual_seed(int(seed_val))
-                np.random.seed(int(seed_val) & 0x7FFFFFFF)
-                if self.device.startswith("cuda") and hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
-                    try:
-                        torch.compiler.cudagraph_mark_step_begin()
-                    except Exception:
-                        pass
-                wav, _, pred_feat = tts_m.generate_with_prompt_cache(
-                    target_text=target_text,
+        with self._infer_lock:
+            results: list[tuple[np.ndarray, Any]] = []
+            tts_m = self.model.tts_model
+            # If underlying model exposes native batched prompt-cache generation, invoke once for all K candidates
+            if len(candidate_seeds) > 1 and hasattr(tts_m, "generate_batch_with_prompt_cache"):
+                batch_out = tts_m.generate_batch_with_prompt_cache(
+                    target_texts=[target_text] * len(candidate_seeds),
                     prompt_cache=prompt_cache,
-                    **call_settings,
+                    seeds=candidate_seeds,
+                    cfg_values=candidate_cfgs,
+                    **{k: v for k, v in base_settings.items() if k != "cfg_value"},
                 )
-                audio = wav.squeeze(0).detach().cpu().numpy()
-                feat_cpu = pred_feat.detach().cpu() if pred_feat is not None else None
-                del wav, pred_feat
-                results.append((audio, feat_cpu))
-        return results
+                for wav, pred_feat in batch_out:
+                    audio = wav.squeeze(0).detach().cpu().numpy()
+                    feat_cpu = pred_feat.detach().cpu() if pred_feat is not None else None
+                    results.append((audio, feat_cpu))
+                return results
+
+            with torch.inference_mode():
+                for seed_val, cfg_val in zip(candidate_seeds, candidate_cfgs):
+                    call_settings = dict(base_settings)
+                    call_settings["cfg_value"] = cfg_val
+                    torch.manual_seed(int(seed_val))
+                    np.random.seed(int(seed_val) & 0x7FFFFFFF)
+                    if self.device.startswith("cuda") and hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                        try:
+                            torch.compiler.cudagraph_mark_step_begin()
+                        except Exception:
+                            pass
+                    wav, _, pred_feat = tts_m.generate_with_prompt_cache(
+                        target_text=target_text,
+                        prompt_cache=prompt_cache,
+                        **call_settings,
+                    )
+                    audio = wav.squeeze(0).detach().cpu().numpy()
+                    feat_cpu = pred_feat.detach().cpu() if pred_feat is not None else None
+                    del wav, pred_feat
+                    results.append((audio, feat_cpu))
+            return results
 
 
 class NanoVllmTTSBackend:
-    """`nanovllm-voxcpm` Continuous Batching + PagedAttention CUDA backend (`SyncVoxCPM2ServerPool`)."""
+    """`nanovllm-voxcpm` Continuous Batching + PagedAttention CUDA backend with thread-safe multi-stream multiplexing.
+
+    Runs `SyncVoxCPM2ServerPool.loop` permanently on a dedicated background event-loop thread and routes all
+    `encode_latents` / `generate` calls via `asyncio.run_coroutine_threadsafe`, allowing 2+ concurrent episode
+    synthesis streams inside ONE OS worker process to share the same GPU weights, single WSL2 `/dev/dxg` CUDA
+    context, and unified PagedAttention KV-cache pool without `run_until_complete` re-entrancy hazards.
+    """
 
     backend_id = "nano_vllm"
+    supports_concurrent_streams = True
 
-    def __init__(self, model_root: str, *, device: str = "cuda", inference_timesteps: int = 10) -> None:
+    def __init__(
+        self,
+        model_root: str,
+        *,
+        device: str = "cuda",
+        inference_timesteps: int = 10,
+        max_streams: int = 2,
+    ) -> None:
         t0 = time.perf_counter()
         try:
             from nanovllm_voxcpm import VoxCPM  # type: ignore
@@ -338,10 +359,13 @@ class NanoVllmTTSBackend:
                 from nano_vllm import VoxCPM  # type: ignore
 
         dev_idx = _parse_cuda_device_index(device)
-        gpu_mem_util = float(os.environ.get("OPL_NANOVLLM_GPU_MEM_UTIL", "0.80"))
+        eff_streams = max(1, int(max_streams))
+        gpu_mem_util = float(os.environ.get("OPL_NANOVLLM_GPU_MEM_UTIL", "0.68"))
         enforce_eager = _truthy_env("OPL_NANOVLLM_ENFORCE_EAGER", False)
-        max_num_seqs = int(os.environ.get("OPL_NANOVLLM_MAX_NUM_SEQS", "16"))
-        max_batched_tokens = int(os.environ.get("OPL_NANOVLLM_MAX_BATCHED_TOKENS", "8192"))
+        raw_max_seqs = int(os.environ.get("OPL_NANOVLLM_MAX_NUM_SEQS", "16"))
+        max_num_seqs = max(raw_max_seqs, 8 * eff_streams)
+        raw_batched_tokens = int(os.environ.get("OPL_NANOVLLM_MAX_BATCHED_TOKENS", "8192"))
+        max_batched_tokens = max(raw_batched_tokens, 8192 * eff_streams, 4096)
         eff_steps = int(os.environ.get("OPL_NANOVLLM_INFERENCE_TIMESTEPS", str(inference_timesteps)))
 
         self._server = VoxCPM.from_pretrained(
@@ -356,17 +380,85 @@ class NanoVllmTTSBackend:
         )
         self._closed = False
         self.device = device
+        self.max_streams = eff_streams
+        self.max_num_seqs = max_num_seqs
+        self.max_batched_tokens = max_batched_tokens
+        self.gpu_memory_utilization = gpu_mem_util
         self.optimized = not enforce_eager
         info = self._server.get_model_info() if hasattr(self._server, "get_model_info") else {}
         self.sample_rate = int(info.get("sample_rate") or info.get("output_sample_rate") or 48000)
+
+        self._loop: asyncio.AbstractEventLoop | None = getattr(self._server, "loop", None)
+        self._pool: Any = getattr(self._server, "server_pool", None)
+        self._loop_thread: threading.Thread | None = None
+        if self._loop is not None and self._pool is not None and not self._loop.is_running():
+            started_ev = threading.Event()
+
+            def _run_bg_loop() -> None:
+                assert self._loop is not None
+                asyncio.set_event_loop(self._loop)
+                self._loop.call_soon(started_ev.set)
+                self._loop.run_forever()
+
+            self._loop_thread = threading.Thread(
+                target=_run_bg_loop,
+                name=f"opl-nanovllm-loop-cuda{dev_idx}",
+                daemon=True,
+            )
+            self._loop_thread.start()
+            if not started_ev.wait(timeout=5.0):
+                raise RuntimeError("NanoVllmTTSBackend background event loop failed to start within 5s")
+
         self.load_seconds = time.perf_counter() - t0
         atexit.register(self.close)
+
+    def _run_async(self, coro: Any, *, timeout: float = 900.0) -> Any:
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+            return fut.result(timeout=timeout)
+        if loop is not None and not loop.is_closed():
+            return loop.run_until_complete(coro)
+        raise RuntimeError("NanoVllmTTSBackend event loop is not running")
+
+    def _encode_latents_bytes(self, wav_bytes: bytes, wav_format: str) -> bytes:
+        if self._pool is not None and self._loop is not None and hasattr(self._pool, "encode_latents"):
+            return self._run_async(self._pool.encode_latents(wav_bytes, wav_format), timeout=180.0)
+        return self._server.encode_latents(wav_bytes, wav_format)
 
     def close(self) -> None:
         if getattr(self, "_closed", True):
             return
         self._closed = True
+        loop = getattr(self, "_loop", None)
+        pool = getattr(self, "_pool", None)
+        th = getattr(self, "_loop_thread", None)
         srv = getattr(self, "_server", None)
+        if loop is not None and pool is not None and loop.is_running():
+            pool_stopped = False
+            if hasattr(pool, "stop"):
+                try:
+                    asyncio.run_coroutine_threadsafe(pool.stop(), loop).result(timeout=5.0)
+                    pool_stopped = True
+                except Exception:
+                    pass
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+            if th is not None and th.is_alive():
+                th.join(timeout=2.5)
+            if not pool_stopped and srv is not None and hasattr(srv, "stop"):
+                try:
+                    srv.stop()
+                except Exception:
+                    pass
+            try:
+                if not loop.is_running() and not loop.is_closed():
+                    loop.close()
+            except Exception:
+                pass
+            return
         if srv is not None and hasattr(srv, "stop"):
             try:
                 srv.stop()
@@ -383,13 +475,13 @@ class NanoVllmTTSBackend:
         ref_latents: bytes | None = None
         if reference_wav_path:
             ref_bytes = Path(reference_wav_path).read_bytes()
-            ref_latents = self._server.encode_latents(ref_bytes, _infer_audio_format(reference_wav_path))
+            ref_latents = self._encode_latents_bytes(ref_bytes, _infer_audio_format(reference_wav_path))
 
         clean_pt = (prompt_text or "").strip()
         prompt_latents: bytes | None = None
         if clean_pt and prompt_wav_path:
             p_bytes = Path(prompt_wav_path).read_bytes()
-            prompt_latents = self._server.encode_latents(p_bytes, _infer_audio_format(prompt_wav_path))
+            prompt_latents = self._encode_latents_bytes(p_bytes, _infer_audio_format(prompt_wav_path))
 
         # Strict VoxCPM2ServerImpl.add_request invariant: prompt_latents & prompt_text must be paired.
         if prompt_latents is None or not clean_pt:
@@ -414,13 +506,16 @@ class NanoVllmTTSBackend:
         clean_pt = (prompt_text or "").strip()
         if not clean_pt or not isinstance(pred_feat_cpu, dict) or "_wav_f32" not in pred_feat_cpu:
             return None
-        if not hasattr(self._server, "encode_latents"):
+        if not (
+            (self._pool is not None and hasattr(self._pool, "encode_latents"))
+            or hasattr(self._server, "encode_latents")
+        ):
             return None
         import soundfile as sf  # type: ignore
 
         buf = io.BytesIO()
         sf.write(buf, pred_feat_cpu["_wav_f32"], int(pred_feat_cpu.get("_sr") or self.sample_rate), format="WAV")
-        prompt_latents = self._server.encode_latents(buf.getvalue(), "wav")
+        prompt_latents = self._encode_latents_bytes(buf.getvalue(), "wav")
         ref_latents = base_cache.get("ref_audio_latents")
         return {
             "mode": "combined" if ref_latents is not None else "continuation",
@@ -438,6 +533,8 @@ class NanoVllmTTSBackend:
         candidate_cfgs: list[float],
         base_settings: dict[str, Any],
     ) -> list[tuple[np.ndarray, Any]]:
+        if not candidate_seeds:
+            return []
         prompt_latents = prompt_cache.get("prompt_latents")
         prompt_text = str(prompt_cache.get("prompt_text") or "")
         if prompt_latents is None or not prompt_text:
@@ -446,9 +543,9 @@ class NanoVllmTTSBackend:
         ref_latents = prompt_cache.get("ref_audio_latents")
         max_gen_len = min(int(base_settings.get("max_len", 2000)), 2000)
 
-        loop = getattr(self._server, "loop", None)
-        pool = getattr(self._server, "server_pool", None)
-        if loop is not None and pool is not None and len(candidate_seeds) > 1:
+        loop = self._loop
+        pool = self._pool
+        if loop is not None and pool is not None:
             async def _collect_one(seed_val: int, cfg_val: float) -> Any:
                 chunks: list[Any] = []
                 async for data in pool.generate(
@@ -470,7 +567,7 @@ class NanoVllmTTSBackend:
                     )
                 )
 
-            wavs = loop.run_until_complete(_collect_all())
+            wavs = self._run_async(_collect_all(), timeout=900.0)
             return [(w, {"_wav_f32": w, "_sr": self.sample_rate}) for w in wavs]
 
         out: list[tuple[np.ndarray, Any]] = []
@@ -501,8 +598,8 @@ class NanoVllmTTSBackend:
         """
         if not requests:
             return []
-        loop = getattr(self._server, "loop", None)
-        pool = getattr(self._server, "server_pool", None)
+        loop = self._loop
+        pool = self._pool
         if loop is None or pool is None or len(requests) == 1:
             return [
                 self.generate_candidates_batch(
@@ -569,7 +666,7 @@ class NanoVllmTTSBackend:
         async def _gather_all() -> list[Any]:
             return list(await asyncio.gather(*coros))
 
-        flat_wavs = loop.run_until_complete(_gather_all())
+        flat_wavs = self._run_async(_gather_all(), timeout=900.0)
         grouped: list[list[tuple[np.ndarray, Any]]] = []
         for s0, s1 in slices:
             grouped.append([(w, {"_wav_f32": w, "_sr": self.sample_rate}) for w in flat_wavs[s0:s1]])
@@ -580,6 +677,7 @@ class MlxAudioTTSBackend:
     """`mlx-audio` unified-memory Apple Silicon backend (supports BF16 & INT8 VoxCPM2)."""
 
     backend_id = "mlx"
+    supports_concurrent_streams = False
 
     def __init__(self, model_root: str) -> None:
         t0 = time.perf_counter()
@@ -599,6 +697,7 @@ class MlxAudioTTSBackend:
         self.sample_rate = int(getattr(self._model, "sample_rate", 48000))
         self.load_seconds = time.perf_counter() - t0
         self._tmp_anchor_files: list[str] = []
+        self._infer_lock = threading.RLock()
         self._closed = False
         atexit.register(self.close)
 
@@ -606,12 +705,13 @@ class MlxAudioTTSBackend:
         if getattr(self, "_closed", True):
             return
         self._closed = True
-        for p in getattr(self, "_tmp_anchor_files", []):
-            try:
-                Path(p).unlink(missing_ok=True)
-            except Exception:
-                pass
-        self._tmp_anchor_files = []
+        with self._infer_lock:
+            for p in getattr(self, "_tmp_anchor_files", []):
+                try:
+                    Path(p).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            self._tmp_anchor_files = []
 
     def build_prompt_cache(
         self,
@@ -648,14 +748,15 @@ class MlxAudioTTSBackend:
         except Exception:
             Path(tmp_path).unlink(missing_ok=True)
             raise
-        self._tmp_anchor_files.append(tmp_path)
-        # Bound temp anchor cache to avoid unbounded disk accumulation across long daemon lifetimes.
-        while len(self._tmp_anchor_files) > 16:
-            old_p = self._tmp_anchor_files.pop(0)
-            try:
-                Path(old_p).unlink(missing_ok=True)
-            except Exception:
-                pass
+        with self._infer_lock:
+            self._tmp_anchor_files.append(tmp_path)
+            # Bound temp anchor cache to avoid unbounded disk accumulation across long daemon lifetimes.
+            while len(self._tmp_anchor_files) > 16:
+                old_p = self._tmp_anchor_files.pop(0)
+                try:
+                    Path(old_p).unlink(missing_ok=True)
+                except Exception:
+                    pass
         ref_path = base_cache.get("reference_wav_path")
         return {
             "mode": "combined" if ref_path else "continuation",
@@ -675,52 +776,54 @@ class MlxAudioTTSBackend:
     ) -> list[tuple[np.ndarray, Any]]:
         import mlx.core as mx  # type: ignore
 
-        out: list[tuple[np.ndarray, Any]] = []
-        ref_audio = prompt_cache.get("reference_wav_path")
-        raw_pa = prompt_cache.get("prompt_wav_path")
-        raw_pt = (prompt_cache.get("prompt_text") or "").strip()
-        if raw_pa and raw_pt:
-            prompt_audio: str | None = str(raw_pa)
-            prompt_text: str | None = raw_pt
-        else:
-            prompt_audio = None
-            prompt_text = None
-
-        steps = int(base_settings.get("inference_timesteps", 10))
-        max_tokens = min(int(base_settings.get("max_len", 2000)), 2000)
-
-        for s_val, cfg_val in zip(candidate_seeds, candidate_cfgs):
-            mx.random.seed(int(s_val))
-            gen = self._model.generate(
-                text=target_text,
-                ref_audio=ref_audio,
-                prompt_audio=prompt_audio,
-                prompt_text=prompt_text,
-                cfg_value=float(cfg_val),
-                inference_timesteps=steps,
-                max_tokens=max_tokens,
-            )
-            chunks: list[Any] = []
-            if isinstance(gen, (list, tuple)):
-                items = gen
+        with self._infer_lock:
+            out: list[tuple[np.ndarray, Any]] = []
+            ref_audio = prompt_cache.get("reference_wav_path")
+            raw_pa = prompt_cache.get("prompt_wav_path")
+            raw_pt = (prompt_cache.get("prompt_text") or "").strip()
+            if raw_pa and raw_pt:
+                prompt_audio: str | None = str(raw_pa)
+                prompt_text: str | None = raw_pt
             else:
-                items = list(gen)
-            for item in items:
-                raw_aud = getattr(item, "audio", item)
-                if raw_aud is None:
-                    continue
-                chunks.append(raw_aud)
-            wav = _concat_float32_chunks(chunks)
-            out.append((wav, {"_wav_f32": wav, "_sr": self.sample_rate}))
-            if hasattr(mx, "clear_cache"):
-                mx.clear_cache()
-        return out
+                prompt_audio = None
+                prompt_text = None
+
+            steps = int(base_settings.get("inference_timesteps", 10))
+            max_tokens = min(int(base_settings.get("max_len", 2000)), 2000)
+
+            for s_val, cfg_val in zip(candidate_seeds, candidate_cfgs):
+                mx.random.seed(int(s_val))
+                gen = self._model.generate(
+                    text=target_text,
+                    ref_audio=ref_audio,
+                    prompt_audio=prompt_audio,
+                    prompt_text=prompt_text,
+                    cfg_value=float(cfg_val),
+                    inference_timesteps=steps,
+                    max_tokens=max_tokens,
+                )
+                chunks: list[Any] = []
+                if isinstance(gen, (list, tuple)):
+                    items = gen
+                else:
+                    items = list(gen)
+                for item in items:
+                    raw_aud = getattr(item, "audio", item)
+                    if raw_aud is None:
+                        continue
+                    chunks.append(raw_aud)
+                wav = _concat_float32_chunks(chunks)
+                out.append((wav, {"_wav_f32": wav, "_sr": self.sample_rate}))
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+            return out
 
 
 class OpenAICompatTTSBackend:
     """Zero-GPU HTTP TTS backend compatible with OpenAI `/v1/audio/speech` endpoints."""
 
     backend_id = "openai_compat"
+    supports_concurrent_streams = True
 
     def __init__(
         self,
