@@ -418,7 +418,7 @@ def _node_confirmed_unleased_gpu(node_id: str) -> bool:
 def _try_acquire_local_gpu_coexec_lock(node_id: str) -> Any | None:
     LOCAL_GPU_COEXEC_LOCK_DIR.mkdir(parents=True, exist_ok=True)
     safe_n = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in node_id)
-    for _idx in range(4):
+    for _idx in range(8):
         _dp = LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}_dslot_{_idx}.lock"
         if _dp.is_file():
             _dfh = _dp.open("r", encoding="utf-8")
@@ -1121,7 +1121,11 @@ def acquire_cuda_pool(
                         if d_foreign > MAX_PREEXISTING_VRAM_MIB:
                             skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
                             continue
-                        d_wmax = max(1, int(fast_d_snap.get("workers_max") or (1 if is_mps_spill else 2)))
+                        raw_smax = fast_d_snap.get("streams_max")
+                        d_wmax = max(
+                            1,
+                            int(raw_smax if raw_smax is not None else (fast_d_snap.get("workers_max") or (1 if is_mps_spill else 2))),
+                        )
                         slot_cap = d_wmax
                         dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
                         if dslot_fh is None:
@@ -1148,7 +1152,8 @@ def acquire_cuda_pool(
                         is_24gb = (not is_mps_spill) and (is_4090 or ("3090" in gpu_name) or (vram_total_mib >= 22000))
                         raw_fmts = fast_d_snap.get("formats")
                         daemon_fmts = tuple(str(x).lower() for x in raw_fmts) if isinstance(raw_fmts, list) and raw_fmts else ("json", "tar")
-                        d_busy = int(fast_d_snap.get("workers_busy") or 0)
+                        raw_sbusy = fast_d_snap.get("streams_busy")
+                        d_busy = int(raw_sbusy if raw_sbusy is not None else (fast_d_snap.get("workers_busy") or 0))
                         base_w = 0.42 if is_mps_spill else (1.45 if is_4090 else (1.05 if is_24gb else 0.65))
                         eff_weight = base_w * (1.0 if d_busy == 0 else (0.72 if d_busy == 1 else 0.45))
                         leased.append(
@@ -1355,7 +1360,11 @@ def acquire_cuda_pool(
                 daemon_url, daemon_snap = _probe_voxcpm_daemon(node_id, route)
                 raw_fmts = daemon_snap.get("formats") if isinstance(daemon_snap, dict) else None
                 daemon_fmts = tuple(str(x).lower() for x in raw_fmts) if isinstance(raw_fmts, list) and raw_fmts else ("json", "tar")
-                d_wmax_slow = max(1, int(daemon_snap.get("workers_max") or 1)) if (daemon_url and isinstance(daemon_snap, dict)) else (2 if is_24gb_dual_shard else 1)
+                if daemon_url and isinstance(daemon_snap, dict):
+                    raw_slow_smax = daemon_snap.get("streams_max")
+                    d_wmax_slow = max(1, int(raw_slow_smax if raw_slow_smax is not None else (daemon_snap.get("workers_max") or 1)))
+                else:
+                    d_wmax_slow = 2 if is_24gb_dual_shard else 1
                 node_handle = LeasedCudaNode(
                     node_id=node_id,
                     ssh_alias=ssh_alias,
