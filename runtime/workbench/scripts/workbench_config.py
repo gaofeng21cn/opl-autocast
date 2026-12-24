@@ -55,9 +55,7 @@ def load_workbench(path: Path = WORKBENCH) -> dict[str, Any]:
 
 def series_paths(series_id: str, root: Path = ROOT) -> dict[str, Path]:
     workbench = load_workbench(root / "workbench.yaml")
-    if series_id not in workbench.get("series", {}):
-        raise ValueError(f"Unknown series {series_id!r}")
-    series = workbench["series"][series_id]
+    series = workbench.get("series", {}).get(series_id) or {}
     content = workspace_path(series.get("content_root", f"content/{series_id}"), root)
     production = workspace_path(series.get("production_root", f"productions/{series_id}"), root)
     return {
@@ -119,9 +117,7 @@ def load_author_profile(
     root: Path = ROOT,
 ) -> tuple[Path, dict[str, Any]]:
     workbench = workbench or load_workbench(root / "workbench.yaml")
-    series_profile = workbench.get("series", {}).get(series_id, {}).get("author_profile")
-    if series_id and series_id not in workbench.get("series", {}):
-        raise ValueError(f"Unknown series {series_id!r}")
+    series_profile = (workbench.get("series", {}).get(series_id) or {}).get("author_profile")
     if profile_path:
         path = workspace_path(profile_path, root)
     elif series_profile:
