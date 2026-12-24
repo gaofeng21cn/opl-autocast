@@ -69,17 +69,24 @@ CLINICAL_PALETTES: list[tuple[str, str, str, str, str, str, str, bool]] = [
     ("#1E2E38", "#293F4C", "#DF7A5E", "#F5F8FA", "#C4D3DC", "#DF7A5E", "#FFFFFF", True),
 ]
 
+_USER_FONTS_DIR = Path.home() / "Library/Fonts"
 FONT_BOLD_CANDIDATES = [
-    ("/System/Library/Fonts/PingFang.ttc", 2),
-    ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+    (str(_USER_FONTS_DIR / "NotoSansCJKsc-Bold.otf"), 0),
+    (str(_USER_FONTS_DIR / "NotoSansCJKsc-Medium.otf"), 0),
+    (str(_USER_FONTS_DIR / "NotoSansCJKsc-Regular.otf"), 0),
     ("/System/Library/Fonts/Hiragino Sans GB.ttc", 2),
+    ("/System/Library/Fonts/PingFang.ttc", 2),
     ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
 ]
 FONT_SERIF_CANDIDATES = [
+    (str(_USER_FONTS_DIR / "NotoSerifCJKsc-Bold.otf"), 0),
+    (str(_USER_FONTS_DIR / "NotoSerifCJKsc-SemiBold.otf"), 0),
+    (str(_USER_FONTS_DIR / "NotoSerifCJKsc-Regular.otf"), 0),
     ("/System/Library/Fonts/Supplemental/Songti.ttc", 1),
     ("/System/Library/Fonts/PingFang.ttc", 2),
     ("/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc", 0),
 ]
+_CJK_FONT_CACHE: dict[tuple[int, bool, str], Any] = {}
 
 NO_SPLIT_WORDS = (
     "为什么", "为何", "如何", "怎么", "背后", "真名", "底牌", "密码", "破案记", "图书馆",
@@ -232,20 +239,82 @@ def validate_srt_timing_aligned(
     return (True, "ok")
 
 
-def _load_font(size: int, serif: bool = False) -> Any:
+def load_cjk_font(size: int, *, serif: bool = False, weight: str = "medium") -> Any:
+    """Resolve Simplified Chinese Noto Serif/Sans CJK SC fonts with safe system fallbacks (never Heiti TC first)."""
     if ImageFont is None:
         return None
-    cands = FONT_SERIF_CANDIDATES if serif else FONT_BOLD_CANDIDATES
+    w = (weight or "medium").strip().lower()
+    key = (int(size), bool(serif), w)
+    cached = _CJK_FONT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if serif:
+        if w == "bold":
+            names = ("NotoSerifCJKsc-Bold.otf", "NotoSerifCJKsc-SemiBold.otf", "NotoSerifCJKsc-Regular.otf")
+        elif w == "semibold":
+            names = ("NotoSerifCJKsc-SemiBold.otf", "NotoSerifCJKsc-Bold.otf", "NotoSerifCJKsc-Regular.otf")
+        else:
+            names = ("NotoSerifCJKsc-Medium.otf", "NotoSerifCJKsc-Regular.otf", "NotoSerifCJKsc-SemiBold.otf")
+        cands = [(str(_USER_FONTS_DIR / n), 0) for n in names] + list(FONT_SERIF_CANDIDATES)
+    else:
+        if w == "bold":
+            names = ("NotoSansCJKsc-Bold.otf", "NotoSansCJKsc-Medium.otf", "NotoSansCJKsc-Regular.otf")
+        elif w == "regular":
+            names = ("NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-Medium.otf")
+        else:
+            names = ("NotoSansCJKsc-Medium.otf", "NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-Bold.otf")
+        cands = [(str(_USER_FONTS_DIR / n), 0) for n in names] + list(FONT_BOLD_CANDIDATES)
     for fp, idx in cands:
         if Path(fp).is_file():
             try:
-                return ImageFont.truetype(fp, size=size, index=idx)
+                f = ImageFont.truetype(fp, size=key[0], index=idx)
+                _CJK_FONT_CACHE[key] = f
+                return f
             except Exception:
                 try:
-                    return ImageFont.truetype(fp, size=size)
+                    f = ImageFont.truetype(fp, size=key[0])
+                    _CJK_FONT_CACHE[key] = f
+                    return f
                 except Exception:
                     pass
-    return ImageFont.load_default()
+    f = ImageFont.load_default()
+    _CJK_FONT_CACHE[key] = f
+    return f
+
+
+def _load_font(size: int, serif: bool = False) -> Any:
+    return load_cjk_font(size, serif=serif, weight="bold" if serif else "medium")
+
+
+def wrap_subtitle_lossless(draw: Any, sub_raw: str, font: Any, max_w: int) -> list[str]:
+    """Wrap cover subtitle cleanly across lines without ever truncating or dropping characters."""
+    text = re.sub(r"\s+", " ", (sub_raw or "").strip())
+    if not text:
+        return []
+    bbox = draw.textbbox((0, 0), text, font=font)
+    if (bbox[2] - bbox[0]) <= max_w:
+        return [text]
+    lines = [ln.strip() for ln in split_chinese_two_lines_smart(text) if ln.strip()]
+    conserved = "".join(lines[:2]).replace(" ", "") == text.replace(" ", "")
+    if lines and conserved and all((draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0]) <= max_w for ln in lines[:2]):
+        return lines[:2]
+    out: list[str] = []
+    cur = ""
+    for ch in text:
+        cand = cur + ch
+        bw = draw.textbbox((0, 0), cand, font=font)
+        if cur and (bw[2] - bw[0]) > max_w:
+            if ch in CLOSING_PUNCT:
+                out.append(cur + ch)
+                cur = ""
+            else:
+                out.append(cur.rstrip())
+                cur = ch.lstrip()
+        else:
+            cur = cand
+    if cur.strip():
+        out.append(cur.strip())
+    return out
 
 
 def _hex_rgba(h: str, alpha: int = 255) -> tuple[int, int, int, int]:
