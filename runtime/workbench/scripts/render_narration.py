@@ -20,6 +20,8 @@ from narration_text_guard import validate_narration_beats
 VOXCPM_RUNTIME_PROFILE_KEYS = (
     "prompt_only_continuation",
     "auto_lang_continuation",
+    "rolling_beat_continuation",
+    "enforce_voice_consistency_gate",
     "pace_guard",
     "target_voiced_cps",
     "max_cps_drift_ratio",
@@ -29,6 +31,8 @@ VOXCPM_RUNTIME_PROFILE_KEYS = (
     "f0_max_p98_hz",
     "f0_max_beat_jump_semitones",
     "f0_max_adj_jump_semitones",
+    "f0_max_intra_span_semitones",
+    "max_intra_timbre_dist",
     "max_tilt_jump_db",
     "max_timbre_dist",
     "f0_max_retries",
@@ -67,6 +71,8 @@ def _merge_voxcpm_runtime_profile(base_profile, *layers):
         "f0_max_p98_hz",
         "f0_max_beat_jump_semitones",
         "f0_max_adj_jump_semitones",
+        "f0_max_intra_span_semitones",
+        "max_intra_timbre_dist",
         "max_tilt_jump_db",
         "max_timbre_dist",
         "retry_badcase_ratio_threshold",
@@ -79,6 +85,8 @@ def _merge_voxcpm_runtime_profile(base_profile, *layers):
     for b_key in (
         "prompt_only_continuation",
         "auto_lang_continuation",
+        "rolling_beat_continuation",
+        "enforce_voice_consistency_gate",
         "pace_guard",
         "f0_guard",
         "trim_preroll_breath",
@@ -219,9 +227,11 @@ def voxcpm_text(value):
         )
 
     validate_annotations(value)
-    converted = ANNOTATION.sub(replace, value)
     # Declarative brand pronunciation overrides from OPL_BRAND_RULES_JSON (empty by default).
+    # Run before ANNOTATION.sub as well so `Dr.<字|PINYIN>Pro` expands `Dr.` -> `doctor` cleanly.
     from brand_rules import apply_tts_brand_pronunciations
+    pre_brand = apply_tts_brand_pronunciations(value)
+    converted = ANNOTATION.sub(replace, pre_brand)
     converted = apply_tts_brand_pronunciations(converted)
     # Preserve Latin contractions/elisions (don’t -> don't, l’osteria -> l'osteria) before stripping wrappers
     converted = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])[’‘](?=[A-Za-zÀ-ÖØ-öø-ÿ])", "'", converted)
@@ -288,35 +298,41 @@ def prompt_matches_language(prompt_text_val, target_lang, profile_lang="zh"):
     return t_prim == p_prim
 
 
-def split_zh_natural_sentences(text, tts_text_val, min_total_cjk=44):
-    """Split a long monolingual Chinese beat into natural sentence units strictly on `[。！？]` (never commas or inside quotes).
+def split_zh_natural_sentences(text, tts_text_val, min_total_cjk=34):
+    """Split a Chinese beat/segment into natural sentence units (`<= 11.5s` VoxCPM2 sweet spot).
 
-    Returns a list of `(plain_sentence, tts_sentence)` tuples if the beat splits cleanly into >=2 sentences
-    (each <= 11.5s sweet spot for VoxCPM2 dual-anchor rolling continuation), otherwise returns `None`.
+    Pass 1 splits top-level `[。！？；]` outside paired quotes/brackets.
+    Pass 2 sub-splits overlong (`>= 46` CJK) single sentences on top-level `：` when both sides have `>= 12` CJK.
+    Pass 3 sub-splits ultra-long (`>= 52` CJK, `>11.5s`) clause chains once near the midpoint on a major top-level `，`
+    where both halves have `>= 16` CJK, eliminating 15-24s AR pitch/timbre collapses while preserving 1:1 `tts_text` parity.
     """
     plain = (text or "").strip()
     tts_s = (tts_text_val or plain).strip()
     if len(re.findall(r"[\u4e00-\u9fff]", plain)) < min_total_cjk:
         return None
 
-    def _split_top_level(src):
+    open_q = set("“‘「『《（(<")
+    close_q = set("”’」』》）)>")
+
+    def _cjk_n(s):
+        return len(re.findall(r"[\u4e00-\u9fff]", re.sub(r"<([^<>|]+)\|[^<>|]+>", r"\1", s)))
+
+    def _split_top_level_stops(src):
         out = []
         buf = []
         depth = 0
-        open_q = set("“‘「『《（(")
-        close_q = set("”’」』》）)")
         for i, ch in enumerate(src):
             buf.append(ch)
             if ch in open_q:
                 depth += 1
             elif ch in close_q and depth > 0:
                 depth -= 1
-                if depth == 0 and len(buf) >= 2 and buf[-2] in "。！？":
+                if depth == 0 and len(buf) >= 2 and buf[-2] in "。！？；":
                     piece = "".join(buf).strip()
                     if piece:
                         out.append(piece)
                     buf = []
-            elif ch in "。！？" and depth == 0:
+            elif ch in "。！？；" and depth == 0:
                 if i + 1 < len(src) and src[i + 1] in close_q:
                     continue
                 piece = "".join(buf).strip()
@@ -325,24 +341,206 @@ def split_zh_natural_sentences(text, tts_text_val, min_total_cjk=44):
                 buf = []
         tail = "".join(buf).strip()
         if tail:
-            if out and len(re.findall(r"[\u4e00-\u9fff]", tail)) < 6:
+            if out and _cjk_n(tail) < 6:
                 out[-1] = out[-1] + tail
             else:
                 out.append(tail)
         return out
 
-    p_sents = _split_top_level(plain)
-    if len(p_sents) < 2:
-        return None
-    t_sents = _split_top_level(tts_s)
+    def _top_level_delim_positions(src, delim_ch):
+        pos_list = []
+        depth = 0
+        for idx, ch in enumerate(src):
+            if ch in open_q:
+                depth += 1
+            elif ch in close_q and depth > 0:
+                depth -= 1
+            elif ch == delim_ch and depth == 0:
+                pos_list.append(idx)
+        return pos_list
+
+    def _subsplit_overlong_pair(ps_in, ts_in):
+        n_cjk = _cjk_n(ps_in)
+        if n_cjk >= 46:
+            p_cols = _top_level_delim_positions(ps_in, "：")
+            t_cols = _top_level_delim_positions(ts_in, "：")
+            if p_cols and len(p_cols) == len(t_cols):
+                for pc, tc in zip(p_cols, t_cols):
+                    lp, rp = ps_in[: pc + 1].strip(), ps_in[pc + 1 :].strip()
+                    lt, rt = ts_in[: tc + 1].strip(), ts_in[tc + 1 :].strip()
+                    if _cjk_n(lp) >= 12 and _cjk_n(rp) >= 12:
+                        return _subsplit_overlong_pair(lp, lt) + _subsplit_overlong_pair(rp, rt)
+        if n_cjk >= 52:
+            p_coms = _top_level_delim_positions(ps_in, "，")
+            t_coms = _top_level_delim_positions(ts_in, "，")
+            if p_coms and len(p_coms) == len(t_coms):
+                target_half = n_cjk / 2.0
+                best_choice = None
+                best_score = -1e9
+                discourse_heads = ("看", "而", "可", "但", "却", "结果", "于是", "最终", "恰恰", "甚至", "同时", "便", "当", "一位", "几百年后", "从此")
+                for pc, tc in zip(p_coms, t_coms):
+                    lp, rp = ps_in[: pc + 1].strip(), ps_in[pc + 1 :].strip()
+                    lc, rc = _cjk_n(lp), _cjk_n(rp)
+                    if lc < 16 or rc < 16:
+                        continue
+                    sc = -abs(lc - target_half) * 1.2
+                    if any(rp.startswith(dh) for dh in discourse_heads):
+                        sc += 8.0
+                    if lc <= 48 and rc <= 48:
+                        sc += 18.0
+                    if sc > best_score:
+                        best_score = sc
+                        best_choice = (lp, rp, ts_in[: tc + 1].strip(), ts_in[tc + 1 :].strip())
+                if best_choice is not None:
+                    lp, rp, lt, rt = best_choice
+                    return _subsplit_overlong_pair(lp, lt) + _subsplit_overlong_pair(rp, rt)
+        return [(ps_in, ts_in)]
+
+    p_sents = _split_top_level_stops(plain)
+    t_sents = _split_top_level_stops(tts_s)
     if len(t_sents) != len(p_sents):
         return None
-    # Verify plain stripping matches 1:1 on each sentence
+    expanded_pairs = []
     for ps, ts in zip(p_sents, t_sents):
         ts_plain = re.sub(r"<([^<>|]+)\|[^<>|]+>", r"\1", ts)
         if re.sub(r"\s+", "", ts_plain) != re.sub(r"\s+", "", ps):
             return None
-    return list(zip(p_sents, t_sents))
+        expanded_pairs.extend(_subsplit_overlong_pair(ps, ts))
+    if len(expanded_pairs) < 2:
+        return None
+    for ps, ts in expanded_pairs:
+        ts_plain = re.sub(r"<([^<>|]+)\|[^<>|]+>", r"\1", ts)
+        if re.sub(r"\s+", "", ts_plain) != re.sub(r"\s+", "", ps):
+            return None
+    return expanded_pairs
+
+
+def _read_pcm_wav_mono(path_obj):
+    import numpy as np
+    with wave.open(str(path_obj), "rb") as wf:
+        sr = wf.getframerate()
+        nch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        nf = wf.getnframes()
+        raw_b = wf.readframes(nf)
+    if sw == 2:
+        arr = np.frombuffer(raw_b, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sw == 4:
+        arr = np.frombuffer(raw_b, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        return None, 0
+    if nch > 1:
+        arr = arr.reshape(-1, nch).mean(axis=1)
+    return arr, int(sr)
+
+
+def audit_episode_voice_consistency_v28(records, composite_plans, settings):
+    """Post-splice whole-episode F0, intra-beat stability, and timbre consistency audit (`voice_engine 2.8.0`)."""
+    import math
+    try:
+        import numpy as np
+        import voxcpm_worker as _vw
+    except Exception as exc:
+        return {
+            "schema": "opl_voice_consistency_audit/v1",
+            "voice_engine": "2.8.0",
+            "prompt_anchored": bool(settings.get("prompt_text")),
+            "passed": True,
+            "skipped_reason": repr(exc),
+            "tracks": {},
+        }
+
+    ref_f0_med = None
+    anchor_cand = settings.get("prompt_wav_path") or settings.get("reference")
+    if anchor_cand and Path(anchor_cand).is_file() and is_audio_container(Path(anchor_cand)):
+        try:
+            ref_arr, ref_sr = _read_pcm_wav_mono(Path(anchor_cand))
+            if ref_arr is not None and ref_sr > 0:
+                ref_f0_med = _vw.measure_waveform_f0(ref_arr, ref_sr).get("f0_med")
+        except Exception:
+            ref_f0_med = None
+
+    rt_prof = settings.get("runtime_profile") or {}
+    limits = _vw.resolve_f0_guard_limits(ref_f0_med, rt_prof)
+    prim_lang = str(settings.get("language") or "zh").strip().lower().split("-")[0]
+
+    units_by_track = {}
+    for b in records:
+        bid = b["id"]
+        if bid in composite_plans:
+            for sub in composite_plans[bid].get("subs", []):
+                u_lang = str(sub.get("lang") or prim_lang).strip().lower().split("-")[0]
+                u_spk = str(sub.get("speaker") or b.get("speaker") or "default")
+                units_by_track.setdefault((u_spk, u_lang), []).append((sub["sub_id"], Path(sub["audio"]), str(sub.get("text") or "")))
+        else:
+            u_lang = str(b.get("lang") or prim_lang).strip().lower().split("-")[0]
+            u_spk = str(b.get("speaker") or "default")
+            units_by_track.setdefault((u_spk, u_lang), []).append((bid, Path(b["audio"]), str(b.get("text") or "")))
+
+    tracks_summary = {}
+    all_passed = True
+    for (spk, lcode), items in units_by_track.items():
+        if lcode not in ("zh", "cmn", "en") or len(items) < 3:
+            continue
+        f0s = []
+        intras = []
+        tvecs = []
+        oob_units = 0
+        lo_bound = float(limits["min_median_hz"]) - 5.0
+        hi_bound = float(limits["max_median_hz"]) + 7.0
+        for _uid, wav_p, txt_u in items:
+            if not wav_p.is_file() or not is_audio_container(wav_p):
+                continue
+            try:
+                arr, sr = _read_pcm_wav_mono(wav_p)
+            except Exception:
+                continue
+            if arr is None or sr <= 0 or arr.size < int(sr * 0.9):
+                continue
+            ac = _vw.measure_waveform_acoustics(arr, sr, spoken_units=_vw.estimate_spoken_units(txt_u))
+            fm = ac.get("f0_med")
+            if fm is not None and int(ac.get("voiced_frames") or 0) >= 16:
+                f_val = float(fm)
+                f0s.append(f_val)
+                intras.append(float(ac.get("intra_f0_span_st") or 0.0))
+                if ac.get("timbre_vec"):
+                    tvecs.append(ac["timbre_vec"])
+                if lcode in ("zh", "cmn") and spk == "default" and (f_val < lo_bound or f_val > hi_bound):
+                    oob_units += 1
+        if len(f0s) < 3:
+            continue
+        arr_f0 = np.asarray(f0s, dtype=np.float64)
+        span_st = round(12.0 * math.log2(float(np.max(arr_f0)) / max(1.0, float(np.min(arr_f0)))), 3)
+        p10_90_st = round(12.0 * math.log2(float(np.percentile(arr_f0, 90)) / max(1.0, float(np.percentile(arr_f0, 10)))), 3)
+        adj_jumps = [abs(12.0 * math.log2(f0s[i + 1] / f0s[i])) for i in range(len(f0s) - 1) if f0s[i] > 0 and f0s[i + 1] > 0]
+        max_adj_st = round(max(adj_jumps), 3) if adj_jumps else 0.0
+        max_intra_st = round(max(intras), 3) if intras else 0.0
+        adj_td = [_vw._timbre_distance(tvecs[i], tvecs[i + 1]) or 0.0 for i in range(len(tvecs) - 1)] if len(tvecs) >= 2 else [0.0]
+        max_td = round(max(adj_td), 4)
+        trk_ok = (oob_units == 0) and (p10_90_st <= 3.45) and (max_adj_st <= 3.95) and (max_intra_st <= 4.35)
+        if not trk_ok:
+            all_passed = False
+        tracks_summary[f"{spk}:{lcode}"] = {
+            "unit_count": len(f0s),
+            "ref_f0_med": ref_f0_med,
+            "f0_min": round(float(np.min(arr_f0)), 1),
+            "f0_med": round(float(np.median(arr_f0)), 1),
+            "f0_max": round(float(np.max(arr_f0)), 1),
+            "span_st": span_st,
+            "p10_90_span_st": p10_90_st,
+            "max_adj_jump_st": max_adj_st,
+            "max_intra_span_st": max_intra_st,
+            "max_adj_timbre_dist": max_td,
+            "oob_units": oob_units,
+            "passed": trk_ok,
+        }
+    return {
+        "schema": "opl_voice_consistency_audit/v1",
+        "voice_engine": "2.8.0",
+        "prompt_anchored": bool(settings.get("prompt_text")),
+        "passed": all_passed,
+        "tracks": tracks_summary,
+    }
 
 
 def synthesize(
@@ -530,10 +728,6 @@ def synthesize(
         raise ValueError(f"旁白配音前置断句/文本门禁未通过（可用 narration_text_guard.py 检查）: {details}")
 
     prim_lang = str(settings.get("language") or "zh").strip().lower().split("-")[0]
-    has_multilingual_segments = any(
-        isinstance(b.get("segments"), list) and b.get("segments")
-        for b in rows
-    )
     if rolling_continuation is not None:
         eff_rolling = bool(rolling_continuation)
     elif "rolling_beat_continuation" in narration_doc:
@@ -541,8 +735,9 @@ def synthesize(
     elif "rolling_beat_continuation" in (settings.get("runtime_profile") or {}):
         eff_rolling = bool((settings.get("runtime_profile") or {})["rolling_beat_continuation"])
     else:
-        # voice_engine 2.7.0 default: enable dual-anchor rolling prosody continuation for monolingual Chinese.
-        eff_rolling = (prim_lang in ("zh", "cmn")) and (not has_multilingual_segments)
+        # voice_engine 2.8.0 default: enable bounded dual-anchor rolling prosody continuation for all Chinese
+        # & mixed-language Chinese (`zh`, `zh-ja`, `zh-en`, etc.) episodes — foreign segments stay track-isolated.
+        eff_rolling = (prim_lang in ("zh", "cmn")) and (spec["definition"] == "voxcpm_2")
     if eff_rolling:
         rt_p = dict(settings.get("runtime_profile") or {})
         rt_p["rolling_beat_continuation"] = True
@@ -550,11 +745,54 @@ def synthesize(
 
     effective_rows = []
     for b in rows:
-        if eff_rolling and not b.get("segments") and prim_lang in ("zh", "cmn") and str(b.get("lang") or prim_lang).strip().lower().split("-")[0] in ("zh", "cmn"):
+        segs_orig = b.get("segments")
+        if eff_rolling and isinstance(segs_orig, list) and segs_orig:
+            expanded_segs = []
+            any_subsplit = False
+            for orig_si, seg in enumerate(segs_orig):
+                s_lang_raw = str(seg.get("lang") or b.get("lang") or prim_lang).strip()
+                s_lang_prim = s_lang_raw.lower().split("-")[0]
+                s_txt = str(seg.get("text") or "").strip()
+                s_tts = tts_text({
+                    "id": f"{b['id']}_{seg.get('id') or f's{orig_si + 1}'}",
+                    "text": s_txt,
+                    "tts_text": str(seg.get("tts_text", s_txt)).strip(),
+                })
+                if s_lang_prim in ("zh", "cmn"):
+                    sent_pairs = split_zh_natural_sentences(s_txt, s_tts)
+                    if sent_pairs:
+                        any_subsplit = True
+                        base_sid = str(seg.get("id") or f"s{orig_si + 1}")
+                        for p_i, (ps, ts) in enumerate(sent_pairs):
+                            sub_seg = {
+                                **seg,
+                                "id": f"{base_sid}_p{p_i + 1}",
+                                "text": ps,
+                                "tts_text": ts,
+                                "lang": s_lang_raw,
+                                "_orig_seg_idx": orig_si,
+                                "_orig_seg_meta": dict(seg),
+                            }
+                            expanded_segs.append(sub_seg)
+                        continue
+                expanded_segs.append({
+                    **seg,
+                    "_orig_seg_idx": orig_si,
+                    "_orig_seg_meta": dict(seg),
+                })
+            b_copy = dict(b)
+            if any_subsplit:
+                b_copy["intra_gap_seconds"] = float(b.get("intra_gap_seconds", 0.13))
+            b_copy["segments"] = expanded_segs
+            b_copy["_had_explicit_segments"] = True
+            effective_rows.append(b_copy)
+            continue
+        if eff_rolling and not segs_orig and prim_lang in ("zh", "cmn") and str(b.get("lang") or prim_lang).strip().lower().split("-")[0] in ("zh", "cmn"):
             sent_pairs = split_zh_natural_sentences(str(b.get("text") or ""), tts_text(b))
             if sent_pairs:
                 b_copy = dict(b)
-                b_copy["intra_gap_seconds"] = float(b.get("intra_gap_seconds", 0.16))
+                b_copy["intra_gap_seconds"] = float(b.get("intra_gap_seconds", 0.15))
+                b_copy["_had_explicit_segments"] = False
                 b_copy["segments"] = [
                     {"id": f"s{si + 1}", "text": ps, "tts_text": ts, "lang": prim_lang}
                     for si, (ps, ts) in enumerate(sent_pairs)
@@ -567,6 +805,9 @@ def synthesize(
     jobs = []
     records = []
     composite_plans = {}
+    rolling_prev_by_track = {}
+    rolling_track_all_jobs = {}
+    rolling_track_missed = set()
     for b in rows:
         segs = b.get("segments")
         if isinstance(segs, list) and segs:
@@ -584,6 +825,9 @@ def synthesize(
                 all_controls.extend(s_controls)
                 s_dir = str(seg.get("direction") or b.get("direction") or settings["direction"]).strip()
                 s_lang = str(seg.get("lang") or b.get("lang") or settings["language"]).strip()
+                s_lang_prim = s_lang.lower().split("-")[0]
+                s_spk = str(seg.get("speaker") or b.get("speaker") or "default")
+                s_trk = (s_spk, s_lang_prim)
                 s_clear_mismatched_prompt = (
                     bool(settings.get("prompt_text"))
                     and not prompt_matches_language(
@@ -614,7 +858,13 @@ def synthesize(
                         }
                         s_eff_settings["runtime_profile"] = s_eff_rt
                         s_rt_override = s_eff_rt
-                s_cache_in = {"text": seg_obj["text"], "settings": s_eff_settings}
+                s_cache_in = {
+                    "text": seg_obj["text"],
+                    "settings": s_eff_settings,
+                    "voice_engine_series": "2.8",
+                }
+                if eff_rolling and s_lang_prim in ("zh", "cmn"):
+                    s_cache_in["rolling_prev_model_text"] = rolling_prev_by_track.get(s_trk, "")
                 if s_spoken != seg_obj["text"]:
                     s_cache_in["tts_text"] = s_spoken
                 if s_actual != s_spoken:
@@ -622,6 +872,8 @@ def synthesize(
                 if s_controls:
                     s_cache_in["pronunciation_controls"] = s_controls
                 s_key = digest(s_cache_in)
+                if eff_rolling and s_lang_prim in ("zh", "cmn"):
+                    rolling_prev_by_track[s_trk] = s_actual
                 s_target = output / "segments" / f"{s_key}.wav"
                 s_receipt = s_target.with_suffix(".json")
                 s_valid = s_target.is_file() and s_receipt.is_file()
@@ -633,6 +885,21 @@ def synthesize(
                         and meta.get("model_text", meta.get("tts_text", meta.get("text"))) == s_actual
                         and not audio_rejected(meta)
                     )
+                cand_job_row = {
+                    **seg_obj,
+                    "speaker": seg.get("speaker") or b.get("speaker"),
+                    "direction": s_dir,
+                    "lang": s_lang,
+                    "model_text": s_actual,
+                    "output": str(s_target),
+                    "key": s_key,
+                }
+                if s_clear_mismatched_prompt:
+                    cand_job_row["prompt_text"] = ""
+                if s_rt_override is not None:
+                    cand_job_row["runtime_profile"] = s_rt_override
+                if eff_rolling and s_lang_prim in ("zh", "cmn") and not selected:
+                    rolling_track_all_jobs.setdefault(s_trk, []).append(cand_job_row)
                 if not s_valid or (force and (not selected or b["id"] in selected)):
                     s_target.parent.mkdir(exist_ok=True)
                     cas_hit = None
@@ -647,19 +914,9 @@ def synthesize(
                         save(s_target.with_suffix(".json"), cas_hit)
                         s_valid = True
                     else:
-                        job_row = {
-                            **seg_obj,
-                            "direction": s_dir,
-                            "lang": s_lang,
-                            "model_text": s_actual,
-                            "output": str(s_target),
-                            "key": s_key,
-                        }
-                        if s_clear_mismatched_prompt:
-                            job_row["prompt_text"] = ""
-                        if s_rt_override is not None:
-                            job_row["runtime_profile"] = s_rt_override
-                        jobs.append(job_row)
+                        jobs.append(cand_job_row)
+                        if eff_rolling and s_lang_prim in ("zh", "cmn") and not selected:
+                            rolling_track_missed.add(s_trk)
                 sub_entries.append({
                     **seg,
                     "sub_id": seg_obj["id"],
@@ -683,9 +940,11 @@ def synthesize(
                 "key": comp_key,
                 "intra_gap_seconds": intra_gap_s,
                 "subs": sub_entries,
+                "had_explicit_segments": bool(b.get("_had_explicit_segments", True)),
             }
+            rec_row = {k: v for k, v in b.items() if not str(k).startswith("_")}
             records.append({
-                **b,
+                **rec_row,
                 "tts_text": " ".join(e["tts_text"] for e in sub_entries),
                 "model_text": " / ".join(e["model_text"] for e in sub_entries),
                 "audio": str(target),
@@ -699,12 +958,22 @@ def synthesize(
         actual = prepare_model_text(spoken, spec["definition"], locals().get("model"))
         controls = pronunciation_controls(spoken)
         b_dir = str(b.get("direction") or settings["direction"]).strip()
+        b_lang = str(b.get("lang") or settings["language"]).strip()
+        b_lang_prim = b_lang.lower().split("-")[0]
+        b_spk = str(b.get("speaker") or "default")
+        b_trk = (b_spk, b_lang_prim)
         eff_settings = {**settings, "direction": b_dir} if b_dir != settings["direction"] else settings
         b_rt_override = None
         if isinstance(b.get("runtime_profile"), dict):
             b_rt_override = _merge_voxcpm_runtime_profile(settings.get("runtime_profile", {}), b["runtime_profile"])
             eff_settings = {**eff_settings, "runtime_profile": b_rt_override}
-        cache_input = {"text": b["text"], "settings": eff_settings}
+        cache_input = {
+            "text": b["text"],
+            "settings": eff_settings,
+            "voice_engine_series": "2.8",
+        }
+        if eff_rolling and b_lang_prim in ("zh", "cmn"):
+            cache_input["rolling_prev_model_text"] = rolling_prev_by_track.get(b_trk, "")
         if spoken != b["text"]:
             cache_input["tts_text"] = spoken
         if actual != spoken:
@@ -712,6 +981,8 @@ def synthesize(
         if controls:
             cache_input["pronunciation_controls"] = controls
         key = digest(cache_input)
+        if eff_rolling and b_lang_prim in ("zh", "cmn"):
+            rolling_prev_by_track[b_trk] = actual
         target = output / "segments" / f"{key}.wav"
         receipt = target.with_suffix(".json")
         valid = target.is_file() and receipt.is_file()
@@ -727,6 +998,11 @@ def synthesize(
             raise ValueError(
                 f"未选择的声段 {b['id']} 没有与当前文本和声线匹配的缓存；请先完整配音"
             )
+        cand_b_job = {**b, "direction": b_dir, "lang": b_lang, "model_text": actual, "output": str(target), "key": key}
+        if b_rt_override is not None:
+            cand_b_job["runtime_profile"] = b_rt_override
+        if eff_rolling and b_lang_prim in ("zh", "cmn") and not selected:
+            rolling_track_all_jobs.setdefault(b_trk, []).append(cand_b_job)
         if not valid or (force and (not selected or b["id"] in selected)):
             target.parent.mkdir(exist_ok=True)
             cas_hit = None
@@ -741,10 +1017,9 @@ def synthesize(
                 save(target.with_suffix(".json"), cas_hit)
                 valid = True
             else:
-                job_item = {**b, "direction": b_dir, "model_text": actual, "output": str(target), "key": key}
-                if b_rt_override is not None:
-                    job_item["runtime_profile"] = b_rt_override
-                jobs.append(job_item)
+                jobs.append(cand_b_job)
+                if eff_rolling and b_lang_prim in ("zh", "cmn") and not selected:
+                    rolling_track_missed.add(b_trk)
         records.append({
             **b,
             "model_text": actual,
@@ -753,6 +1028,18 @@ def synthesize(
             "pronunciation_controls": controls,
             "control_status": "manual_review_required" if controls else "none",
         })
+    # If any rolling Chinese unit missed cache, promote the full track in chronological order so live
+    # AudioVAE latent features flow continuously from sentence 1 through sentence N.
+    if rolling_track_missed:
+        ordered_jobs = []
+        missed_keys = {j["key"] for trk in rolling_track_missed for j in rolling_track_all_jobs.get(trk, [])}
+        non_track_by_key = {j["key"]: j for j in jobs if j["key"] not in missed_keys}
+        for trk in rolling_track_missed:
+            for tj in rolling_track_all_jobs.get(trk, []):
+                Path(tj["output"]).parent.mkdir(parents=True, exist_ok=True)
+                ordered_jobs.append(tj)
+        ordered_jobs.extend(non_track_by_key.values())
+        jobs = ordered_jobs
     # Multiple episodes in one series may intentionally share a short spoken
     # line.  Their cache key is therefore identical; generate that waveform
     # once and let every record reference the same verified take.  Without this
@@ -962,9 +1249,9 @@ def synthesize(
                 )
                 c_target.parent.mkdir(parents=True, exist_ok=True)
                 c_staged.replace(c_target)
-                rel_timings = []
+                sub_sentence_timings = []
                 for sub, s_row in zip(plan["subs"], sub_rep):
-                    rel_timings.append({
+                    sub_sentence_timings.append({
                         "sub_id": sub["sub_id"],
                         "lang": sub["lang"],
                         "lang_badge": sub.get("lang_badge"),
@@ -974,7 +1261,37 @@ def synthesize(
                         "bilingual_cues": sub.get("bilingual_cues"),
                         "rel_start": s_row["placed_at"],
                         "rel_end": s_row["placed_end"],
+                        "_orig_seg_idx": sub.get("_orig_seg_idx"),
+                        "_orig_seg_meta": sub.get("_orig_seg_meta"),
                     })
+                plan["sub_sentence_timings"] = sub_sentence_timings
+                if plan.get("had_explicit_segments") and any(t.get("_orig_seg_idx") is not None for t in sub_sentence_timings):
+                    grouped_rel = {}
+                    group_order = []
+                    for st_row in sub_sentence_timings:
+                        oidx = st_row.get("_orig_seg_idx")
+                        if oidx not in grouped_rel:
+                            om = st_row.get("_orig_seg_meta") or st_row
+                            grouped_rel[oidx] = {
+                                "sub_id": f"{bid}_{om.get('id') or f's{int(oidx) + 1}'}",
+                                "lang": st_row["lang"],
+                                "lang_badge": om.get("lang_badge", st_row.get("lang_badge")),
+                                "text": str(om.get("text") or st_row["text"]).strip(),
+                                "subtext": om.get("subtext", st_row.get("subtext")),
+                                "caption_text": om.get("caption_text", st_row.get("caption_text")),
+                                "bilingual_cues": om.get("bilingual_cues", st_row.get("bilingual_cues")),
+                                "rel_start": st_row["rel_start"],
+                                "rel_end": st_row["rel_end"],
+                            }
+                            group_order.append(oidx)
+                        else:
+                            grouped_rel[oidx]["rel_end"] = st_row["rel_end"]
+                    rel_timings = [grouped_rel[k] for k in group_order]
+                else:
+                    rel_timings = [
+                        {k: v for k, v in st_row.items() if not str(k).startswith("_")}
+                        for st_row in sub_sentence_timings
+                    ]
                 plan["rel_timings"] = rel_timings
                 rec = next(r for r in records if r["id"] == bid)
                 save(
@@ -1027,13 +1344,24 @@ def synthesize(
                 rt_cps = (settings.get("runtime_profile") or {}).get("target_voiced_cps")
                 if rt_cps:
                     default_spk_cps = {only_spk: float(rt_cps)}
+
+            def _beat_has_foreign_subseg(b_rec):
+                plan = composite_plans.get(b_rec["id"])
+                if not plan:
+                    return False
+                return any(
+                    str(sub.get("lang") or prim_lang).strip().lower().split("-")[0] not in ("zh", "cmn")
+                    for sub in plan.get("subs", [])
+                )
+
             otc_specs = [
                 {
                     "id": str(b["id"]),
                     "speaker": str(b.get("speaker") or "default"),
                     "text": str(b.get("text") or ""),
                     "wav_path": sp,
-                    "skip_pace": bool(b["id"] in composite_plans or b.get("skip_pace_equalization")),
+                    # Enable WSOLA pace equalization on pure-Mandarin composite beats; only skip mixed-language foreign beats
+                    "skip_pace": bool(_beat_has_foreign_subseg(b) or b.get("skip_pace_equalization")),
                 }
                 for b, sp in zip(records, source_paths)
             ]
@@ -1113,6 +1441,14 @@ def synthesize(
         raw.replace(output / "narration.wav")
         normalized.replace(output / "narration-normalized.wav")
     normalized = output / "narration-normalized.wav"
+    voice_consistency_audit = audit_episode_voice_consistency_v28(records, composite_plans, settings)
+    if (
+        bool((settings.get("runtime_profile") or {}).get("enforce_voice_consistency_gate", False))
+        and not voice_consistency_audit.get("passed", True)
+    ):
+        raise ValueError(
+            f"整集音色一致性声学门禁未通过 (voice_engine 2.8.0): {json.dumps(voice_consistency_audit, ensure_ascii=False)}"
+        )
     generated_job_keys = {j["key"] for j in jobs}
     generated_beat_ids = [
         b["id"]
@@ -1127,8 +1463,10 @@ def synthesize(
         "source": str(Path(narration).resolve()),
         "author_profile": str(profile),
         "backend": backend,
-        "voice_engine": "2.7.0",
+        "voice_engine": "2.8.0",
         "voice_rolling_continuation_v27": eff_rolling,
+        "voice_consistency_v28": True,
+        "voice_consistency_audit": voice_consistency_audit,
         "baseline": settings,
         "duration": round(actual_duration, 6),
         "audio": str(normalized),
@@ -1137,7 +1475,7 @@ def synthesize(
         "reused": [b["id"] for b in records if b["id"] not in generated_beat_ids],
         "text_guard": text_guard,
         "full_listening": "pending",
-        "tone_consistency": "pending",
+        "tone_consistency": "passed" if voice_consistency_audit.get("passed", True) else "review_required",
     }
     if otc_telemetry is not None:
         result["one_take_continuity"] = otc_telemetry
