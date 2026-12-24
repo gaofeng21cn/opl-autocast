@@ -33,6 +33,7 @@ description: Design theatrical 2.5D papercut storyboards (`autocast_storyboard/v
 - 需要命名局部结构或史料锚点时，使用紧贴物体的短签 `drawAnchoredObjectTag`（宽 `<= 336px` + 指向道具实体部位的引线），在 `?clean=1` 纯净审片模式下自动退隐。
 - 严禁用 `AUTO_SUBSHOTS` + `shots.find(...)` 克隆同一个 `render(c)` 伪造分镜切分；长句拆镜必须赋予前后两镜截然不同的景别、机位或机关推进阶段。
 - **同语种配音与字幕 100% 逐字逐词同源（严禁把字幕写成摘要稿）**：在 `narration.json` 中，中文配音段的 `cues` 必须与 `strip_annotations(text)` 100% 逐字一致，外语配音段的下行 `subtext` 必须与外语配音 `text` 100% 逐词一致（严禁改写句式、省略半句、缩写短语或 `...` 截词；超长句必须拆分为多条连续字幕顺序滚动）。
+- **专业循证题材的三触点文献编创标化（`evidence_policy: "required"`，`subtitle_engine 2.7.0` + `stage_engine 2.7.0`）**：撰写临床指南、顶刊 RCT 与方法学脚本时，配音口播保持自然流畅（不口播 `[1]` 文献号），在单集顶层声明 `2–4` 条无外链紧凑温哥华 `references[]`，在实质论据段（`B02..Bn-1`，`B01` 开场钩子留白）填写 `evidence_ref`（`<= 48` 字、严禁含外部 URL 或平台违禁商品名）驱动底栏 `y = 606` 黄铜循证微铭牌，片尾镜 `shots[-1]` 在 `warm_desk` 舞台上编排 `drawEvidenceDossierCard` 桌面文献档案卡，并在发布文案声明前附无外链 `参考文献：`。
 
 - 制作总则：[production-policy.md](../../policies/production-policy.md)
 - 剪纸技法与 API 手册：[02_立体剪纸剧场代码动画技法.md](../../../runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md)

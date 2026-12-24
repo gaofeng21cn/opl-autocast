@@ -40,6 +40,7 @@ PHYSICAL_MECHANISM_TOKENS = (
     "drawCausalDominoWorkbench",
     "drawDetectiveEvidenceBoard",
     "drawKineticDialAndRevealStage",
+    "drawEvidenceDossierCard",
     "drawArticulatedRig",
     "drawComposableAssembly",
     "turnPage",

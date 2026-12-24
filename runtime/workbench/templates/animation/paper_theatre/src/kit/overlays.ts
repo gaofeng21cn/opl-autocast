@@ -25,6 +25,10 @@ function _canBlitOverlay(g: CanvasRenderingContext2D): boolean {
 }
 
 export function brandMark(s: Stage, brand: Brand): Rect {
+  if (brand.text) {
+    const baseBrand = brand.text.replace(/\s*Pro$/i, "").trim();
+    registerProtectedTerms(baseBrand && baseBrand !== brand.text ? [brand.text, baseBrand] : [brand.text]);
+  }
   const g = s.g;
   const bKey = `${brand.text}|${brand.paper}|${brand.ink}|${brand.accent}`;
   if (_canBlitOverlay(g) && !s.tracking) {
@@ -124,6 +128,7 @@ export function imprint(s: Stage, brand: Brand, x: number, y: number) {
 const HANGING_END = new Set(["的", "了", "和", "与", "或", "在", "把", "让", "是", "并", "仍", "才", "不", "很", "更", "就", "得", "地", "被", "给"]);
 const HANGING_START = new Set(["的", "了", "着", "过", "吗", "呢", "啊", "呀", "而"]);
 export const PROTECTED_ZH_TERMS: string[] = [
+  "多学科", "肠镜", "胃肠镜", "免疫组化", "错配修复", "微卫星", "新辅助", "内分泌",
   "骨盆韧带", "耻骨联合", "盆底肌", "骨盆", "盆底", "耻骨", "维生素D", "维生素",
   "免疫球蛋白", "抗组胺药", "肾上腺素", "处方药",
   "克诺索斯", "普罗米修斯", "吉尔伽美什", "奥林匹斯", "圣托里尼", "波托西", "马尼拉",
@@ -205,7 +210,7 @@ export function wordBoundaries(raw: string): Set<number> {
     for (let i = 1; i < raw.length; i++) bounds.add(i);
   }
   // Keep ASCII/numeric tokens and critical proper nouns intact even across segmenter boundaries
-  for (const m of raw.matchAll(/[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*/gi)) {
+  for (const m of raw.matchAll(/[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*|Dr\.\s*[\u4e00-\u9fff]{1,4}(?:Pro)?/gi)) {
     const st = m.index ?? 0;
     const en = st + m[0].length;
     for (let pos = st + 1; pos < en; pos++) bounds.delete(pos);
@@ -328,18 +333,22 @@ function fitSingleCaptionFont(
   return px;
 }
 
-export function caption(s: Stage, score: Score, t: number) {
+export function caption(s: Stage, score: Score, t: number, activeBeat?: Score["shots"][number]) {
   const c = score.cues.find((c) => t >= c.start && t < c.end);
   if (!c) return;
   const g = s.g;
-  // Cinema/documentary subtitle standard: keep `c.speaker` strictly for stage
-  // puppet viseme & listening-gaze isolation; never render RPG speaker name pills.
   const subRaw = typeof c.subtext === "string" ? c.subtext.trim() : "";
   const badgeRaw = typeof c.langBadge === "string" ? c.langBadge.trim() : "";
+  const evidenceRaw =
+    typeof c.evidenceRef === "string" && c.evidenceRef.trim()
+      ? c.evidenceRef.trim()
+      : typeof activeBeat?.evidenceRef === "string"
+        ? activeBeat.evidenceRef.trim()
+        : "";
   const hasWalnutApron = (s as unknown as { hasDarkWalnutApron?: boolean }).hasDarkWalnutApron === true;
 
   if (_canBlitOverlay(g) && hasWalnutApron) {
-    const capKey = `${s.width}x${s.height}|${c.text}|${subRaw}|${badgeRaw}`;
+    const capKey = `${s.width}x${s.height}|${c.text}|${subRaw}|${badgeRaw}|${evidenceRaw}`;
     const cached = _captionLayerCache.get(capKey);
     if (cached) {
       _captionLayerCache.delete(capKey);
@@ -362,23 +371,75 @@ export function caption(s: Stage, score: Score, t: number) {
         _currentShotId: (s as unknown as { _currentShotId?: string })._currentShotId || "",
         _lumaCache: undefined,
       } as unknown as Stage;
-      const drawnRect = _drawCaptionDirect(offStage, ox, c, subRaw, badgeRaw);
+      const drawnRect = _drawCaptionDirect(offStage, ox, c, subRaw, badgeRaw, evidenceRaw);
       ox.restore();
       _setBounded(_captionLayerCache, capKey, { canvas: off, rect: drawnRect, yOffset }, 16);
       g.drawImage(off, 0, yOffset);
       return drawnRect;
     }
   }
-  return _drawCaptionDirect(s, g, c, subRaw, badgeRaw);
+  return _drawCaptionDirect(s, g, c, subRaw, badgeRaw, evidenceRaw);
 }
 
-function _drawCaptionDirect(s: Stage, g: CanvasRenderingContext2D, c: Score["cues"][number], subRaw: string, badgeRaw: string): Rect {
+function _drawEvidenceMicroPill(
+  s: Stage,
+  g: CanvasRenderingContext2D,
+  evidenceRaw: string,
+  yCenter: number,
+  dark: boolean,
+): { halfW: number; topY: number } {
+  const pillLabel = evidenceRaw.startsWith("循证") ? evidenceRaw : `循证出处 · ${evidenceRaw}`;
+  const evFam = '"Avenir Next","PingFang SC","Noto Sans CJK SC","Noto Sans",sans-serif';
+  g.save();
+  g.shadowColor = "transparent";
+  g.shadowBlur = 0;
+  const maxTextW = Math.max(240, s.width - 208);
+  const px = fitSingleCaptionFont(g, pillLabel, 13.5, 11.5, maxTextW, 600, evFam);
+  g.font = `600 ${px}px ${evFam}`;
+  const mEv = g.measureText(pillLabel);
+  const dotSpace = 14;
+  const padX = 13;
+  const pillH = 24;
+  const pillW = Math.ceil(mEv.width) + dotSpace + padX * 2;
+  const x0 = Math.round(s.width / 2 - pillW / 2);
+  const y0 = Math.round(yCenter - pillH / 2);
+  g.fillStyle = dark ? "rgba(17, 46, 42, 0.86)" : "rgba(24, 68, 60, 0.12)";
+  g.strokeStyle = dark ? "rgba(235, 198, 122, 0.62)" : "rgba(28, 76, 67, 0.42)";
+  g.lineWidth = 1.15;
+  b_roundRect(g, x0, y0, pillW, pillH, 12);
+  g.fill();
+  g.stroke();
+  g.fillStyle = dark ? "#ebc270" : "#1f6356";
+  g.beginPath();
+  if (typeof g.arc === "function") {
+    g.arc(x0 + padX + 3, yCenter, 3, 0, Math.PI * 2);
+  } else {
+    g.rect(x0 + padX, yCenter - 3, 6, 6);
+  }
+  g.fill();
+  g.fillStyle = dark ? "#f3dca2" : "#19453e";
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.fillText(pillLabel, s.width / 2 + dotSpace * 0.42, yCenter + 0.5);
+  g.restore();
+  return { halfW: pillW / 2, topY: y0 };
+}
+
+function _drawCaptionDirect(
+  s: Stage,
+  g: CanvasRenderingContext2D,
+  c: Score["cues"][number],
+  subRaw: string,
+  badgeRaw: string,
+  evidenceRaw = "",
+): Rect {
   if (subRaw) {
     g.save();
     g.textAlign = "center";
     g.textBaseline = "middle";
     const primaryLine = c.text.replace(/\s*\r?\n\s*/g, " ").trim();
-    const hasBadge = badgeRaw.length > 0;
+    const effectiveBadge = badgeRaw || (evidenceRaw ? (evidenceRaw.startsWith("循证") ? evidenceRaw : `循证出处 · ${evidenceRaw}`) : "");
+    const hasBadge = effectiveBadge.length > 0;
     const maxWPrimary = s.width - 136;
     const maxWSub = s.width - 116;
     const primaryFam = '"PingFang SC","Noto Sans CJK SC",sans-serif';
@@ -396,8 +457,9 @@ function _drawCaptionDirect(s: Stage, g: CanvasRenderingContext2D, c: Score["cue
       g.save();
       g.shadowColor = "transparent";
       g.shadowBlur = 0;
-      g.font = `600 13.5px ${badgeFam}`;
-      const mBadge = g.measureText(badgeRaw);
+      const bPx = fitSingleCaptionFont(g, effectiveBadge, 13.5, 11.5, s.width - 196, 600, badgeFam);
+      g.font = `600 ${bPx}px ${badgeFam}`;
+      const mBadge = g.measureText(effectiveBadge);
       const padX = 11;
       const pillH = 22;
       const pillW = Math.ceil(mBadge.width) + padX * 2;
@@ -412,7 +474,7 @@ function _drawCaptionDirect(s: Stage, g: CanvasRenderingContext2D, c: Score["cue
       g.fillStyle = dark ? "#ebd297" : "#254a48";
       g.textAlign = "center";
       g.textBaseline = "middle";
-      g.fillText(badgeRaw, s.width / 2, yBadge + 0.5);
+      g.fillText(effectiveBadge, s.width / 2, yBadge + 0.5);
       g.restore();
       badgeHalfW = pillW / 2;
       badgeTopY = y0;
@@ -464,7 +526,7 @@ function _drawCaptionDirect(s: Stage, g: CanvasRenderingContext2D, c: Score["cue
       y: top,
       w: left + right,
       h: bottom - top,
-      name: hasBadge ? `[${badgeRaw}] ${primaryLine}\n${subRaw}` : `${primaryLine}\n${subRaw}`,
+      name: hasBadge ? `[${effectiveBadge}] ${primaryLine}\n${subRaw}` : `${primaryLine}\n${subRaw}`,
     };
     g.restore();
     return rect;
@@ -479,13 +541,22 @@ function _drawCaptionDirect(s: Stage, g: CanvasRenderingContext2D, c: Score["cue
     .split(/\r\n|\r|\n/)
     .flatMap((raw) => wrapCaptionLine(g, raw, targetW, hardMaxW));
   const lineHeight = 52;
-  const firstY = s.height - 58 - (lines.length - 1) * lineHeight;
+  const hasSingleLineEv = evidenceRaw.length > 0 && lines.length === 1;
+  const firstY = (hasSingleLineEv ? s.height - 54 : s.height - 58) - (lines.length - 1) * lineHeight;
   const dark = _sampleCaptionDarkCached(
     s,
     g,
     "mo",
     lines.map((_, i) => firstY + i * lineHeight),
   );
+  let evHalfW = 0;
+  let evTopY = Infinity;
+  if (hasSingleLineEv) {
+    const evInfo = _drawEvidenceMicroPill(s, g, evidenceRaw, s.height - 114, dark);
+    evHalfW = evInfo.halfW;
+    evTopY = evInfo.topY;
+  }
+  g.font = '700 38px "PingFang SC",sans-serif';
   const metrics = lines.map((line) => g.measureText(line));
   g.lineJoin = "round";
   g.lineWidth = 5.8;
@@ -502,9 +573,9 @@ function _drawCaptionDirect(s: Stage, g: CanvasRenderingContext2D, c: Score["cue
   g.shadowBlur = 0;
   const blurPad = 4;
   const pad = 5.8 / 2 + blurPad;
-  const left = Math.max(...metrics.map((m) => Math.max(m.width / 2, m.actualBoundingBoxLeft))) + pad;
-  const right = Math.max(...metrics.map((m) => Math.max(m.width / 2, m.actualBoundingBoxRight))) + pad;
-  const top = Math.min(firstY-20, ...metrics.map((m, i) => firstY+i*lineHeight-m.actualBoundingBoxAscent-pad));
+  const left = Math.max(evHalfW, ...metrics.map((m) => Math.max(m.width / 2, m.actualBoundingBoxLeft))) + pad;
+  const right = Math.max(evHalfW, ...metrics.map((m) => Math.max(m.width / 2, m.actualBoundingBoxRight))) + pad;
+  const top = Math.min(evTopY, firstY-20, ...metrics.map((m, i) => firstY+i*lineHeight-m.actualBoundingBoxAscent-pad));
   const bottom = Math.max(s.height-42, ...metrics.map((m, i) => firstY+i*lineHeight+m.actualBoundingBoxDescent+pad));
   const rect = { x: s.width/2-left, y: top,
     w: left+right, h: bottom-top, name: c.text };

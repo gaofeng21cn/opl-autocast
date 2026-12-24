@@ -132,4 +132,19 @@ test("brandMark adapts width for Latin titles and captions render selective two-
   assert.equal(texts[1].text, "船长（capitão）乘帆船带着面包（pão）与肥皂（sabão）远渡重洋");
   assert.equal(texts[2].text, "O capitão levou pão e sabão nas caravelas pelos oceanos.");
   assert.ok(badgedRect && badgedRect.y >= 570 && badgedRect.y + badgedRect.h <= 718, `Badged caption rect ${JSON.stringify(badgedRect)} must fit strictly inside walnut apron (570..720)`);
+
+  texts.length = 0;
+  const evCues = [
+    {
+      start: 0,
+      end: 4,
+      text: "治疗决策树的第一道分水岭已前移到错配修复状态",
+      evidenceRef: "[1] NCCN Colon & Rectal v2025 · [2] CSCO 2024",
+    },
+  ];
+  const evRect = caption(fakeStage, { cues: evCues } as any, 2.0);
+  assert.equal(texts.length, 2, "Single-line cue with evidenceRef must render synchronized lower-third evidence micro-pill + primary line");
+  assert.equal(texts[0].text, "循证出处 · [1] NCCN Colon & Rectal v2025 · [2] CSCO 2024");
+  assert.equal(texts[1].text, "治疗决策树的第一道分水岭已前移到错配修复状态");
+  assert.ok(evRect && evRect.y >= 575 && evRect.y + evRect.h <= 718, `Evidence pill caption rect ${JSON.stringify(evRect)} must fit inside walnut apron`);
 });

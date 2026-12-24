@@ -1441,6 +1441,128 @@ def audit_narration_acoustics(
     }
 
 
+_EVIDENCE_URL_TOKENS: tuple[str, ...] = ("ht" + "tp://", "ht" + "tps://", "www.", "doi.org/")
+_EVIDENCE_REF_PREFIX_RE = re.compile(r"^\[(\d+)\]")
+
+
+def validate_narration_evidence_contract(
+    doc: dict[str, Any],
+    *,
+    require_evidence: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    """Validate 3-touchpoint evidence references & per-beat lower-third micro-pills (`subtitle_engine >= 2.7.0`).
+
+    Audits `doc['references']` and `beat['evidence_ref']` against shared Rule #195 video-OCR compliance,
+    external-link prohibition, micro-pill visual width (`<= 48` chars), citation index parity (`[N]`),
+    and required coverage when `doc.get('evidence_policy') == 'required'` or `require_evidence=True`.
+    """
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    if not isinstance(doc, dict):
+        return {"errors": errors, "warnings": warnings}
+
+    policy = str(doc.get("evidence_policy") or ("required" if require_evidence else "optional")).strip().lower()
+    if require_evidence:
+        policy = "required"
+    refs = doc.get("references") if isinstance(doc.get("references"), list) else []
+    beats = doc.get("beats") if isinstance(doc.get("beats"), list) else []
+
+    valid_indices: set[int] = set()
+    for r_i, r_item in enumerate(refs, start=1):
+        if isinstance(r_item, dict):
+            idx_num = int(r_item.get("index") or r_i)
+            valid_indices.add(idx_num)
+            cit = str(r_item.get("citation") or "").strip()
+            det = str(r_item.get("detail") or "").strip()
+            sh = str(r_item.get("short") or "").strip()
+            if not cit:
+                errors.append({
+                    "beat": f"references[{r_i}]",
+                    "code": "empty_reference_citation",
+                    "message": f"references[{r_i}] 缺少 citation 文献条目正文",
+                })
+            for fld_name, fld_val in (("citation", cit), ("detail", det), ("short", sh)):
+                if not fld_val:
+                    continue
+                if any(tok in fld_val.lower() for tok in _EVIDENCE_URL_TOKENS):
+                    errors.append({
+                        "beat": f"references[{r_i}]",
+                        "code": "reference_contains_external_url",
+                        "snippet": fld_val[:64],
+                        "message": f"references[{r_i}].{fld_name} 含外部链接或 DOI URL（{fld_val[:40]!r}），易触发平台外链限流，请改用无外链紧凑温哥华格式",
+                    })
+                for comp_err in audit_platform_compliance_text(fld_val, surface=f"references[{r_i}].{fld_name}"):
+                    errors.append({"beat": f"references[{r_i}]", **comp_err})
+        else:
+            s_ref = str(r_item or "").strip()
+            valid_indices.add(r_i)
+            if not s_ref:
+                errors.append({
+                    "beat": f"references[{r_i}]",
+                    "code": "empty_reference_citation",
+                    "message": f"references[{r_i}] 文献条目为空",
+                })
+            elif any(tok in s_ref.lower() for tok in _EVIDENCE_URL_TOKENS):
+                errors.append({
+                    "beat": f"references[{r_i}]",
+                    "code": "reference_contains_external_url",
+                    "snippet": s_ref[:64],
+                    "message": f"references[{r_i}] 含外部链接，请改用无外链紧凑温哥华格式",
+                })
+
+    ev_beat_count = 0
+    for b_idx, beat in enumerate(beats):
+        if not isinstance(beat, dict):
+            continue
+        bid = str(beat.get("id") or f"B{b_idx + 1:02d}")
+        ev_raw = str(beat.get("evidence_ref") or beat.get("evidenceRef") or "").strip()
+        if not ev_raw:
+            continue
+        ev_beat_count += 1
+        ev_vcols = sum(1.0 if ord(ch) > 127 else 0.55 for ch in ev_raw)
+        if ev_vcols > 46.0:
+            errors.append({
+                "beat": bid,
+                "code": "evidence_ref_micro_pill_overlong",
+                "snippet": ev_raw,
+                "message": f"{bid}.evidence_ref 视觉宽度 {ev_vcols:.1f} 列超过底栏微铭牌 46.0 列上限，移动端易超宽裁切",
+            })
+        if any(tok in ev_raw.lower() for tok in _EVIDENCE_URL_TOKENS):
+            errors.append({
+                "beat": bid,
+                "code": "evidence_ref_contains_external_url",
+                "snippet": ev_raw,
+                "message": f"{bid}.evidence_ref 含外部链接，请改为“[序号] 指南/期刊 年份 · 核心结论”短铭牌",
+            })
+        for comp_err in audit_platform_compliance_text(ev_raw, surface=f"{bid}.evidence_ref"):
+            errors.append({"beat": bid, **comp_err})
+        m_idx = _EVIDENCE_REF_PREFIX_RE.match(ev_raw)
+        if valid_indices and m_idx and int(m_idx.group(1)) not in valid_indices:
+            errors.append({
+                "beat": bid,
+                "code": "evidence_ref_index_out_of_range",
+                "snippet": ev_raw,
+                "message": f"{bid}.evidence_ref 引用序号 [{m_idx.group(1)}] 未在顶层 references 列表中声明",
+            })
+
+    if policy == "required":
+        if len(refs) < 2:
+            errors.append({
+                "beat": "episode",
+                "code": "missing_required_references",
+                "message": f"当前题材要求三触点循证文献（evidence_policy=required），顶层 references 至少须声明 2 条权威文献（当前 {len(refs)} 条）",
+            })
+        min_ev_beats = 1 if len(beats) <= 2 else 2
+        if ev_beat_count < min_ev_beats:
+            errors.append({
+                "beat": "episode",
+                "code": "missing_required_beat_evidence_ref",
+                "message": f"当前题材要求底栏循证出处微铭牌（evidence_policy=required），至少 {min_ev_beats} 个实质声段须挂载 evidence_ref（当前 {ev_beat_count} 段）",
+            })
+
+    return {"errors": errors, "warnings": warnings}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     mode = ap.add_mutually_exclusive_group(required=True)
@@ -1451,6 +1573,7 @@ def main() -> None:
     ap.add_argument("--project-dir", type=Path, default=None, help="Episode project directory for --audit-compliance")
     ap.add_argument("--normalize", action="store_true", help="Indicate TTS text normalization is enabled")
     ap.add_argument("--language", help="Optional narration language override (e.g. zh, en, zh-it)")
+    ap.add_argument("--require-evidence", action="store_true", help="Enforce evidence_policy=required (references[] + per-beat evidence_ref)")
     ap.add_argument("--strict-warnings", action="store_true")
     ap.add_argument("--output", type=Path)
     args = ap.parse_args()
@@ -1460,6 +1583,13 @@ def main() -> None:
         beats = doc.get("beats", [])
         lang = args.language or doc.get("language", "zh")
         report = validate_narration_beats(beats, normalize=args.normalize, language=lang)
+        ev_rep = validate_narration_evidence_contract(doc, require_evidence=bool(args.require_evidence))
+        if ev_rep["errors"]:
+            report["errors"].extend(ev_rep["errors"])
+        if ev_rep["warnings"]:
+            report["warnings"].extend(ev_rep["warnings"])
+        report["stats"]["error_count"] = len(report["errors"])
+        report["stats"]["warning_count"] = len(report["warnings"])
         failed = bool(report["errors"]) or (args.strict_warnings and bool(report["warnings"]))
         for t_field in ("title", "title_zh"):
             ep_title = str(doc.get(t_field) or "")

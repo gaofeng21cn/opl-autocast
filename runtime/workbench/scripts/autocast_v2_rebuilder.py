@@ -1976,6 +1976,7 @@ SILENT_READ_TEMPLATES: dict[str, str] = {
     "drawKineticDialAndRevealStage": "背后黄铜二十四刻度星盘/仪表指针平稳旋转，前景两件等比剪纸主体完成丝滑原位叠化揭示。",
     "drawArticulatedRig": "多部件分层剪纸骨架/机械机关按真实枢轴层级联动运转，啮合齿轮、惯性悬摆或铰接触腕展现确定性物理动作。",
     "drawComposableAssembly": "多件独立单主体剪纸原件按锚点槽位分层拼装就位，前中后景立体浮雕道具依次落定并保持微幅物理呼吸律动。",
+    "drawEvidenceDossierCard": "三层手工卡纸循证文献档案卡以重弹簧阻尼落定桌面，黄铜档案夹扣合后逐条滑入编号文献条并绘制金色核验底线，右上角压印循证核验火漆钢印。",
 }
 
 CAMERA_CYCLE = [
@@ -2486,6 +2487,20 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
     series_slug = str(proj_doc.get("series_id") or (pdir.parents[1].name if pdir.name == "v1" or pdir.name.startswith("papercut_") else pdir.parent.name))
     ep_title = str(nar_doc.get("title") or proj_doc.get("title") or ep_slug.replace("_", " "))
 
+    raw_refs = nar_doc.get("references") if isinstance(nar_doc.get("references"), list) else []
+    norm_refs: list[dict[str, Any]] = []
+    for r_idx, r_item in enumerate(raw_refs[:3], start=1):
+        if isinstance(r_item, dict) and str(r_item.get("citation") or "").strip():
+            r_num = int(r_item.get("index") or r_idx)
+            norm_refs.append({
+                "index": r_num,
+                "idxLabel": str(r_item.get("idxLabel") or f"[{r_num}]"),
+                "citation": str(r_item.get("citation")).strip(),
+                **({"detail": str(r_item.get("detail")).strip()} if str(r_item.get("detail") or "").strip() else {}),
+            })
+        elif isinstance(r_item, str) and r_item.strip():
+            norm_refs.append({"index": r_idx, "idxLabel": f"[{r_idx}]", "citation": r_item.strip()})
+
     # 0. Auto-project 100% verbatim subtitles (`score.json["cues"]`, `captions.json`, `subtitles.srt`) from spoken `narration.json` (`0.000s` drift)
     cues = score_doc.get("cues") or []
     if isinstance(nar_doc.get("beats"), list) and nar_doc["beats"]:
@@ -2494,7 +2509,24 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
         existing_srt_txt = existing_srt_p.read_text(encoding="utf-8", errors="ignore") if existing_srt_p else None
         verb_errs = _cpl.audit_timed_cues_and_srt_verbatim(nar_doc, cues=cues, srt_text=existing_srt_txt)
         typo_errs = _cpl.audit_subtitle_typography_v2(nar_doc, cues=cues, srt_text=existing_srt_txt)
-        if verb_errs or typo_errs:
+        expected_ev_set = {
+            str(b.get("evidence_ref") or b.get("evidenceRef") or "").strip()
+            for b in (nar_doc.get("beats") or [])
+            if isinstance(b, dict) and str(b.get("evidence_ref") or b.get("evidenceRef") or "").strip()
+        } | {
+            str(sg.get("evidence_ref") or sg.get("evidenceRef") or "").strip()
+            for b in (nar_doc.get("beats") or [])
+            if isinstance(b, dict)
+            for sg in (b.get("segments") or [])
+            if isinstance(sg, dict) and str(sg.get("evidence_ref") or sg.get("evidenceRef") or "").strip()
+        }
+        actual_ev_set = {
+            str(q.get("evidenceRef") or "").strip()
+            for q in cues
+            if isinstance(q, dict) and str(q.get("evidenceRef") or "").strip()
+        }
+        beat_ev_mismatch = bool(expected_ev_set and expected_ev_set != actual_ev_set)
+        if verb_errs or typo_errs or beat_ev_mismatch:
             nb_file = pdir / "audio/narration_beats.json"
             nb_doc = json.loads(nb_file.read_text(encoding="utf-8")) if nb_file.is_file() else None
             healed_nar, projected_cues = _cpl.project_verbatim_cues_onto_timings(
@@ -2504,10 +2536,14 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
                 total_duration=float(score_doc.get("duration") or 0.0) or None,
             )
             nar_doc = healed_nar
+            if norm_refs:
+                nar_doc["references"] = norm_refs
             atomic_write_json(nar_p, nar_doc)
             if (pdir / "narration.json").is_file() and (pdir / "narration.json").resolve() != nar_p.resolve():
                 atomic_write_json(pdir / "narration.json", nar_doc)
             score_doc["cues"] = projected_cues
+            if norm_refs:
+                score_doc["references"] = norm_refs
             cues = projected_cues
             atomic_write_json(score_p, score_doc)
             cap_p = pdir / "captions.json"
@@ -2531,6 +2567,15 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
                     rdoc = json.loads(rp.read_text(encoding="utf-8"))
                     rdoc["score_sha256"] = sha256_file(score_p)
                     atomic_write_json(rp, rdoc)
+    if norm_refs and score_doc.get("references") != norm_refs:
+        score_doc["references"] = norm_refs
+        atomic_write_json(score_p, score_doc)
+        for rec_rel in ("audio/mix-receipt.json", "audio/timing-receipt.json"):
+            rp = pdir / rec_rel
+            if rp.is_file():
+                rdoc = json.loads(rp.read_text(encoding="utf-8"))
+                rdoc["score_sha256"] = sha256_file(score_p)
+                atomic_write_json(rp, rdoc)
 
     sample_cue_blob = " ".join(str(q.get("text") or "") for q in cues[:8])
     cjk_chars = len(re.findall(r"[\u4e00-\u9fff]", sample_cue_blob))
@@ -2605,9 +2650,10 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
 
     # 4. Choreograph Per-Shot Mechanisms, Camera, Blocking & Storyboard v2
     mechanisms = select_shot_mechanisms(shots, cues, is_medical, f"{series_slug}:{ep_slug}")
+    max_non_closing_slot = (len(mechanisms) - 2) if (norm_refs and len(mechanisms) >= 5) else (len(mechanisms) - 1)
     if rig_ids and len(mechanisms) >= 2:
         for r_i in range(min(len(rig_ids), max(1, len(mechanisms) // 3))):
-            target_slot = min(len(mechanisms) - 1, 1 + r_i * 3)
+            target_slot = min(max_non_closing_slot, 1 + r_i * 3)
             mechanisms[target_slot] = f"drawArticulatedRig:{r_i}"
     if staged_morph_pairs and len(mechanisms) >= 3:
         climax_slot = max(2, len(mechanisms) - 2)
@@ -2617,9 +2663,11 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
             mechanisms[climax_slot - 1] = "drawKineticDialAndRevealStage:morph_0"
     if len(prop_ids) >= 3 and len(mechanisms) >= 4:
         for cand_slot in (2, 3, 5, max(1, len(mechanisms) - 3)):
-            if cand_slot < len(mechanisms) and not mechanisms[cand_slot].startswith(("drawArticulatedRig:", "drawKineticDialAndRevealStage:morph_")):
+            if cand_slot <= max_non_closing_slot and not mechanisms[cand_slot].startswith(("drawArticulatedRig:", "drawKineticDialAndRevealStage:morph_")):
                 mechanisms[cand_slot] = "drawComposableAssembly"
                 break
+    if norm_refs and len(mechanisms) >= 4:
+        mechanisms[-1] = "drawEvidenceDossierCard"
     nar_clauses = _build_narration_clause_index(nar_doc, is_pure_en)
     used_headings: set[str] = set()
     used_tags: set[str] = set()
@@ -2655,6 +2703,7 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
         active_rig_idx: int | None = None
         active_morph_pair: tuple[str, str] | None = None
         active_composable = False
+        active_dossier = False
         base_mech = mech
         if mech.startswith("drawArticulatedRig:"):
             active_rig_idx = int(mech.split(":", 1)[1]) % len(rig_ids)
@@ -2669,6 +2718,10 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
         elif mech == "drawComposableAssembly":
             active_composable = True
             base_mech = "drawComposableAssembly"
+            prop_a, prop_b = shot_props[0], shot_props[1]
+        elif mech == "drawEvidenceDossierCard":
+            active_dossier = True
+            base_mech = "drawEvidenceDossierCard"
             prop_a, prop_b = shot_props[0], shot_props[1]
         else:
             prop_a, prop_b = shot_props[0], shot_props[1]
@@ -2692,8 +2745,18 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
         if len(shots) <= 5:
             short_blockings = ["left_walk_in", "offstage", "right_walk_in", "desk_left", "center_left_inspect"]
             blocking = short_blockings[idx % len(short_blockings)]
-
-        theme_name, _ = BACKDROP_THEMES[idx % len(BACKDROP_THEMES)]
+        if active_dossier:
+            prior_offstage = sum(1 for s_prev in storyboard_shots if s_prev.get("host_blocking") == "offstage")
+            min_offstage = max(1, int(math.floor(len(shots) * 0.20)))
+            prev_blocking = str(storyboard_shots[-1].get("host_blocking") or "") if storyboard_shots else ""
+            if prior_offstage < min_offstage:
+                blocking = "offstage"
+            else:
+                blocking = "right_stand" if prev_blocking == "left_stand" else "left_stand"
+            theme_name = "warm_desk"
+            cam_mode, cam_expr = ("push_in", 'cameraPushIn({ x: 668, y: 306 }, 1.07, { startAt: 0.16 })')
+        else:
+            theme_name, _ = BACKDROP_THEMES[idx % len(BACKDROP_THEMES)]
         backdrop_ts, is_dark = _render_backdrop_ts(theme_name, is_medical)
         is_offstage = blocking == "offstage"
 
@@ -2755,6 +2818,24 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
                 f"      ] }});\n"
                 f"{comp_tag_a_ts}{comp_tag_b_ts}"
                 f"      const focalA = slots['center_hero'] ?? {{ x: {acx}, y: 296 }}; const focalB = slots['right_wing'] ?? {{ x: {acx + 152}, y: 320 }};"
+            )
+        elif active_dossier:
+            host_on_right = blocking in ("right_walk_in", "right_stand", "desk_right")
+            dcx = 640 if is_offstage else (544 if host_on_right else 736)
+            dw = 760 if is_offstage else 716
+            dossier_items = [
+                {
+                    "idxLabel": str(r.get("idxLabel") or f"[{i + 1}]"),
+                    "citation": str(r.get("citation") or ""),
+                    **({"detail": str(r["detail"])} if r.get("detail") else {}),
+                }
+                for i, r in enumerate(norm_refs[:3])
+            ]
+            items_ts = json.dumps(dossier_items, ensure_ascii=False)
+            mech_ts = (
+                f"const focus = drawEvidenceDossierCard(c, {{ cx: {dcx}, cy: 306, w: {dw}, h: 314, "
+                f"accentAsset: {_ts_str(prop_a)}, items: {items_ts} }});\n"
+                f"      const focalA = focus.centerPt; const focalB = focus.sealPt;"
             )
         else:
             mech_ts = _render_mechanism_ts(
@@ -2912,6 +2993,7 @@ import {{
   drawPapercutRadialBackdrop,
   drawPapercutClinicFullRoom,
   drawFittedStageHeading,
+  drawEvidenceDossierCard,
 }} from "./kit/papercutStage";
 import {{
   cameraPushIn,

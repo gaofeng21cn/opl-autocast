@@ -2138,3 +2138,263 @@ export function drawAdaptiveRevealOrCompare(
     onMismatch: 'side_by_side',
   });
 }
+
+
+export type EvidenceDossierItem = {
+  idxLabel?: string;
+  citation: string;
+  detail?: string;
+};
+
+export type EvidenceDossierOptions = {
+  cx: number;
+  cy?: number;
+  w?: number;
+  h?: number;
+  headerTitle?: string;
+  sealLabel?: string;
+  accentAsset?: string;
+  items: EvidenceDossierItem[];
+};
+
+/**
+ * 2.5D Tabletop Evidence Dossier Card (`片尾循证文献档案卡`) for professional clinical/guideline closing shots.
+ * Lands with heavy cardstock spring physics, snaps an antique-brass clipboard clasp, reveals 1-3 numbered
+ * reference strips with progressive brass underline rules, and stamps an embossed `循证核验` foil seal.
+ */
+export function drawEvidenceDossierCard(
+  c: ShotContext,
+  opts: EvidenceDossierOptions,
+): { centerPt: { x: number; y: number }; sealPt: { x: number; y: number } } {
+  const w = Math.min(820, Math.max(540, opts.w ?? 684));
+  const h = Math.min(344, Math.max(268, opts.h ?? 316));
+  const edgeMargin = 82;
+  const safeCx = Math.min(Math.max(opts.cx, w / 2 + edgeMargin), 1280 - w / 2 - edgeMargin);
+  const safeCy = Math.min(Math.max(opts.cy ?? 306, h / 2 + 114), 516 - h / 2);
+
+  const settled = landPose(
+    c.t,
+    0.04,
+    { x: safeCx, y: safeCy - 34 },
+    { x: safeCx, y: safeCy },
+    { lift: 9, preset: SPRING.heavy },
+  );
+  const breath = shotBreath(c.t, c.beat, w, { ampY: 1.6, ampRot: 0.0022 });
+  const cx = settled.x;
+  const cy = settled.y + breath.dy;
+  const hw = w / 2;
+  const hh = h / 2;
+
+  _contactShadow(c.stage.g, cx + 4, cy + hh + 10, w * 0.46, 13, 0.34);
+
+  const g = c.stage.g;
+  const prevTrack = c.stage.tracking;
+
+  g.save();
+  g.translate(cx, cy);
+  g.rotate(breath.rotation);
+
+  drawStackedCard(c, w, h, "片尾循证文献档案卡", {
+    backColor: "#1a5046",
+    midColor: "#dfc48e",
+    faceColor: "#fbf6e9",
+    borderColor: "#c8b186",
+    radius: 18,
+    seed: 617,
+    tape: false,
+  });
+
+  c.stage.tracking = false;
+
+  if (opts.accentAsset && c.stage.images[opts.accentAsset]) {
+    const im = c.stage.images[opts.accentAsset];
+    const maxDim = 56;
+    const sc = Math.min(maxDim / Math.max(1, im.width), maxDim / Math.max(1, im.height));
+    const iw = im.width * sc;
+    const ih = im.height * sc;
+    g.save();
+    g.globalAlpha = 0.92;
+    g.shadowColor = "rgba(32,22,12,0.22)";
+    g.shadowBlur = 6;
+    g.shadowOffsetY = 2;
+    g.drawImage(im, -hw + 22, -hh + 16, iw, ih);
+    g.restore();
+  }
+
+  const claspP = springEase(_clamp01((c.t - 0.16) * 2.4), 130, 17);
+  g.save();
+  g.translate(0, -hh - 2 - (1 - claspP) * 12);
+  g.shadowColor = "rgba(36,24,10,0.26)";
+  g.shadowBlur = 7;
+  g.shadowOffsetY = 3;
+  roundRectPath(g, -76, -12, 152, 24, 8);
+  const brassGrad = g.createLinearGradient(0, -12, 0, 12);
+  brassGrad.addColorStop(0, "#ebd08e");
+  brassGrad.addColorStop(0.55, "#c79b4b");
+  brassGrad.addColorStop(1, "#9c742f");
+  g.fillStyle = brassGrad;
+  g.fill();
+  g.shadowColor = "transparent";
+  g.strokeStyle = "#fff4d6";
+  g.lineWidth = 1.4;
+  g.stroke();
+  circle(c, -56, 0, 3.6, "#6c4e1d", "#f9e8bc");
+  circle(c, 56, 0, 3.6, "#6c4e1d", "#f9e8bc");
+  g.restore();
+
+  const hdrY = -hh + 38;
+  const hdrLeft = opts.accentAsset && c.stage.images[opts.accentAsset] ? -hw + 84 : -hw + 26;
+  const hdrRight = hw - 118;
+  const hdrW = Math.max(200, hdrRight - hdrLeft);
+  g.save();
+  roundRectPath(g, hdrLeft, hdrY - 17, hdrW, 34, 9);
+  g.fillStyle = "#174b42";
+  g.fill();
+  g.strokeStyle = "#dec082";
+  g.lineWidth = 1.5;
+  g.stroke();
+  if (!c.clean) {
+    const hdrTitle = opts.headerTitle ?? "核心循证指南与原始文献档案";
+    const hdrFit = fitCanvasFontSize(g, hdrTitle, 17, hdrW - 26, { minSize: 13, weight: 780 });
+    g.font = `780 ${hdrFit.size}px ${PAPERCUT_FONT_STACK}`;
+    g.fillStyle = "#fbf3df";
+    g.textAlign = "left";
+    g.textBaseline = "middle";
+    g.fillText(hdrTitle, hdrLeft + 14, hdrY + 0.5);
+  }
+  g.restore();
+
+  const items = (opts.items || []).slice(0, 3);
+  const stripW = w - 52;
+  const stripH = items.length <= 2 ? 78 : 66;
+  const gapY = items.length <= 2 ? 14 : 10;
+  const firstStripY = -hh + 96;
+
+  items.forEach((item, idx) => {
+    const enterAt = 0.24 + idx * 0.26;
+    const rawP = _clamp01((c.t - enterAt) * 2.1);
+    if (rawP <= 0.01) return;
+    const p = springEase(rawP, 118, 18);
+    const sy = firstStripY + idx * (stripH + gapY) + (1 - p) * 18;
+    const sx = (1 - p) * -22;
+
+    g.save();
+    g.translate(sx, sy);
+    g.globalAlpha = Math.min(1, rawP * 1.45);
+    g.shadowColor = "rgba(36,26,14,0.14)";
+    g.shadowBlur = 6;
+    g.shadowOffsetY = 2.5;
+    roundRectPath(g, -stripW / 2, -stripH / 2, stripW, stripH, 11);
+    g.fillStyle = idx % 2 === 0 ? "#fffcf4" : "#f5eedc";
+    g.fill();
+    g.shadowColor = "transparent";
+    g.strokeStyle = "#d8c7a4";
+    g.lineWidth = 1.6;
+    g.stroke();
+
+    const medX = -stripW / 2 + 28;
+    roundRectPath(g, medX - 18, -16, 36, 32, 8);
+    g.fillStyle = "#185549";
+    g.fill();
+    g.strokeStyle = "#e5c57f";
+    g.lineWidth = 1.3;
+    g.stroke();
+
+    if (!c.clean) {
+      const idxText = item.idxLabel || `[${idx + 1}]`;
+      g.font = `800 15px "Avenir Next",${PAPERCUT_FONT_STACK}`;
+      g.fillStyle = "#f9e7bc";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText(idxText, medX, 0.5);
+
+      const textLeft = -stripW / 2 + 58;
+      const availW = stripW - 74;
+      const hasDetail = Boolean(item.detail && item.detail.trim());
+      const citFit = fitCanvasFontSize(g, item.citation, hasDetail ? 16.5 : 17.5, availW, {
+        minSize: 11.5,
+        weight: 760,
+      });
+      g.font = `760 ${citFit.size}px "Avenir Next",${PAPERCUT_FONT_STACK}`;
+      g.fillStyle = "#122c27";
+      g.textAlign = "left";
+      g.textBaseline = "middle";
+      g.fillText(item.citation, textLeft, hasDetail ? -10 : -1);
+
+      if (hasDetail) {
+        const detStr = item.detail!.trim();
+        const detFit = fitCanvasFontSize(g, detStr, 13.5, availW, { minSize: 10.5, weight: 620 });
+        g.font = `620 ${detFit.size}px "Avenir Next",${PAPERCUT_FONT_STACK}`;
+        g.fillStyle = "#48615b";
+        g.fillText(detStr, textLeft, 12);
+      }
+    }
+
+    const ruleP = _clamp01((c.t - (enterAt + 0.32)) * 0.72);
+    if (ruleP > 0.02) {
+      const rx0 = -stripW / 2 + 58;
+      const rx1 = rx0 + (stripW - 78) * ruleP;
+      const ry = stripH / 2 - 6;
+      g.strokeStyle = "rgba(198, 154, 75, 0.78)";
+      g.lineWidth = 2.1;
+      g.lineCap = "round";
+      g.beginPath();
+      g.moveTo(rx0, ry);
+      g.lineTo(rx1, ry);
+      g.stroke();
+    }
+    g.restore();
+  });
+
+  const sealP = springEase(_clamp01((c.t - 0.52) * 2.2), 140, 15);
+  const sealX = hw - 60;
+  const sealY = hdrY + 2;
+  if (sealP > 0.02) {
+    g.save();
+    g.translate(sealX, sealY);
+    const sc = 1.24 - 0.24 * sealP;
+    g.scale(sc, sc);
+    g.rotate(-0.11 + (1 - sealP) * 0.14);
+    g.globalAlpha = Math.min(1, sealP * 1.3);
+    g.shadowColor = "rgba(88,36,20,0.22)";
+    g.shadowBlur = 6;
+    g.shadowOffsetY = 2;
+    g.beginPath();
+    g.arc(0, 0, 31, 0, Math.PI * 2);
+    g.fillStyle = "#a83e2c";
+    g.fill();
+    g.shadowColor = "transparent";
+    g.strokeStyle = "#f7e2b4";
+    g.lineWidth = 2;
+    g.stroke();
+    g.beginPath();
+    g.arc(0, 0, 25.5, 0, Math.PI * 2);
+    g.setLineDash([3.5, 2.5]);
+    g.strokeStyle = "rgba(255,244,216,0.78)";
+    g.lineWidth = 1.2;
+    g.stroke();
+    g.setLineDash([]);
+    if (!c.clean) {
+      const sLbl = opts.sealLabel ?? "循证核验";
+      g.font = `800 11.5px ${PAPERCUT_FONT_STACK}`;
+      g.fillStyle = "#fff6e3";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      if (sLbl.length === 4) {
+        g.fillText(sLbl.slice(0, 2), 0, -6.5);
+        g.fillText(sLbl.slice(2, 4), 0, 7);
+      } else {
+        g.fillText(sLbl, 0, 0.5);
+      }
+    }
+    g.restore();
+  }
+
+  g.restore();
+  c.stage.tracking = prevTrack;
+
+  return {
+    centerPt: { x: cx, y: cy },
+    sealPt: { x: cx + sealX, y: cy + sealY },
+  };
+}

@@ -4,6 +4,7 @@
     "mythology_civilization": {
       "title": "神话传说与古典文明",
       "title_en": "Mythology & Classical Civilizations",
+      "evidence_policy": "optional",
       "evidence_standard": "锚定古典文献原典（如赫西俄德《神谱》《工作与时日》、荷马史诗、考古器物铭文），明确区分原典记载与后世误译或近代演绎。",
       "recommended_bgm_mood": "classical_lyre_acoustic_warm",
       "palette_preset": "aegean_terracotta_gold"
@@ -11,6 +12,7 @@
     "history_urban_anthropology": {
       "title": "城市史、人类学与人文地理",
       "title_en": "Urban History & Cultural Anthropology",
+      "evidence_policy": "optional",
       "evidence_standard": "锚定地方志、历史档案、建筑形制与田野观察记录，避免年代错置。",
       "recommended_bgm_mood": "warm_chamber_woodwind",
       "palette_preset": "parchment_pine_ochre"
@@ -18,6 +20,7 @@
     "aerospace_engineering": {
       "title": "航空航天、交通系统与工程原理",
       "title_en": "Aerospace, Mobility & Engineering Systems",
+      "evidence_policy": "optional",
       "evidence_standard": "锚定物理定律、ICAO/FAA工程规范与真实机型参数，示意图显式标注示意比例。",
       "recommended_bgm_mood": "minimal_pulse_marimba",
       "palette_preset": "blueprint_teal_brass"
@@ -25,9 +28,27 @@
     "natural_science_everyday": {
       "title": "自然科学、博物与生活通识",
       "title_en": "Natural Science & Everyday Phenomena",
+      "evidence_policy": "optional",
       "evidence_standard": "锚定同行评议科学共识与定量实验机制，用直观纸件对比呈现因果链。",
       "recommended_bgm_mood": "gentle_acoustic_plucked",
       "palette_preset": "warm_craft_sage"
+    },
+    "clinical_evidence_guidelines": {
+      "title": "临床指南、顶刊RCT与医学AI方法学",
+      "title_en": "Clinical Guidelines, Landmark RCTs & Medical AI Methodology",
+      "evidence_policy": "required",
+      "evidence_contract": {
+        "min_references": 2,
+        "max_references": 4,
+        "citation_style": "compact_vancouver_link_free",
+        "micro_pill_field": "evidence_ref",
+        "micro_pill_max_chars": 48,
+        "hook_beat_clean": true,
+        "closing_shot_mechanism": "drawEvidenceDossierCard"
+      },
+      "evidence_standard": "锚定最新国际/国内临床实践指南、顶刊同行评议 RCT 与验证队列研究；实质论据段挂载底栏循证微铭牌（evidence_ref），片尾镜编排 2.5D 桌面文献档案卡（drawEvidenceDossierCard），正文附无外链紧凑温哥华参考文献。",
+      "recommended_bgm_mood": "warm_chamber_woodwind",
+      "palette_preset": "clinical_navy_brass"
     }
   }
 }
