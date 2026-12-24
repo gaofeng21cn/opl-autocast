@@ -456,15 +456,23 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
         if isinstance(wse_doc.get("sub_engines"), dict):
             sub_eng_meta = {str(k): str(v) for k, v in wse_doc["sub_engines"].items()}
     voice_rolling_v27 = False
+    voice_consistency_v28 = False
+    voice_consistency_audit: dict[str, Any] | None = None
     for nb_cand in (proj_dir / "audio/narration_beats.json", proj_dir / "narration_beats.json", src_dir / "narration_beats.json"):
         if nb_cand.is_file():
             nb_doc = load_json(nb_cand)
             if "voice_rolling_continuation_v27" in nb_doc:
                 voice_rolling_v27 = bool(nb_doc["voice_rolling_continuation_v27"])
-                break
+            if "voice_consistency_v28" in nb_doc:
+                voice_consistency_v28 = bool(nb_doc["voice_consistency_v28"])
+            if isinstance(nb_doc.get("voice_consistency_audit"), dict):
+                voice_consistency_audit = nb_doc["voice_consistency_audit"]
+            break
     else:
         voice_ver = str(sub_eng_meta.get("voice_engine") or "")
-        voice_rolling_v27 = tuple(int(x) for x in voice_ver.split(".")[:2] if x.isdigit()) >= (2, 7)
+        ver_tuple = tuple(int(x) for x in voice_ver.split(".")[:2] if x.isdigit())
+        voice_rolling_v27 = ver_tuple >= (2, 7)
+        voice_consistency_v28 = ver_tuple >= (2, 8)
 
     bundle_payload: dict[str, Any] = {
         "schema": "opl.content_bundle.v1",
@@ -481,6 +489,8 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
         "qa_score_50": round(measured_qa_score_50, 2),
         **({"sub_engines": sub_eng_meta} if sub_eng_meta else {}),
         "voice_rolling_continuation_v27": voice_rolling_v27,
+        "voice_consistency_v28": voice_consistency_v28,
+        **({"voice_consistency_audit": voice_consistency_audit} if voice_consistency_audit else {}),
         "visual_review_v2": {
             "schema": "opl_visual_review_report/v2",
             "layout_gate_version": str(vr_rep.get("layout_gate_version") or "2026-12-20-v2.2-zero-leak-layout"),

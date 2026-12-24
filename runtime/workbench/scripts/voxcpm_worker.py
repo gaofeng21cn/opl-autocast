@@ -19,7 +19,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - stdlib-only CI runner
+    np = None  # type: ignore[assignment]
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -247,19 +250,62 @@ def measure_waveform_f0(audio: np.ndarray, sample_rate: int) -> dict[str, float 
     }
 
 
+def _measure_subslice_timbre_vec(arr: np.ndarray, sample_rate: int) -> list[float] | None:
+    win = max(256, int(round(0.025 * sample_rate)))
+    hop = max(128, int(round(0.010 * sample_rate)))
+    if arr.size < win * 2:
+        return None
+    n_frames = (arr.size - win) // hop + 1
+    frames = np.lib.stride_tricks.as_strided(
+        arr, shape=(n_frames, win), strides=(arr.strides[0] * hop, arr.strides[0])
+    )
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    if rms.size == 0 or float(np.max(rms)) < 1e-4:
+        return None
+    thr = max(0.010, float(np.percentile(rms, 85)) * 0.24)
+    active_mask = rms >= thr
+    if int(np.sum(active_mask)) < 4:
+        return None
+    voiced = frames[active_mask]
+    window = np.hanning(win)
+    psd = np.mean(np.abs(np.fft.rfft(voiced * window, axis=1)) ** 2, axis=0)
+    freqs = np.fft.rfftfreq(win, d=1.0 / float(sample_rate))
+    f_hi = min(7200.0, float(sample_rate) * 0.46)
+    edges = np.geomspace(110.0, max(1200.0, f_hi), 17)
+    band_logs: list[float] = []
+    for bi in range(16):
+        b_mask = (freqs >= edges[bi]) & (freqs < edges[bi + 1])
+        if np.any(b_mask):
+            band_logs.append(math.log10(max(1e-14, float(np.mean(psd[b_mask])))))
+        else:
+            band_logs.append(-14.0)
+    vec = np.asarray(band_logs, dtype=np.float64)
+    vec = vec - float(np.mean(vec))
+    norm = float(np.linalg.norm(vec))
+    if norm <= 1e-8:
+        return None
+    return [round(float(v / norm), 5) for v in vec]
+
+
 def measure_waveform_acoustics(
     audio: np.ndarray,
     sample_rate: int,
     *,
     spoken_units: float | None = None,
 ) -> dict[str, Any]:
-    """Measure F0 contour, active-speech spectral tilt, 16-band timbre profile, and `voiced_cps`."""
+    """Measure F0 contour, active-speech spectral tilt, 16-band timbre profile, `voiced_cps`, and intra-segment drift."""
     base: dict[str, Any] = dict(measure_waveform_f0(audio, sample_rate))
     base["spectral_tilt_db"] = None
     base["timbre_vec"] = None
     base["active_rms_db"] = None
     base["voiced_duration_s"] = None
     base["voiced_cps"] = None
+    base["head_f0_med"] = base.get("f0_med")
+    base["tail_f0_med"] = base.get("f0_med")
+    base["intra_f0_min"] = base.get("f0_med")
+    base["intra_f0_max"] = base.get("f0_med")
+    base["intra_f0_span_st"] = 0.0
+    base["intra_timbre_max_dist"] = 0.0
 
     arr = np.asarray(audio, dtype=np.float64)
     if arr.ndim > 1:
@@ -322,6 +368,39 @@ def measure_waveform_acoustics(
             if norm > 1e-8:
                 base["timbre_vec"] = [round(float(v / norm), 5) for v in vec]
 
+    # Sliding-window intra-segment F0 & timbre stability check (catches mid-sentence AR pitch/timbre collapse)
+    sub_win_n = int(round(2.2 * sample_rate))
+    sub_hop_n = int(round(1.1 * sample_rate))
+    if arr.size >= int(round(3.1 * sample_rate)) and sub_win_n > 0 and sub_hop_n > 0:
+        win_f0s: list[float] = []
+        win_tvecs: list[list[float]] = []
+        pos = 0
+        while pos + int(round(1.5 * sample_rate)) <= arr.size:
+            chunk = arr[pos : min(arr.size, pos + sub_win_n)]
+            wf = measure_waveform_f0(chunk, sample_rate)
+            if wf.get("f0_med") is not None and int(wf.get("voiced_frames") or 0) >= 16:
+                win_f0s.append(float(wf["f0_med"]))
+                tv = _measure_subslice_timbre_vec(chunk, sample_rate)
+                if tv is not None:
+                    win_tvecs.append(tv)
+            if pos + sub_win_n >= arr.size:
+                break
+            pos += sub_hop_n
+        if win_f0s:
+            base["head_f0_med"] = round(win_f0s[0], 1)
+            base["tail_f0_med"] = round(win_f0s[-1], 1)
+            base["intra_f0_min"] = round(min(win_f0s), 1)
+            base["intra_f0_max"] = round(max(win_f0s), 1)
+            if len(win_f0s) >= 2 and min(win_f0s) > 0:
+                base["intra_f0_span_st"] = round(12.0 * math.log2(max(win_f0s) / min(win_f0s)), 3)
+        if len(win_tvecs) >= 2:
+            adj_dists = [
+                _timbre_distance(win_tvecs[i], win_tvecs[i + 1]) or 0.0
+                for i in range(len(win_tvecs) - 1)
+            ]
+            if adj_dists:
+                base["intra_timbre_max_dist"] = round(max(adj_dists), 4)
+
     return base
 
 
@@ -332,24 +411,29 @@ def _timbre_distance(vec_a: list[float] | None, vec_b: list[float] | None) -> fl
 
 
 def resolve_f0_guard_limits(ref_f0_med: float | None, runtime_profile: dict) -> dict[str, float | int]:
-    """Compute speaker-anchored 5D F0 + spectral + speaking-rate continuity guard limits."""
+    """Compute speaker-anchored 6D F0 + intra-segment stability + spectral + speaking-rate continuity guard limits.
+
+    Scales relative to `anchor` (`ref_f0_med`) without clamping baritone voices (`~118-123 Hz`) up to a female `232 Hz` ceiling.
+    """
     anchor = float(ref_f0_med) if (ref_f0_med and ref_f0_med > 0) else 185.0
     return {
         "max_median_hz": float(
-            runtime_profile.get("f0_max_median_hz", min(285.0, max(232.0, round(anchor * 1.26, 1))))
+            runtime_profile.get("f0_max_median_hz", min(285.0, max(136.0, round(anchor * 1.23, 1))))
         ),
-        "min_median_hz": float(runtime_profile.get("f0_min_median_hz", max(82.0, round(anchor * 0.78, 1)))),
+        "min_median_hz": float(runtime_profile.get("f0_min_median_hz", max(82.0, round(anchor * 0.80, 1)))),
         "max_p98_hz": float(
-            runtime_profile.get("f0_max_p98_hz", min(365.0, max(290.0, round(anchor * 1.62, 1))))
+            runtime_profile.get("f0_max_p98_hz", min(365.0, max(178.0, round(anchor * 1.56, 1))))
         ),
-        "max_jump_semitones": float(runtime_profile.get("f0_max_beat_jump_semitones", 2.4)),
-        "max_adj_jump_semitones": float(runtime_profile.get("f0_max_adj_jump_semitones", 1.9)),
-        "max_tilt_jump_db": float(runtime_profile.get("max_tilt_jump_db", 3.8)),
-        "max_timbre_dist": float(runtime_profile.get("max_timbre_dist", 0.32)),
+        "max_jump_semitones": float(runtime_profile.get("f0_max_beat_jump_semitones", 2.2)),
+        "max_adj_jump_semitones": float(runtime_profile.get("f0_max_adj_jump_semitones", 1.8)),
+        "max_intra_span_semitones": float(runtime_profile.get("f0_max_intra_span_semitones", 2.7)),
+        "max_intra_timbre_dist": float(runtime_profile.get("max_intra_timbre_dist", 0.27)),
+        "max_tilt_jump_db": float(runtime_profile.get("max_tilt_jump_db", 3.6)),
+        "max_timbre_dist": float(runtime_profile.get("max_timbre_dist", 0.29)),
         "max_cps_drift_ratio": float(runtime_profile.get("max_cps_drift_ratio", 0.11)),
         "target_voiced_cps": float(runtime_profile.get("target_voiced_cps") or 0.0),
         "pace_guard": int(bool(runtime_profile.get("pace_guard", True))),
-        "max_retries": max(0, int(runtime_profile.get("f0_max_retries", 4))),
+        "max_retries": max(0, int(runtime_profile.get("f0_max_retries", 5))),
     }
 
 
@@ -362,7 +446,7 @@ def score_f0_guard(
     anchor_stats: dict[str, Any] | None = None,
     target_cps: float | None = None,
 ) -> tuple[float, list[str]]:
-    """Return `(penalty, reasons)` evaluating F0 range, anchor drift, timbre, AND speaking-rate (`voiced_cps`) continuity."""
+    """Return `(penalty, reasons)` evaluating F0 range, anchor drift, intra-segment collapse, timbre, AND speaking-rate continuity."""
     f0_med = stats.get("f0_med")
     f0_p98 = stats.get("f0_p98")
     if f0_med is None or f0_p98 is None:
@@ -374,26 +458,48 @@ def score_f0_guard(
     max_p98 = float(limits["max_p98_hz"])
     max_jump = float(limits["max_jump_semitones"])
     max_adj_jump = float(limits.get("max_adj_jump_semitones", max_jump))
-    max_tilt_jump = float(limits.get("max_tilt_jump_db", 3.8))
-    max_timbre_dist = float(limits.get("max_timbre_dist", 0.32))
+    max_intra_span = float(limits.get("max_intra_span_semitones", 2.7))
+    max_intra_timbre = float(limits.get("max_intra_timbre_dist", 0.27))
+    max_tilt_jump = float(limits.get("max_tilt_jump_db", 3.6))
+    max_timbre_dist = float(limits.get("max_timbre_dist", 0.29))
     max_cps_drift = float(limits.get("max_cps_drift_ratio", 0.11))
     pace_guard_on = bool(limits.get("pace_guard", 1))
 
     penalty = 0.0
     reasons: list[str] = []
     if med > max_med:
-        penalty += (med - max_med) * 2.0
+        penalty += (med - max_med) * 2.2
         reasons.append(f"f0_med={med:.1f}>{max_med:.1f}Hz")
     if med < min_med:
-        penalty += (min_med - med) * 2.0
+        penalty += (min_med - med) * 2.2
         reasons.append(f"f0_med={med:.1f}<{min_med:.1f}Hz")
     if p98 > max_p98:
-        penalty += (p98 - max_p98) * 1.5
+        penalty += (p98 - max_p98) * 1.6
         reasons.append(f"f0_p98={p98:.1f}>{max_p98:.1f}Hz")
+
+    intra_span = float(stats.get("intra_f0_span_st") or 0.0)
+    if intra_span > max_intra_span:
+        penalty += (intra_span - max_intra_span) * 22.0
+        reasons.append(f"intra_span={intra_span:.2f}st>{max_intra_span:.2f}st")
+    intra_max = stats.get("intra_f0_max")
+    if intra_max is not None and float(intra_max) > max_med * 1.05:
+        over_hi = float(intra_max) - max_med * 1.05
+        penalty += over_hi * 1.8
+        reasons.append(f"intra_f0_max={float(intra_max):.1f}>{max_med * 1.05:.1f}Hz")
+    intra_min = stats.get("intra_f0_min")
+    if intra_min is not None and float(intra_min) < min_med * 0.94:
+        under_lo = min_med * 0.94 - float(intra_min)
+        penalty += under_lo * 1.8
+        reasons.append(f"intra_f0_min={float(intra_min):.1f}<{min_med * 0.94:.1f}Hz")
+    intra_td = float(stats.get("intra_timbre_max_dist") or 0.0)
+    if intra_td > max_intra_timbre:
+        penalty += (intra_td - max_intra_timbre) * 75.0
+        reasons.append(f"intra_timbre={intra_td:.3f}>{max_intra_timbre:.3f}")
+
     if anchor_med and anchor_med > 0 and med > 0:
         jump_st = abs(12.0 * math.log2(med / float(anchor_med)))
         if jump_st > max_jump:
-            penalty += (jump_st - max_jump) * 18.0
+            penalty += (jump_st - max_jump) * 19.0
             reasons.append(f"beat_jump={jump_st:.2f}st>{max_jump:.2f}st")
 
     if prev_stats and prev_stats.get("f0_med") and med > 0:
@@ -401,8 +507,16 @@ def score_f0_guard(
         if prev_med > 0:
             adj_st = abs(12.0 * math.log2(med / prev_med))
             if adj_st > max_adj_jump:
-                penalty += (adj_st - max_adj_jump) * 20.0
+                penalty += (adj_st - max_adj_jump) * 21.0
                 reasons.append(f"adj_jump={adj_st:.2f}st>{max_adj_jump:.2f}st")
+        prev_tail = prev_stats.get("tail_f0_med") or prev_stats.get("f0_med")
+        cur_head = stats.get("head_f0_med") or med
+        if prev_tail and float(prev_tail) > 0 and float(cur_head) > 0:
+             seam_st = abs(12.0 * math.log2(float(cur_head) / float(prev_tail)))
+             seam_cap = max_adj_jump + 0.45
+             if seam_st > seam_cap:
+                 penalty += (seam_st - seam_cap) * 16.0
+                 reasons.append(f"seam_jump={seam_st:.2f}st>{seam_cap:.2f}st")
 
     cur_tilt = stats.get("spectral_tilt_db")
     cur_tvec = stats.get("timbre_vec")
@@ -549,12 +663,11 @@ def _lru_get_prompt_bundle(
 
     build_pc = model.build_prompt_cache if hasattr(model, "build_prompt_cache") else model.tts_model.build_prompt_cache
     if prompt_text and prompt_wav:
+        ref_only_prompt_cache = build_pc(reference_wav_path=reference)
         if prompt_only_continuation:
             prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=prompt_wav)
-            ref_only_prompt_cache = build_pc(reference_wav_path=reference)
         else:
             prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=prompt_wav, reference_wav_path=reference)
-            ref_only_prompt_cache = None
     else:
         prompt_cache = build_pc(reference_wav_path=reference)
         ref_only_prompt_cache = prompt_cache
@@ -563,7 +676,8 @@ def _lru_get_prompt_bundle(
         "prompt_cache": prompt_cache,
         "ref_only_prompt_cache": ref_only_prompt_cache,
         "ref_f0_med": ref_f0_med,
-        "prompt_anchor_stats": prompt_anchor_stats,
+        "ref_stats": ref_stats,
+        "prompt_anchor_stats": prompt_anchor_stats or ref_stats,
     }
     lru[key] = bundle
     while len(lru) > PROMPT_CACHE_LRU_MAX:
@@ -911,7 +1025,18 @@ def synthesize_job_with_model(
             call_base_settings = ctx["call_base_settings"]
 
             med_hist = spk_accepted_medians.get(trk_key) or []
-            anchor_med = float(np.median(med_hist)) if med_hist else cur_ref_f0_med
+            if cur_ref_f0_med and float(cur_ref_f0_med) > 0:
+                if med_hist:
+                    hist_med = float(np.median(med_hist))
+                    # Clamp running median within +-1.2st of studio anchor and blend 65% studio + 35% episode
+                    lo_clamp = float(cur_ref_f0_med) * (2.0 ** (-1.2 / 12.0))
+                    hi_clamp = float(cur_ref_f0_med) * (2.0 ** (1.2 / 12.0))
+                    clamped_hist = min(hi_clamp, max(lo_clamp, hist_med))
+                    anchor_med = round(0.65 * float(cur_ref_f0_med) + 0.35 * clamped_hist, 2)
+                else:
+                    anchor_med = float(cur_ref_f0_med)
+            else:
+                anchor_med = float(np.median(med_hist)) if med_hist else None
             cps_hist = spk_accepted_cps.get(trk_key) or []
             explicit_target_cps = float(beat_f0_limits.get("target_voiced_cps") or 0.0)
             eff_target_cps = explicit_target_cps if explicit_target_cps > 0.5 else (float(np.median(cps_hist)) if cps_hist else None)
@@ -948,18 +1073,33 @@ def synthesize_job_with_model(
             )
 
             raw_dur_s = float(best_audio.size) / float(max(1, sample_rate))
-            if (
-                rolling_beat_continuation
-                and not beat_po_cont
-                and best_feat_cpu is not None
-                and cur_ref_only_cache is not None
-                and 1.6 <= raw_dur_s <= 11.5
-                and best_penalty <= 15.0
-            ):
-                roll_anchor_txt = normalize_continuation_prompt_text(model_text)
-                roll_merged = backend.merge_prompt_cache(cur_ref_only_cache, roll_anchor_txt, best_feat_cpu)
-                if roll_merged is not None:
-                    spk_rolling_caches[trk_key] = roll_merged
+            if rolling_beat_continuation and not beat_po_cont:
+                cand_f0_med = best_ac.get("f0_med")
+                cand_intra_span = float(best_ac.get("intra_f0_span_st") or 0.0)
+                ref_drift_ok = True
+                if cur_ref_f0_med and float(cur_ref_f0_med) > 0 and cand_f0_med and float(cand_f0_med) > 0:
+                    ref_drift_ok = abs(12.0 * math.log2(float(cand_f0_med) / float(cur_ref_f0_med))) <= 1.75
+                timbre_drift_ok = True
+                if anc_st and anc_st.get("timbre_vec") and best_ac.get("timbre_vec"):
+                    td_anc = _timbre_distance(best_ac.get("timbre_vec"), anc_st.get("timbre_vec"))
+                    if td_anc is not None and td_anc > 0.26:
+                        timbre_drift_ok = False
+                if (
+                    best_feat_cpu is not None
+                    and cur_ref_only_cache is not None
+                    and 1.6 <= raw_dur_s <= 11.5
+                    and best_penalty <= 6.5
+                    and cand_intra_span <= 2.6
+                    and ref_drift_ok
+                    and timbre_drift_ok
+                ):
+                    roll_anchor_txt = normalize_continuation_prompt_text(model_text)
+                    roll_merged = backend.merge_prompt_cache(cur_ref_only_cache, roll_anchor_txt, best_feat_cpu)
+                    if roll_merged is not None:
+                        spk_rolling_caches[trk_key] = roll_merged
+                elif best_penalty > 9.0 or not ref_drift_ok or not timbre_drift_ok:
+                    # Snap back to immutable studio `cur_prompt_cache` on the next sentence so drift never propagates
+                    spk_rolling_caches.pop(trk_key, None)
 
             if (
                 auto_lang_continuation
@@ -970,7 +1110,7 @@ def synthesize_job_with_model(
                 and best_feat_cpu is not None
                 and cur_ref_only_cache is not None
                 and 1.6 <= raw_dur_s <= 11.5
-                and best_penalty <= 12.0
+                and best_penalty <= 8.0
             ):
                 clean_anchor_txt = normalize_continuation_prompt_text(model_text)
                 merged_cache = backend.merge_prompt_cache(cur_ref_only_cache, clean_anchor_txt, best_feat_cpu)
@@ -981,7 +1121,7 @@ def synthesize_job_with_model(
                 best_audio = trim_waveform_breath_edges(best_audio, sample_rate)
                 best_ac = measure_waveform_acoustics(best_audio, sample_rate, spoken_units=spoken_units)
 
-            if best_ac.get("f0_med") is not None and best_penalty <= 30.0:
+            if best_ac.get("f0_med") is not None and best_penalty <= 18.0:
                 spk_accepted_medians.setdefault(trk_key, []).append(float(best_ac["f0_med"]))
                 if best_ac.get("voiced_cps") is not None:
                     spk_accepted_cps.setdefault(trk_key, []).append(float(best_ac["voiced_cps"]))
