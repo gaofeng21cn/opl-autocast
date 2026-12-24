@@ -7,11 +7,14 @@ import array
 import json
 import math
 import os
+import re
 import shutil
 import statistics
 import subprocess
+import sys
 import wave
 from pathlib import Path
+from typing import Any
 
 try:
     import numpy as _np
@@ -294,6 +297,299 @@ def inspect_audio(source: Path, beats: list[dict] | None = None) -> dict:
         if isinstance(value, list): return [clean(v) for v in value]
         return value
     return clean(result)
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    """Compute linear-interpolated percentile without requiring numpy."""
+    if not values:
+        return 0.0
+    if _np is not None:
+        return float(_np.percentile(values, pct))
+    s = sorted(values)
+    if len(s) == 1:
+        return float(s[0])
+    pos = (max(0.0, min(100.0, float(pct))) / 100.0) * (len(s) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(s) - 1, lo + 1)
+    frac = pos - lo
+    return float(s[lo] + (s[hi] - s[lo]) * frac)
+
+
+def probe_media_duration_sec(media_path: Path) -> float:
+    """Probe container duration in seconds via ffprobe."""
+    out = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+            str(media_path),
+        ],
+        text=True,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    ).strip()
+    return float(out)
+
+
+def read_pcm_rms_curve_db(
+    media_path: Path,
+    *,
+    ss: float,
+    dur: float,
+    sample_rate: int = 24000,
+    win_sec: float = 0.04,
+    hop_sec: float = 0.02,
+) -> tuple[list[float], list[float]]:
+    """Extract mono PCM16 slice via ffmpeg stdout and return `(times_abs, rms_db)`."""
+    cmd = ["ffmpeg", "-v", "error"]
+    if ss > 0.001:
+        cmd += ["-ss", f"{ss:.3f}"]
+    if dur > 0.05:
+        cmd += ["-t", f"{dur:.3f}"]
+    cmd += [
+        "-i",
+        str(media_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "s16le",
+        "-",
+    ]
+    raw_bytes = subprocess.check_output(cmd, stderr=subprocess.PIPE, timeout=45)
+    # Truncate any odd trailing byte safely
+    if len(raw_bytes) % 2:
+        raw_bytes = raw_bytes[:-1]
+    win_n = max(1, int(round(win_sec * sample_rate)))
+    hop_n = max(1, int(round(hop_sec * sample_rate)))
+    n_samples = len(raw_bytes) // 2
+    if n_samples == 0:
+        return [], []
+
+    if _np is not None:
+        data = _np.frombuffer(raw_bytes, dtype="<i2").astype(_np.float32) / 32768.0
+        if len(data) < win_n:
+            db = float(20.0 * math.log10(float(_np.sqrt(_np.mean(_np.square(data)))) + 1e-12))
+            return [round(ss, 4)], [round(db, 2)]
+        times: list[float] = []
+        dbs: list[float] = []
+        for pos in range(0, len(data) - win_n + 1, hop_n):
+            seg = data[pos : pos + win_n]
+            rms = float(_np.sqrt(_np.mean(_np.square(seg))))
+            dbs.append(float(20.0 * math.log10(rms + 1e-12)))
+            times.append(ss + (pos + win_n * 0.5) / sample_rate)
+        return times, dbs
+
+    arr = array.array("h")
+    arr.frombytes(raw_bytes)
+    if sys.byteorder == "big":
+        arr.byteswap()
+    scale = 1.0 / 32768.0
+    if len(arr) < win_n:
+        mean_sq = sum((v * scale) ** 2 for v in arr) / float(len(arr))
+        db = float(20.0 * math.log10(math.sqrt(mean_sq) + 1e-12))
+        return [round(ss, 4)], [round(db, 2)]
+    times = []
+    dbs = []
+    for pos in range(0, len(arr) - win_n + 1, hop_n):
+        mean_sq = sum((v * scale) ** 2 for v in arr[pos : pos + win_n]) / float(win_n)
+        dbs.append(float(20.0 * math.log10(math.sqrt(mean_sq) + 1e-12)))
+        times.append(ss + (pos + win_n * 0.5) / sample_rate)
+    return times, dbs
+
+
+def snap_trim_end_to_silence_valley(
+    src_media: Path,
+    target_end_sec: float,
+    *,
+    search_back_sec: float = 0.90,
+    search_fwd_sec: float = 0.55,
+    media_duration_sec: float | None = None,
+) -> tuple[float, dict[str, Any]]:
+    """Snap an SRT-derived trim timestamp to the nearest true acoustic silence valley.
+
+    Prevents ghost speech bleed when subtitle timestamps lag real audio onset under a fade-out.
+    """
+    raw_dur = float(media_duration_sec) if media_duration_sec is not None else probe_media_duration_sec(src_media)
+    tgt = max(0.5, min(raw_dur, float(target_end_sec)))
+    ss = max(0.0, tgt - search_back_sec - 0.65)
+    ee = min(raw_dur, tgt + search_fwd_sec + 0.65)
+    times, dbs = read_pcm_rms_curve_db(src_media, ss=ss, dur=max(0.5, ee - ss))
+    if len(dbs) < 5:
+        return round(tgt, 3), {
+            "requested_end_sec": round(tgt, 3),
+            "snapped_end_sec": round(tgt, 3),
+            "snapped": False,
+            "reason": "insufficient_audio",
+        }
+
+    floor_p10 = _percentile(dbs, 10.0)
+    thr_db = max(-36.0, min(-31.0, floor_p10 + 7.0))
+    hop_sec = 0.02
+
+    valleys: list[tuple[int, int]] = []
+    i = 0
+    while i < len(dbs):
+        if dbs[i] < thr_db:
+            j = i
+            while j < len(dbs) and dbs[j] < thr_db:
+                j += 1
+            if (j - i) >= 3:
+                valleys.append((i, j))
+            i = j
+        else:
+            i += 1
+
+    win_lo = max(0.0, tgt - search_back_sec)
+    win_hi = min(raw_dur, tgt + search_fwd_sec)
+    candidates: list[tuple[float, float, dict[str, Any]]] = []
+    for vi, vj in valleys:
+        v_start = times[vi]
+        v_end = times[vj - 1]
+        v_mid = 0.5 * (v_start + v_end)
+        if not (win_lo <= v_mid <= win_hi):
+            continue
+        v_dur = max(hop_sec, v_end - v_start + hop_sec)
+        pre_dbs = [dbs[k] for k in range(len(times)) if (v_start - 0.85) <= times[k] < v_start]
+        post_dbs = [dbs[k] for k in range(len(times)) if v_end < times[k] <= (v_end + 0.85)]
+        flanked = bool(pre_dbs and max(pre_dbs) > -28.0 and post_dbs and max(post_dbs) > -28.0)
+        flank_pen = 0.0 if flanked else 1.5
+        score = abs(v_mid - tgt) - 0.12 * min(v_dur, 0.45) + flank_pen
+        snapped = v_start + min(0.12, v_dur * 0.50)
+        min_db = float(min(dbs[vi:vj]))
+        candidates.append(
+            (
+                score,
+                snapped,
+                {
+                    "requested_end_sec": round(tgt, 3),
+                    "snapped_end_sec": round(snapped, 3),
+                    "valley_start_sec": round(v_start, 3),
+                    "valley_end_sec": round(v_end, 3),
+                    "valley_dur_sec": round(v_dur, 3),
+                    "valley_db": round(min_db, 1),
+                    "threshold_db": round(thr_db, 1),
+                    "flanked_by_speech": flanked,
+                    "snapped": True,
+                },
+            )
+        )
+    if not candidates:
+        return round(tgt, 3), {
+            "requested_end_sec": round(tgt, 3),
+            "snapped_end_sec": round(tgt, 3),
+            "threshold_db": round(thr_db, 1),
+            "snapped": False,
+            "reason": "no_valley_in_window",
+        }
+    candidates.sort(key=lambda item: item[0])
+    _, best_t, best_meta = candidates[0]
+    return round(best_t, 3), best_meta
+
+
+def verify_trim_tail_no_speech_bleed(
+    media_path: Path,
+    *,
+    tail_window_sec: float = 0.75,
+    media_duration_sec: float | None = None,
+) -> dict[str, Any]:
+    """Fail closed if a trimmed tail chops mid-syllable or leaks speech after a silence dip."""
+    dur = float(media_duration_sec) if media_duration_sec is not None else probe_media_duration_sec(media_path)
+    ss = max(0.0, dur - float(tail_window_sec))
+    times, dbs = read_pcm_rms_curve_db(media_path, ss=ss, dur=dur - ss)
+    if len(dbs) < 5:
+        return {"ok": True, "tail_max_db": None, "bleed_detected": False}
+
+    tail_end_max = float(max(dbs[-6:]))
+    in_valley_run = 0
+    saw_valley = False
+    bleed_peak_db: float | None = None
+    bleed_at_sec: float | None = None
+    for t_val, db_val in zip(times, dbs):
+        if db_val < -38.0:
+            in_valley_run += 1
+            if in_valley_run >= 3:
+                saw_valley = True
+        else:
+            in_valley_run = 0
+            if saw_valley and db_val > -26.0:
+                if bleed_peak_db is None or db_val > bleed_peak_db:
+                    bleed_peak_db = float(db_val)
+                    bleed_at_sec = float(t_val)
+
+    audit = {
+        "ok": True,
+        "duration_sec": round(dur, 3),
+        "tail_end_120ms_max_db": round(tail_end_max, 1),
+        "bleed_detected": bleed_peak_db is not None,
+        "bleed_peak_db": round(bleed_peak_db, 1) if bleed_peak_db is not None else None,
+        "bleed_at_sec": round(bleed_at_sec, 3) if bleed_at_sec is not None else None,
+    }
+    if tail_end_max > -32.0:
+        audit["ok"] = False
+        raise ValueError(
+            f"Trim tail gate failed on {media_path.name}: abrupt mid-syllable cut "
+            f"(final 120ms max={tail_end_max:.1f} dB > -32.0 dB)"
+        )
+    if bleed_peak_db is not None:
+        audit["ok"] = False
+        raise ValueError(
+            f"Trim tail speech-bleed gate failed on {media_path.name}: leaked syllable "
+            f"({bleed_peak_db:.1f} dB at {bleed_at_sec:.3f}s after silence valley)"
+        )
+    return audit
+
+
+def measure_integrated_lufs(media_path: Path, ss: float = 0.0, dur: float = 12.0) -> float:
+    """Measure integrated EBU R128 loudness `I (LUFS)` over `[ss, ss + dur]` via ffmpeg."""
+    cmd = ["ffmpeg", "-v", "info"]
+    if ss > 0.01:
+        cmd += ["-ss", f"{ss:.3f}"]
+    if dur > 0.2:
+        cmd += ["-t", f"{dur:.3f}"]
+    cmd += ["-i", str(media_path), "-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=True)
+    matches = re.findall(r"\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS", proc.stderr or "")
+    if not matches:
+        raise ValueError(f"Unable to parse EBU R128 integrated LUFS from {media_path} @ {ss:.2f}s+{dur:.2f}s")
+    return float(matches[-1])
+
+
+def verify_audio_seam_continuity(
+    seams: list[tuple[str, float, float]],
+    *,
+    max_delta_lufs: float = 1.2,
+) -> list[dict[str, Any]]:
+    """Fail closed if any transition seam jumps by more than `max_delta_lufs` LUFS."""
+    report: list[dict[str, Any]] = []
+    violations: list[str] = []
+    for name, before_lufs, after_lufs in seams:
+        delta = round(float(after_lufs) - float(before_lufs), 2)
+        ok = abs(delta) <= float(max_delta_lufs)
+        report.append(
+            {
+                "seam": name,
+                "before_lufs": round(float(before_lufs), 2),
+                "after_lufs": round(float(after_lufs), 2),
+                "delta_lufs": delta,
+                "ok": ok,
+            }
+        )
+        if not ok:
+            violations.append(
+                f"{name}: {before_lufs:.2f} -> {after_lufs:.2f} LUFS (Δ={delta:+.2f}, limit ±{max_delta_lufs:.1f})"
+            )
+    if violations:
+        raise ValueError("Audio seam loudness continuity gate failed: " + "; ".join(violations))
+    return report
 
 
 def main():

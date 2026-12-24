@@ -36,6 +36,7 @@ OPL AutoCast is a standalone `opl.package.v2` programmatic storytelling agent fo
 - **Standalone 2.5D Papercut Theatre Engine**: Ships the full deterministic HTML5 Canvas2D TypeScript stage kit (`window.__seek(t_seconds)`), featuring `measureText` auto-fitted headings, unobtrusive upper-right primary-source micro-captions (`drawTopScholarlyNote`), `0.99+ IoU` silhouette-locked 1:1 cross-dissolves, and 2.5-head articulated cardstock puppet rigs.
 - **3-Layer Proper-Noun & Guillemet Zero-Split Lock**: Aligns `VoxCPM2` `<term|PIN1 YIN2>` prosody tags, `zero_split_guard.py` SRT cue & guillemet (`《...》`) boundary protection, and Canvas2D V8 `Intl.Segmenter` `PROTECTED_ZH_TERMS`.
 - **Interactive Media-Review MCP App & Standard Bundles**: Includes an OPL Workbench Chrome `media-review` MCP App (`ui://opl-autocast/media-review.html`) and emits SHA-256-verified `opl.content_bundle.v1` packages.
+- **Longform Editorial Suite**: Adds per-format `voice.track_profiles` layering in author YAML profiles, Simplified Noto CJK SC cover font & lossless wrapping helpers, the dynamic `paper_theatre/bili_editorial` intro/chapter stage renderer, and pure-stdlib acoustic silence-valley trim snapping, zero-bleed tail verification, and seam LUFS continuity checks in `audio_baseline.py`.
 
 ## Installation & Quick Start
 
