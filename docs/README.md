@@ -6,3 +6,4 @@
 - [配套剪纸素材库接入](assets-integration.md)
 - [工作台与内容矩阵适配](workspace-adapter.md)
 - [当前能力与验证范围](status.md)
+- [多引擎动画平台架构与演进 SSOT (v3.0)](MULTI_ENGINE_ANIMATION_ARCHITECTURE_SSOT.md)
