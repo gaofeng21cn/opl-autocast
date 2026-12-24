@@ -42,10 +42,11 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 function loadPlaywright() {
+  const home = process.env.HOME || process.env.USERPROFILE || "";
   const cands = [
     process.env.OPL_PLAYWRIGHT_PATH || "",
-    "/Users/gaofeng/workspace/opl-ops-content-matrix/studios/med-science-video/node_modules/playwright",
-    "/Users/gaofeng/workspace/opl-ops-content-matrix/studios/general-science-video/node_modules/playwright",
+    home ? path.join(home, "node_modules/playwright") : "",
+    path.resolve(process.cwd(), "node_modules/playwright"),
     "playwright",
   ].filter(Boolean);
   const errs = [];
