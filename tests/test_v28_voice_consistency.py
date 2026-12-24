@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import nullcontext
 import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - stdlib-only CI runner
+    np = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "runtime/workbench/scripts"
@@ -19,8 +24,9 @@ import render_narration as rn  # noqa: E402
 import voxcpm_worker as vw  # noqa: E402
 
 
-def _make_harmonic_voice(sr: int, segments: list[tuple[float, float]]) -> np.ndarray:
+def _make_harmonic_voice(sr: int, segments: list[tuple[float, float]]):
     """Synthesize a realistic harmonic voiced signal `[(f0_hz, dur_s), ...]`."""
+    assert np is not None
     parts = []
     for f0, dur_s in segments:
         n = int(round(sr * dur_s))
@@ -46,6 +52,36 @@ class TestV28VoiceConsistency(unittest.TestCase):
         soprano_limits = vw.resolve_f0_guard_limits(185.0, {})
         self.assertGreaterEqual(soprano_limits["max_median_hz"], 224.0)
 
+    def test_score_f0_guard_penalizes_intra_span_and_seam_jump_without_numpy(self) -> None:
+        limits = vw.resolve_f0_guard_limits(120.0, {})
+        steady_metrics = {
+            "f0_med": 120.5,
+            "f0_p98": 136.0,
+            "voiced_ratio": 0.72,
+            "intra_f0_span_st": 0.8,
+            "intra_f0_min": 117.0,
+            "intra_f0_max": 123.0,
+            "head_f0_med": 120.0,
+            "tail_f0_med": 119.5,
+            "intra_timbre_max_dist": 0.08,
+        }
+        pen_ok, reas_ok = vw.score_f0_guard(steady_metrics, 120.0, limits, prev_tail_f0_med=120.2)
+        self.assertEqual(pen_ok, 0.0, f"Steady metrics should have 0 penalty: {reas_ok}")
+
+        collapsed_metrics = {
+            **steady_metrics,
+            "intra_f0_span_st": 5.9,
+            "intra_f0_min": 106.0,
+            "intra_f0_max": 168.0,
+            "head_f0_med": 152.0,
+            "intra_timbre_max_dist": 0.36,
+        }
+        pen_bad, reas_bad = vw.score_f0_guard(collapsed_metrics, 120.0, limits, prev_tail_f0_med=118.0)
+        self.assertGreater(pen_bad, 35.0)
+        self.assertTrue(any("intra_span=" in r for r in reas_bad))
+        self.assertTrue(any("seam_jump=" in r for r in reas_bad))
+
+    @unittest.skipIf(np is None, "numpy not installed in stdlib-only CI runner")
     def test_sliding_window_catches_mid_beat_f0_collapse(self) -> None:
         sr = 24000
         steady = _make_harmonic_voice(sr, [(120.0, 6.0)])
@@ -55,7 +91,6 @@ class TestV28VoiceConsistency(unittest.TestCase):
         pen_ok, reas_ok = vw.score_f0_guard(ac_steady, 120.0, limits)
         self.assertEqual(pen_ok, 0.0, f"Steady baritone should have 0 penalty: {reas_ok}")
 
-        # Mid-beat jump: 120 Hz -> 168 Hz -> 118 Hz (median stays near 120 Hz, but intra_span jumps ~5.8 st)
         jumping = _make_harmonic_voice(sr, [(120.0, 2.3), (168.0, 2.3), (118.0, 2.3)])
         ac_jump = vw.measure_waveform_acoustics(jumping, sr, spoken_units=30.0)
         self.assertGreater(ac_jump["intra_f0_span_st"], 4.5)
@@ -65,12 +100,12 @@ class TestV28VoiceConsistency(unittest.TestCase):
 
     def test_combined_prompt_bundle_always_builds_ref_only_cache_for_rolling(self) -> None:
         sr = 24000
-        wav = _make_harmonic_voice(sr, [(120.0, 2.5)])
+        wav = _make_harmonic_voice(sr, [(120.0, 2.5)]) if np is not None else [0.0] * 24000
 
         class _FakeSF:
             @staticmethod
             def read(_path: str, dtype: str = "float32"):
-                return wav.astype(dtype), sr
+                return (wav.astype(dtype) if np is not None else wav), sr
 
         class _FakeModel:
             def __init__(self) -> None:
@@ -81,7 +116,15 @@ class TestV28VoiceConsistency(unittest.TestCase):
                 mode = "combined" if ("prompt_text" in kwargs and "reference_wav_path" in kwargs) else "reference"
                 return {"mode": mode, **kwargs}
 
-        with tempfile.TemporaryDirectory() as td:
+        fake_acoustics = {
+            "f0_med": 120.0,
+            "f0_p98": 136.0,
+            "voiced_ratio": 0.72,
+            "spectral_tilt_db": -12.0,
+            "timbre_vec": [0.1] * 16,
+        }
+        ctx = mock.patch.object(vw, "measure_waveform_acoustics", return_value=fake_acoustics) if np is None else nullcontext()
+        with tempfile.TemporaryDirectory() as td, ctx:
             ref_p = Path(td) / "ref.wav"
             anc_p = Path(td) / "anc.wav"
             ref_p.write_bytes(b"fake-ref")
@@ -103,13 +146,11 @@ class TestV28VoiceConsistency(unittest.TestCase):
             self.assertEqual(bundle["ref_only_prompt_cache"]["mode"], "reference")
 
     def test_split_zh_natural_sentences_handles_semicolons_colons_and_long_clauses(self) -> None:
-        # B07 semicolon split
         b07 = "在早期维京传统里，洛基是和主神奥丁割破手腕结拜的血盟兄弟，连雷神之锤都是他帮众神弄到手的；可在两百年后的中世纪手稿里，他却被一步步推上了率领地狱大军毁灭世界的终极反派宝座。"
         pairs_07 = rn.split_zh_natural_sentences(b07, b07)
         self.assertIsNotNone(pairs_07)
         self.assertEqual(len(pairs_07), 2)
 
-        # B08 72-CJK single-exclamation clause chain sub-splits near midpoint with 1:1 <词|PINYIN> parity
         b08_plain = "下一集我们飞往冰岛火山雪原，翻开十三世纪政治家斯诺里留下的《散文埃达》，看他如何在抢救维京古老神话的同时，为诡计之神洛基披上了一件中世纪神学反派大衣！"
         b08_tts = "下一集我们飞往冰岛火山雪原，翻开十三世纪政治家斯诺里留下的《散文埃达》，看他如何在抢救维京古老神话的同时，为诡计之神洛基披上了一件中世纪神学反派<大衣|DA4 YI1>！"
         pairs_08 = rn.split_zh_natural_sentences(b08_plain, b08_tts)
@@ -143,7 +184,6 @@ class TestV28VoiceConsistency(unittest.TestCase):
             )
             self.assertEqual(cpl.heal_zh_spoken_text(broken), expected)
 
-        # Legitimate ordinal / clause-before-list commas must NOT be flagged
         legit_cases = [
             "第一，肉、蛋、奶要彻底煮熟。",
             "不同癌种有不同证据和方法，肺、结直肠和乳腺筛查各有年龄起点。",
