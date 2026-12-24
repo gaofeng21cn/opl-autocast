@@ -771,6 +771,55 @@ class MultiEngineV3Tests(unittest.TestCase):
         self.assertIn("isLegacyInset ? 82 : 98", three_sdk)
         self.assertIn("opts.chromeMode === 'legacy_inset' ? 124 : 132", three_sdk)
 
+    def test_10_stage_plugins_semver_resolution_in_hybrid_report(self) -> None:
+        fake_reg = {
+            "papercut_theatre": {"semver": "2.7.0"},
+            "motion_editorial": {"semver": "3.0.0"},
+            "manim_mechanism": {"semver": "3.0.0"},
+            "three_npr_3d": {"semver": "3.0.0"},
+            "paper_theatre": {"semver": "2.2.0"},
+        }
+        pure_pc = rhe._resolve_stage_plugins_versions({"papercut_theatre"}, "legacy_inset", fake_reg)
+        self.assertEqual(pure_pc, {"papercut_theatre": "2.7.0"})
+
+        hybrid = rhe._resolve_stage_plugins_versions(
+            {"papercut_theatre", "three_npr_3d", "manim_mechanism"},
+            "papercut_walnut",
+            fake_reg,
+        )
+        self.assertEqual(
+            hybrid,
+            {
+                "manim_mechanism": "3.0.0",
+                "papercut_theatre": "2.7.0",
+                "three_npr_3d": "3.0.0",
+                "stage_chrome": "3.0.0",
+            },
+        )
+
+        pure_new = rhe._resolve_stage_plugins_versions({"motion_editorial", "three_npr_3d"}, "editorial_clean", fake_reg)
+        self.assertEqual(
+            pure_new,
+            {
+                "motion_editorial": "3.0.0",
+                "three_npr_3d": "3.0.0",
+                "stage_chrome": "3.0.0",
+            },
+        )
+
+        no_chrome_fallback = rhe._resolve_stage_plugins_versions({"papercut_theatre", "paper_theatre", "custom_future"}, "none", {})
+        self.assertEqual(
+            no_chrome_fallback,
+            {
+                "custom_future": "3.0.0",
+                "paper_theatre": "2.2.0",
+                "papercut_theatre": "2.7.0",
+            },
+        )
+
+        chrome_src = (REPO_ROOT / "runtime/engines/shared/stage_chrome.mjs").read_text(encoding="utf-8")
+        self.assertIn(f"export const STAGE_CHROME_SEMVER = '{rhe.STAGE_CHROME_SEMVER}';", chrome_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -326,3 +326,18 @@
 2. **样片 2 — 70/30 剪纸混剪（无 `source_video` 预渲染）**：
    - 包含 `papercut_theatre`（`time_offset_sec` 切片）+ `three_npr_3d` + `manim_mechanism` + `motion_editorial` + `papercut_walnut` 统一外框与 `Evidence Micro-Pill`。
    - 验证点：未传 `--source-video` 也能完整成片、各引擎接缝处无双层橡木框、无旧帧闪烁、`anti_ppt_gate.evaluate_rendered_video_50pt` `total_score_50 >= 43.0`（目标 `>= 48.0`）、`blank_strip_violations == 0`、`mean_intra_shot_motion_l1 >= 2.0`。
+
+---
+
+## 7. 舞台多插件独立 SemVer 契约（`stage_plugins`）与零存量误伤原则
+
+1. **横向插件平行共存、纵向独立 SemVer**：
+   - `papercut_theatre`（`2.7.0`）、`motion_editorial`（`3.0.0`）、`manim_mechanism`（`3.0.0`）、`three_npr_3d`（`3.0.0`）、`stage_chrome`（`3.0.0`）与 `paper_theatre`（`2.2.0`）属于平行舞台风格插件，互不替代。
+   - **严禁**把全局 `worker_sub_engines.json` 中的 `stage_engine`（保持 `"2.7.0"`）线性抬升至 `"3.0.0"`，以免误伤存量纯剪纸剧集或混淆版本语义。
+2. **渲染报告与母版仓溯源字段（`stage_plugins`）**：
+   - `render_hybrid_episode.py` 在 `opl.autocast.hybrid_render_report.v3` 中输出 `"stage_plugins": { "<plugin_id>": "<semver>" }`（优先读取各引擎 `engine.manifest.json` 的 `semver`，启用 `papercut_walnut` / `editorial_clean` / `clinical_minimal` 外框时同步附带 `"stage_chrome": "3.0.0"`）。
+   - `stage_chrome.mjs` 导出 `STAGE_CHROME_SEMVER = '3.0.0'` 作为统一外框版本单一事实来源。
+   - 矩阵侧 `bundle.json` 持久化 `stage_plugins`；**缺失该字段的存量剧集隐式投影为 `{"papercut_theatre": sub_engines.stage_engine}`**，无需批量迁移存量文件。
+3. **依赖交集判定与节点围栏透传**：
+   - 单集 `stage_engine` 是否滞后（`lagging`），除既有 6 轴底线外，**仅检查该集实际依赖的 `stage_plugins` 键集合**是否各自满足目标底线；未使用插件的底线升级对无关剧集零影响。
+   - `opl-renderd` `/healthz` 返回的 `engines`（仅含 `available: true` 且带 `semver` 的插件）由矩阵守护进程透传为算力节点 `slots.stage_plugins`；节点版本围栏同样仅校验该节点已声明安装的插件集合，未安装某插件的节点不被误拦。
