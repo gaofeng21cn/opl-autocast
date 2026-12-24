@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { resolveThemeTokens } from './theme_tokens.mjs';
 
 const SHARED_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const STAGE_CHROME_SEMVER = '3.0.0';
 
 function expandEnvVars(raw) {
   return String(raw || '').replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, k) => process.env[k] || '');

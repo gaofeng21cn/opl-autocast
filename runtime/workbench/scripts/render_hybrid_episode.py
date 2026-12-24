@@ -46,8 +46,35 @@ from theme_tokens import (
 )
 
 STAGE_CHROME_MJS = SHARED_ENGINES_DIR / "stage_chrome.mjs"
+STAGE_CHROME_SEMVER = "3.0.0"
 WORKBENCH_DIR = SCRIPT_DIR.parent
 ALLOWED_XFADE_TYPES = {"fade", "wipeleft", "slideleft", "smoothleft"}
+
+
+def _resolve_stage_plugins_versions(
+    all_engines_used: set[str],
+    chrome_preset: str,
+    local_registry: dict[str, dict[str, Any]],
+) -> dict[str, str]:
+    """Resolve independent SemVer map for every stage plugin used in a render."""
+    out: dict[str, str] = {}
+    for eng_id in sorted(all_engines_used):
+        eid = str(eng_id or "").strip()
+        if not eid:
+            continue
+        reg_entry = local_registry.get(eid) if isinstance(local_registry, dict) else None
+        raw_ver = str((reg_entry or {}).get("semver") or "").strip()
+        if not raw_ver:
+            if eid == DEFAULT_ENGINE_ID:
+                raw_ver = "2.7.0"
+            elif eid == "paper_theatre":
+                raw_ver = "2.2.0"
+            else:
+                raw_ver = "3.0.0"
+        out[eid] = raw_ver
+    if chrome_preset in ("papercut_walnut", "editorial_clean", "clinical_minimal"):
+        out["stage_chrome"] = STAGE_CHROME_SEMVER
+    return out
 
 
 def _expand(val: Any) -> Any:
@@ -1198,6 +1225,7 @@ def render_hybrid_episode(
             "chrome_preset": eff_chrome_preset,
             "theme_preset": eff_theme_preset,
             "engines_used": sorted(all_engines_used),
+            "stage_plugins": _resolve_stage_plugins_versions(all_engines_used, eff_chrome_preset, local_registry),
             "transitions": transitions,
             "shots": shot_receipts,
         }
