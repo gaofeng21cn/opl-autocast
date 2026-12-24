@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Generic Multi-Node `opl-renderd` HTTP CAS + Zstd Cluster Client with 504/Timeout Circuit Breaker
-and Multi-Engine v3 Capability-Aware Shot Dispatch.
+"""Generic Multi-Node `opl-renderd` HTTP CAS + Zstd Cluster Client with 504/Timeout Circuit Breaker,
+Dynamic Co-Located Voice-Load-Aware `VideoToolbox` / `NVENC` Affinity Routing, and Multi-Engine v3
+Capability-Aware Shot Dispatch.
 
 Zero hardcoded private IPs, hostnames, or account names. Reads optional node topology from
-`OPL_FLEET_YAML` or `${OPL_MATRIX_DATA_ROOT}/config/fleet.yaml`.
+`OPL_FLEET_YAML`, `OPL_FLEET_CONFIG`, or `${OPL_MATRIX_DATA_ROOT}/config/fleet.yaml`.
 """
 from __future__ import annotations
 
@@ -41,13 +42,24 @@ _REMOTE_CAS_KNOWN: dict[str, set[str]] = {}
 _RENDERD_HEALTH_LOCK = threading.Lock()
 _RENDERD_HEALTH_CACHE: dict[str, tuple[float, bool, str, dict[str, Any]]] = {}
 _RENDERD_ENGINES_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
+_TCP_SCREEN_LOCK = threading.Lock()
 _TCP_SCREEN_CACHE: dict[str, tuple[float, bool]] = {}
+
+_TTS_LOAD_LOCK = threading.Lock()
+_TTS_LOAD_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_TTS_INFLIGHT: dict[str, threading.Event] = {}
+
 _GPU_WOL_LOCK = threading.Lock()
 _LAST_GPU_WOL_TS = 0.0
 _CORETEXT_LANE_ACTIVE = threading.Event()
 _LOCAL_PLAYWRIGHT_SEM = threading.Semaphore(1)
 
 RENDERD_HTTP_TIMEOUT_SEC = max(120, int(os.environ.get("OPL_RENDERD_HTTP_TIMEOUT_SEC", "540")))
+TTS_LOAD_CACHE_TTL_SEC = max(0.25, float(os.environ.get("OPL_RENDER_TTS_PROBE_TTL_SEC", "2.5") or 2.5))
+TTS_HTTP_PROBE_TIMEOUT_SEC = max(0.15, min(2.0, float(os.environ.get("OPL_RENDER_TTS_PROBE_TIMEOUT_SEC", "0.65") or 0.65)))
+_TTS_CACHE_MAX_ENTRIES = 256
+_TCP_CACHE_MAX_ENTRIES = 512
+
 _BUNDLE_EXCLUDED_SUFFIXES = (".map", ".pyc", ".pyo", ".mp4", ".mov", ".avi", ".mkv", ".tmp")
 _BUNDLE_EXCLUDED_DIRS = {"__pycache__", ".pytest_cache", ".DS_Store", "node_modules"}
 
@@ -58,6 +70,18 @@ def now_iso() -> str:
 
 def log(msg: str) -> None:
     print(f"[{now_iso()}] {msg}", flush=True)
+
+
+def reset_affinity_caches_for_tests() -> None:
+    """Clear bounded in-memory health and TTS load caches for deterministic unit tests."""
+    with _RENDERD_HEALTH_LOCK:
+        _RENDERD_HEALTH_CACHE.clear()
+        _RENDERD_ENGINES_CACHE.clear()
+    with _TCP_SCREEN_LOCK:
+        _TCP_SCREEN_CACHE.clear()
+    with _TTS_LOAD_LOCK:
+        _TTS_LOAD_CACHE.clear()
+        _TTS_INFLIGHT.clear()
 
 
 def sha256_file(path: Path) -> str:
@@ -87,7 +111,11 @@ def _atomic_write_json(target: Path, payload: Any) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        with tmp.open("wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
@@ -101,21 +129,45 @@ def _render_env() -> dict[str, str]:
 
 def _load_fleet_yaml() -> dict[str, Any]:
     cands: list[Path] = []
-    if os.environ.get("OPL_FLEET_YAML"):
-        cands.append(Path(os.environ["OPL_FLEET_YAML"]).expanduser())
+    for direct_env in ("OPL_FLEET_YAML", "OPL_FLEET_CONFIG"):
+        raw_p = os.environ.get(direct_env, "").strip()
+        if raw_p:
+            cands.append(Path(raw_p).expanduser())
     for env_k in ("OPL_MATRIX_DATA_ROOT", "OPL_MATRIX_REPO_ROOT"):
         val = os.environ.get(env_k, "").strip()
         if val:
             cands.append(Path(val).expanduser() / "config" / "fleet.yaml")
     for p in cands:
-        if p.is_file() and yaml is not None:
+        if p.is_file():
             try:
-                doc = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+                raw_txt = p.read_text(encoding="utf-8")
+                if yaml is not None:
+                    doc = yaml.safe_load(raw_txt) or {}
+                else:
+                    doc = json.loads(raw_txt) or {}
                 if isinstance(doc, dict):
                     return doc
             except Exception:
                 continue
     return {"nodes": []}
+
+
+def _derive_tts_endpoints(render_endpoints: list[str], explicit_tts_endpoints: list[str], tts_port: int) -> list[str]:
+    out: list[str] = []
+    for ep in explicit_tts_endpoints:
+        clean = str(ep).replace("http://", "").replace("https://", "").strip().rstrip("/")
+        if clean and clean not in out:
+            out.append(clean)
+    if out:
+        return out
+    for hp in render_endpoints:
+        clean_hp = str(hp).replace("http://", "").replace("https://", "").strip().rstrip("/")
+        host = clean_hp.rsplit(":", 1)[0].strip()
+        if host:
+            cand = f"{host}:{tts_port}"
+            if cand not in out:
+                out.append(cand)
+    return out
 
 
 def _load_cluster_nodes() -> list[dict[str, Any]]:
@@ -127,6 +179,7 @@ def _load_cluster_nodes() -> list[dict[str, Any]]:
             fallback_eps = {str(k): str(v) for k, v in parsed.items()}
     except Exception:
         pass
+    default_tts_port = max(1, int(os.environ.get("OPL_VOXCPM_PORT", "18940") or 18940))
     cfg = _load_fleet_yaml()
     nodes_out: list[dict[str, Any]] = []
     for nd in cfg.get("nodes") or []:
@@ -136,28 +189,53 @@ def _load_cluster_nodes() -> list[dict[str, Any]]:
         if int(nd.get("max_render_slots") or 0) <= 0:
             continue
         slots_obj = nd.get("slots") if isinstance(nd.get("slots"), dict) else {}
-        slots = int(slots_obj.get("render_total") or nd.get("max_render_slots") or 0)
+        slots = int(
+            slots_obj.get("render_total")
+            or slots_obj.get("idle_render_total")
+            or nd.get("max_render_slots")
+            or 0
+        )
         eps = [str(e).strip() for e in (nd.get("render_endpoints") or []) if str(e).strip()]
         fb_ep = fallback_eps.get(nid)
         if fb_ep and fb_ep not in eps:
             eps.append(fb_ep)
         if not nid or slots <= 0 or not eps:
             continue
-        os_fam = str(nd.get("os") or "").lower()
-        caps = {str(c).lower() for c in (nd.get("capabilities") or [])}
+
+        os_fam = str(nd.get("os") or "").strip().lower()
+        role = str(nd.get("role") or "").strip().lower()
+        enc_hint = str(nd.get("encoder") or "").strip().lower()
+        caps = {str(c).strip().lower() for c in (nd.get("capabilities") or []) if str(c).strip()}
+        is_publisher = ("publisher" in caps) or ("xhs_chrome" in caps) or ("publisher" in role)
         is_apple = (
             nid == "local"
             or "darwin" in os_fam
             or "macos" in os_fam
             or "coretext" in caps
-            or eps[0].startswith("127.0.0.1:")
+            or "videotoolbox" in caps
+            or "videotoolbox" in enc_hint
+            or eps[0].startswith(("127.0.0.1:", "localhost:"))
         )
-        priority_rank = int(nd.get("render_priority") or (2 if is_apple else 1))
+        explicit_tts_eps = [str(e).strip() for e in (nd.get("tts_endpoints") or []) if str(e).strip()]
+        tts_slots_cfg = int(slots_obj.get("tts_total") or 0)
+        has_tts = bool(explicit_tts_eps) or ("tts" in caps) or ("tts-worker" in role) or (tts_slots_cfg > 0)
+        node_tts_port = max(1, int(nd.get("tts_port") or default_tts_port))
+        tts_eps = _derive_tts_endpoints(eps, explicit_tts_eps, node_tts_port) if has_tts else []
+
+        default_rank = 3 if is_publisher else (2 if is_apple else 1)
+        explicit_rank = int(nd["render_priority"]) if nd.get("render_priority") is not None else None
+        priority_rank = explicit_rank if explicit_rank is not None else default_rank
         nodes_out.append({
             "node_id": nid,
             "max_slots": slots,
             "endpoints": eps,
+            "tts_endpoints": tts_eps,
+            "has_tts": has_tts,
+            "is_publisher": is_publisher,
+            "os_family": os_fam,
+            "encoder_hint": enc_hint,
             "is_apple_coretext": is_apple,
+            "_explicit_rank": explicit_rank,
             "_rank": priority_rank,
         })
     nodes_out.sort(key=lambda n: (n["_rank"], -n["max_slots"], n["node_id"]))
@@ -167,11 +245,12 @@ def _load_cluster_nodes() -> list[dict[str, Any]]:
 CLUSTER_NODES: list[dict[str, Any]] = _load_cluster_nodes()
 
 
-def _fast_tcp_online(host_port: str) -> bool:
+def _fast_tcp_online(host_port: str, *, positive_ttl: float = 12.0, negative_ttl: float = 4.0) -> bool:
     now = time.monotonic()
-    cached = _TCP_SCREEN_CACHE.get(host_port)
+    with _TCP_SCREEN_LOCK:
+        cached = _TCP_SCREEN_CACHE.get(host_port)
     if cached is not None:
-        ttl = 12.0 if cached[1] else 4.0
+        ttl = positive_ttl if cached[1] else negative_ttl
         if (now - cached[0]) < ttl:
             return cached[1]
     hp = host_port.rsplit(":", 1)
@@ -182,7 +261,10 @@ def _fast_tcp_online(host_port: str) -> bool:
                 ok = True
         except OSError:
             ok = False
-    _TCP_SCREEN_CACHE[host_port] = (now, ok)
+    with _TCP_SCREEN_LOCK:
+        if len(_TCP_SCREEN_CACHE) >= _TCP_CACHE_MAX_ENTRIES:
+            _TCP_SCREEN_CACHE.clear()
+        _TCP_SCREEN_CACHE[host_port] = (now, ok)
     return ok
 
 
@@ -205,6 +287,22 @@ def _probe_node_renderd(node: dict[str, Any]) -> tuple[bool, str, dict[str, Any]
                     doc = json.loads(resp.read().decode("utf-8"))
                     if doc.get("ok") and doc.get("ready") is not False:
                         caps = dict(doc.get("capabilities") or {})
+                        encoders_obj = doc.get("encoders") if isinstance(doc.get("encoders"), dict) else {}
+                        enc = str(doc.get("encoder") or encoders_obj.get("h264") or "").strip().lower()
+                        if enc:
+                            caps["_encoder"] = enc
+                        raw_max_jobs = doc.get("maxJobs") if doc.get("maxJobs") is not None else doc.get("max_jobs")
+                        if raw_max_jobs is not None:
+                            try:
+                                caps["_max_jobs"] = max(1, int(raw_max_jobs))
+                            except (TypeError, ValueError):
+                                pass
+                        raw_busy_jobs = doc.get("busyJobs") if doc.get("busyJobs") is not None else doc.get("active_jobs")
+                        if raw_busy_jobs is not None:
+                            try:
+                                caps["_busy_jobs"] = max(0, int(raw_busy_jobs))
+                            except (TypeError, ValueError):
+                                pass
                         engines_map = doc.get("engines") if isinstance(doc.get("engines"), dict) else {}
                         norm_engines = {
                             str(k): dict(v)
@@ -226,6 +324,305 @@ def _probe_node_renderd(node: dict[str, Any]) -> tuple[bool, str, dict[str, Any]
     return False, fallback_url, {}
 
 
+def _empty_tts_load_snapshot() -> dict[str, Any]:
+    return {
+        "reachable": False,
+        "device": "",
+        "streams_max": 0,
+        "streams_busy": 0,
+        "workers_loaded": 0,
+        "thermal_throttled": False,
+        "saturated": False,
+        "busy_ratio": 0.0,
+    }
+
+
+def _dynamic_tts_affinity_enabled() -> bool:
+    raw = os.environ.get("OPL_RENDER_DYNAMIC_TTS_AFFINITY", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _probe_node_tts_load(node: dict[str, Any]) -> dict[str, Any]:
+    """Probe co-located TTS daemon (`/healthz`) with single-flight locking, short TTL cache, and fail-open timeout."""
+    if not _dynamic_tts_affinity_enabled():
+        return _empty_tts_load_snapshot()
+    raw_tts_eps = [str(e).strip() for e in (node.get("tts_endpoints") or []) if str(e).strip()]
+    has_tts = bool(node.get("has_tts")) or bool(raw_tts_eps)
+    if not has_tts:
+        return _empty_tts_load_snapshot()
+    if not raw_tts_eps:
+        tts_port = max(1, int(os.environ.get("OPL_VOXCPM_PORT", "18940") or 18940))
+        raw_tts_eps = _derive_tts_endpoints(list(node.get("endpoints") or []), [], tts_port)
+    if not raw_tts_eps:
+        return _empty_tts_load_snapshot()
+
+    nid = str(node["node_id"])
+    ttl_s = max(0.25, float(TTS_LOAD_CACHE_TTL_SEC))
+    now = time.monotonic()
+
+    wait_evt: threading.Event | None = None
+    is_leader = False
+    with _TTS_LOAD_LOCK:
+        cached = _TTS_LOAD_CACHE.get(nid)
+        if cached is not None and (now - cached[0]) < ttl_s:
+            return dict(cached[1])
+        existing_evt = _TTS_INFLIGHT.get(nid)
+        if existing_evt is not None:
+            wait_evt = existing_evt
+        else:
+            wait_evt = threading.Event()
+            _TTS_INFLIGHT[nid] = wait_evt
+            is_leader = True
+
+    if not is_leader and wait_evt is not None:
+        wait_evt.wait(timeout=min(1.2, TTS_HTTP_PROBE_TIMEOUT_SEC + 0.35))
+        with _TTS_LOAD_LOCK:
+            after = _TTS_LOAD_CACHE.get(nid)
+            if after is not None:
+                return dict(after[1])
+        return _empty_tts_load_snapshot()
+
+    snap = _empty_tts_load_snapshot()
+    try:
+        for hp in raw_tts_eps:
+            clean_hp = hp.replace("http://", "").replace("https://", "").rstrip("/")
+            if not _fast_tcp_online(clean_hp, positive_ttl=ttl_s, negative_ttl=ttl_s):
+                continue
+            try:
+                with urllib.request.urlopen(f"http://{clean_hp}/healthz", timeout=TTS_HTTP_PROBE_TIMEOUT_SEC) as resp:
+                    if resp.status != 200:
+                        continue
+                    doc = json.loads(resp.read().decode("utf-8"))
+                    if not isinstance(doc, dict) or doc.get("ok") is False:
+                        continue
+                    raw_smax = doc.get("streams_max")
+                    if raw_smax is None:
+                        raw_smax = doc.get("workers_max")
+                    raw_sbusy = doc.get("streams_busy")
+                    if raw_sbusy is None:
+                        raw_sbusy = doc.get("workers_busy")
+                    s_max = max(0, int(raw_smax or 0))
+                    s_busy = max(0, int(raw_sbusy or 0))
+                    w_loaded = max(0, int(doc.get("workers_loaded") if doc.get("workers_loaded") is not None else (1 if s_busy > 0 else 0)))
+                    throttled = bool(doc.get("thermal_throttled") is True)
+                    saturated = bool((s_max > 0 and s_busy >= s_max) or throttled)
+                    ratio = (float(s_busy) / float(s_max)) if s_max > 0 else 0.0
+                    snap = {
+                        "reachable": True,
+                        "device": str(doc.get("device") or "").strip().lower(),
+                        "streams_max": s_max,
+                        "streams_busy": s_busy,
+                        "workers_loaded": w_loaded,
+                        "thermal_throttled": throttled,
+                        "saturated": saturated,
+                        "busy_ratio": round(ratio, 4),
+                    }
+                    break
+            except Exception:
+                continue
+        store_ts = time.monotonic()
+        with _TTS_LOAD_LOCK:
+            if len(_TTS_LOAD_CACHE) >= _TTS_CACHE_MAX_ENTRIES:
+                _TTS_LOAD_CACHE.clear()
+            _TTS_LOAD_CACHE[nid] = (store_ts, dict(snap))
+        return snap
+    finally:
+        with _TTS_LOAD_LOCK:
+            evt = _TTS_INFLIGHT.pop(nid, None)
+        if evt is not None:
+            evt.set()
+
+
+def classify_render_hardware_tier(node: dict[str, Any], rd_caps: dict[str, Any] | None = None) -> str:
+    """Classify a render node into `'cuda_nvenc'`, `'videotoolbox'`, or `'software_fallback'`."""
+    caps_doc = rd_caps if isinstance(rd_caps, dict) else {}
+    enc = str(caps_doc.get("_encoder") or node.get("encoder_hint") or "").strip().lower()
+    if bool(node.get("is_publisher")) or enc in ("libx264", "libx265", "openh264"):
+        return "software_fallback"
+    if "videotoolbox" in enc:
+        return "videotoolbox"
+    if "nvenc" in enc:
+        return "cuda_nvenc"
+    if bool(node.get("is_apple_coretext")):
+        return "videotoolbox"
+    return "cuda_nvenc"
+
+
+def node_is_apple_coretext(node: dict[str, Any], rd_caps: dict[str, Any] | None = None) -> bool:
+    """Return True when the node runs macOS CoreText (either declared in topology or detected via VideoToolbox)."""
+    if bool(node.get("is_apple_coretext")):
+        return True
+    enc = str((rd_caps or {}).get("_encoder") or node.get("encoder_hint") or "").strip().lower()
+    return "videotoolbox" in enc
+
+
+def _rotate_by_rank_groups(nodes: list[dict[str, Any]], seed_label: str) -> list[dict[str, Any]]:
+    if len(nodes) <= 1:
+        return list(nodes)
+    rank_groups: dict[int, list[dict[str, Any]]] = {}
+    for nd in nodes:
+        if "_explicit_rank" in nd:
+            rk = int(nd["_explicit_rank"]) if nd["_explicit_rank"] is not None else 1
+        else:
+            rk = int(nd.get("_rank", 1) if nd.get("_rank") is not None else 1)
+        rank_groups.setdefault(rk, []).append(nd)
+    stable_seed = int.from_bytes(hashlib.sha256(seed_label.encode("utf-8")).digest()[:4], "little")
+    out: list[dict[str, Any]] = []
+    for rk in sorted(rank_groups):
+        grp = rank_groups[rk]
+        rot = stable_seed % len(grp)
+        out.extend(grp[rot:] + grp[:rot])
+    return out
+
+
+def _compute_effective_render_slots(
+    node: dict[str, Any],
+    rd_caps: dict[str, Any] | None,
+    *,
+    is_long_episode: bool = False,
+    for_shot: bool = False,
+) -> int:
+    tier = classify_render_hardware_tier(node, rd_caps)
+    if is_long_episode and not for_shot and (tier == "videotoolbox" or node_is_apple_coretext(node, rd_caps)):
+        return 1
+    cfg_slots = max(1, int(node.get("max_slots") or 1))
+    raw_daemon_max = (rd_caps or {}).get("_max_jobs") if isinstance(rd_caps, dict) else None
+    if tier == "videotoolbox":
+        daemon_cap = min(int(raw_daemon_max), 4) if raw_daemon_max is not None else 3
+        return max(1, min(cfg_slots, daemon_cap))
+    if tier == "software_fallback":
+        daemon_cap = min(int(raw_daemon_max), 2) if raw_daemon_max is not None else (3 if for_shot else 2)
+        return max(1, min(cfg_slots, daemon_cap))
+    # CUDA NVENC tier
+    default_cuda_cap = 3 if for_shot else 2
+    daemon_cap = min(int(raw_daemon_max), 3) if raw_daemon_max is not None else default_cuda_cap
+    return max(1, min(cfg_slots, daemon_cap))
+
+
+def select_ordered_render_candidates(
+    nodes: list[dict[str, Any]],
+    seed_label: str,
+    *,
+    require_coretext: bool = False,
+    is_long_episode: bool = False,
+    coretext_lane_active: bool = False,
+    exclude_node_ids: set[str] | None = None,
+    capability_filter: Callable[[str, dict[str, Any]], bool] | None = None,
+) -> dict[str, Any]:
+    """Build dynamic voice-load-aware candidate lists across online cluster render nodes.
+
+    Affinity Priority Order:
+      1. `Bucket 0` — TTS-Unsaturated CUDA NVENC nodes (`streams_busy < streams_max` and not `thermal_throttled`),
+         with completely voice-idle (`0` busy streams) ranked ahead of partially busy (`1/2` busy) CUDA nodes.
+      2. `Bucket 1` — Apple Silicon `VideoToolbox` nodes (`h264_videotoolbox` / `hevc_videotoolbox`).
+         Automatically promoted to #1 primary whenever all online CUDA NVENC nodes have saturated dual-stream TTS!
+      3. `Bucket 2` — TTS-Saturated CUDA NVENC nodes (`streams_busy >= streams_max` or `thermal_throttled`),
+         held out of primary passes while online `VideoToolbox` capacity is available so transient worker bursts
+         do not contend with dual-stream GPU voice synthesis, then unlocked automatically for NVENC backfill
+         if all `VideoToolbox` slots remain full or offline.
+      4. `Bucket 3` — Software `libx264` / dedicated publisher spillover nodes (strictly last resort).
+    """
+    excl = exclude_node_ids or set()
+    cuda_zero_busy: list[dict[str, Any]] = []
+    cuda_partial_busy: list[dict[str, Any]] = []
+    videotoolbox_nodes: list[dict[str, Any]] = []
+    cuda_saturated: list[dict[str, Any]] = []
+    software_nodes: list[dict[str, Any]] = []
+    offline_nodes: list[dict[str, Any]] = []
+    probed_map: dict[str, tuple[str, dict[str, Any]]] = {}
+    tts_load_by_node: dict[str, dict[str, Any]] = {}
+    capability_skipped: set[str] = set()
+
+    for node in nodes:
+        nid = str(node["node_id"])
+        if nid in excl:
+            continue
+        if require_coretext and not node.get("is_apple_coretext"):
+            enc_static = str(node.get("encoder_hint") or "").strip().lower()
+            os_static = str(node.get("os_family") or "").strip().lower()
+            if "nvenc" in enc_static or "linux" in os_static:
+                continue
+
+        ok_h, rd_url, rd_caps = _probe_node_renderd(node)
+        if not ok_h:
+            if not require_coretext or bool(node.get("is_apple_coretext")):
+                offline_nodes.append(node)
+            continue
+
+        if require_coretext and not node_is_apple_coretext(node, rd_caps):
+            continue
+
+        if capability_filter is not None and not capability_filter(nid, rd_caps):
+            capability_skipped.add(nid)
+            continue
+
+        probed_map[nid] = (rd_url, rd_caps)
+        tier = classify_render_hardware_tier(node, rd_caps)
+        if tier == "cuda_nvenc":
+            tts_snap = _probe_node_tts_load(node)
+            tts_load_by_node[nid] = tts_snap
+            if bool(tts_snap.get("saturated")):
+                cuda_saturated.append(node)
+            elif int(tts_snap.get("streams_busy") or 0) == 0:
+                cuda_zero_busy.append(node)
+            else:
+                cuda_partial_busy.append(node)
+        elif tier == "videotoolbox":
+            videotoolbox_nodes.append(node)
+        else:
+            software_nodes.append(node)
+
+    bucket_idle_cuda = (
+        _rotate_by_rank_groups(cuda_zero_busy, seed_label)
+        + _rotate_by_rank_groups(cuda_partial_busy, f"{seed_label}:partial")
+    )
+    bucket_vt = _rotate_by_rank_groups(videotoolbox_nodes, seed_label)
+    bucket_sat_cuda = _rotate_by_rank_groups(cuda_saturated, seed_label)
+    bucket_sw = _rotate_by_rank_groups(software_nodes, seed_label)
+
+    if bucket_idle_cuda:
+        if is_long_episode or (coretext_lane_active and not require_coretext):
+            primary_ordered = list(bucket_idle_cuda)
+        else:
+            primary_ordered = [*bucket_idle_cuda, *bucket_vt]
+        backfill_ordered = [*bucket_idle_cuda, *bucket_vt, *bucket_sat_cuda]
+        full_ordered = [*bucket_idle_cuda, *bucket_vt, *bucket_sat_cuda, *bucket_sw, *offline_nodes]
+    elif bucket_sat_cuda:
+        if bucket_vt:
+            primary_ordered = list(bucket_vt)
+            backfill_ordered = [*bucket_vt, *bucket_sat_cuda]
+        else:
+            primary_ordered = list(bucket_sat_cuda)
+            backfill_ordered = list(bucket_sat_cuda)
+        full_ordered = [*bucket_vt, *bucket_sat_cuda, *bucket_sw, *offline_nodes]
+    elif bucket_vt:
+        primary_ordered = list(bucket_vt)
+        backfill_ordered = list(bucket_vt)
+        full_ordered = [*bucket_vt, *bucket_sw, *offline_nodes]
+    elif bucket_sw:
+        primary_ordered = list(bucket_sw)
+        backfill_ordered = list(bucket_sw)
+        full_ordered = [*bucket_sw, *offline_nodes]
+    else:
+        primary_ordered = list(offline_nodes)
+        backfill_ordered = list(offline_nodes)
+        full_ordered = list(offline_nodes)
+
+    return {
+        "primary_ordered": primary_ordered,
+        "backfill_ordered": backfill_ordered,
+        "full_ordered": full_ordered,
+        "bucket_idle_cuda": bucket_idle_cuda,
+        "bucket_videotoolbox": bucket_vt,
+        "bucket_saturated_cuda": bucket_sat_cuda,
+        "bucket_software": bucket_sw,
+        "offline_nodes": offline_nodes,
+        "probed_map": probed_map,
+        "tts_load_by_node": tts_load_by_node,
+        "capability_skipped_nodes": capability_skipped,
+    }
+
+
 def get_cached_node_engines(node_id: str, rd_caps: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """Return cached `/healthz` `engines` capability dict for `node_id`."""
     if isinstance(rd_caps, dict):
@@ -237,11 +634,7 @@ def get_cached_node_engines(node_id: str, rd_caps: dict[str, Any] | None = None)
 
 
 def probe_cluster_engines_union() -> dict[str, dict[str, Any]]:
-    """Aggregate `/healthz` `engines` availability across all online cluster nodes.
-
-    An engine is marked `available: True` if ANY online node reports it available,
-    preventing unnecessary `visual_kind` downgrade when only a remote node hosts an engine.
-    """
+    """Aggregate `/healthz` `engines` availability across all online cluster nodes."""
     union: dict[str, dict[str, Any]] = {}
     for node in CLUSTER_NODES:
         nid = node["node_id"]
@@ -537,7 +930,10 @@ def _post_renderd_job(
                 return False, [], ""
             out_mp4.parent.mkdir(parents=True, exist_ok=True)
             tmp_mp4 = out_mp4.with_name(f".{out_mp4.name}.rd.{os.getpid()}.{uuid.uuid4().hex[:6]}")
-            tmp_mp4.write_bytes(mp4_data)
+            with tmp_mp4.open("wb") as mfh:
+                mfh.write(mp4_data)
+                mfh.flush()
+                os.fsync(mfh.fileno())
             os.replace(tmp_mp4, out_mp4)
             if uploaded_hashes:
                 with _REMOTE_CAS_LOCK:
@@ -645,8 +1041,9 @@ def render_shot_on_cluster(
 ) -> dict[str, Any]:
     """Dispatch a single multi-engine shot or Alpha overlay across capability-qualified `opl-renderd` nodes.
 
-    Nodes lacking `engines[engine_id].available` (or `alpha_mov_output` / `time_offset_slicing`) are
-    filtered out cleanly and NEVER added to `timed_out_nodes`.
+    Applies dynamic voice-load-aware affinity (`VideoToolbox` ahead of TTS-saturated CUDA `NVENC`,
+    and TTS-idle CUDA `NVENC` ahead of `VideoToolbox`). Nodes lacking `engines[engine_id].available`
+    (or `alpha_mov_output` / `time_offset_slicing`) are filtered out cleanly without tripping `timed_out_nodes`.
     """
     import v3_batch_lease_gate as _v3_gate
 
@@ -661,35 +1058,17 @@ def render_shot_on_cluster(
     eff_engine = str(engine_id or "papercut_theatre").strip() or "papercut_theatre"
     min_bytes = 1024 if alpha else 4096
 
-    candidates: list[dict[str, Any]] = [
-        n for n in CLUSTER_NODES
-        if (not require_coretext or n.get("is_apple_coretext"))
-    ]
-    if not candidates and fallback_renderd_url:
+    base_candidates = list(CLUSTER_NODES)
+    if (not base_candidates or (require_coretext and not any(n.get("is_apple_coretext") for n in base_candidates))) and fallback_renderd_url:
         hp = fallback_renderd_url.replace("http://", "").replace("https://", "").rstrip("/")
-        candidates = [{
-            "node_id": "local-fallback",
-            "max_slots": 2,
-            "endpoints": [hp],
-            "is_apple_coretext": True,
-            "_rank": 1,
-        }]
-
-    remote_gpu = [n for n in candidates if not n.get("is_apple_coretext")]
-    apple_nodes = [n for n in candidates if n.get("is_apple_coretext")]
-    if remote_gpu:
-        rank_groups: dict[int, list[dict[str, Any]]] = {}
-        for nd in remote_gpu:
-            rank_groups.setdefault(int(nd.get("_rank", 1) if nd.get("_rank") is not None else 1), []).append(nd)
-        stable_seed = int.from_bytes(hashlib.sha256(shot_label.encode("utf-8")).digest()[:4], "little")
-        rotated_gpu: list[dict[str, Any]] = []
-        for rk in sorted(rank_groups):
-            grp = rank_groups[rk]
-            rot = stable_seed % len(grp)
-            rotated_gpu.extend(grp[rot:] + grp[:rot])
-        ordered = rotated_gpu + apple_nodes
-    else:
-        ordered = apple_nodes
+        if not any(hp in (n.get("endpoints") or []) for n in base_candidates):
+            base_candidates = [*base_candidates, {
+                "node_id": "local-fallback",
+                "max_slots": 2,
+                "endpoints": [hp],
+                "is_apple_coretext": True,
+                "_rank": 2,
+            }]
 
     uid = f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}"
     local_tar_base = Path(f"/tmp/opl_rd_shot_{uid}")
@@ -702,31 +1081,57 @@ def render_shot_on_cluster(
     timed_out_nodes: set[str] = set()
     fenced_nodes: set[str] = set()
     capability_skipped_nodes: set[str] = set()
+    allow_overflow = False
+
+    def _shot_cap_ok(nid: str, rd_caps: dict[str, Any]) -> bool:
+        return node_supports_engine_request(
+            nid,
+            rd_caps,
+            engine_id=eff_engine,
+            alpha=alpha,
+            time_offset_sec=time_offset_sec,
+        )
 
     for wait_s in (0.4, 3.0, 12.0, 30.0):
+        plan = select_ordered_render_candidates(
+            base_candidates,
+            shot_label,
+            require_coretext=require_coretext,
+            exclude_node_ids=(timed_out_nodes | fenced_nodes),
+            capability_filter=_shot_cap_ok,
+        )
+        capability_skipped_nodes.update(plan["capability_skipped_nodes"])
+        probed_map: dict[str, tuple[str, dict[str, Any]]] = plan["probed_map"]
+        if wait_s >= 30.0:
+            cur_ordered = plan["full_ordered"]
+        elif wait_s >= 12.0 or allow_overflow:
+            cur_ordered = plan["backfill_ordered"]
+        else:
+            cur_ordered = plan["primary_ordered"]
+
         any_busy_only = False
         capable_online = 0
-        for node in ordered:
+        per_node_wait = min(wait_s, max(0.2, wait_s / max(1, len(cur_ordered))))
+        for node in cur_ordered:
             nid = node["node_id"]
             if nid in timed_out_nodes or nid in fenced_nodes:
                 continue
-            ok_h, rd_url, rd_caps = _probe_node_renderd(node)
-            if not ok_h:
-                continue
-            if not node_supports_engine_request(
-                nid,
-                rd_caps,
-                engine_id=eff_engine,
-                alpha=alpha,
-                time_offset_sec=time_offset_sec,
-            ):
-                # Capability filter ONLY — strictly never trips `timed_out_nodes` circuit breaker!
-                capability_skipped_nodes.add(nid)
-                continue
+            probed_hit = probed_map.get(nid)
+            if probed_hit is not None:
+                rd_url, rd_caps = probed_hit
+            else:
+                ok_h, rd_url, rd_caps = _probe_node_renderd(node)
+                if not ok_h:
+                    continue
+                if require_coretext and not node_is_apple_coretext(node, rd_caps):
+                    continue
+                if not _shot_cap_ok(nid, rd_caps):
+                    capability_skipped_nodes.add(nid)
+                    continue
 
             capable_online += 1
-            eff_slots = min(int(node["max_slots"]), 3)
-            slot_fh = _try_acquire_node_slot(nid, max(1, eff_slots), wait_sec=wait_s)
+            eff_slots = _compute_effective_render_slots(node, rd_caps, for_shot=True)
+            slot_fh = _try_acquire_node_slot(nid, max(1, eff_slots), wait_sec=per_node_wait)
             if slot_fh is None:
                 any_busy_only = True
                 continue
@@ -772,7 +1177,7 @@ def render_shot_on_cluster(
                         local_tar,
                         out_media,
                         fps,
-                        max(2, eff_slots * 2),
+                        min(4, max(2, eff_slots * 2)),
                         shot_label,
                         cas_links=cas_links if use_cas else None,
                         bundle_codec=b_codec,
@@ -820,6 +1225,9 @@ def render_shot_on_cluster(
                     local_tar.unlink(missing_ok=True)
                 slot_fh.close()
         if not any_busy_only and capable_online == 0:
+            if len(cur_ordered) < len(plan["full_ordered"]):
+                allow_overflow = True
+                continue
             break
 
     raise RuntimeError(
@@ -843,7 +1251,7 @@ def render_episode_on_cluster(
     fallback_env: dict[str, str] | None = None,
     on_lease_node_update: Callable[[str | None, str], None] | None = None,
 ) -> str:
-    """Render MP4 via online `opl-renderd` cluster with single-attempt 504/timeout circuit breaking."""
+    """Render MP4 via online `opl-renderd` cluster with dynamic voice-load-aware affinity and 504 circuit breaking."""
     import v3_batch_lease_gate as _v3_gate
 
     _v3_gate.enforce_v3_lease_for_batch(
@@ -854,10 +1262,7 @@ def render_episode_on_cluster(
         allow_campaign_driver=False,
     )
     lease_cb = on_lease_node_update or update_v3_remediation_lease_node
-    eligible_nodes = [
-        n for n in CLUSTER_NODES
-        if (not require_coretext or n.get("is_apple_coretext"))
-    ]
+    base_nodes = list(CLUSTER_NODES)
 
     uid = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
     local_m4a = Path(f"/tmp/opl_rd_aud_{uid}.m4a")
@@ -886,41 +1291,59 @@ def render_episode_on_cluster(
         ep_dur_sec = _probe_episode_duration_sec(pdir, audio_wav)
         is_long_episode = ep_dur_sec >= long_ep_threshold and not require_coretext
 
-        remote_gpu = [n for n in eligible_nodes if not n.get("is_apple_coretext")]
-        apple_nodes = [n for n in eligible_nodes if n.get("is_apple_coretext")]
-        if remote_gpu:
-            rot = abs(hash(ep_label)) % len(remote_gpu)
-            if is_long_episode:
-                ordered = remote_gpu
-            elif _CORETEXT_LANE_ACTIVE.is_set() and not require_coretext:
-                ordered = remote_gpu[rot:] + remote_gpu[:rot]
-            else:
-                ordered = remote_gpu[rot:] + remote_gpu[:rot] + apple_nodes
-        else:
-            ordered = apple_nodes
-
-        all_candidates = ordered if ordered == apple_nodes else (ordered + [n for n in apple_nodes if n not in ordered])
         timed_out_nodes: set[str] = set()
         fenced_nodes: set[str] = set()
         local_renderd_tripped = False
-        allow_apple_overflow = False
-        if is_long_episode and remote_gpu:
-            if not any(_probe_node_renderd(gn)[0] for gn in remote_gpu):
+        allow_backfill_overflow = False
+        allow_full_overflow = False
+
+        if is_long_episode:
+            non_apple = [n for n in base_nodes if not n.get("is_apple_coretext") and not n.get("is_publisher")]
+            if non_apple and not any(_probe_node_renderd(gn)[0] for gn in non_apple):
                 _maybe_trigger_gpu_wol(f"long_{ep_label}")
 
         for wait_s in (0.6, 4.0, 14.0, 35.0, 75.0, 120.0, 120.0):
-            cur_ordered = all_candidates if (wait_s >= 75.0 or allow_apple_overflow) else ordered
+            plan = select_ordered_render_candidates(
+                base_nodes,
+                ep_label,
+                require_coretext=require_coretext,
+                is_long_episode=is_long_episode,
+                coretext_lane_active=_CORETEXT_LANE_ACTIVE.is_set(),
+                exclude_node_ids=(timed_out_nodes | fenced_nodes),
+            )
+            probed_map: dict[str, tuple[str, dict[str, Any]]] = plan["probed_map"]
+            if wait_s >= 35.0 or allow_full_overflow:
+                cur_ordered = plan["full_ordered"]
+            elif wait_s >= 14.0 or allow_backfill_overflow:
+                cur_ordered = plan["backfill_ordered"]
+            else:
+                cur_ordered = plan["primary_ordered"]
+
             any_busy_only = False
             online_non_tripped = 0
+            per_node_wait = min(wait_s, max(0.25, wait_s / max(1, len(cur_ordered))))
             for node in cur_ordered:
-                if node["node_id"] in timed_out_nodes or node["node_id"] in fenced_nodes:
+                nid = node["node_id"]
+                if nid in timed_out_nodes or nid in fenced_nodes:
                     continue
-                ok_h, rd_url, rd_caps = _probe_node_renderd(node)
-                if not ok_h:
-                    continue
+                probed_hit = probed_map.get(nid)
+                if probed_hit is not None:
+                    rd_url, rd_caps = probed_hit
+                else:
+                    ok_h, rd_url, rd_caps = _probe_node_renderd(node)
+                    if not ok_h:
+                        continue
+                    if require_coretext and not node_is_apple_coretext(node, rd_caps):
+                        continue
+
                 online_non_tripped += 1
-                eff_slots = 1 if (is_long_episode and node.get("is_apple_coretext")) else min(int(node["max_slots"]), 2)
-                slot_fh = _try_acquire_node_slot(node["node_id"], max(1, eff_slots), wait_sec=wait_s)
+                eff_slots = _compute_effective_render_slots(
+                    node,
+                    rd_caps,
+                    is_long_episode=is_long_episode,
+                    for_shot=False,
+                )
+                slot_fh = _try_acquire_node_slot(nid, max(1, eff_slots), wait_sec=per_node_wait)
                 if slot_fh is None:
                     any_busy_only = True
                     continue
@@ -958,15 +1381,15 @@ def render_episode_on_cluster(
                             cas_excluded_rels=cas_bundle_rels if use_cas else None,
                         )
                         out_mp4.unlink(missing_ok=True)
-                        lease_cb(lease_id, node["node_id"])
+                        lease_cb(lease_id, nid)
                         req_meta: dict[str, Any] = {}
                         ok_r, retry_miss, used_nid = _post_renderd_job(
                             rd_url,
-                            node["node_id"],
+                            nid,
                             local_tar,
                             out_mp4,
                             fps,
-                            max(4, eff_slots * 2),
+                            min(4, max(4, eff_slots * 2)),
                             ep_label,
                             cas_links=cas_links if use_cas else None,
                             bundle_codec=codec,
@@ -976,16 +1399,16 @@ def render_episode_on_cluster(
                         if ok_r and out_mp4.is_file() and out_mp4.stat().st_size >= 500_000:
                             return used_nid
                         if req_meta.get("version_fenced"):
-                            fenced_nodes.add(node["node_id"])
+                            fenced_nodes.add(nid)
                             online_non_tripped = max(0, online_non_tripped - 1)
                             break
                         if req_meta.get("timed_out"):
-                            timed_out_nodes.add(node["node_id"])
-                            if node["node_id"] == "local" or any(str(ep).startswith(("127.0.0.1:", "localhost:")) for ep in (node.get("endpoints") or [])):
+                            timed_out_nodes.add(nid)
+                            if nid == "local" or any(str(ep).startswith(("127.0.0.1:", "localhost:")) for ep in (node.get("endpoints") or [])):
                                 local_renderd_tripped = True
                             online_non_tripped = max(0, online_non_tripped - 1)
                             log(
-                                f"[RENDERD CIRCUIT-BREAK {node['node_id']}] {ep_label} "
+                                f"[RENDERD CIRCUIT-BREAK {nid}] {ep_label} "
                                 f"timed out (http={req_meta.get('http_status')}); skipping further retries on this node"
                             )
                             break
@@ -999,8 +1422,11 @@ def render_episode_on_cluster(
                         local_tar.unlink(missing_ok=True)
                     slot_fh.close()
             if not any_busy_only and online_non_tripped == 0:
-                if len(cur_ordered) < len(all_candidates):
-                    allow_apple_overflow = True
+                if len(cur_ordered) < len(plan["backfill_ordered"]):
+                    allow_backfill_overflow = True
+                    continue
+                if len(cur_ordered) < len(plan["full_ordered"]):
+                    allow_full_overflow = True
                     continue
                 if timed_out_nodes or fenced_nodes:
                     break

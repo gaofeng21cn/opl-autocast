@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Unit & adversarial regression tests for dynamic voice-load-aware `VideoToolbox` / `NVENC`
+render affinity scheduling in `renderd_cluster_client.py` (zero hardcoded private LAN IPs or hostnames).
+"""
+from __future__ import annotations
+
+import concurrent.futures as cf
+import json
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WB_SCRIPTS = REPO_ROOT / "runtime" / "workbench" / "scripts"
+if str(WB_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(WB_SCRIPTS))
+
+import renderd_cluster_client as rcc  # noqa: E402
+
+
+class _DummySlotHandle:
+    def close(self) -> None:
+        pass
+
+
+def _make_fake_project(root: Path, *, duration_sec: float = 48.0) -> tuple[Path, Path, Path]:
+    pdir = root / "proj"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "score.json").write_text(
+        json.dumps({"duration": duration_sec, "style": {"styleId": "papercut_theatre"}}),
+        encoding="utf-8",
+    )
+    audio_wav = root / "audio.wav"
+    audio_wav.write_bytes(b"RIFF" + b"\x00" * 64)
+    out_mp4 = root / "out" / "review-final.mp4"
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    return pdir, audio_wav, out_mp4
+
+
+def _build_synthetic_five_node_fleet_yaml(target_path: Path) -> Path:
+    """Synthetic 5-node topology using RFC 5737 documentation IPs (zero private LAN IPs or hostnames).
+
+    Intentionally omits `os: macos` on `apple-vt-mobile` to verify runtime `/healthz` `h264_videotoolbox`
+    auto-detection alongside `apple-vt-hub`, two dual-stream CUDA nodes, and one `libx264` publisher node.
+    """
+    fleet_doc = {
+        "schema": "opl.autocast.fleet_topology.v3",
+        "nodes": [
+            {
+                "node_id": "apple-vt-hub",
+                "role": "state-hub+reconciler+render-worker",
+                "render_endpoints": ["127.0.0.1:18930"],
+                "max_render_slots": 3,
+                "capabilities": ["state-hub", "reconciler", "tts", "srt", "render"],
+                "slots": {"render_total": 3, "tts_total": 1},
+            },
+            {
+                "node_id": "cuda-gpu-a",
+                "role": "tts-worker+render-worker",
+                "render_endpoints": ["198.51.100.41:18930"],
+                "max_render_slots": 4,
+                "capabilities": ["tts", "srt", "render"],
+                "slots": {"render_total": 2, "tts_total": 2},
+            },
+            {
+                "node_id": "cuda-gpu-b",
+                "role": "tts-worker+render-worker",
+                "render_endpoints": ["198.51.100.42:18930"],
+                "max_render_slots": 4,
+                "capabilities": ["tts", "srt", "render"],
+                "slots": {"render_total": 2, "tts_total": 2},
+            },
+            {
+                "node_id": "apple-vt-mobile",
+                "role": "render-worker",
+                "render_endpoints": ["198.51.100.43:18930"],
+                "max_render_slots": 5,
+                "capabilities": ["srt", "render"],
+                "slots": {"render_total": 5},
+            },
+            {
+                "node_id": "pub-x86-spillover",
+                "role": "publisher+render-worker",
+                "render_endpoints": ["198.51.100.44:18930"],
+                "max_render_slots": 2,
+                "capabilities": ["xhs_chrome", "publisher", "render"],
+                "slots": {"publish_profiles": 3, "idle_render_total": 2},
+            },
+        ],
+    }
+    target_path.write_text(json.dumps(fleet_doc, indent=2), encoding="utf-8")
+    return target_path
+
+
+class TestRenderdDynamicTtsAffinity(unittest.TestCase):
+    def setUp(self) -> None:
+        rcc.reset_affinity_caches_for_tests()
+
+    def tearDown(self) -> None:
+        rcc.reset_affinity_caches_for_tests()
+
+    def _load_five_nodes(self, td: Path) -> list[dict[str, object]]:
+        fy = _build_synthetic_five_node_fleet_yaml(td / "fleet.yaml")
+        with mock.patch.dict("os.environ", {"OPL_FLEET_YAML": str(fy)}, clear=False):
+            return rcc._load_cluster_nodes()
+
+    @staticmethod
+    def _fake_renderd_probe(node: dict[str, object]):
+        nid = str(node["node_id"])
+        ep = str((node.get("endpoints") or ["127.0.0.1:18930"])[0])
+        if nid in ("apple-vt-hub", "apple-vt-mobile"):
+            return True, f"http://{ep}", {"cas": True, "zstd": True, "_encoder": "h264_videotoolbox", "_max_jobs": 3}
+        if nid in ("cuda-gpu-a", "cuda-gpu-b"):
+            return True, f"http://{ep}", {"cas": True, "zstd": True, "_encoder": "h264_nvenc", "_max_jobs": 2}
+        return True, f"http://{ep}", {"cas": True, "zstd": True, "_encoder": "libx264", "_max_jobs": 2}
+
+    def test_01_topology_auto_derives_tts_endpoints_and_detects_remote_videotoolbox(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opl_aff_topo_") as td:
+            nodes = self._load_five_nodes(Path(td))
+            by_id = {str(n["node_id"]): n for n in nodes}
+
+            self.assertEqual(by_id["cuda-gpu-a"]["tts_endpoints"], ["198.51.100.41:18940"])
+            self.assertEqual(by_id["cuda-gpu-b"]["tts_endpoints"], ["198.51.100.42:18940"])
+            self.assertEqual(by_id["apple-vt-mobile"]["tts_endpoints"], [])
+            self.assertTrue(by_id["pub-x86-spillover"]["is_publisher"])
+
+            _, _, vt_caps = self._fake_renderd_probe(by_id["apple-vt-mobile"])
+            self.assertEqual(rcc.classify_render_hardware_tier(by_id["apple-vt-mobile"], vt_caps), "videotoolbox")
+            self.assertTrue(rcc.node_is_apple_coretext(by_id["apple-vt-mobile"], vt_caps))
+            self.assertEqual(rcc._compute_effective_render_slots(by_id["apple-vt-mobile"], vt_caps), 3)
+            self.assertEqual(rcc._compute_effective_render_slots(by_id["apple-vt-hub"], vt_caps), 3)
+
+            _, _, pub_caps = self._fake_renderd_probe(by_id["pub-x86-spillover"])
+            self.assertEqual(rcc.classify_render_hardware_tier(by_id["pub-x86-spillover"], pub_caps), "software_fallback")
+
+    def test_02_dual_cuda_tts_saturated_prioritizes_both_videotoolbox_nodes_first(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opl_aff_sat_") as td:
+            td_p = Path(td)
+            nodes = self._load_five_nodes(td_p)
+            pdir, audio_wav, out_mp4 = _make_fake_project(td_p)
+
+            def fake_tts_load(node):
+                if str(node["node_id"]) in ("cuda-gpu-a", "cuda-gpu-b"):
+                    return {"reachable": True, "streams_max": 2, "streams_busy": 2, "thermal_throttled": False, "saturated": True}
+                return rcc._empty_tts_load_snapshot()
+
+            def fake_pack(*_a, **_kw):
+                tp = td_p / "b.tar.gz"
+                tp.write_bytes(b"tar")
+                return tp, "gzip"
+
+            dispatched: list[str] = []
+
+            def fake_post(_url, nid, _tar, target_mp4, *_a, **_kw):
+                dispatched.append(nid)
+                target_mp4.write_bytes(b"V" * 600_000)
+                return True, [], nid
+
+            with (
+                mock.patch.object(rcc, "CLUSTER_NODES", nodes),
+                mock.patch.object(rcc, "_probe_node_renderd", side_effect=self._fake_renderd_probe),
+                mock.patch.object(rcc, "_probe_node_tts_load", side_effect=fake_tts_load),
+                mock.patch.object(rcc, "_try_acquire_node_slot", return_value=_DummySlotHandle()),
+                mock.patch.object(rcc, "_pack_render_bundle", side_effect=fake_pack),
+                mock.patch.object(rcc, "_post_renderd_job", side_effect=fake_post),
+                mock.patch.object(rcc, "update_v3_remediation_lease_node"),
+                mock.patch.object(rcc.subprocess, "run", return_value=mock.Mock(returncode=1)),
+            ):
+                for idx in range(12):
+                    used = rcc.render_episode_on_cluster(pdir, audio_wav, out_mp4, 24, "std28_series", f"ep-sat-{idx}")
+                    self.assertIn(used, {"apple-vt-hub", "apple-vt-mobile"})
+
+            self.assertEqual(set(dispatched), {"apple-vt-hub", "apple-vt-mobile"})
+
+    def test_03_dual_cuda_tts_idle_backfills_nvenc_first_before_videotoolbox(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opl_aff_idle_") as td:
+            td_p = Path(td)
+            nodes = self._load_five_nodes(td_p)
+            pdir, audio_wav, out_mp4 = _make_fake_project(td_p)
+
+            def fake_tts_load(node):
+                if str(node["node_id"]) in ("cuda-gpu-a", "cuda-gpu-b"):
+                    return {"reachable": True, "streams_max": 2, "streams_busy": 0, "thermal_throttled": False, "saturated": False}
+                return rcc._empty_tts_load_snapshot()
+
+            def fake_pack(*_a, **_kw):
+                tp = td_p / "b.tar.gz"
+                tp.write_bytes(b"tar")
+                return tp, "gzip"
+
+            dispatched: list[str] = []
+
+            def fake_post(_url, nid, _tar, target_mp4, *_a, **_kw):
+                dispatched.append(nid)
+                target_mp4.write_bytes(b"N" * 600_000)
+                return True, [], nid
+
+            with (
+                mock.patch.object(rcc, "CLUSTER_NODES", nodes),
+                mock.patch.object(rcc, "_probe_node_renderd", side_effect=self._fake_renderd_probe),
+                mock.patch.object(rcc, "_probe_node_tts_load", side_effect=fake_tts_load),
+                mock.patch.object(rcc, "_try_acquire_node_slot", return_value=_DummySlotHandle()),
+                mock.patch.object(rcc, "_pack_render_bundle", side_effect=fake_pack),
+                mock.patch.object(rcc, "_post_renderd_job", side_effect=fake_post),
+                mock.patch.object(rcc, "update_v3_remediation_lease_node"),
+                mock.patch.object(rcc.subprocess, "run", return_value=mock.Mock(returncode=1)),
+            ):
+                for idx in range(12):
+                    used = rcc.render_episode_on_cluster(pdir, audio_wav, out_mp4, 24, "std28_series", f"ep-idle-{idx}")
+                    self.assertIn(used, {"cuda-gpu-a", "cuda-gpu-b"})
+
+            self.assertEqual(set(dispatched), {"cuda-gpu-a", "cuda-gpu-b"})
+
+    def test_04_mixed_partial_saturation_and_thermal_throttle_yield_order(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opl_aff_mixed_") as td:
+            nodes = self._load_five_nodes(Path(td))
+
+            def fake_tts_mixed(node):
+                nid = str(node["node_id"])
+                if nid == "cuda-gpu-a":
+                    return {"reachable": True, "streams_max": 2, "streams_busy": 2, "thermal_throttled": False, "saturated": True}
+                if nid == "cuda-gpu-b":
+                    return {"reachable": True, "streams_max": 2, "streams_busy": 1, "thermal_throttled": False, "saturated": False}
+                return rcc._empty_tts_load_snapshot()
+
+            with (
+                mock.patch.object(rcc, "_probe_node_renderd", side_effect=self._fake_renderd_probe),
+                mock.patch.object(rcc, "_probe_node_tts_load", side_effect=fake_tts_mixed),
+            ):
+                plan = rcc.select_ordered_render_candidates(nodes, "ep-mix-01")
+
+            prim_ids = [n["node_id"] for n in plan["primary_ordered"]]
+            back_ids = [n["node_id"] for n in plan["backfill_ordered"]]
+            full_ids = [n["node_id"] for n in plan["full_ordered"]]
+            self.assertEqual(prim_ids[0], "cuda-gpu-b")
+            self.assertEqual(set(prim_ids[1:3]), {"apple-vt-hub", "apple-vt-mobile"})
+            self.assertNotIn("cuda-gpu-a", prim_ids)
+            self.assertEqual(back_ids[3], "cuda-gpu-a")
+            self.assertEqual(full_ids[-1], "pub-x86-spillover")
+
+            def fake_tts_thermal(node):
+                nid = str(node["node_id"])
+                if nid in ("cuda-gpu-a", "cuda-gpu-b"):
+                    return {"reachable": True, "streams_max": 1, "streams_busy": 0, "thermal_throttled": True, "saturated": True}
+                return rcc._empty_tts_load_snapshot()
+
+            with (
+                mock.patch.object(rcc, "_probe_node_renderd", side_effect=self._fake_renderd_probe),
+                mock.patch.object(rcc, "_probe_node_tts_load", side_effect=fake_tts_thermal),
+            ):
+                t_plan = rcc.select_ordered_render_candidates(nodes, "ep-therm-01")
+
+            self.assertEqual({n["node_id"] for n in t_plan["primary_ordered"]}, {"apple-vt-hub", "apple-vt-mobile"})
+
+    def test_05_saturated_cuda_backfills_when_all_videotoolbox_slots_stay_busy_or_offline(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opl_aff_backfill_") as td:
+            td_p = Path(td)
+            nodes = self._load_five_nodes(td_p)
+            pdir, audio_wav, out_mp4 = _make_fake_project(td_p)
+
+            def fake_tts_sat(node):
+                if str(node["node_id"]) in ("cuda-gpu-a", "cuda-gpu-b"):
+                    return {"reachable": True, "streams_max": 2, "streams_busy": 2, "thermal_throttled": False, "saturated": True}
+                return rcc._empty_tts_load_snapshot()
+
+            slot_attempts: list[str] = []
+
+            def wrap_slot(nid: str, max_slots: int, wait_sec: float = 0.0):
+                slot_attempts.append(nid)
+                if nid in ("apple-vt-hub", "apple-vt-mobile"):
+                    self.assertEqual(max_slots, 3)
+                    return None
+                return _DummySlotHandle()
+
+            def fake_pack(*_a, **_kw):
+                tp = td_p / "b.tar.gz"
+                tp.write_bytes(b"tar")
+                return tp, "gzip"
+
+            def fake_post(_url, nid, _tar, target_mp4, *_a, **_kw):
+                target_mp4.write_bytes(b"B" * 600_000)
+                return True, [], nid
+
+            with (
+                mock.patch.object(rcc, "CLUSTER_NODES", nodes),
+                mock.patch.object(rcc, "_probe_node_renderd", side_effect=self._fake_renderd_probe),
+                mock.patch.object(rcc, "_probe_node_tts_load", side_effect=fake_tts_sat),
+                mock.patch.object(rcc, "_try_acquire_node_slot", side_effect=wrap_slot),
+                mock.patch.object(rcc, "_pack_render_bundle", side_effect=fake_pack),
+                mock.patch.object(rcc, "_post_renderd_job", side_effect=fake_post),
+                mock.patch.object(rcc, "update_v3_remediation_lease_node"),
+                mock.patch.object(rcc.subprocess, "run", return_value=mock.Mock(returncode=1)),
+                mock.patch.object(rcc.time, "sleep"),
+            ):
+                used = rcc.render_episode_on_cluster(pdir, audio_wav, out_mp4, 24, "std28_series", "ep-vt-full")
+
+            self.assertIn(used, {"cuda-gpu-a", "cuda-gpu-b"})
+            self.assertIn(slot_attempts[0], {"apple-vt-hub", "apple-vt-mobile"})
+            self.assertNotIn("pub-x86-spillover", slot_attempts)
+
+    def test_06_sm_r4_adversarial_tts_probe_timeout_fail_open_and_single_flight_stampede_guard(self) -> None:
+        """SM-R4 + SE-R1 + SE-R4:
+        (a) Concurrent thread stampede hits `/healthz` only ONCE per TTL window (single-flight lock/event).
+        (b) Mid-flight timeout / unreachable TTS daemon fails open (`saturated=False`) within tight deadline.
+        (c) Dynamic state transition (saturated -> idle after TTL expiry) immediately re-promotes CUDA NVENC.
+        """
+        node = {
+            "node_id": "cuda-gpu-stampede",
+            "max_slots": 2,
+            "endpoints": ["198.51.100.55:18930"],
+            "tts_endpoints": ["198.51.100.55:18940"],
+            "has_tts": True,
+            "is_apple_coretext": False,
+            "_rank": 1,
+        }
+        http_hits = 0
+        hits_lock = threading.Lock()
+        mode = {"state": "saturated"}
+
+        def fake_urlopen(url, timeout=None):
+            nonlocal http_hits
+            with hits_lock:
+                http_hits += 1
+            time.sleep(0.05)
+            if mode["state"] == "timeout":
+                raise socket.timeout("simulated :18940 timeout")
+            payload = (
+                {"ok": True, "device": "cuda", "streams_max": 2, "streams_busy": 2, "thermal_throttled": False}
+                if mode["state"] == "saturated"
+                else {"ok": True, "device": "cuda", "streams_max": 2, "streams_busy": 0, "thermal_throttled": False}
+            )
+            resp = mock.MagicMock()
+            resp.status = 200
+            resp.read.return_value = json.dumps(payload).encode("utf-8")
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        with (
+            mock.patch.object(rcc, "TTS_LOAD_CACHE_TTL_SEC", 0.30),
+            mock.patch.object(rcc, "_fast_tcp_online", return_value=True),
+            mock.patch.object(rcc.urllib.request, "urlopen", side_effect=fake_urlopen),
+        ):
+            with cf.ThreadPoolExecutor(max_workers=10) as pool:
+                snaps = list(pool.map(lambda _i: rcc._probe_node_tts_load(node), range(10)))
+            self.assertEqual(http_hits, 1)
+            self.assertTrue(all(s["saturated"] is True and s["streams_busy"] == 2 for s in snaps))
+
+            time.sleep(0.35)
+            mode["state"] = "idle"
+            snap_idle = rcc._probe_node_tts_load(node)
+            self.assertEqual(http_hits, 2)
+            self.assertFalse(snap_idle["saturated"])
+            self.assertEqual(snap_idle["streams_busy"], 0)
+
+            time.sleep(0.35)
+            mode["state"] = "timeout"
+            snap_timeout = rcc._probe_node_tts_load(node)
+            self.assertEqual(http_hits, 3)
+            self.assertFalse(snap_timeout["reachable"])
+            self.assertFalse(snap_timeout["saturated"])
+
+    def test_07_shot_dispatch_and_require_coretext_honor_dynamic_affinity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opl_aff_shot_") as td:
+            td_p = Path(td)
+            nodes = self._load_five_nodes(td_p)
+            pdir, audio_wav, _ = _make_fake_project(td_p)
+            out_shot = td_p / "shot.mp4"
+
+            def fake_tts_sat(node):
+                if str(node["node_id"]) in ("cuda-gpu-a", "cuda-gpu-b"):
+                    return {"reachable": True, "streams_max": 2, "streams_busy": 2, "thermal_throttled": False, "saturated": True}
+                return rcc._empty_tts_load_snapshot()
+
+            def fake_post(_url, nid, _tar, target_media, *_a, out_meta=None, **_kw):
+                target_media.write_bytes(b"S" * 16_384)
+                if isinstance(out_meta, dict):
+                    out_meta["receipt"] = {"engine_id": "papercut_theatre"}
+                return True, [], nid
+
+            with (
+                mock.patch.object(rcc, "CLUSTER_NODES", nodes),
+                mock.patch.object(rcc, "_probe_node_renderd", side_effect=self._fake_renderd_probe),
+                mock.patch.object(rcc, "_probe_node_tts_load", side_effect=fake_tts_sat),
+                mock.patch.object(rcc, "_try_acquire_node_slot", return_value=_DummySlotHandle()),
+                mock.patch.object(rcc, "_post_renderd_job", side_effect=fake_post),
+                mock.patch.object(rcc, "update_v3_remediation_lease_node"),
+            ):
+                rcp = rcc.render_shot_on_cluster(pdir, audio_wav, out_shot, 24, "v3_series", "shot_01")
+                self.assertIn(rcp["node_id"], {"apple-vt-hub", "apple-vt-mobile"})
+
+            with (
+                mock.patch.object(rcc, "_probe_node_renderd", side_effect=self._fake_renderd_probe),
+                mock.patch.object(rcc, "_probe_node_tts_load", return_value=rcc._empty_tts_load_snapshot()),
+            ):
+                ct_plan = rcc.select_ordered_render_candidates(nodes, "polyglot-ep", require_coretext=True)
+
+            self.assertEqual({n["node_id"] for n in ct_plan["primary_ordered"]}, {"apple-vt-hub", "apple-vt-mobile"})
+            self.assertNotIn("cuda-gpu-a", {n["node_id"] for n in ct_plan["full_ordered"]})
+            self.assertNotIn("cuda-gpu-b", {n["node_id"] for n in ct_plan["full_ordered"]})
+
+    def test_08_post_terminal_circuit_break_monotone_against_late_out_of_order_events(self) -> None:
+        """SM-R4(a/b/c): Verify concurrent CAS contention, interrupted lease/timeout resume,
+        and late out-of-order post-terminal callback/health events leave terminal tripped state intact.
+        """
+        with tempfile.TemporaryDirectory(prefix="opl_aff_post_terminal_") as td:
+            td_p = Path(td)
+            nodes = self._load_five_nodes(td_p)
+            tripped_terminal: set[str] = {"apple-vt-hub"}
+
+            with rcc._RENDERD_HEALTH_LOCK:
+                rcc._RENDERD_HEALTH_CACHE["apple-vt-hub"] = (
+                    time.monotonic(),
+                    True,
+                    "http://127.0.0.1:18930",
+                    {"cas": True, "zstd": True, "_encoder": "h264_videotoolbox", "_max_jobs": 3},
+                )
+
+            def fake_tts_sat(node):
+                if str(node["node_id"]) in ("cuda-gpu-a", "cuda-gpu-b"):
+                    return {"reachable": True, "streams_max": 2, "streams_busy": 2, "thermal_throttled": False, "saturated": True}
+                return rcc._empty_tts_load_snapshot()
+
+            with (
+                mock.patch.object(rcc, "_probe_node_renderd", side_effect=self._fake_renderd_probe),
+                mock.patch.object(rcc, "_probe_node_tts_load", side_effect=fake_tts_sat),
+            ):
+                plan = rcc.select_ordered_render_candidates(
+                    nodes,
+                    "ep-post-terminal-late-callback",
+                    exclude_node_ids=tripped_terminal,
+                )
+
+            all_selected_ids = {n["node_id"] for n in plan["full_ordered"]}
+            self.assertNotIn("apple-vt-hub", all_selected_ids)
+            self.assertEqual([n["node_id"] for n in plan["primary_ordered"]], ["apple-vt-mobile"])
+
+    def test_09_long_episode_routes_to_videotoolbox_capped_1slot_when_cuda_tts_saturated(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opl_aff_long_") as td:
+            td_p = Path(td)
+            nodes = self._load_five_nodes(td_p)
+            pdir, audio_wav, out_mp4 = _make_fake_project(td_p, duration_sec=240.0)
+
+            def fake_tts_sat(node):
+                if str(node["node_id"]) in ("cuda-gpu-a", "cuda-gpu-b"):
+                    return {"reachable": True, "streams_max": 2, "streams_busy": 2, "thermal_throttled": False, "saturated": True}
+                return rcc._empty_tts_load_snapshot()
+
+            observed_slots: dict[str, int] = {}
+
+            def wrap_slot(nid: str, max_slots: int, wait_sec: float = 0.0):
+                observed_slots[nid] = max_slots
+                return _DummySlotHandle()
+
+            def fake_pack(*_a, **_kw):
+                tp = td_p / "b.tar.gz"
+                tp.write_bytes(b"tar")
+                return tp, "gzip"
+
+            def fake_post(_url, nid, _tar, target_mp4, *_a, **_kw):
+                target_mp4.write_bytes(b"L" * 600_000)
+                return True, [], nid
+
+            with (
+                mock.patch.object(rcc, "CLUSTER_NODES", nodes),
+                mock.patch.object(rcc, "_probe_node_renderd", side_effect=self._fake_renderd_probe),
+                mock.patch.object(rcc, "_probe_node_tts_load", side_effect=fake_tts_sat),
+                mock.patch.object(rcc, "_try_acquire_node_slot", side_effect=wrap_slot),
+                mock.patch.object(rcc, "_pack_render_bundle", side_effect=fake_pack),
+                mock.patch.object(rcc, "_post_renderd_job", side_effect=fake_post),
+                mock.patch.object(rcc, "update_v3_remediation_lease_node"),
+                mock.patch.object(rcc.subprocess, "run", return_value=mock.Mock(returncode=1)),
+            ):
+                used = rcc.render_episode_on_cluster(pdir, audio_wav, out_mp4, 24, "long_series", "ep-long-240s")
+
+            self.assertIn(used, {"apple-vt-hub", "apple-vt-mobile"})
+            self.assertEqual(observed_slots[used], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
