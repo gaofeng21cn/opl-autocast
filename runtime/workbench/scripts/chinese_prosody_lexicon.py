@@ -80,7 +80,7 @@ DOMAIN_COMPOUND_WORDS: tuple[str, ...] = (
     "冲水公厕", "公共厕所", "公厕", "下水道", "排水沟", "自来水", "抽水马桶", "存水弯",
     "青铜器", "甲骨文", "楔形文字", "象形文字", "泥板文书", "羊皮纸", "莎草纸", "里程碑",
     "碳十四", "放射性", "同位素", "显微镜", "望远镜", "光谱仪", "基因组", "微生物",
-    "血红蛋白", "前列腺", "内分泌科", "内分泌", "降压药", "肺水肿", "肾上腺素", "动脉瘤", "病死率", "低血糖", "电解质",
+    "多学科", "肠镜", "胃肠镜", "免疫组化", "错配修复", "微卫星", "新辅助", "血红蛋白", "前列腺", "内分泌科", "内分泌", "降压药", "肺水肿", "肾上腺素", "动脉瘤", "病死率", "低血糖", "电解质",
     "釉下彩", "釉上彩", "银探针", "探针", "肛腺感染", "肛腺", "肛瘘", "外口", "内口", "麦角", "麦角菌", "麦角中毒",
     "黄曲霉", "黄曲霉毒素", "圣安东尼", "铅糖", "铅白", "坏血病", "胶原蛋白", "柠檬汁", "黑麦",
     "水墙", "老祖宗", "一万多", "一样", "整村整镇", "整村", "整镇", "整冬", "海淘", "老旧",
@@ -3507,6 +3507,7 @@ def _extract_unit_cue_specs(
     u_lang = str(unit.get("lang") or default_lang).strip().lower()
     eff_doc_lang = (doc_default_lang or default_lang or "zh").strip().lower()
     badge = str(unit.get("lang_badge") or resolve_language_badge(u_lang, eff_doc_lang)).strip()
+    ev_ref = str(unit.get("evidence_ref") or unit.get("evidenceRef") or "").strip()
     raw_txt = strip_annotations(str(unit.get("text") or "")).strip()
 
     def _decorate(text_v: str, sub_v: str) -> dict[str, str]:
@@ -3515,6 +3516,8 @@ def _extract_unit_cue_specs(
             row["lang"] = u_lang
         if badge and sub_v:
             row["langBadge"] = badge
+        if ev_ref:
+            row["evidenceRef"] = ev_ref
         return row
 
     for bk in ("bilingual_cues", "cues_spec"):
@@ -3530,10 +3533,10 @@ def _extract_unit_cue_specs(
     if unit.get("caption_text") and unit.get("subtext"):
         return [_decorate(str(unit["caption_text"]).strip(), str(unit["subtext"]).strip())]
     if isinstance(unit.get("cues"), list) and unit["cues"]:
-        return [{"text": str(c).strip(), "subtext": ""} for c in unit["cues"] if str(c).strip()]
+        return [_decorate(str(c).strip(), "") for c in unit["cues"] if str(c).strip()]
     if _is_chinese_or_yue_unit(u_lang, raw_txt, has_explicit_unit_lang=bool(unit.get("lang"))):
         lines = split_zh_cues_word_safe(raw_txt.rstrip("。"), protected_terms, max_units=20.4)
-        return [{"text": ln, "subtext": ""} for ln in lines if ln]
+        return [_decorate(ln, "") for ln in lines if ln]
     chunks = split_latin_verbatim_chunks(raw_txt, None, max_units=42.0)
     return [_decorate(ch, "") for ch in chunks if ch]
 
@@ -3611,6 +3614,8 @@ def project_verbatim_cues_onto_timings(
                 item["lang"] = sp["lang"]
             if sp.get("langBadge"):
                 item["langBadge"] = sp["langBadge"]
+            if sp.get("evidenceRef"):
+                item["evidenceRef"] = sp["evidenceRef"]
             projected.append(item)
 
     if isinstance(nb_beats, list) and len(nb_beats) == len(beats_src):
@@ -3709,6 +3714,8 @@ def project_verbatim_cues_onto_timings(
                             item["lang"] = sp["lang"]
                         if sp.get("langBadge"):
                             item["langBadge"] = sp["langBadge"]
+                        if sp.get("evidenceRef"):
+                            item["evidenceRef"] = sp["evidenceRef"]
                         projected.append(item)
                 else:
                     _emit_specs_in_window(specs, bt0, bt1, bid, "existing_beat_window")

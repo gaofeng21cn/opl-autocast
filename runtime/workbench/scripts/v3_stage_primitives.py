@@ -158,15 +158,17 @@ def _normalize_segments(episode_spec: dict[str, Any]) -> list[dict[str, Any]]:
                         subtitle = raw_sub_clean or spoken_clean
                 else:
                     subtitle = raw_sub_clean or spoken_clean
-                out.append(
-                    {
-                        "index": idx,
-                        "spoken_text": spoken,
-                        "subtitle_text": subtitle,
-                        "pause_ms": int(seg.get("pause_ms") or 180),
-                        "duration_ms": int(seg["duration_ms"]) if seg.get("duration_ms") else None,
-                    }
-                )
+                ev_ref = str(seg.get("evidence_ref") or seg.get("evidenceRef") or "").strip()
+                seg_item: dict[str, Any] = {
+                    "index": idx,
+                    "spoken_text": spoken,
+                    "subtitle_text": subtitle,
+                    "pause_ms": int(seg.get("pause_ms") or 180),
+                    "duration_ms": int(seg["duration_ms"]) if seg.get("duration_ms") else None,
+                }
+                if ev_ref:
+                    seg_item["evidence_ref"] = ev_ref
+                out.append(seg_item)
             elif isinstance(seg, str) and seg.strip():
                 s = _strip_tts_annotations(seg.strip())
                 out.append({"index": idx, "spoken_text": seg.strip(), "subtitle_text": s, "pause_ms": 180, "duration_ms": None})
@@ -263,12 +265,15 @@ def compile_effective_digest(
         "no_mid_word_comma": True,
         "no_overwide_quote": True,
     }
+    effective_ev_refs = [str(s.get("evidence_ref") or "") for s in segments]
     srt_in: dict[str, Any] = {
         "audio_digest": audio_digest,
         "cues": effective_cues,
         "matched_typos": matched_typos,
         "wrap_policy": srt_wrap_policy,
     }
+    if any(effective_ev_refs):
+        srt_in["evidence_refs"] = effective_ev_refs
     if "subtitle_engine" in eff_sub:
         srt_in["subtitle_engine"] = eff_sub["subtitle_engine"]
     srt_digest = "v3:srt:" + _canonical_sha256(srt_in)[:32]
@@ -299,6 +304,7 @@ def compile_effective_digest(
         )
 
     ed_std = str(episode_spec.get("edition_std") or "2.4")
+    raw_refs = episode_spec.get("references") or ((episode_spec.get("episode_raw") or {}).get("references") if isinstance(episode_spec.get("episode_raw"), dict) else None)
     video_in: dict[str, Any] = {
         "audio_digest": audio_digest,
         "srt_digest": srt_digest,
@@ -306,6 +312,8 @@ def compile_effective_digest(
         "dimensions": "1920x1080",
         "edition_std": ed_std,
     }
+    if isinstance(raw_refs, list) and raw_refs:
+        video_in["references"] = raw_refs
     video_subs = {k: eff_sub[k] for k in ("asset_engine", "stage_engine", "subtitle_engine", "qa_engine") if k in eff_sub}
     if video_subs:
         video_in["sub_engines"] = video_subs

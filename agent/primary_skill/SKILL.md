@@ -20,7 +20,8 @@ description: Universal general-science, humanities, mythology, and engineering 2
    - **同语种 `ref_continuation` 声学锚定 + 尾部词界空格保护**：纯外语剧集（如 `papercut_theatre_en`）必须绑定目标语种同声纹干净锚点音频（`voice_anchor_en_v1.wav`）与对应英文 `prompt_text`（自动剥离中文 `prompt_text` 防止跨语种韵律串扰，并在拉丁 `prompt_text` 末尾强制补齐空格 `" "` 防止 `prompt_text + target_text` 词首粘连吞音）；多语混用外语子段自动开启 `auto_lang_continuation`（首句合格声学特征经 `merge_prompt_cache` 升级为后续同语种句段的动态续写锚点）。严禁使用英文 CMU 花括号音素（`{...}` 仅限小写带调汉语拼音）。
    - **4D 相邻句声学护栏（`score_f0_guard`）**：逐句联合考核基频中位数偏移（`<= 2.4st`）、**相邻句基频跳变（`f0_max_adj_jump_semitones <= 1.9st`）**、**高低频频谱倾斜跳变（`max_tilt_jump_db <= 3.8 dB`）**与 **16 频带声道音色距离（`max_timbre_dist <= 0.32`）**，超限自动换种重采样择优。
    - **整集连续分片 + 短句有效语音 RMS 均衡**：多卡/多进程 GPU 并发必须按**整集连续分片**派发（严禁将同集相邻句奇偶交错拆至不同 worker）；`< 4.2s` 短子句在 `audio_baseline.py` 中自动切换有效语音段 RMS 均衡（`-19.5 dBFS`），消除 `ebur128` 短窗门限失稳造成的相邻句响度跳变，最终与循环 BGM 侧链闪避混音至 `-15.0 ± 0.6 LUFS`。
-4. **四层词法防断词与双模式行宽硬门禁（`zero_split_guard.py`）**：
+4. **四层词法防断词与双模式行宽硬门禁（`zero_split_guard.py` + `subtitle_engine 2.7.0`）**：
    - 同时锁定领域专名表、`《书名号》`、中圆点译名（`路易·巴斯德`）、全部中文数词+量词复合结构（`一万两千只`、`三分之一`）及 `jieba` 通用多字词边界（零 `发/明`、`古罗/马` 跨卡或折行拆词）；
    - `normalize_timed_cues_within_limits` 与 `audit-zero-split` 严格执行单语中文单行 `<= 21.5` 宽度单元（`<= 20` 汉字）、双层双语字幕上行中文 `<= 36.0` 单元 / 下行外语 `<= 54.0` 单元。
+   - **三触点循证文献标化架构（`subtitle_engine 2.7.0` + `stage_engine 2.7.0`）**：对临床指南、顶刊 RCT 与医学 AI 方法学等 `evidence_policy: "required"` 题材（及 `"optional"` 深度原典考据集），在 `source-plan` 锁定 `2–4` 条无外链紧凑温哥华文献 `references[]`；在 `story-directing` 保持配音口播与主字幕 100% 自然逐字同源（严禁把文献编号念进语音），于实质论据段（`B02..Bn-1`，留白 `B01` 开场黄金 3 秒）挂载单行 `evidence_ref`（`<= 48` 字，经 Rule #195 视频 OCR 风控审计，自动渲染为底栏 `y = 606` 黄铜循证微铭牌），片尾镜 `shots[-1]` 自动编排 `drawEvidenceDossierCard` 2.5D 桌面文献档案卡，并在平台文案声明上方附无外链 `参考文献：`。
 5. **标准内容包交付 (`opl.content_bundle.v1`)**：完片后经实测 50 分制动态与八帧底栏像素完整性核验（`blank_strip_violations == 0`）及全表层风控 OCR 门禁，输出 `video.mp4`、`封面.jpg`、`subtitles.srt`、平台文案与精确 SHA-256 `bundle.json`。

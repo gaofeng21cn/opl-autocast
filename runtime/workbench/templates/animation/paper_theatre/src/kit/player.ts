@@ -92,7 +92,7 @@ export function mount(config: {
     }
     s.tracking = false;
     const brandRect = config.brand ? brandMark(s, config.brand) : undefined;
-    const subtitle = !clean ? caption(s, score, current) : undefined;
+    const subtitle = !clean ? caption(s, score, current, beat) : undefined;
     s.tracking = true;
     window.__layout = {
       ...s.layout(),

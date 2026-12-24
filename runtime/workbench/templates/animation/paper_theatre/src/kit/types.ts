@@ -36,6 +36,13 @@ export type Asset = {
     };
   };
 };
+export type EvidenceReference = {
+  index?: number;
+  idxLabel?: string;
+  badge?: string;
+  citation: string;
+  detail?: string;
+};
 export type Beat = {
   id: string;
   title: string;
@@ -44,6 +51,7 @@ export type Beat = {
   events: Record<string, number>;
   performance?: ActingCue[];
   styleId?: string;
+  evidenceRef?: string;
 };
 export type ActingCue = {
   actor_id: string;
@@ -89,6 +97,7 @@ export type Cue = {
   subtext?: string;
   lang?: string;
   langBadge?: string;
+  evidenceRef?: string;
   speaker?: string;
   speakerLabel?: string;
   speakerAccent?: string;
@@ -99,6 +108,7 @@ export type Score = {
   shots: Beat[];
   cues: Cue[];
   sounds: Sound[];
+  references?: EvidenceReference[];
   style?: AnimationStyleSelection;
 };
 export type AnimationStyleSelection = {
