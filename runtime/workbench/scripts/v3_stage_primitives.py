@@ -418,9 +418,23 @@ def _parse_flac_duration_ms(data: bytes) -> int:
 def _parse_wav_duration_ms(data: bytes) -> int:
     if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
         raise StageInvariantError("invalid_wav_header")
-    byte_rate = struct.unpack_from("<I", data, 28)[0]
-    data_bytes = struct.unpack_from("<I", data, 40)[0]
-    if byte_rate <= 0 or data_bytes <= 0:
+    byte_rate = 0
+    data_bytes: int | None = None
+    pos = 12
+    n = len(data)
+    while pos + 8 <= n:
+        chunk_id = data[pos : pos + 4]
+        chunk_size = struct.unpack_from("<I", data, pos + 4)[0]
+        body_pos = pos + 8
+        if chunk_id == b"fmt ":
+            if chunk_size < 16 or body_pos + 16 > n:
+                raise StageInvariantError("invalid_wav_fmt_chunk")
+            byte_rate = struct.unpack_from("<I", data, body_pos + 8)[0]
+        elif chunk_id == b"data":
+            data_bytes = (n - body_pos) if chunk_size == 0xFFFFFFFF else chunk_size
+            break
+        pos = body_pos + chunk_size + (chunk_size & 1)
+    if byte_rate <= 0 or data_bytes is None or data_bytes <= 0:
         raise StageInvariantError("wav_zero_duration")
     return max(1, int(round((data_bytes * 1000.0) / byte_rate)))
 
