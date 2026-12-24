@@ -224,6 +224,7 @@ async function loadProjectSession(spec) {
   const width = Number(spec.width || 1280);
   const height = Number(spec.height || 720);
   const fps = Number(spec.fps || 24);
+  const timeOffsetSec = Number(spec.timeOffsetSec ?? spec.time_offset_sec ?? 0) || 0;
   const useGpu = Boolean(spec.useGpu);
   const clean = Boolean(spec.clean);
   const cacheDir = spec.cacheDir || '';
@@ -412,7 +413,7 @@ async function loadProjectSession(spec) {
   }
   const shmBuffer = spec.shmBuffer instanceof SharedArrayBuffer ? spec.shmBuffer : null;
   const frameBytes = Number(spec.frameBytes || (width * height * 4));
-  return { win, mainCanvas, width, height, fps, shmBuffer, frameBytes };
+  return { win, mainCanvas, width, height, fps, timeOffsetSec, shmBuffer, frameBytes };
 }
 
 let shuttingDown = false;
@@ -451,8 +452,8 @@ parentPort.on('message', async (msg) => {
     if (shuttingDown || !activeSession) return;
     const { frame, jobId, slotIdx } = msg;
     try {
-      const { win, mainCanvas, width, height, fps, shmBuffer, frameBytes } = activeSession;
-      const t = frame / fps;
+      const { win, mainCanvas, width, height, fps, timeOffsetSec, shmBuffer, frameBytes } = activeSession;
+      const t = timeOffsetSec === 0 ? (frame / fps) : (timeOffsetSec + frame / fps);
       const mctx = mainCanvas.getContext('2d');
       mctx.setTransform(1, 0, 0, 1, 0, 0);
       mctx.clearRect(0, 0, width, height);

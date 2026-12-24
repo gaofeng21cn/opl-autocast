@@ -23,6 +23,7 @@ const height = Number(cfg.height || 720);
 const fps = Number(cfg.fps || 24);
 const frames = Number(cfg.frames || 1);
 const clean = Boolean(cfg.clean);
+const timeOffsetSec = Number(cfg.time_offset_sec ?? 0) || 0;
 const useGpu = cfg.skia_gpu === true || process.env.OPL_SKIA_GPU === '1';
 const cpuCount = Math.max(1, os.cpus()?.length || 4);
 const workerCount = Math.max(
@@ -113,7 +114,7 @@ async function drainQueue() {
 const readyWaiters = [];
 for (let i = 0; i < workerCount; i++) {
   const w = new Worker(workerPath, {
-    workerData: { projectRoot, filmBundlePath, width, height, fps, useGpu, clean },
+    workerData: { projectRoot, filmBundlePath, width, height, fps, useGpu, clean, timeOffsetSec },
   });
   workers.push(w);
   readyWaiters.push(

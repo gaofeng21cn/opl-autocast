@@ -493,6 +493,30 @@ fn default_cas_dir() -> PathBuf {
     }
 }
 
+fn build_capabilities_json(skia_warm_pool: bool) -> serde_json::Value {
+    serde_json::json!({
+        "cas": true,
+        "zstd": true,
+        "lan_guard": true,
+        "watchdog_timeout": true,
+        "graceful_drain": true,
+        "skia_warm_pool": skia_warm_pool,
+        "multi_process_pool": true,
+        "unix_socket_shm": cfg!(unix),
+        "version_fencing": true,
+        "manifest_hot_reload": true,
+        "short_lived_subprocess": true,
+        "pluggable_engines": true,
+        "clip_render_protocol": true,
+        "parameterized_qa_profile": true,
+        "multi_engine_compositor": true,
+        "custom_scene_scripts": true,
+        "theme_tokens_v1": true,
+        "alpha_mov_output": true,
+        "time_offset_slicing": true,
+    })
+}
+
 async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let busy = state.active_jobs.load(Ordering::SeqCst);
     let draining = state.draining.load(Ordering::SeqCst);
@@ -509,7 +533,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "ready": ac_ok && !draining,
         "draining": draining,
         "service": "opl-renderd",
-        "version": "0.6.0",
+        "version": "0.7.0",
         "binary_sha256": state.binary_sha256,
         "workbench_manifest_sha256": wb_sha,
         "paper_theatre_sha256": pt_sha,
@@ -523,22 +547,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "h264": state.encoder_h264.name,
             "hevc": state.encoder_hevc.name,
         },
-        "capabilities": {
-            "cas": true,
-            "zstd": true,
-            "lan_guard": true,
-            "watchdog_timeout": true,
-            "graceful_drain": true,
-            "skia_warm_pool": state.skia_pool.is_enabled(),
-            "multi_process_pool": true,
-            "unix_socket_shm": cfg!(unix),
-            "version_fencing": true,
-            "manifest_hot_reload": true,
-            "short_lived_subprocess": true,
-            "pluggable_engines": true,
-            "clip_render_protocol": true,
-            "parameterized_qa_profile": true,
-        },
+        "capabilities": build_capabilities_json(state.skia_pool.is_enabled()),
         "skia_pool": pool_health,
         "cas": {
             "entries": cas_entries,
@@ -863,7 +872,8 @@ async fn render_http(
     } else {
         job_dir.join("audio.wav")
     };
-    let out_mp4 = job_dir.join("out.mp4");
+    let alpha = meta["alpha"].as_bool().unwrap_or(false);
+    let out_mp4 = job_dir.join(if alpha { "out.mov" } else { "out.mp4" });
     let grid_out = job_dir.join("qa_8frames.jpg");
     let cfg = RenderConfig {
         project_root: job_dir.clone(),
@@ -885,6 +895,9 @@ async fn render_http(
         engine_id: meta["engine_id"].as_str().map(|s| s.to_string()),
         engine_params: meta.get("engine_params").cloned(),
         qa_profile: meta.get("qa_profile").and_then(|v| serde_json::from_value(v.clone()).ok()),
+        theme_tokens: meta.get("theme_tokens").cloned(),
+        alpha,
+        time_offset_sec: meta["time_offset_sec"].as_f64(),
     };
 
     let (wb_sha, _) = compute_workbench_manifest_sha256(&state.workbench_dir);
@@ -923,7 +936,12 @@ async fn render_http(
 
     let mut resp = Response::new(Body::from(mp4_bytes));
     *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    let content_type = if cfg.alpha {
+        HeaderValue::from_static("video/quicktime")
+    } else {
+        HeaderValue::from_static("video/mp4")
+    };
+    resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
     if let Ok(mut hdr_val) = serde_json::to_value(&receipt) {
         if let Some(obj) = hdr_val.as_object_mut() {
             obj.insert("bundle_bytes".into(), serde_json::json!(bundle_bytes_len));
@@ -1115,7 +1133,7 @@ async fn main() {
         "{}",
         serde_json::json!({
             "event": "opl_renderd_started",
-            "version": "0.6.0",
+            "version": "0.7.0",
             "listen": listen,
             "binarySha256": binary_sha256,
             "gpuName": gpu_name,
@@ -1250,6 +1268,9 @@ mod tests {
             engine_id: None,
             engine_params: None,
             qa_profile: None,
+            theme_tokens: None,
+            alpha: false,
+            time_offset_sec: None,
         };
         let t0 = Instant::now();
         let res = run_render_job_with_watchdog(
@@ -1417,6 +1438,9 @@ for (let f = 0; f < cfg.frames; f++) {
             engine_id: Some("tiny_raw".into()),
             engine_params: None,
             qa_profile: None,
+            theme_tokens: None,
+            alpha: false,
+            time_offset_sec: None,
         };
         let receipt = run_render_job_with_watchdog(&wb, "node", &enc, &cfg, 1, None, "sha", Duration::from_secs(20)).await.unwrap();
         assert_eq!(receipt.engine_id, "tiny_raw");
@@ -1487,11 +1511,152 @@ subprocess.check_call([
             engine_id: Some("tiny_clip".into()),
             engine_params: None,
             qa_profile: None,
+            theme_tokens: None,
+            alpha: false,
+            time_offset_sec: None,
         };
         let receipt = run_render_job_with_watchdog(&wb, "node", &enc, &cfg, 1, None, "sha", Duration::from_secs(20)).await.unwrap();
         assert_eq!(receipt.engine_id, "tiny_clip");
         assert_eq!(receipt.engine_protocol, "clip_render");
         assert!(out.is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v07_capabilities_and_render_config_serde_compat() {
+        let caps = build_capabilities_json(true);
+        for flag in [
+            "multi_engine_compositor",
+            "custom_scene_scripts",
+            "theme_tokens_v1",
+            "alpha_mov_output",
+            "time_offset_slicing",
+        ] {
+            assert_eq!(caps[flag], serde_json::json!(true), "missing capability {flag}");
+        }
+
+        let legacy: RenderConfig = serde_json::from_value(serde_json::json!({
+            "project_root": "/tmp/p",
+            "audio": "/tmp/a.wav",
+            "output": "/tmp/o.mp4"
+        }))
+        .unwrap();
+        assert!(!legacy.alpha);
+        assert!(legacy.theme_tokens.is_none());
+        assert!(legacy.time_offset_sec.is_none());
+
+        let v07: RenderConfig = serde_json::from_value(serde_json::json!({
+            "project_root": "/tmp/p",
+            "audio": "/tmp/a.wav",
+            "output": "/tmp/o.mov",
+            "alpha": true,
+            "time_offset_sec": 12.5,
+            "theme_tokens": { "preset_id": "editorial_ivory" }
+        }))
+        .unwrap();
+        assert!(v07.alpha);
+        assert_eq!(v07.time_offset_sec, Some(12.5));
+        assert_eq!(v07.theme_tokens.unwrap()["preset_id"], "editorial_ivory");
+    }
+
+    #[tokio::test]
+    async fn alpha_mov_output_and_time_offset_forwarding_e2e() {
+        let tmp = std::env::temp_dir().join(format!("opl_alpha_e2e_{}", uuid::Uuid::new_v4().simple()));
+        let wb = tmp.join("workbench");
+        let eng = tmp.join("engines/tiny_alpha");
+        std::fs::create_dir_all(&wb).unwrap();
+        std::fs::create_dir_all(&eng).unwrap();
+        let observed = tmp.join("observed_cfg.json");
+        let prod = eng.join("producer.mjs");
+        std::fs::write(
+            &prod,
+            format!(
+                r#"
+import fs from 'node:fs';
+const cfg = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+fs.writeFileSync({:?}, JSON.stringify({{ alpha: cfg.alpha, time_offset_sec: cfg.time_offset_sec, theme_tokens: cfg.theme_tokens }}));
+const hdr = Buffer.alloc(4);
+const frameBuf = Buffer.alloc(cfg.width * cfg.height * 4, 0);
+for (let f = 0; f < cfg.frames; f++) {{
+  hdr.writeUInt32LE(f, 0);
+  frameBuf.fill(0);
+  for (let y = 40; y < 48; y++) {{
+    for (let x = 60; x < 68; x++) {{
+      const i = (y * cfg.width + x) * 4;
+      frameBuf[i] = 220; frameBuf[i+1] = 70; frameBuf[i+2] = 50; frameBuf[i+3] = 255;
+    }}
+  }}
+  process.stdout.write(hdr);
+  process.stdout.write(frameBuf);
+}}
+"#,
+                observed.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            eng.join("engine.manifest.json"),
+            serde_json::json!({
+                "schema": "opl.autocast.animation_engine.v1",
+                "engine_id": "tiny_alpha",
+                "semver": "3.0.0",
+                "protocol": "raw_rgba_stream",
+                "command": ["{node}", "{engine_dir}/producer.mjs", "{config}"],
+                "required_capabilities": ["node"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let audio = tmp.join("sil.wav");
+        let out = tmp.join("out.mov");
+        let st = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "0.5", audio.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let enc = EncoderInfo { name: "libx264".into(), args: vec!["-c:v".into(), "libx264".into(), "-pix_fmt".into(), "yuv420p".into()] };
+        let cfg = RenderConfig {
+            project_root: tmp.clone(),
+            audio,
+            output: out.clone(),
+            fps: 12,
+            width: 128,
+            height: 96,
+            clean: true,
+            skia_workers: Some(1),
+            skia_gpu: false,
+            qa_grid_out: None,
+            qa_report_out: None,
+            film_bundle: None,
+            codec: None,
+            simulate_hang_ms: None,
+            required_sub_engines: None,
+            isolated_subprocess: true,
+            engine_id: Some("tiny_alpha".into()),
+            engine_params: None,
+            qa_profile: None,
+            theme_tokens: Some(serde_json::json!({ "preset_id": "clinical_slate" })),
+            alpha: true,
+            time_offset_sec: Some(7.25),
+        };
+        let receipt = run_render_job_with_watchdog(&wb, "node", &enc, &cfg, 1, None, "sha", Duration::from_secs(20)).await.unwrap();
+        assert_eq!(receipt.video_encoder, "qtrle");
+        assert_eq!(receipt.qa_inline.blank_strip_violations, 0);
+        assert!(out.is_file());
+        let obs: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&observed).unwrap()).unwrap();
+        assert_eq!(obs["alpha"], true);
+        assert_eq!(obs["time_offset_sec"], 7.25);
+        assert_eq!(obs["theme_tokens"]["preset_id"], "clinical_slate");
+
+        let raw_rgba = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i", out.to_str().unwrap(), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(raw_rgba.status.success());
+        assert_eq!(raw_rgba.stdout.len(), 128 * 96 * 4);
+        assert_eq!(raw_rgba.stdout[3], 0, "top-left corner must stay transparent");
+        let center_idx = (44 * 128 + 64) * 4;
+        assert_eq!(raw_rgba.stdout[center_idx + 3], 255, "center square must stay opaque");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

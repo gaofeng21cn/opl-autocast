@@ -499,6 +499,12 @@ pub struct RenderConfig {
     pub engine_params: Option<serde_json::Value>,
     #[serde(default)]
     pub qa_profile: Option<QaProfile>,
+    #[serde(default)]
+    pub theme_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    pub alpha: bool,
+    #[serde(default)]
+    pub time_offset_sec: Option<f64>,
 }
 
 fn default_fps() -> u32 { 24 }
@@ -860,10 +866,14 @@ async fn run_render_job_inner(
     }
     let engine_semver = plugin.manifest.semver.clone();
     let engine_protocol = plugin.manifest.protocol.clone();
-    let effective_qa_profile = cfg
-        .qa_profile
-        .clone()
-        .unwrap_or_else(|| plugin.qa_profile.clone());
+    let effective_qa_profile = cfg.qa_profile.clone().unwrap_or_else(|| {
+        if cfg.alpha {
+            QaProfile::transparent_overlay_default()
+        } else {
+            plugin.qa_profile.clone()
+        }
+    });
+    let time_offset_sec = cfg.time_offset_sec.unwrap_or(0.0);
 
     let score_path = cfg.project_root.join("score.json");
     let score_doc: ScoreDoc = if score_path.is_file() {
@@ -872,14 +882,15 @@ async fn run_render_job_inner(
     } else {
         ScoreDoc { duration, _fps: Some(fps), shots: Vec::new() }
     };
-    let qa_plan = QaSamplePlan::from_score(&score_doc, fps, frames);
+    let qa_plan = QaSamplePlan::from_score_window(&score_doc, fps, frames, time_offset_sec, duration);
     let mut qa_acc = Qa50Accumulator::new(qa_plan, width as usize, height as usize, effective_qa_profile);
 
     if let Some(parent) = cfg.output.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败: {e}"))?;
     }
-    let temp_mp4 = cfg.output.with_extension(format!("renderd.{}.mp4", uuid::Uuid::new_v4().simple()));
-    let temp_clip = cfg.output.with_extension(format!("clip.{}.mp4", uuid::Uuid::new_v4().simple()));
+    let out_ext = if cfg.alpha { "mov" } else { "mp4" };
+    let temp_mp4 = cfg.output.with_extension(format!("renderd.{}.{out_ext}", uuid::Uuid::new_v4().simple()));
+    let temp_clip = cfg.output.with_extension(format!("clip.{}.{out_ext}", uuid::Uuid::new_v4().simple()));
     let cfg_tmp = cfg.output.with_extension(format!("stream.{}.json", uuid::Uuid::new_v4().simple()));
 
     let workers = cfg
@@ -898,6 +909,7 @@ async fn run_render_job_inner(
 
     let mut stream_cfg = serde_json::json!({
         "project_root": cfg.project_root,
+        "project_dir": cfg.project_root,
         "film_bundle": cfg.film_bundle.as_deref().unwrap_or("dist/film.js"),
         "width": width,
         "height": height,
@@ -905,6 +917,9 @@ async fn run_render_job_inner(
         "frames": frames,
         "duration": duration,
         "clean": cfg.clean,
+        "alpha": cfg.alpha,
+        "time_offset_sec": time_offset_sec,
+        "theme_tokens": cfg.theme_tokens.clone(),
         "skia_workers": workers,
         "skia_gpu": skia_gpu_eff,
         "engine_id": target_engine_id,
@@ -932,7 +947,11 @@ async fn run_render_job_inner(
     ]);
     ff_cmd.arg(&cfg.audio);
     ff_cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-t", &duration.to_string()]);
-    ff_cmd.args(&encoder.args);
+    if cfg.alpha {
+        ff_cmd.args(["-c:v", "qtrle", "-pix_fmt", "argb"]);
+    } else {
+        ff_cmd.args(&encoder.args);
+    }
     if audio_codec == "aac" {
         ff_cmd.args(["-c:a", "copy"]);
     } else {
@@ -1049,13 +1068,18 @@ async fn run_render_job_inner(
                     c_out_s.trim().chars().take(600).collect::<String>()
                 ));
             }
-            // Decode clip_out into raw RGBA frames through the exact same QA50 + hardware encoder pipeline.
+            // Decode clip_out into raw RGBA frames through the exact same QA50 + hardware/qtrle encoder pipeline.
             let mut dec_cmd = Command::new("ffmpeg");
             dec_cmd.args(["-v", "error", "-i"]);
             dec_cmd.arg(&temp_clip);
+            let vf_chain = if cfg.alpha {
+                format!("format=rgba,scale={width}:{height}:flags=lanczos,fps={fps},tpad=stop_mode=clone:stop_duration=2,format=rgba")
+            } else {
+                format!("scale={width}:{height}:flags=lanczos,fps={fps},tpad=stop_mode=clone:stop_duration=2")
+            };
             dec_cmd.args([
                 "-vf",
-                &format!("scale={width}:{height}:flags=lanczos,fps={fps},tpad=stop_mode=clone:stop_duration=2"),
+                &vf_chain,
                 "-frames:v",
                 &frames.to_string(),
                 "-f",
@@ -1274,7 +1298,7 @@ async fn run_render_job_inner(
         engine_id: target_engine_id.to_string(),
         engine_semver,
         engine_protocol,
-        video_encoder: encoder.name.clone(),
+        video_encoder: if cfg.alpha { "qtrle".to_string() } else { encoder.name.clone() },
         skia_workers_used: workers,
         skia_gpu_used: skia_gpu_eff,
         skia_warm_pool_used: warm_pool_used,

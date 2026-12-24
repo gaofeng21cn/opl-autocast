@@ -171,10 +171,13 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
     if shot_cnt < 4:
         violations.append({"code": "too_few_shots", "message": f"Expected >= 4 shots, found {shot_cnt}"})
 
-    # 1. Storyboard & Shot Recipe v2 Check
+    # 1. Storyboard & Shot Recipe v2 / Multi-Engine v3 Check
     sb_p = pdir / "preproduction/storyboard.json"
     sb_shots_by_id: dict[str, dict[str, Any]] = {}
     sb_leaks: list[str] = []
+    is_v3_storyboard = False
+    v3_papercut_shot_ids: set[str] = set()
+    v3_non_papercut_mechanisms: set[str] = set()
     if not sb_p.is_file():
         violations.append({
             "code": "missing_storyboard_v2",
@@ -182,22 +185,39 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
         })
     else:
         sb = json.loads(sb_p.read_text(encoding="utf-8"))
-        if sb.get("schema") != "autocast_storyboard/v2":
+        sb_schema = sb.get("schema")
+        if sb_schema not in ("autocast_storyboard/v2", "autocast_storyboard/v3"):
             violations.append({
                 "code": "invalid_storyboard_schema",
-                "message": f"Expected schema 'autocast_storyboard/v2', got {sb.get('schema')!r}",
+                "message": f"Expected schema 'autocast_storyboard/v2' or 'autocast_storyboard/v3', got {sb_schema!r}",
             })
+        is_v3_storyboard = sb_schema == "autocast_storyboard/v3"
+        min_sr_len = 8 if is_v3_storyboard else 10
+        root_eng = str(sb.get("engine_id") or "papercut_theatre").strip() or "papercut_theatre"
         for s_item in sb.get("shots") or []:
             sid = str(s_item.get("shot_id") or "")
             sb_shots_by_id[sid] = s_item
-            if len(str(s_item.get("silent_read") or "").strip()) < 10:
+            if len(str(s_item.get("silent_read") or "").strip()) < min_sr_len:
                 violations.append({
                     "code": "empty_silent_read",
                     "shot_id": sid,
-                    "message": "Shot recipe must define a concrete mute/text-free visual event (`silent_read` >= 10 chars).",
+                    "message": f"Shot recipe must define a concrete mute/text-free visual event (`silent_read` >= {min_sr_len} chars).",
                 })
-            if not s_item.get("camera_mode") or s_item.get("camera_mode") == "static_flat":
-                warnings.append(f"{sid}:static_camera_mode")
+            if is_v3_storyboard:
+                s_eng = str(s_item.get("engine_override") or "").strip()
+                if not s_eng and s_item.get("visual_kind"):
+                    vk = str(s_item.get("visual_kind") or "").strip()
+                    s_eng = "papercut_theatre" if vk == "papercut_story" else f"route:{vk}"
+                s_eng = s_eng or root_eng
+                if s_eng == "papercut_theatre":
+                    v3_papercut_shot_ids.add(sid)
+                else:
+                    v3_non_papercut_mechanisms.add(
+                        f"engine:{s_eng}:{s_item.get('visual_kind') or s_item.get('visual_mechanism') or sid}"
+                    )
+            else:
+                if not s_item.get("camera_mode") or s_item.get("camera_mode") == "static_flat":
+                    warnings.append(f"{sid}:static_camera_mode")
             for txt_val in [s_item.get("heading"), *(s_item.get("object_tags") or [])]:
                 s_txt = str(txt_val or "").strip()
                 if not s_txt:
@@ -312,34 +332,52 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
             "message": f"Bottom drawFittedStageNote (y >= 430) overlaps apparatus object tags in shots: {note_tag_overlap_shots[:5]}",
         })
 
-    denom = max(1, len(shot_blocks) or shot_cnt)
-    flat_ratio = len(flat_shots) / denom
-    camera_ratio = len(camera_shots) / denom
-    checklist_ratio = len(checklist_shots) / denom
+    if is_v3_storyboard:
+        mechanisms_used.update(v3_non_papercut_mechanisms)
 
-    if flat_ratio > 0.25:
-        violations.append({
-            "code": "excessive_flat_depth",
-            "message": f"depth:'flat' used on {len(flat_shots)}/{denom} shots ({flat_ratio:.0%} > 25% cap). Enable 2.5D 'theatre' parallax.",
-        })
+    enforce_papercut_ts_rules = (not is_v3_storyboard) or (len(v3_papercut_shot_ids) >= 4 and len(shot_blocks) > 0)
+    if enforce_papercut_ts_rules:
+        if is_v3_storyboard:
+            pc_blocks = [sb_pair for sb_pair in shot_blocks if sb_pair[0] in v3_papercut_shot_ids] or shot_blocks
+            pc_ids = {sb_pair[0] for sb_pair in pc_blocks}
+            denom = max(1, len(pc_blocks))
+            flat_ratio = len([s for s in flat_shots if s in pc_ids]) / denom
+            camera_ratio = len([s for s in camera_shots if s in pc_ids]) / denom
+            checklist_ratio = len([s for s in checklist_shots if s in pc_ids]) / denom
+        else:
+            denom = max(1, len(shot_blocks) or shot_cnt)
+            flat_ratio = len(flat_shots) / denom
+            camera_ratio = len(camera_shots) / denom
+            checklist_ratio = len(checklist_shots) / denom
 
-    if camera_ratio < 0.70:
-        violations.append({
-            "code": "insufficient_camera_choreography",
-            "message": f"Active camera(ctx) defined on only {len(camera_shots)}/{denom} shots ({camera_ratio:.0%} < 70% minimum).",
-        })
+        if flat_ratio > 0.25:
+            violations.append({
+                "code": "excessive_flat_depth",
+                "message": f"depth:'flat' used on {len(flat_shots)}/{denom} shots ({flat_ratio:.0%} > 25% cap). Enable 2.5D 'theatre' parallax.",
+            })
 
-    if checklist_ratio > 0.20:
-        violations.append({
-            "code": "ppt_checklist_overload",
-            "message": f"ChecklistCard used on {len(checklist_shots)}/{denom} shots ({checklist_ratio:.0%} > 20% cap).",
-        })
+        if camera_ratio < 0.70:
+            violations.append({
+                "code": "insufficient_camera_choreography",
+                "message": f"Active camera(ctx) defined on only {len(camera_shots)}/{denom} shots ({camera_ratio:.0%} < 70% minimum).",
+            })
 
-    if consecutive_checklists:
-        violations.append({
-            "code": "consecutive_checklist_cards",
-            "message": f"Consecutive ChecklistCard slides banned: {consecutive_checklists[:4]}",
-        })
+        if checklist_ratio > 0.20:
+            violations.append({
+                "code": "ppt_checklist_overload",
+                "message": f"ChecklistCard used on {len(checklist_shots)}/{denom} shots ({checklist_ratio:.0%} > 20% cap).",
+            })
+
+        if consecutive_checklists:
+            violations.append({
+                "code": "consecutive_checklist_cards",
+                "message": f"Consecutive ChecklistCard slides banned: {consecutive_checklists[:4]}",
+            })
+    else:
+        denom = max(1, shot_cnt)
+        flat_ratio = 0.0
+        camera_ratio = 1.0
+        checklist_ratio = 0.0
 
     # Duplicate card/callout text check across shots
     seen_labels: dict[str, str] = {}
@@ -421,40 +459,48 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
             "message": f"Placeholder tag, dummy badge, internal recipe title, or unbalanced quote leaked onto stage: {dedup_leaks[:6]}",
         })
 
-    min_mechs = 3 if denom <= 6 else 5
-    if len(mechanisms_used) < min_mechs:
-        violations.append({
-            "code": "low_physical_mechanism_diversity",
-            "message": f"Only {len(mechanisms_used)} physical paper mechanisms used ({sorted(mechanisms_used)}); require >= {min_mechs}.",
-        })
+    if enforce_papercut_ts_rules:
+        min_mechs = 3 if denom <= 6 else 5
+        if len(mechanisms_used) < min_mechs:
+            violations.append({
+                "code": "low_physical_mechanism_diversity",
+                "message": f"Only {len(mechanisms_used)} physical paper mechanisms used ({sorted(mechanisms_used)}); require >= {min_mechs}.",
+            })
 
-    # 3. Host Blocking Diversity Check (via storyboard recipes)
-    if sb_shots_by_id:
-        blockings = [str(sb_shots_by_id.get(s["id"], {}).get("host_blocking") or "unknown") for s in score_shots]
-        offstage_cnt = sum(1 for b in blockings if b == "offstage")
-        distinct_blockings = {b for b in blockings if b != "unknown"}
-        if offstage_cnt < max(1, int(math.floor(shot_cnt * 0.20))):
-            violations.append({
-                "code": "missing_offstage_fullbleed_shots",
-                "message": f"Host puppet appears in almost every shot (offstage={offstage_cnt}/{shot_cnt}, require >= 20% full-stage visual shots).",
-            })
-        if len(distinct_blockings) < 3:
-            violations.append({
-                "code": "monotonous_puppet_blocking",
-                "message": f"Only {len(distinct_blockings)} host blocking modes ({sorted(distinct_blockings)}); require >= 3 (e.g. left, right, desk, offstage).",
-            })
-        run_len = 1
-        for i in range(1, len(blockings)):
-            if blockings[i] == blockings[i - 1] and blockings[i] != "offstage":
-                run_len += 1
-                if run_len > 3:
-                    violations.append({
-                        "code": "pinned_host_slot_run",
-                        "message": f"Host stuck in identical blocking '{blockings[i]}' for > 3 consecutive shots around shot #{i + 1}.",
-                    })
-                    break
-            else:
-                run_len = 1
+    # 3. Host Blocking Diversity Check (via storyboard recipes; scoped to papercut shots in v3)
+    if sb_shots_by_id and enforce_papercut_ts_rules:
+        scoped_score_shots = (
+            [s for s in score_shots if s["id"] in v3_papercut_shot_ids]
+            if is_v3_storyboard
+            else score_shots
+        )
+        scoped_cnt = len(scoped_score_shots)
+        if scoped_cnt >= 4:
+            blockings = [str(sb_shots_by_id.get(s["id"], {}).get("host_blocking") or "unknown") for s in scoped_score_shots]
+            offstage_cnt = sum(1 for b in blockings if b == "offstage")
+            distinct_blockings = {b for b in blockings if b != "unknown"}
+            if offstage_cnt < max(1, int(math.floor(scoped_cnt * 0.20))):
+                violations.append({
+                    "code": "missing_offstage_fullbleed_shots",
+                    "message": f"Host puppet appears in almost every shot (offstage={offstage_cnt}/{scoped_cnt}, require >= 20% full-stage visual shots).",
+                })
+            if len(distinct_blockings) < 3:
+                violations.append({
+                    "code": "monotonous_puppet_blocking",
+                    "message": f"Only {len(distinct_blockings)} host blocking modes ({sorted(distinct_blockings)}); require >= 3 (e.g. left, right, desk, offstage).",
+                })
+            run_len = 1
+            for i in range(1, len(blockings)):
+                if blockings[i] == blockings[i - 1] and blockings[i] != "offstage":
+                    run_len += 1
+                    if run_len > 3:
+                        violations.append({
+                            "code": "pinned_host_slot_run",
+                            "message": f"Host stuck in identical blocking '{blockings[i]}' for > 3 consecutive shots around shot #{i + 1}.",
+                        })
+                        break
+                else:
+                    run_len = 1
 
     return {
         "ok": len(violations) == 0,
