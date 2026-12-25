@@ -65,10 +65,39 @@ def get_brand_terms() -> tuple[str, ...]:
     return tuple(str(x).strip() for x in raw if str(x).strip())
 
 
+def _compile_whitespace_tolerant_brand_pattern(term: str) -> re.Pattern[str] | None:
+    """Allow optional spaces after `.` and across ASCII/non-ASCII boundaries in configured brand terms."""
+    stripped = term.strip()
+    if not stripped:
+        return None
+    parts: list[str] = []
+    prev_ch: str | None = None
+    for ch in stripped:
+        if ch.isspace():
+            if not parts or parts[-1] != r"\s*":
+                parts.append(r"\s*")
+            prev_ch = ch
+            continue
+        if prev_ch is not None and not prev_ch.isspace():
+            prev_ascii = prev_ch.isascii() and prev_ch.isalnum()
+            cur_ascii = ch.isascii() and ch.isalnum()
+            if prev_ch == "." or (prev_ascii != cur_ascii and ch != "."):
+                parts.append(r"\s*")
+        parts.append(re.escape(ch))
+        prev_ch = ch
+    try:
+        return re.compile("".join(parts), re.IGNORECASE)
+    except re.error:
+        return None
+
+
 def get_brand_honorific_patterns() -> tuple[re.Pattern[str], ...]:
     pats: list[re.Pattern[str]] = []
     for term in sorted(get_brand_terms(), key=len, reverse=True):
         pats.append(re.compile(re.escape(term), re.IGNORECASE))
+        tol = _compile_whitespace_tolerant_brand_pattern(term)
+        if tol is not None and tol.pattern != re.escape(term):
+            pats.append(tol)
     for p in get_brand_rules().get("honorific_patterns") or []:
         if isinstance(p, str) and p.strip():
             try:
