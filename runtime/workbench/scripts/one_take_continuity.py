@@ -13,7 +13,7 @@ multi-speaker animated productions:
    tract identity).
 3. Dead digital zero (`0x0000`) cuts & "separate booth" dryness — via shared intimate
    wooden-stage early-reflection convolution (`ITDG ~ 8-18 ms`, `RT60 ~ 0.19 s`,
-   `200-5500 Hz` damped, `-25 dB` wet) and a continuous `-58.5 dBFS` pink-brown studio
+   `200-5500 Hz` damped, `-25 dB` wet) and a continuous `-68.0 dBFS` pink-brown studio
    room-tone bed.
 """
 from __future__ import annotations
@@ -575,24 +575,33 @@ def equalize_episode_takes(
     Writes equalized WAVs into `work_dir` and returns `{"wav_paths": [...], "telemetry": {...}}`.
     """
     import audio_baseline
+    import voice_noise_guard as _vng
 
     work_dir.mkdir(parents=True, exist_ok=True)
     raw_measurements: list[dict[str, Any]] = []
     cps_by_spk: dict[str, list[float]] = {}
     effective_src_paths: list[Path] = []
     vocative_coalesce_receipts: dict[str, dict[str, Any]] = {}
+    denoised_beat_count = 0
 
     for idx, b in enumerate(beat_specs):
         src_p = Path(b["wav_path"])
         w, sr = _read_wav_f64(src_p)
         if w.ndim > 1:
             w = w.mean(axis=1)
+        noise_info = _vng.measure_pause_noise_floor(w, sr)
+        was_denoised = False
+        if noise_info.get("is_noisy_take"):
+            w = _vng.denoise_voice_waveform(w, sr, floor_gain_db=-26.0, oversub=1.60, hpf_hz=52.0)
+            was_denoised = True
+            denoised_beat_count += 1
         w, voc_info = coalesce_vocative_honorific_pause(w, sr, str(b.get("text") or ""))
-        if voc_info.get("coalesced"):
-            coal_p = work_dir / f"otc_{idx:03d}_vocative.wav"
+        if was_denoised or voc_info.get("coalesced"):
+            coal_p = work_dir / f"otc_{idx:03d}_preclean.wav"
             _write_wav_pcm16(coal_p, np.clip(w, -0.995, 0.995), sr)
             src_p = coal_p
-            vocative_coalesce_receipts[str(b.get("id") or idx)] = voc_info
+            if voc_info.get("coalesced"):
+                vocative_coalesce_receipts[str(b.get("id") or idx)] = voc_info
         effective_src_paths.append(src_p)
         m = measure_beat_articulation(w, sr, str(b.get("text") or ""))
         raw_measurements.append(m)
@@ -767,6 +776,7 @@ def equalize_episode_takes(
         "wav_paths": final_paths,
         "telemetry": {
             "dual_speaker_harmonize": dual_speaker_harmonize,
+            "denoised_beat_count": denoised_beat_count,
             "speakers": spk_summary,
             "beats": pace_receipts,
         },
@@ -809,7 +819,7 @@ def generate_pink_brown_room_tone(
     sr: int = 24000,
     *,
     alpha: float = 0.70,
-    target_dbfs: float = -58.5,
+    target_dbfs: float = -68.0,
     seed: int = 7,
 ) -> np.ndarray:
     """Generate a seamless continuous pink-brown (`1/f^alpha`) studio air bed across the full episode."""
@@ -837,10 +847,10 @@ def apply_shared_stage_acoustics(
     *,
     rt60: float = 0.19,
     wet_db: float = -25.0,
-    room_tone_dbfs: float = -58.5,
+    room_tone_dbfs: float = -68.0,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Apply shared wooden-stage early reflections and continuous `-58.5 dBFS` room-tone bed after loudness norm."""
+    """Apply shared wooden-stage early reflections and continuous `-68.0 dBFS` room-tone bed after loudness norm."""
     audio, sr = _read_wav_f64(voice_wav)
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
