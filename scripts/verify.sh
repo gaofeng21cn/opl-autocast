@@ -4,8 +4,13 @@ repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONDONTWRITEBYTECODE=1
 
 py_bin="${PYTHON_BIN:-python3}"
+wb_pypath="${repo_dir}/runtime/workbench/scripts:${repo_dir}/runtime/native_helpers${PYTHONPATH:+:${PYTHONPATH}}"
+
 "${py_bin}" -m unittest discover -s "${repo_dir}/tests" -v
+PYTHONPATH="${wb_pypath}" "${py_bin}" -m unittest discover -s "${repo_dir}/runtime/workbench/tests" -p "test_*.py" -v
+PYTHONPATH="${wb_pypath}" "${py_bin}" -m unittest discover -s "${repo_dir}/runtime/workbench/scripts" -p "test_*.py" -v
 "${py_bin}" "${repo_dir}/scripts/verify_contracts.py"
+
 if command -v node >/dev/null 2>&1; then
   if [[ -d "${repo_dir}/media-review/node_modules" ]]; then
     (cd "${repo_dir}/media-review" && node --test test/*.test.mjs)

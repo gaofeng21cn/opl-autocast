@@ -406,7 +406,7 @@ def build_plan(
     style_id = visual_format.get("style_id") or "papercut_theatre"
     renderer_id = visual_format.get("renderer") or ("canvas2d" if javascript_primary else "backend_default")
     style_profile_ref = visual_format.get(
-        "style_profile_ref", "templates/animation/animation_style_registry.json"
+        "style_profile_ref", "runtime/engines/papercut_theatre/engine.manifest.json"
     )
     plan = {
         "schema": "video_production_plan/v2",

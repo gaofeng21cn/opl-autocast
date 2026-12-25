@@ -1,43 +1,30 @@
-import { Easing, interpolate, spring } from "remotion";
 import type { Camera, Point, Pose, Score, Sound } from "./types";
 
-const SPRING_EVAL_FPS = 60;
-
-export const clamp = (v: number, a = 0, b = 1) =>
-  a === b
-    ? a
-    : interpolate(v, [a, b], [a, b], {
-        extrapolateLeft: "clamp",
-        extrapolateRight: "clamp",
-      });
-export const mix = (a: number, b: number, p: number) =>
-  interpolate(p, [0, 1], [a, b]);
-export const smooth = (v: number) =>
-  interpolate(v, [0, 1], [0, 1], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-    easing: (p) => p * p * (3 - 2 * p),
-  });
-export const easeOut = (p: number) =>
-  interpolate(p, [0, 1], [0, 1], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-    easing: Easing.out(Easing.cubic),
-  });
-export const progress = (t: number, start: number, end: number) =>
-  end === start
-    ? Number(t >= end)
-    : interpolate(t, [start, end], [0, 1], {
-        extrapolateLeft: "clamp",
-        extrapolateRight: "clamp",
-      });
-export const phase = (t: number, start: number, end: number) =>
+export const clamp = (v: number, a = 0, b = 1): number => {
+  if (a === b) return a;
+  const lo = Math.min(a, b);
+  const hi = Math.max(a, b);
+  return Math.min(hi, Math.max(lo, v));
+};
+export const mix = (a: number, b: number, p: number): number => a + (b - a) * p;
+export const smooth = (v: number): number => {
+  const p = clamp(v, 0, 1);
+  return p * p * (3 - 2 * p);
+};
+export const easeOut = (p: number): number => {
+  const c = clamp(p, 0, 1);
+  const u = 1 - c;
+  return 1 - u * u * u;
+};
+export const progress = (t: number, start: number, end: number): number =>
+  end === start ? Number(t >= end) : clamp((t - start) / (end - start), 0, 1);
+export const phase = (t: number, start: number, end: number): number =>
   smooth(progress(t, start, end));
 // Strict event gate: returns 0 before `at`, preventing premature ghost reveals.
-export const revealWindow = (t: number, at: number, duration = 0.28) =>
+export const revealWindow = (t: number, at: number, duration = 0.28): number =>
   t < at ? 0 : easeOut(progress(t, at, at + Math.max(1e-6, duration)));
 
-// Remotion spring presets (deterministic closed-form evaluation, no frame history).
+// Analytical damped harmonic oscillator presets (deterministic closed-form evaluation, zero React/Remotion dependency).
 export type SpringPreset = { stiffness: number; damping: number; mass?: number };
 export const SPRING = {
   snappy: { stiffness: 320, damping: 30 },
@@ -53,11 +40,25 @@ export function springEase(
   mass: number = 1,
 ): number {
   if (dt <= 0) return 0;
-  return spring({
-    frame: dt * SPRING_EVAL_FPS,
-    fps: SPRING_EVAL_FPS,
-    config: { stiffness, damping, mass },
-  });
+  const m = Math.max(1e-6, mass);
+  const k = Math.max(1e-6, stiffness);
+  const c = Math.max(0, damping);
+  const w0 = Math.sqrt(k / m);
+  const zeta = c / (2 * Math.sqrt(k * m));
+  let x: number;
+  if (zeta < 1 - 1e-7) {
+    const wd = w0 * Math.sqrt(1 - zeta * zeta);
+    const envelope = Math.exp(-zeta * w0 * dt);
+    x = 1 - envelope * (Math.cos(wd * dt) + ((zeta * w0) / wd) * Math.sin(wd * dt));
+  } else if (zeta <= 1 + 1e-7) {
+    x = 1 - Math.exp(-w0 * dt) * (1 + w0 * dt);
+  } else {
+    const s = Math.sqrt(zeta * zeta - 1);
+    const r1 = -w0 * (zeta - s);
+    const r2 = -w0 * (zeta + s);
+    x = 1 - (r2 * Math.exp(r1 * dt) - r1 * Math.exp(r2 * dt)) / (r2 - r1);
+  }
+  return Math.abs(1 - x) < 1e-5 && dt > 4 / Math.max(1e-3, zeta * w0) ? 1 : x;
 }
 
 export function springMove(
@@ -67,10 +68,10 @@ export function springMove(
   to: number,
   preset: SpringPreset = SPRING.paper,
 ): number {
-  return interpolate(
+  return mix(
+    from,
+    to,
     springEase(t - start, preset.stiffness, preset.damping, preset.mass ?? 1),
-    [0, 1],
-    [from, to],
   );
 }
 

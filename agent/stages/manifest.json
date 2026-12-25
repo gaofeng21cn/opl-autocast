@@ -3,7 +3,6 @@
   "version": "opl-standard-agent-declarative-stage-manifest.v1",
   "target_domain_id": "general_science_video",
   "owner": "general_science_video",
-  "animation_style_registry_ref": "contracts/animation_style_registry.json",
   "progress_first_policy": {
     "semantic_route_decision_owner": "decisive_codex_attempt",
     "stage_transition_materialization_owner": "opl_stage_run_controller",
@@ -551,5 +550,6 @@
         "opl-autocast-assets"
       ]
     }
-  ]
+  ],
+  "engines_root_ref": "runtime/engines"
 }

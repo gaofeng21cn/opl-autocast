@@ -23,7 +23,31 @@ try:
 except ModuleNotFoundError:
     yaml = None  # type: ignore[assignment]
 
+try:
+    from jsonschema import Draft202012Validator as _Draft202012Validator  # type: ignore[import-not-found]
+    HAS_JSONSCHEMA = True
+except Exception:
+    _Draft202012Validator = None  # type: ignore[assignment]
+    HAS_JSONSCHEMA = False
+
+try:
+    from packaging.version import InvalidVersion as _InvalidVer, Version as _PkgVer  # type: ignore[import-not-found]
+    HAS_PACKAGING = True
+except Exception:
+    _InvalidVer = ValueError  # type: ignore[assignment,misc]
+    _PkgVer = None  # type: ignore[assignment]
+    HAS_PACKAGING = False
+
 ENGINE_ROOT = Path(__file__).resolve().parents[3]
+DOMAIN_PACK_SCHEMA_PATH = ENGINE_ROOT / "contracts/domain_pack.schema.json"
+
+
+def validate_domain_pack_schema(doc: dict[str, Any]) -> list[str]:
+    if not (HAS_JSONSCHEMA and _Draft202012Validator is not None and DOMAIN_PACK_SCHEMA_PATH.is_file()):
+        return []
+    schema = json.loads(DOMAIN_PACK_SCHEMA_PATH.read_text(encoding="utf-8"))
+    validator = _Draft202012Validator(schema)
+    return [f"{'.'.join(str(p) for p in e.absolute_path) or '$'}: {e.message}" for e in validator.iter_errors(doc)]
 DEFAULT_PACK_PATH = ENGINE_ROOT / "contracts/default_domain_pack.json"
 
 
@@ -68,6 +92,12 @@ _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 
 
 def _parse_semver_key(name: str) -> tuple[int, int, int, str]:
+    if HAS_PACKAGING and _PkgVer is not None:
+        try:
+            rel = _PkgVer(name.lstrip("vV")).release
+            return (int(rel[0]) if len(rel) > 0 else 0, int(rel[1]) if len(rel) > 1 else 0, int(rel[2]) if len(rel) > 2 else 0, name)
+        except _InvalidVer:
+            pass
     m = _SEMVER_RE.match(name)
     if m:
         return (int(m.group(1)), int(m.group(2)), int(m.group(3)), name)

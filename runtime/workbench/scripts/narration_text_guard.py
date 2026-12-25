@@ -12,6 +12,25 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+try:
+    import ahocorasick as _ahocorasick  # type: ignore[import-not-found]
+    HAS_PYAHOCORASICK = True
+except ImportError:
+    _ahocorasick = None  # type: ignore[assignment]
+    HAS_PYAHOCORASICK = False
+
+
+def build_literal_automaton(terms: list[str] | tuple[str, ...]) -> Any:
+    """Build a fast O(N) Aho-Corasick multi-pattern matcher when `pyahocorasick` is installed."""
+    clean_terms = [t for t in dict.fromkeys(str(x).strip() for x in terms if str(x).strip())]
+    if not clean_terms or not HAS_PYAHOCORASICK or _ahocorasick is None:
+        return None
+    auto = _ahocorasick.Automaton()
+    for idx, term in enumerate(clean_terms):
+        auto.add_word(term, (idx, term))
+    auto.make_automaton()
+    return auto
+
 from chinese_prosody_lexicon import (
     KNOWN_INLINE_LANG_ORPHAN_SET,
     KNOWN_INLINE_LANG_PREFIX_RE,
@@ -117,7 +136,7 @@ def resolve_shared_compliance_pack_path(explicit_path: Path | str | None = None)
         p = Path(explicit_path).expanduser().resolve()
         if p.is_file():
             return p
-    env_p = _os.environ.get("OPL_COMPLIANCE_PACK_PATH", "").strip()
+    env_p = (_os.environ.get("OPL_RULE195_PACK_PATH") or _os.environ.get("OPL_COMPLIANCE_PACK_PATH") or "").strip()
     if env_p:
         p = Path(env_p).expanduser().resolve()
         if p.is_file():

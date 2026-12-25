@@ -239,7 +239,7 @@ def _get_cached_rule195_file_entry(cand: Path) -> tuple[tuple[int, ...], str, st
 
 def _discover_active_rule195_pack(domain_pack: dict[str, Any] | None = None) -> tuple[Path | None, str, str, dict[str, Any]]:
     now_m = time.monotonic()
-    env_p = os.environ.get("OPL_RULE195_PACK_PATH", "").strip()
+    env_p = (os.environ.get("OPL_RULE195_PACK_PATH") or os.environ.get("OPL_COMPLIANCE_PACK_PATH") or "").strip()
     dp_comp = str((domain_pack or {}).get("resolved_compliance_pack_path") or (domain_pack or {}).get("compliance_pack_path") or "").strip()
     cache_key = (env_p, dp_comp)
     with _STAGE_CACHE_LOCK:

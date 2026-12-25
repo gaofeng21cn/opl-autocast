@@ -1062,7 +1062,7 @@ def normalize_visual_shots(score_doc: dict[str, Any], is_pure_en: bool) -> tuple
             **(style if isinstance(style, dict) else {}),
             "styleId": target_style_id,
             "renderer": "canvas2d",
-            "styleProfileRef": "templates/animation/animation_style_registry.json#/styles/papercut_theatre",
+            "styleProfileRef": "runtime/engines/papercut_theatre/engine.manifest.json",
         }
         changed = True
 

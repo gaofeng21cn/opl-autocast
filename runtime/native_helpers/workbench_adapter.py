@@ -30,8 +30,6 @@ TOOLS = {
         "按明确旁白输入和声段生成；自动选择登记的独立声音环境",
     ),
     "audit_pronunciation": ("write", "从当前系列定位具体词的注音覆盖、原音与待听范围；不判断发音通过"),
-    "audit_audio_freshness": ("read_only", "核对源 take、时码、混音、当前渲染和 publish 的 SHA 绑定；不判断发音或完整听感"),
-    "audit_narration_samples": ("read_only", "逐段检查源 take 是否完整包含在原始拼接 PCM 中；不判断发音、语气或最终视频"),
     "audit_paper_captions": ("read_only", "核对批准正文与当前字幕完整性、声段归属和时间窗口；输出独立提案，不批准同期或听感"),
     "audit_text_layout": ("write", "从登记的当前预览定位文字区域越界与遮挡疑点，生成审查裁图；不自动改布局或批准视觉"),
     "audit_label_contract": ("write", "扫描单集代码中未绑定文字安全区的低层调用；生成质量债导航，不阻断制作"),
@@ -40,11 +38,6 @@ TOOLS = {
     "media_backend": ("network_read", "后端解析和按需服务诊断；不生成媒体"),
     "configure_voice": ("write", "显式选择参考声线或 Edge，保留参考音频并重置声线待审"),
     "environment_check": ("read_only", "本地核心、JS 渲染和可选媒体依赖诊断"),
-    "render_series_tts": ("generate", "已审旁白配音与逐段回执"),
-    "render_edge_tts": (
-        "generate",
-        "整篇 Edge 保底旁白、固定参数、响度归一化；听感待审",
-    ),
     "audio_baseline": ("write", "整轨与场景响度检测；不推断情绪通过"),
     "check_animation_assets": (
         "read_only",
@@ -58,22 +51,9 @@ TOOLS = {
         "write",
         "只读汇集当前 Score 声明为待审材料；不写 Score、不推断反应/落定或批准真实动作",
     ),
-    "transcribe_series_whisper": ("write", "ASR 辅助对齐；不覆盖审定医学文字"),
     "build_episode_timelines": ("write", "审定字幕、节拍和制作单"),
-    "queue_h3_shots": ("generate", "显式备选 H3 提交、原任务轮询、官方提示直通"),
-    "render_series_h3": ("generate", "显式备选：按系列调用 H3 镜头队列"),
-    "fetch_h3_receipt": ("download", "按原回执下载精确输出"),
     "build_episode_video": ("write", "旧制作单合成器：字幕、品牌、画布、混音"),
-    "build_series_videos": ("write", "系列或指定单集合成与原动画合同"),
     "qa_series_videos": ("write", "技术 QA 与所选范围联系表"),
-    "build_timeline_review": ("write", "同期画面、PCM、SRT、可选 ASR 联合定位"),
-    "build_controlled_visuals": ("write", "确定性图示素材；仍须解释与视觉准入审查"),
-    "build_handdrawn_pulse_animation": (
-        "write",
-        "手绘脉冲动画素材；不自动认定为合格成片",
-    ),
-    "generate_gentle_bgm": ("write", "确定性无歌词背景音乐"),
-    "package_review": ("write", "原制作单的单集审看包、双平台文案与字节回读"),
     "build_release_packages": ("write", "原正式 final 合同与双平台文案"),
     "build_keyframe_library": ("write", "已审目录校验及 HTML、CSV、缩略图投影"),
     "project_lifecycle": (
@@ -83,7 +63,7 @@ TOOLS = {
 }
 
 
-CANONICAL_TOOLS = {"media_asset_library", "publish_catalog", "animation_lab", "paper_project", "plan_workspace_retention", "project_lifecycle", "shared_node_deps", "render_narration", "render_series_tts", "configure_voice", "environment_check", "render_javascript_animation", "audit_pronunciation", "audit_audio_freshness", "audit_narration_samples", "audit_paper_captions", "audit_text_layout", "audit_label_contract", "build_no_music_mix", "resolve_motion_audit"}
+CANONICAL_TOOLS = {"media_asset_library", "publish_catalog", "animation_lab", "paper_project", "plan_workspace_retention", "project_lifecycle", "shared_node_deps", "render_narration", "configure_voice", "environment_check", "render_javascript_animation", "audit_pronunciation", "audit_paper_captions", "audit_text_layout", "audit_label_contract", "build_no_music_mix", "resolve_motion_audit"}
 
 
 def resolve_tool(root: Path, name: str, bundled=False) -> tuple[Path, Path]:

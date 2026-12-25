@@ -19,8 +19,6 @@ path = "src/bin/opl-artifactd.rs"
 
 [features]
 default = []
-# Optional Stage 3B GPU compute-shader exploration (Vello + wgpu).
-native-vello = ["dep:vello", "dep:wgpu", "dep:pollster"]
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
@@ -36,10 +34,6 @@ tar = "0.4"
 tokio = { version = "1.45", features = ["full"] }
 uuid = { version = "1.16", features = ["v4"] }
 
-# Optional Stage 3B dependencies (only resolved with --features native-vello)
-pollster = { version = "0.4", optional = true }
-vello = { version = "0.5", optional = true }
-wgpu = { version = "24.0", optional = true }
 
 [profile.release]
 opt-level = 3
