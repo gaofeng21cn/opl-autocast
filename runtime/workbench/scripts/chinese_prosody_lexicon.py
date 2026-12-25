@@ -76,13 +76,50 @@ def load_broken_comma_lexicon() -> dict[str, str]:
 
 
 def heal_tts_broken_commas(text: str) -> str:
-    """Single-pass O(N) broken-comma healing from `data/chinese_prosody_broken_commas.json`."""
+    """Context-disambiguated O(N) broken-comma healing from `data/chinese_prosody_broken_commas.json`.
+
+    Verifies via `_segment_cjk_run` that merging `A，B -> AB` forms an actual lexical token `AB`
+    in surrounding CJK context rather than falsely fusing `...莫来石` + `像交叉...` into `石像`.
+    """
     if not text or "，" not in text:
         return text
     mapping = load_broken_comma_lexicon()
     if not mapping or _BROKEN_COMMA_UNION_RX is None:
         return text
-    return _BROKEN_COMMA_UNION_RX.sub(lambda m: mapping.get(m.group(0), m.group(0)), text)
+
+    def _replace_if_lexical(m: re.Match[str]) -> str:
+        raw = m.group(0)
+        merged = mapping.get(raw)
+        if not merged or "，" not in raw:
+            return raw
+        left_part, right_part = raw.split("，", 1)
+        s_idx, e_idx = m.start(), m.end()
+        # Expand surrounding maximal CJK run on both sides of the match
+        l_cur = s_idx
+        while l_cur > 0 and "\u4e00" <= text[l_cur - 1] <= "\u9fff":
+            l_cur -= 1
+        r_cur = e_idx
+        while r_cur < len(text) and "\u4e00" <= text[r_cur] <= "\u9fff":
+            r_cur += 1
+        prefix_cjk = text[l_cur:s_idx]
+        suffix_cjk = text[e_idx:r_cur]
+        if not prefix_cjk and not suffix_cjk:
+            return merged
+        combined = prefix_cjk + merged + suffix_cjk
+        target_start = len(prefix_cjk)
+        target_end = target_start + len(merged)
+        pos = 0
+        for tok in _segment_cjk_run(combined, set()):
+            t_end = pos + len(tok)
+            if pos == target_start and t_end == target_end:
+                return merged
+            # Also allow when `merged` is an exact prefix/suffix inside a longer known compound (e.g. 高，血压 -> 高血压)
+            if pos <= target_start and t_end >= target_end and len(merged) >= 3:
+                return merged
+            pos = t_end
+        return raw
+
+    return _BROKEN_COMMA_UNION_RX.sub(_replace_if_lexical, text)
 
 
 def infer_voxcpm_pinyin(word: str) -> str | None:

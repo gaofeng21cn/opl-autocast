@@ -43,8 +43,12 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 function loadPlaywright() {
   const home = process.env.HOME || process.env.USERPROFILE || "";
+  const cfgPre = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
   const cands = [
     process.env.OPL_PLAYWRIGHT_PATH || "",
+    cfgPre.workbench_playwright_path || "",
+    process.env.OPL_AUTOCAST_PLAYWRIGHT_ROOT ? path.join(process.env.OPL_AUTOCAST_PLAYWRIGHT_ROOT, "node_modules/playwright") : "",
+    home ? path.join(home, "workspace/opl-autocast/runtime/workbench/node_modules/playwright") : "",
     home ? path.join(home, "node_modules/playwright") : "",
     path.resolve(process.cwd(), "node_modules/playwright"),
     "playwright",
@@ -250,6 +254,7 @@ def render_bili_editorial_segment(spec: dict[str, Any], *, node_bin: str = "/opt
                         "height": 720,
                         "timescale": int(spec.get("timescale") or 15360),
                         "jpeg_quality": float(spec.get("jpeg_quality") or 0.92),
+                        "workbench_playwright_path": str((SCRIPT_DIR.parent / "node_modules" / "playwright").resolve()),
                     },
                     ensure_ascii=False,
                 ),

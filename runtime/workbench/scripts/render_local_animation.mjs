@@ -149,8 +149,17 @@ try {
     config: { fps, width, height, engine: 'playwright' },
   });
   if (config.receipt_output) {
-    await fs.mkdir(path.dirname(path.resolve(config.receipt_output)), { recursive: true });
-    await fs.writeFile(path.resolve(config.receipt_output), JSON.stringify(runtimeReceipt, null, 2) + '\n');
+    const receiptAbs = path.resolve(config.receipt_output);
+    await fs.mkdir(path.dirname(receiptAbs), { recursive: true });
+    const tmpReceipt = `${receiptAbs}.${process.pid}.${Date.now()}.tmp`;
+    const fh = await fs.open(tmpReceipt, 'w');
+    try {
+      await fh.writeFile(JSON.stringify(runtimeReceipt, null, 2) + '\n', 'utf8');
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await fs.rename(tmpReceipt, receiptAbs);
   }
   console.log(JSON.stringify({ ok: true, output: outAbs, frames: totalFrames, render_engine: 'playwright' }));
 } finally {
