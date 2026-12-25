@@ -2803,11 +2803,12 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
             used_headings,
             used_tags,
         )
-        cam_mode, cam_expr = CAMERA_CYCLE[idx % len(CAMERA_CYCLE)]
-        blocking = BLOCKING_CYCLE[idx % len(BLOCKING_CYCLE)]
+        ep_div_seed = int(hashlib.md5(f"{ep_slug}:{ep_title}".encode("utf-8")).hexdigest()[:6], 16)
+        cam_mode, cam_expr = CAMERA_CYCLE[(idx + ep_div_seed) % len(CAMERA_CYCLE)]
+        blocking = BLOCKING_CYCLE[(idx + ep_div_seed) % len(BLOCKING_CYCLE)]
         if len(shots) <= 5:
             short_blockings = ["left_walk_in", "offstage", "right_walk_in", "desk_left", "center_left_inspect"]
-            blocking = short_blockings[idx % len(short_blockings)]
+            blocking = short_blockings[(idx + ep_div_seed) % len(short_blockings)]
         if active_dossier:
             prior_offstage = sum(1 for s_prev in storyboard_shots if s_prev.get("host_blocking") == "offstage")
             min_offstage = max(1, int(math.floor(len(shots) * 0.20)))
@@ -2819,7 +2820,7 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
             theme_name = "warm_desk"
             cam_mode, cam_expr = ("push_in", 'cameraPushIn({ x: 668, y: 306 }, 1.07, { startAt: 0.16 })')
         else:
-            theme_name, _ = BACKDROP_THEMES[idx % len(BACKDROP_THEMES)]
+            theme_name, _ = BACKDROP_THEMES[(idx + ep_div_seed) % len(BACKDROP_THEMES)]
         backdrop_ts, is_dark = _render_backdrop_ts(theme_name, is_medical)
         is_offstage = blocking == "offstage"
 

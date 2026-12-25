@@ -1300,6 +1300,17 @@ def materialize_stage(
             if bool(spec_doc.get("render_editorial_cover")):
                 import compose_episode_cover as _cec
                 if _cec.Image is not None:
+                    sibling_covers: list[Path] = []
+                    if artifact_root is not None:
+                        parts_cov = episode_key.split(":") if ":" in episode_key else [
+                            str(spec_doc.get("owner_account_id") or "standalone"),
+                            str(spec_doc.get("series_id") or "default_series"),
+                            str(spec_doc.get("item_id") or "01_episode"),
+                        ]
+                        if len(parts_cov) >= 2:
+                            s_dir = Path(artifact_root) / "accounts" / parts_cov[0] / parts_cov[1]
+                            if s_dir.is_dir():
+                                sibling_covers = sorted(s_dir.glob("*/封面.jpg"))[:24]
                     _cec.compose_episode_cover(
                         series_id=str(spec_doc.get("series_id") or "series_s01"),
                         episode_id=str(spec_doc.get("item_id") or "01_ep"),
@@ -1309,6 +1320,7 @@ def materialize_stage(
                         full_title=str(spec_doc.get("title") or ""),
                         out_jpg=out_path,
                         domain_pack=domain_pack,
+                        avoid_cover_paths=sibling_covers or None,
                     )
                 else:
                     _atomic_write_bytes(out_path, _synthesize_deterministic_std24_jpeg(1440, 1080, observed_digest))

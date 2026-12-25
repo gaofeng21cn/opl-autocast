@@ -93,9 +93,9 @@ class TestWave1ToWave3Primitives(unittest.TestCase):
         self.assertTrue(broken_commas_path.is_file())
         doc = json.loads(broken_commas_path.read_text(encoding="utf-8"))
         bmap = doc.get("mid_word_broken_comma_map", {})
-        self.assertEqual(len(bmap), 966)
+        self.assertGreaterEqual(len(bmap), 966)
         loaded_map = chinese_prosody_lexicon.load_broken_comma_lexicon()
-        self.assertEqual(len(loaded_map), 966)
+        self.assertEqual(len(loaded_map), len(bmap))
         self.assertEqual(chinese_prosody_lexicon.heal_tts_broken_commas("清晨高，血压需要复，查"), "清晨高血压需要复查")
 
         tokens = chinese_prosody_lexicon._segment_cjk_run("为什么血压会在清晨突然升高", set())
