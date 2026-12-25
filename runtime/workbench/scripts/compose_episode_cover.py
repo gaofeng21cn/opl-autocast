@@ -38,7 +38,9 @@ except ModuleNotFoundError:
     ImageFilter = None  # type: ignore[assignment]
     ImageFont = None  # type: ignore[assignment]
 
-COVER_EDITION = "2026-12-22-editorial-v4-4x3"
+LEGACY_COVER_EDITION_V4 = "2026-12-22-editorial-v4-4x3"
+COVER_EDITION = "2026-12-25-editorial-v5-diverse-4x3"
+SUPPORTED_COVER_EDITIONS: frozenset[str] = frozenset({LEGACY_COVER_EDITION_V4, COVER_EDITION})
 COVER_WIDTH = 1440
 COVER_HEIGHT = 1080
 REQUIRED_COVER_DIMENSIONS: tuple[int, int] = (COVER_WIDTH, COVER_HEIGHT)
@@ -164,7 +166,7 @@ def has_verified_locked_cover(doc: dict[str, Any] | None) -> bool:
     """Verify content-addressed 4:3 editorial cover binding in `bundle.json` metadata."""
     if not isinstance(doc, dict):
         return False
-    if str(doc.get("cover_edition") or "").strip() != COVER_EDITION:
+    if str(doc.get("cover_edition") or "").strip() not in SUPPORTED_COVER_EDITIONS:
         return False
     files_obj = doc.get("files") if isinstance(doc.get("files"), dict) else {}
     f_csha = str(((files_obj.get("封面.jpg") or {}).get("sha256")) or "").strip().lower()
@@ -432,6 +434,277 @@ def prepare_diecut_sticker(img_path: Path, max_box: int) -> Any:
     return canvas
 
 
+def compute_cover_dhash(img_or_path: Any) -> int:
+    """Compute 64-bit grayscale difference hash (9x8) using Pillow only."""
+    if Image is None:
+        raise RuntimeError("Pillow is required for compute_cover_dhash")
+    if isinstance(img_or_path, (str, Path)):
+        with Image.open(img_or_path) as im:
+            gray = im.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+            px = list(gray.tobytes())
+    else:
+        gray = img_or_path.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+        px = list(gray.tobytes())
+    bits = 0
+    for y in range(8):
+        row = y * 9
+        for x in range(8):
+            bits = (bits << 1) | (1 if px[row + x + 1] > px[row + x] else 0)
+    return bits
+
+
+def dhash_hamming(a: int, b: int) -> int:
+    return (int(a) ^ int(b)).bit_count()
+
+
+def compute_cover_rgb_vec(img_or_path: Any) -> list[float]:
+    """Compute normalized 32x24 RGB vector for cosine similarity checks."""
+    if Image is None:
+        raise RuntimeError("Pillow is required for compute_cover_rgb_vec")
+    if isinstance(img_or_path, (str, Path)):
+        with Image.open(img_or_path) as im:
+            rgb = im.convert("RGB").resize((32, 24), Image.Resampling.BILINEAR)
+            raw = rgb.tobytes()
+    else:
+        rgb = img_or_path.convert("RGB").resize((32, 24), Image.Resampling.BILINEAR)
+        raw = rgb.tobytes()
+    norm = sum(b * b for b in raw) ** 0.5
+    if norm <= 1e-9:
+        return [0.0] * len(raw)
+    return [b / norm for b in raw]
+
+
+def cosine_similarity(a: list[float], b: list[float]) -> float:
+    return float(sum(x * y for x, y in zip(a, b)))
+
+
+def audit_cover_visual_uniqueness(
+    cover_path: Path | str,
+    peer_cover_paths: list[Path | str],
+    *,
+    min_dhash_dist: int = 16,
+    max_cos_sim: float = 0.90,
+) -> dict[str, Any]:
+    """Measure perceptual dHash distance and RGB cosine similarity against peer covers."""
+    cp = Path(cover_path)
+    dh = compute_cover_dhash(cp)
+    vec = compute_cover_rgb_vec(cp)
+    min_dist = 64
+    max_cos = 0.0
+    closest_peer = ""
+    peer_count = 0
+    for pp_raw in peer_cover_paths:
+        pp = Path(pp_raw)
+        try:
+            if not pp.is_file() or pp.resolve() == cp.resolve():
+                continue
+        except OSError:
+            continue
+        peer_count += 1
+        pdh = compute_cover_dhash(pp)
+        pvec = compute_cover_rgb_vec(pp)
+        dist = dhash_hamming(dh, pdh)
+        cos = cosine_similarity(vec, pvec)
+        if dist < min_dist:
+            min_dist = dist
+            closest_peer = str(pp)
+        if cos > max_cos:
+            max_cos = cos
+    ok = peer_count == 0 or (min_dist >= min_dhash_dist and max_cos < max_cos_sim)
+    return {
+        "ok": ok,
+        "peer_count": peer_count,
+        "min_dhash_dist": min_dist if peer_count > 0 else 64,
+        "max_cos_sim": round(max_cos, 4) if peer_count > 0 else 0.0,
+        "closest_peer": closest_peer,
+    }
+
+
+def _render_cover_canvas(
+    *,
+    layout_mode: int,
+    palette: tuple[str, str, str, str, str, str, str, bool],
+    sig: str,
+    s_short: str,
+    ep_badge: str,
+    hook_raw: str,
+    sub_clean: str,
+    valid_cutouts: list[Path],
+    sticker_cache: dict[tuple[str, int], Any] | None = None,
+) -> tuple[Any, list[str], list[str], str]:
+    W, H = COVER_WIDTH, COVER_HEIGHT
+    bg_hex, card_hex, acc_hex, fg_hex, sub_hex, pill_bg_hex, pill_fg_hex, is_dark = palette
+    lm = layout_mode % 6
+    base = Image.new("RGBA", (W, H), _hex_rgba(bg_hex))
+    draw = ImageDraw.Draw(base, "RGBA")
+
+    def _get_sticker(p: Path, max_box: int) -> Any:
+        key = (str(p), max_box)
+        if sticker_cache is not None and key in sticker_cache:
+            return sticker_cache[key]
+        st = prepare_diecut_sticker(p, max_box)
+        if sticker_cache is not None:
+            sticker_cache[key] = st
+        return st
+
+    # Six structurally orthogonal compositions to prevent template-hash clustering
+    use_corner_brackets = lm in (0, 1)
+    pill_y = 196
+    sig_xy = (112, H - 132)
+    head_max_lines = 2
+    ill_scale = 486
+    sec_scale = 268
+    is_horizontal_split = lm in (3, 5)
+
+    if lm == 0:
+        draw.rounded_rectangle((52, 52, W - 52, H - 52), radius=34, fill=_hex_rgba(card_hex, 152), outline=_hex_rgba(acc_hex, 100), width=2)
+        draw.ellipse((800, 212, 1344, 756), fill=_hex_rgba(bg_hex, 218), outline=_hex_rgba(acc_hex, 150), width=3)
+        draw.ellipse((830, 242, 1314, 726), outline=_hex_rgba(acc_hex, 70), width=2)
+        text_x, max_text_w, hero_cx, hero_cy = 112, 640, 1072, 496
+        ill_min_x, ill_max_x = 790, W - 64
+        sig_xy = (112, H - 132)
+    elif lm == 1:
+        draw.rounded_rectangle((52, 52, W - 52, H - 52), radius=34, fill=_hex_rgba(card_hex, 156), outline=_hex_rgba(acc_hex, 100), width=2)
+        draw.rounded_rectangle((92, 148, 612, 932), radius=240, fill=_hex_rgba(bg_hex, 226), outline=_hex_rgba(acc_hex, 158), width=3)
+        text_x, max_text_w, hero_cx, hero_cy = 672, 656, 352, 540
+        ill_min_x, ill_max_x = 76, 628
+        sig_xy = (672, H - 132)
+    elif lm == 2:
+        # Full-bleed 50/50 vertical dual-tone split (no outer rounded border, no corner L-brackets)
+        draw.rectangle((0, 0, 740, H), fill=_hex_rgba(pill_bg_hex if not is_dark else card_hex, 255))
+        draw.rectangle((740, 0, W, H), fill=_hex_rgba(bg_hex if not is_dark else "#F4EFE4", 255))
+        draw.rectangle((734, 0, 746, H), fill=_hex_rgba(acc_hex, 255))
+        text_x, max_text_w, hero_cx, hero_cy = 84, 592, 1090, 540
+        ill_min_x, ill_max_x = 770, W - 40
+        pill_y = 164
+        sig_xy = (84, H - 110)
+        if not is_dark:
+            fg_hex, sub_hex, pill_bg_hex, pill_fg_hex, is_dark = "#FFFDF8", "#E6D9CE", "#FFF6E6", "#1C2A2B", True
+    elif lm == 3:
+        # Top headline header band + bottom large centered hero illustration on contrasting deck
+        draw.rectangle((0, 0, W, 446), fill=_hex_rgba(bg_hex, 255))
+        draw.rectangle((0, 446, W, H), fill=_hex_rgba("#F5EFE2" if is_dark else "#1C2D36", 255))
+        draw.rectangle((0, 440, W, 454), fill=_hex_rgba(acc_hex, 255))
+        text_x, max_text_w, hero_cx, hero_cy = 104, W - 208, W // 2, 748
+        ill_min_x, ill_max_x = 180, W - 180
+        pill_y = 68
+        ill_scale = 450
+        sec_scale = 250
+        sig_xy = (W - 430, 82)
+    elif lm == 4:
+        # Editorial magazine card: bold left vertical stripe + asymmetric right-bleed hero
+        draw.rectangle((0, 0, W, H), fill=_hex_rgba(card_hex, 255))
+        draw.rectangle((0, 0, 44, H), fill=_hex_rgba(acc_hex, 255))
+        draw.polygon([(830, 0), (W, 0), (W, H), (690, H)], fill=_hex_rgba(pill_bg_hex if not is_dark else bg_hex, 255))
+        draw.line([(830, 0), (690, H)], fill=_hex_rgba(acc_hex, 210), width=6)
+        text_x, max_text_w, hero_cx, hero_cy = 98, 598, 1082, 540
+        ill_min_x, ill_max_x = 740, W - 28
+        pill_y = 148
+        sig_xy = (98, H - 104)
+    else:
+        # Top full-width visual showcase + bottom high-contrast title footer bar
+        draw.rectangle((0, 0, W, 628), fill=_hex_rgba("#F6F0E4" if is_dark else "#1A2E38", 255))
+        draw.rectangle((0, 628, W, H), fill=_hex_rgba(bg_hex, 255))
+        draw.rectangle((0, 622, W, 636), fill=_hex_rgba(acc_hex, 255))
+        text_x, max_text_w, hero_cx, hero_cy = 104, W - 208, W // 2, 326
+        ill_min_x, ill_max_x = 200, W - 200
+        pill_y = 668
+        ill_scale = 440
+        sec_scale = 250
+        sig_xy = (W - 430, H - 82)
+
+    if use_corner_brackets:
+        for cx, cy, dx, dy in ((82, 82, 1, 1), (W - 82, 82, -1, 1), (82, H - 82, 1, -1), (W - 82, H - 82, -1, -1)):
+            draw.line([(cx, cy), (cx + dx * 28, cy)], fill=_hex_rgba(acc_hex, 155), width=3)
+            draw.line([(cx, cy), (cx, cy + dy * 28)], fill=_hex_rgba(acc_hex, 155), width=3)
+
+    if valid_cutouts:
+        if len(valid_cutouts) >= 2:
+            sec = _get_sticker(valid_cutouts[1], sec_scale).rotate(8 if lm % 2 == 0 else -8, expand=True, resample=Image.Resampling.BICUBIC)
+            if is_horizontal_split:
+                sx = max(ill_min_x, min(ill_max_x - sec.width, hero_cx + 250 - sec.width // 2))
+                sy = max(48 if lm == 5 else 470, min(H - sec.height - 32, hero_cy - 36 - sec.height // 2))
+            else:
+                sx = max(ill_min_x, min(ill_max_x - sec.width, hero_cx + (126 if lm != 1 else -122) - sec.width // 2))
+                sy = max(72, hero_cy - 176 - sec.height // 2)
+            base.alpha_composite(sec, (sx, sy))
+        main_st = _get_sticker(valid_cutouts[0], ill_scale)
+        mx = max(ill_min_x, min(ill_max_x - main_st.width, hero_cx - main_st.width // 2))
+        if lm == 3:
+            my = max(468, min(H - main_st.height - 30, hero_cy - main_st.height // 2))
+        elif lm == 5:
+            my = max(36, min(604 - main_st.height, hero_cy - main_st.height // 2))
+        else:
+            my = max(72, min(H - main_st.height - 72, hero_cy - main_st.height // 2 + 8))
+        base.alpha_composite(main_st, (mx, my))
+    else:
+        if lm == 2:
+            draw.polygon([(hero_cx, hero_cy - 180), (hero_cx + 170, hero_cy + 140), (hero_cx - 170, hero_cy + 140)], fill=_hex_rgba(acc_hex, 210), outline=_hex_rgba(fg_hex, 180), width=4)
+        elif lm == 3:
+            draw.rounded_rectangle((hero_cx - 260, hero_cy - 140, hero_cx + 260, hero_cy + 140), radius=36, fill=_hex_rgba(acc_hex, 224))
+            draw.ellipse((hero_cx - 110, hero_cy - 110, hero_cx + 110, hero_cy + 110), fill=_hex_rgba(bg_hex, 240))
+        elif lm == 4:
+            draw.rectangle((hero_cx - 140, hero_cy - 180, hero_cx + 140, hero_cy + 180), fill=_hex_rgba(acc_hex, 220), outline=_hex_rgba(card_hex, 220), width=6)
+        elif lm == 5:
+            draw.ellipse((hero_cx - 190, hero_cy - 190, hero_cx + 190, hero_cy + 190), fill=_hex_rgba(pill_bg_hex, 232))
+            draw.rounded_rectangle((hero_cx - 280, hero_cy - 60, hero_cx + 280, hero_cy + 60), radius=24, fill=_hex_rgba(acc_hex, 228))
+        else:
+            draw.ellipse((hero_cx - 170, hero_cy - 170, hero_cx + 170, hero_cy + 170), fill=_hex_rgba(acc_hex, 44), outline=_hex_rgba(acc_hex, 196), width=4)
+            draw.rounded_rectangle((hero_cx - 112, hero_cy - 132, hero_cx + 112, hero_cy + 132), radius=24, fill=_hex_rgba(pill_bg_hex, 232), outline=(250, 244, 232, 245), width=5)
+
+    draw = ImageDraw.Draw(base, "RGBA")
+    pill_text = f"{s_short} · {ep_badge}"
+    f_pill = _load_font(28 if is_horizontal_split else 30, serif=False)
+    pb = draw.textbbox((0, 0), pill_text, font=f_pill)
+    pw, ph = pb[2] - pb[0] + 44, pb[3] - pb[1] + 20
+    draw.rounded_rectangle((text_x, pill_y, text_x + pw, pill_y + ph), radius=14, fill=_hex_rgba(pill_bg_hex, 255))
+    draw.text((text_x + 22, pill_y + 10 - pb[1]), pill_text, font=f_pill, fill=_hex_rgba(pill_fg_hex, 255))
+
+    h_lines = [hook_raw] if is_horizontal_split and len(hook_raw) <= 18 else split_chinese_two_lines_smart(hook_raw)
+    if len(h_lines) > head_max_lines:
+        h_lines = h_lines[:head_max_lines]
+
+    h_font_size = 70 if is_horizontal_split else 78
+    f_head = _load_font(h_font_size, serif=lm in (0, 2, 4))
+    while h_font_size > 42:
+        f_head = _load_font(h_font_size, serif=lm in (0, 2, 4))
+        widest = max((draw.textbbox((0, 0), ln, font=f_head)[2] - draw.textbbox((0, 0), ln, font=f_head)[0]) for ln in h_lines)
+        if widest <= max_text_w:
+            break
+        h_font_size -= 3
+
+    cur_y = pill_y + ph + (28 if is_horizontal_split else 44)
+    for ln in h_lines:
+        if is_dark:
+            draw.text((text_x + 2, cur_y + 3), ln, font=f_head, fill=(0, 0, 0, 130))
+        draw.text((text_x, cur_y), ln, font=f_head, fill=_hex_rgba(fg_hex, 255))
+        cur_y += int(h_font_size * (1.24 if is_horizontal_split else 1.34))
+
+    if not is_horizontal_split:
+        cur_y += 20
+        draw.rounded_rectangle((text_x, cur_y, text_x + 116, cur_y + 6), radius=3, fill=_hex_rgba(acc_hex, 238))
+        cur_y += 32
+
+    if sub_clean and sub_clean != hook_raw:
+        f_sub = _load_font(29 if is_horizontal_split else 33, serif=False)
+        sub_lines = [sub_clean[:34]] if is_horizontal_split else split_chinese_two_lines_smart(sub_clean[:24])
+        for sln in sub_lines[: (1 if is_horizontal_split else 2)]:
+            draw.text((text_x, cur_y + (8 if is_horizontal_split else 0)), sln, font=f_sub, fill=_hex_rgba(sub_hex, 246))
+            cur_y += 44 if is_horizontal_split else 48
+    else:
+        sub_lines = []
+
+    f_sig = _load_font(24 if is_horizontal_split else 26, serif=False)
+    sig_fill = _hex_rgba(acc_hex if is_dark else sub_hex, 224)
+    if is_horizontal_split:
+        sb = draw.textbbox((0, 0), sig, font=f_sig)
+        draw.text((W - 104 - (sb[2] - sb[0]), sig_xy[1]), sig, font=f_sig, fill=sig_fill)
+    else:
+        draw.text(sig_xy, sig, font=f_sig, fill=sig_fill)
+
+    return base, h_lines, sub_lines, pill_text
+
+
 def compose_episode_cover(
     *,
     series_id: str,
@@ -445,8 +718,13 @@ def compose_episode_cover(
     domain_pack: str | Path | dict[str, Any] | None = None,
     account_signature: str | None = None,
     cutout_paths: list[Path | str] | None = None,
+    avoid_cover_paths: list[Path | str] | None = None,
+    layout_override: int | None = None,
+    palette_override: int | None = None,
+    min_dhash_dist: int = 16,
+    max_cos_sim: float = 0.90,
 ) -> dict[str, Any]:
-    """Render native `1440x1080` (`4:3`) 2.5D papercut cover poster parameterized by `DomainPack`."""
+    """Render native `1440x1080` (`4:3`) 2.5D papercut cover poster with 6 orthogonal layouts & perceptual dedup."""
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow is required for compose_episode_cover")
 
@@ -457,104 +735,90 @@ def compose_episode_cover(
     is_en = "_en_" in series_id or series_id.endswith("_en_s01") or episode_id.endswith("_en") or "英文" in series_title
     palette_bank = CLINICAL_PALETTES if is_clinical else EDITORIAL_PALETTES
 
-    s_hash = int(hashlib.md5(f"{pack.get('id')}:{series_id}".encode("utf-8")).hexdigest()[:6], 16)
-    pal_idx = (s_hash + ep_num * 3) % len(palette_bank)
-    bg_hex, card_hex, acc_hex, fg_hex, sub_hex, pill_bg_hex, pill_fg_hex, is_dark = palette_bank[pal_idx]
-    layout_mode = (s_hash + ep_num) % 3
+    s_hash = int(hashlib.md5(f"{pack.get('id')}:{series_id}:{episode_id}".encode("utf-8")).hexdigest()[:6], 16)
+    base_pal_idx = palette_override % len(palette_bank) if palette_override is not None else (s_hash + ep_num * 3) % len(palette_bank)
+    base_layout = layout_override % 6 if layout_override is not None else (s_hash + ep_num) % 6
 
     sig = account_signature or (
         str(cover_theme.get("bilingual_signature") or cover_theme.get("default_signature") or "OPL AutoCast")
         if is_en
         else str(cover_theme.get("default_signature") or "OPL AutoCast · 立体剪纸剧场")
     )
-
-    W, H = COVER_WIDTH, COVER_HEIGHT
-    base = Image.new("RGBA", (W, H), _hex_rgba(bg_hex))
-    draw = ImageDraw.Draw(base, "RGBA")
-
-    if layout_mode == 0:
-        draw.rounded_rectangle((52, 52, W - 52, H - 52), radius=34, fill=_hex_rgba(card_hex, 152), outline=_hex_rgba(acc_hex, 100), width=2)
-        draw.ellipse((800, 212, 1344, 756), fill=_hex_rgba(bg_hex, 218), outline=_hex_rgba(acc_hex, 150), width=3)
-        draw.ellipse((830, 242, 1314, 726), outline=_hex_rgba(acc_hex, 70), width=2)
-        text_x, max_text_w, hero_cx, hero_cy = 112, 640, 1072, 496
-        ill_min_x, ill_max_x = 790, W - 64
-    elif layout_mode == 1:
-        draw.rounded_rectangle((52, 52, W - 52, H - 52), radius=34, fill=_hex_rgba(card_hex, 156), outline=_hex_rgba(acc_hex, 100), width=2)
-        draw.rounded_rectangle((92, 148, 612, 932), radius=240, fill=_hex_rgba(bg_hex, 226), outline=_hex_rgba(acc_hex, 158), width=3)
-        text_x, max_text_w, hero_cx, hero_cy = 672, 656, 352, 540
-        ill_min_x, ill_max_x = 76, 628
-    else:
-        draw.rounded_rectangle((52, 52, W - 52, H - 52), radius=34, fill=_hex_rgba(bg_hex, 255), outline=_hex_rgba(acc_hex, 112), width=2)
-        draw.rounded_rectangle((804, 76, W - 72, H - 76), radius=26, fill=_hex_rgba(card_hex, 255), outline=_hex_rgba(acc_hex, 142), width=2)
-        text_x, max_text_w, hero_cx, hero_cy = 108, 648, 1086, 532
-        ill_min_x, ill_max_x = 800, W - 68
-
-    for cx, cy, dx, dy in ((82, 82, 1, 1), (W - 82, 82, -1, 1), (82, H - 82, 1, -1), (W - 82, H - 82, -1, -1)):
-        draw.line([(cx, cy), (cx + dx * 28, cy)], fill=_hex_rgba(acc_hex, 155), width=3)
-        draw.line([(cx, cy), (cx, cy + dy * 28)], fill=_hex_rgba(acc_hex, 155), width=3)
-
-    valid_cutouts = [Path(p) for p in (cutout_paths or []) if Path(p).is_file()]
-    if valid_cutouts:
-        if len(valid_cutouts) >= 2:
-            sec = prepare_diecut_sticker(valid_cutouts[1], 268).rotate(7 if layout_mode != 1 else -7, expand=True, resample=Image.Resampling.BICUBIC)
-            sx = max(ill_min_x, min(ill_max_x - sec.width, hero_cx + (126 if layout_mode != 1 else -122) - sec.width // 2))
-            base.alpha_composite(sec, (sx, max(82, hero_cy - 176 - sec.height // 2)))
-        main_st = prepare_diecut_sticker(valid_cutouts[0], 486)
-        mx = max(ill_min_x, min(ill_max_x - main_st.width, hero_cx - main_st.width // 2))
-        my = max(84, min(H - main_st.height - 84, hero_cy - main_st.height // 2 + 8))
-        base.alpha_composite(main_st, (mx, my))
-    else:
-        # Procedural layered papercut emblem when standalone run has no external asset pack staged
-        draw.ellipse((hero_cx - 170, hero_cy - 170, hero_cx + 170, hero_cy + 170), fill=_hex_rgba(acc_hex, 44), outline=_hex_rgba(acc_hex, 196), width=4)
-        draw.rounded_rectangle((hero_cx - 112, hero_cy - 132, hero_cx + 112, hero_cy + 132), radius=24, fill=_hex_rgba(pill_bg_hex, 232), outline=(250, 244, 232, 245), width=5)
-
-    draw = ImageDraw.Draw(base, "RGBA")
     s_short = clean_series_short(series_title or series_id)
     ep_badge = f"EN 第 {ep_num:02d} 集" if is_en else f"第 {ep_num:02d} 集"
-    pill_text = f"{s_short} · {ep_badge}"
-    f_pill = _load_font(30, serif=False)
-    pb = draw.textbbox((0, 0), pill_text, font=f_pill)
-    pw, ph = pb[2] - pb[0] + 44, pb[3] - pb[1] + 22
-    pill_y = 196
-    draw.rounded_rectangle((text_x, pill_y, text_x + pw, pill_y + ph), radius=14, fill=_hex_rgba(pill_bg_hex, 255))
-    draw.text((text_x + 22, pill_y + 10 - pb[1]), pill_text, font=f_pill, fill=_hex_rgba(pill_fg_hex, 255))
-
     hook_raw = (xhs_title or full_title or episode_id or "核心拆解").strip()
     hook_raw = re.sub(r"^\d{1,2}[_\-\s·：:]+", "", hook_raw).strip("。.,，；;！!")
-    h_lines = split_chinese_two_lines_smart(hook_raw)
-
-    h_font_size = 78
-    f_head = _load_font(h_font_size, serif=True)
-    while h_font_size > 46:
-        f_head = _load_font(h_font_size, serif=True)
-        widest = max((draw.textbbox((0, 0), ln, font=f_head)[2] - draw.textbbox((0, 0), ln, font=f_head)[0]) for ln in h_lines)
-        if widest <= max_text_w:
-            break
-        h_font_size -= 3
-
-    cur_y = pill_y + ph + 44
-    for ln in h_lines:
-        if is_dark:
-            draw.text((text_x + 2, cur_y + 3), ln, font=f_head, fill=(0, 0, 0, 130))
-        draw.text((text_x, cur_y), ln, font=f_head, fill=_hex_rgba(fg_hex, 255))
-        cur_y += int(h_font_size * 1.34)
-
-    cur_y += 20
-    draw.rounded_rectangle((text_x, cur_y, text_x + 116, cur_y + 6), radius=3, fill=_hex_rgba(acc_hex, 238))
-    cur_y += 32
-
     sub_clean = (subtitle_text or full_title or "").strip()
-    if sub_clean and sub_clean != hook_raw:
-        f_sub = _load_font(33, serif=False)
-        sub_lines = split_chinese_two_lines_smart(sub_clean[:24])
-        for sln in sub_lines:
-            draw.text((text_x, cur_y), sln, font=f_sub, fill=_hex_rgba(sub_hex, 246))
-            cur_y += 48
-    else:
-        sub_lines = []
+    valid_cutouts = [Path(p) for p in (cutout_paths or []) if Path(p).is_file()]
 
-    f_sig = _load_font(26, serif=False)
-    draw.text((text_x, H - 132), sig, font=f_sig, fill=_hex_rgba(acc_hex if is_dark else sub_hex, 218))
+    peer_hashes: list[tuple[str, int, list[float]]] = []
+    if avoid_cover_paths:
+        for pp_raw in avoid_cover_paths:
+            pp = Path(pp_raw)
+            try:
+                if not pp.is_file() or (out_p.exists() and pp.resolve() == out_p.resolve()):
+                    continue
+                peer_hashes.append((str(pp), compute_cover_dhash(pp), compute_cover_rgb_vec(pp)))
+            except OSError:
+                continue
+
+    candidates: list[tuple[int, int]] = []
+    if layout_override is not None and palette_override is not None:
+        candidates.append((base_layout, base_pal_idx))
+    elif peer_hashes:
+        # Cycle through all 6 orthogonal layouts first, then rotate contrasting palettes (up to 24 tries)
+        seen_pairs: set[tuple[int, int]] = set()
+        for round_i in range(4):
+            for l_off in range(6):
+                lm = (base_layout + l_off) % 6
+                # Jump palette index by 3 (alternates dark/light in both palette banks)
+                pi = (base_pal_idx + l_off * 3 + round_i * 1) % len(palette_bank)
+                if (lm, pi) not in seen_pairs:
+                    seen_pairs.add((lm, pi))
+                    candidates.append((lm, pi))
+    else:
+        candidates.append((base_layout, base_pal_idx))
+
+    sticker_cache: dict[tuple[str, int], Any] = {}
+    best_tuple: tuple[tuple[int, int, float], Any, list[str], list[str], str, int, int, int, float, str] | None = None
+    for lm, pi in candidates:
+        base, h_lines, sub_lines, pill_text = _render_cover_canvas(
+            layout_mode=lm,
+            palette=palette_bank[pi],
+            sig=sig,
+            s_short=s_short,
+            ep_badge=ep_badge,
+            hook_raw=hook_raw,
+            sub_clean=sub_clean,
+            valid_cutouts=valid_cutouts,
+            sticker_cache=sticker_cache,
+        )
+        if not peer_hashes:
+            best_tuple = ((1, 64, 0.0), base, h_lines, sub_lines, pill_text, lm, pi, 64, 0.0, "")
+            break
+        dh = compute_cover_dhash(base)
+        vec = compute_cover_rgb_vec(base)
+        min_d = 64
+        max_c = 0.0
+        closest = ""
+        for p_str, p_dh, p_vec in peer_hashes:
+            d = dhash_hamming(dh, p_dh)
+            c = cosine_similarity(vec, p_vec)
+            if d < min_d:
+                min_d = d
+                closest = p_str
+            if c > max_c:
+                max_c = c
+        passed = 1 if (min_d >= min_dhash_dist and max_c < max_cos_sim) else 0
+        score = (passed, min_d, -max_c)
+        if best_tuple is None or score > best_tuple[0]:
+            best_tuple = (score, base, h_lines, sub_lines, pill_text, lm, pi, min_d, max_c, closest)
+        if passed:
+            break
+
+    assert best_tuple is not None
+    _score, base, h_lines, sub_lines, pill_text, layout_mode, pal_idx, min_d, max_c, closest = best_tuple
+    W, H = COVER_WIDTH, COVER_HEIGHT
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     buf = io.BytesIO()
@@ -589,6 +853,13 @@ def compose_episode_cover(
         "subtitle": sub_lines,
         "cover_sha256": sha,
         "size_bytes": len(jpg_bytes),
+        "visual_dedup": {
+            "ok": bool(not peer_hashes or (min_d >= min_dhash_dist and max_c < max_cos_sim)),
+            "peer_count": len(peer_hashes),
+            "min_dhash_dist": min_d,
+            "max_cos_sim": round(max_c, 4),
+            "closest_peer": closest,
+        },
     }
 
 

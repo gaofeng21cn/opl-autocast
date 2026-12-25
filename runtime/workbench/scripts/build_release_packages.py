@@ -38,7 +38,36 @@ def source_links(catalog: dict, episode: dict) -> dict[str, str]:
     }.items()}
 
 
+import re
+
 DISCLAIMER = "本内容仅作一般健康科普，不能替代个体化诊断和治疗建议。"
+_EXISTING_DISCLAIMER_RE = re.compile(r"(?:医学|健康)科普仅供参考|不能替代个体化诊断|不替代个体化面诊")
+_EMPTY_REF_BLOCK_RE = re.compile(
+    r"(?:^|\n)[ \t]*参考资料[ \t]*\n[ \t]*(?:\n[ \t]*)*(?=(?:医学科普|健康科普|本内容|$))"
+)
+_DUP_REPELLENT_RE = re.compile(r"(合规驱蚊(?:有效)?成分)(?:[、，,/\s]|或|及|与)+\1")
+_DUP_REPELLENT_AGENT_RE = re.compile(r"合规驱蚊(?:有效)?成分驱避剂")
+
+
+def _clean_platform_copy(raw: str) -> str:
+    txt = str(raw or "").strip()
+    try:
+        import chinese_prosody_lexicon as _cpl  # type: ignore
+
+        lines_out = []
+        for ln in txt.splitlines():
+            if not ln.strip():
+                lines_out.append("")
+                continue
+            lines_out.append(_cpl.heal_tts_broken_commas(ln))
+        txt = "\n".join(lines_out)
+    except Exception:
+        pass
+    txt = _DUP_REPELLENT_RE.sub(r"\1", txt)
+    txt = _DUP_REPELLENT_AGENT_RE.sub("合规驱蚊剂", txt)
+    txt = _EMPTY_REF_BLOCK_RE.sub("\n", txt)
+    txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+    return txt
 
 
 def format_duration(seconds: float) -> str:
@@ -54,19 +83,18 @@ def tags(values: list[str]) -> str:
 def platform_text(episode: dict, platform: str) -> str:
     if platform == "xiaohongshu":
         title = episode["xiaohongshu_title"]
-        copy = episode["xiaohongshu_copy"].strip()
+        copy = _clean_platform_copy(episode["xiaohongshu_copy"])
         topic_tags = tags(episode["xiaohongshu_tags"])
     else:
         title = episode["channels_title"]
-        copy = episode["channels_copy"].strip()
+        copy = _clean_platform_copy(episode["channels_copy"])
         topic_tags = tags(episode["channels_tags"])
+    body_block = copy if _EXISTING_DISCLAIMER_RE.search(copy) else f"{copy}\n\n{DISCLAIMER}"
     return f"""【标题】
 {title}
 
 【正文】
-{copy}
-
-{DISCLAIMER}
+{body_block}
 
 【话题】
 {topic_tags}

@@ -108,6 +108,7 @@ def heal_tts_broken_commas(text: str) -> str:
         combined = prefix_cjk + merged + suffix_cjk
         target_start = len(prefix_cjk)
         target_end = target_start + len(merged)
+        comma_offset = target_start + len(left_part)
         pos = 0
         for tok in _segment_cjk_run(combined, set()):
             t_end = pos + len(tok)
@@ -116,7 +117,13 @@ def heal_tts_broken_commas(text: str) -> str:
             # Also allow when `merged` is an exact prefix/suffix inside a longer known compound (e.g. 高，血压 -> 高血压)
             if pos <= target_start and t_end >= target_end and len(merged) >= 3:
                 return merged
+            # Allow when a segmented lexical token strictly crosses the comma break (e.g. 腰椎，管狭窄症 -> 腰椎管/狭窄/症)
+            if pos < comma_offset < t_end and len(tok) >= 2:
+                return merged
             pos = t_end
+        # Curated multi-character compounds (len >= 4) in the broken-comma lexicon rarely collide across clause boundaries.
+        if len(merged) >= 4:
+            return merged
         return raw
 
     return _BROKEN_COMMA_UNION_RX.sub(_replace_if_lexical, text)
