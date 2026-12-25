@@ -29,6 +29,44 @@ from chinese_prosody_lexicon import (
 )
 
 ANNOTATION_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
+VOXCPM_PINYIN_RE = re.compile(r"^[A-Za-züÜ]+[1-5]$")
+# Keep in sync with render_narration.PINYIN_SYLLABLES without importing heavy TTS deps.
+PINYIN_SYLLABLES = frozenset("""
+a ai an ang ao ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu
+ca cai can cang cao ce cen ceng cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo
+da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan dui dun duo
+e ei en eng er fa fan fang fei fen feng fo fou fu
+ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo
+ha hai han hang hao he hei hen heng hm hng hong hou hu hua huai huan huang hui hun huo
+ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun
+ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo
+la lai lan lang lao le lei leng li lia lian liang liao lie lin ling liu lo long lou lu luan lun luo lv lve
+m ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu
+n na nai nan nang nao ne nei nen neng ng ni nian niang niao nie nin ning niu nong nou nu nuan nuo nv nve
+o ou pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu
+qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun
+ran rang rao re ren reng ri rong rou ru ruan rui run ruo
+sa sai san sang sao se sen seng sha shai shan shang shao she shei shen sheng shi shou shu shua shuai shuan shuang shui shun shuo si song sou su suan sui sun suo
+ta tai tan tang tao te teng ti tian tiao tie ting tong tou tu tuan tui tun tuo
+wa wai wan wang wei wen weng wo wu xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun
+ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun za zai zan zang zao ze zei zen zeng zha zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo
+""".split())
+
+
+def is_valid_voxcpm_pinyin_annotation(word: str, phones: list[str]) -> bool:
+    """Return True iff every token is a valid numbered Mandarin pinyin syllable for VoxCPM2."""
+    if not phones:
+        return False
+    for raw_tok in phones:
+        tok = raw_tok.strip().replace("Ü", "ü").replace("V", "v")
+        if not VOXCPM_PINYIN_RE.fullmatch(tok):
+            return False
+        syllable = tok.lower().replace("ü", "v")[:-1]
+        if syllable not in PINYIN_SYLLABLES:
+            return False
+    return bool(re.search(r"[\u3400-\u9fff]", word)) or True
+
+
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 DOUBLE_PUNCT_RE = re.compile(r"([。！？；：，])\s*[。！？；：，]|、、|—+\s*，\s*—+|，\s*——+|——+\s*，|[吗呢]；")
 DANGLING_ORDINAL_END_RE = re.compile(r"[：；，。]?\s*第[一二三四五六七八九十两\d]+[。！？]$")
@@ -564,6 +602,18 @@ def _validate_foreign_unit(
             "snippet": tts[:60],
             "message": f"{bid} 的 tts_text 去掉注音后与正文 text 不一致",
         })
+    for m_ann in ANNOTATION_RE.finditer(tts):
+        word, phones = m_ann.group(1), m_ann.group(2).upper().split()
+        if not is_valid_voxcpm_pinyin_annotation(word, phones):
+            errors.append({
+                "beat": bid,
+                "code": "non_pinyin_phoneme_annotation",
+                "snippet": m_ann.group(0),
+                "message": (
+                    f"{bid} 注音 {m_ann.group(0)} 含非中文带调拼音或英文 CMU 音素"
+                    f"（VoxCPM2 仅支持中文带调拼音），请改写中文读音拼音或移除花括号音素"
+                ),
+            })
     m_dp = re.search(r"([,;:.!?])\s*[,;:]|\.\.(?!\.)", raw_text)
     if m_dp:
         errors.append({
@@ -924,9 +974,20 @@ def validate_narration_beats(
                 "message": f"{bid} 中文字幕 caption_text 与配音正文 text 非逐字一致",
             })
 
-        # 2d. Block known wrong-tone pinyin annotations across clinical & humanities polyphone lexicon
+        # 2d. Block non-pinyin phoneme annotations & known wrong-tone pinyin annotations across polyphone lexicon
         for m_ann in ANNOTATION_RE.finditer(tts):
             word, phones = m_ann.group(1), m_ann.group(2).upper().split()
+            if not is_valid_voxcpm_pinyin_annotation(word, phones):
+                errors.append({
+                    "beat": bid,
+                    "code": "non_pinyin_phoneme_annotation",
+                    "snippet": m_ann.group(0),
+                    "message": (
+                        f"{bid} 注音 {m_ann.group(0)} 含非中文带调拼音或英文 CMU 音素"
+                        f"（VoxCPM2 仅支持中文带调拼音），请改写中文读音拼音或移除花括号音素"
+                    ),
+                })
+                continue
             local_ctx = strip_annotations(tts[max(0, m_ann.start() - 3) : min(len(tts), m_ann.end() + 5)])
             matched_wrong = False
             for char, bad_py, hint in WRONG_PINYIN_RULES:

@@ -89,12 +89,62 @@ class NarrationTextGuardTests(unittest.TestCase):
         beats_ok = [
             {
                 "id": "B01",
-                "text": "带上胸部CT去复查，指标超过35要关注。",
-                "tts_text": "带上胸部<CT|S IY1 T IY1>去复查，指标超过<35|SAN1 SHI2 WU3>要关注。",
+                "text": "指标超过35要关注，配药5mg即可。",
+                "tts_text": "指标超过<35|SAN1 SHI2 WU3>要关注，配药<5mg|WU3 HAO2 KE4>即可。",
             }
         ]
         res_ok = validate_narration_beats(beats_ok, normalize=False)
         self.assertEqual(res_ok["errors"], [])
+
+    def test_blocks_legacy_cmu_phoneme_annotations(self):
+        zh_cmu = [
+            {
+                "id": "B01",
+                "text": "带上胸部CT去复查。",
+                "tts_text": "带上胸部<CT|S IY1 T IY1>去复查。",
+            }
+        ]
+        res_zh = validate_narration_beats(zh_cmu, normalize=False, language="zh")
+        self.assertIn("non_pinyin_phoneme_annotation", {e["code"] for e in res_zh["errors"]})
+
+        en_cmu = [
+            {
+                "id": "B01",
+                "text": "Please check your CT scan soon.",
+                "tts_text": "Please check your <CT|S IY1 T IY1> scan soon.",
+            }
+        ]
+        res_en = validate_narration_beats(en_cmu, normalize=False, language="en")
+        self.assertIn("non_pinyin_phoneme_annotation", {e["code"] for e in res_en["errors"]})
+
+        valid_pinyin = [
+            {
+                "id": "B01",
+                "text": "一杯热茶，配5mg绿叶粉。",
+                "tts_text": "一杯热<茶|CHA2>，配<5mg|WU3 HAO2 KE4><绿|LV4>叶粉。",
+            }
+        ]
+        res_ok = validate_narration_beats(valid_pinyin, normalize=False, language="zh")
+        self.assertEqual(res_ok["errors"], [])
+
+    def test_brand_honorific_whitespace_tolerance(self):
+        import os
+        import brand_rules
+
+        old = os.environ.get("OPL_BRAND_RULES_JSON")
+        try:
+            os.environ["OPL_BRAND_RULES_JSON"] = json.dumps({"brand_terms": ["Dr.测试Pro"]}, ensure_ascii=False)
+            brand_rules._cached_rules.cache_clear()
+            for txt in ("大家好，我是Dr.测试Pro。", "大家好，我是Dr. 测试 Pro。", "大家好，我是Dr.测试 Pro。"):
+                res = validate_narration_beats([{"id": "B01", "text": txt}], normalize=False, language="zh")
+                codes = {e["code"] for e in res["errors"]}
+                self.assertNotIn("unannotated_ascii_or_digit_no_norm", codes, msg=f"unexpected error for {txt}: {res['errors']}")
+        finally:
+            if old is None:
+                os.environ.pop("OPL_BRAND_RULES_JSON", None)
+            else:
+                os.environ["OPL_BRAND_RULES_JSON"] = old
+            brand_rules._cached_rules.cache_clear()
 
     def test_pure_english_fixture_is_not_blocked_by_digit_rule(self):
         res = validate_narration_beats([{"id": "B01", "text": "Hello world test 123."}], normalize=False)
