@@ -141,6 +141,10 @@ def load_backend_profile(
     if not catalog_value:
         raise ValueError(f"Backend profile {path} does not reference a catalog")
     catalog_path = workspace_path(catalog_value, root)
+    if not catalog_path.is_file() and not Path(catalog_value).is_absolute():
+        engine_fallback = Path(__file__).resolve().parents[1] / catalog_value
+        if engine_fallback.is_file():
+            catalog_path = engine_fallback
     catalog = load_yaml(catalog_path)
     if catalog.get("schema") != "medical_video_backend_catalog/v1":
         raise ValueError(f"Unsupported backend catalog schema in {catalog_path}")
