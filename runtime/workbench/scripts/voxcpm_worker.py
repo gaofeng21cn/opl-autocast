@@ -31,6 +31,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import tts_backends as _tts_backends  # noqa: E402
+import voice_noise_guard as _vng  # noqa: E402
 
 CJK_OR_FULLWIDTH_END_RE = re.compile(r"[\u3400-\u9fff。！？；：，、》”’）」』]$")
 _LEADING_STYLE_PAREN_RE = re.compile(r"^\([^)]{1,240}\)")
@@ -671,12 +672,48 @@ def _lru_get_prompt_bundle(
                 break
 
     try:
+        auto_sanitize = os.environ.get("OPL_VOXCPM_DISABLE_ANCHOR_SANITIZE", "0").strip() != "1"
         ref_audio, ref_sr = sf_mod.read(reference, dtype="float32")
+        eff_ref = reference
+        eff_prompt_wav = prompt_wav
+        if auto_sanitize:
+            san_ref, was_ref_san, ref_noise_meta = _vng.sanitize_anchor_wav_file(
+                reference,
+                preloaded=(ref_audio, int(ref_sr)),
+            )
+            if san_ref and was_ref_san:
+                eff_ref = san_ref
+                ref_audio, ref_sr = _vng._read_wav_f32(eff_ref)
+                print(
+                    f"[voxcpm_worker] INFO: auto-sanitized noisy reference anchor {Path(reference).name} "
+                    f"(pause_p12 {ref_noise_meta.get('before', {}).get('pause_p12_dbfs')} -> "
+                    f"{ref_noise_meta.get('after', {}).get('pause_p12_dbfs')} dBFS)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if prompt_wav and Path(prompt_wav).is_file() and os.path.abspath(prompt_wav) == os.path.abspath(reference):
+                eff_prompt_wav = eff_ref
+
         ref_stats = measure_waveform_acoustics(ref_audio, int(ref_sr))
         ref_f0_med = ref_stats.get("f0_med")
         prompt_anchor_stats: dict[str, Any] | None = None
         if prompt_wav and Path(prompt_wav).is_file() and os.path.abspath(prompt_wav) != os.path.abspath(reference):
             p_audio, p_sr = sf_mod.read(prompt_wav, dtype="float32")
+            if auto_sanitize:
+                san_pw, was_pw_san, pw_noise_meta = _vng.sanitize_anchor_wav_file(
+                    prompt_wav,
+                    preloaded=(p_audio, int(p_sr)),
+                )
+                if san_pw and was_pw_san:
+                    eff_prompt_wav = san_pw
+                    p_audio, p_sr = _vng._read_wav_f32(eff_prompt_wav)
+                    print(
+                        f"[voxcpm_worker] INFO: auto-sanitized noisy prompt anchor {Path(prompt_wav).name} "
+                        f"(pause_p12 {pw_noise_meta.get('before', {}).get('pause_p12_dbfs')} -> "
+                        f"{pw_noise_meta.get('after', {}).get('pause_p12_dbfs')} dBFS)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             prompt_anchor_stats = measure_waveform_acoustics(
                 p_audio,
                 int(p_sr),
@@ -688,14 +725,14 @@ def _lru_get_prompt_bundle(
                 ref_f0_med = prompt_anchor_stats["f0_med"]
 
         build_pc = model.build_prompt_cache if hasattr(model, "build_prompt_cache") else model.tts_model.build_prompt_cache
-        if prompt_text and prompt_wav:
-            ref_only_prompt_cache = build_pc(reference_wav_path=reference)
+        if prompt_text and eff_prompt_wav:
+            ref_only_prompt_cache = build_pc(reference_wav_path=eff_ref)
             if prompt_only_continuation:
-                prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=prompt_wav)
+                prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=eff_prompt_wav)
             else:
-                prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=prompt_wav, reference_wav_path=reference)
+                prompt_cache = build_pc(prompt_text=prompt_text, prompt_wav_path=eff_prompt_wav, reference_wav_path=eff_ref)
         else:
-            prompt_cache = build_pc(reference_wav_path=reference)
+            prompt_cache = build_pc(reference_wav_path=eff_ref)
             ref_only_prompt_cache = prompt_cache
 
         bundle = {

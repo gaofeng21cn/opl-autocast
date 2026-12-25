@@ -75,6 +75,7 @@ WORKER_RUNTIME_FILES: tuple[str, ...] = (
     "one_take_continuity.py",
     "chinese_prosody_lexicon.py",
     "narration_text_guard.py",
+    "voice_noise_guard.py",
 )
 
 _TAILSCALE_NET = ipaddress.IPv4Network((bytes([100, 64, 0, 0]), 10))

@@ -666,6 +666,7 @@ RUNTIME_SYNC_MODULES: tuple[str, ...] = (
     "one_take_continuity.py",
     "chinese_prosody_lexicon.py",
     "narration_text_guard.py",
+    "voice_noise_guard.py",
 )
 
 
