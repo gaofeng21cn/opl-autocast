@@ -66,6 +66,42 @@
       "sample": "paper_theatre/examples/style_lab",
       "implementation": "canvas2d_material_study",
       "medical_qualified": false
+    },
+    {
+      "style_id": "archive_light_table",
+      "label": "档案看片台",
+      "style_ref": "archive_light_table/STYLE.md",
+      "sample": "../../../../engines/motion_editorial/templates/archive_light_table.mjs",
+      "implementation": "motion_editorial_v3",
+      "theme_preset": "archive_light_table",
+      "medical_qualified": false
+    },
+    {
+      "style_id": "transit_schematic",
+      "label": "地铁拓扑线路图",
+      "style_ref": "transit_schematic/STYLE.md",
+      "sample": "../../../../engines/motion_editorial/templates/transit_schematic.mjs",
+      "implementation": "motion_editorial_v3",
+      "theme_preset": "transit_schematic",
+      "medical_qualified": false
+    },
+    {
+      "style_id": "microscope_darkfield",
+      "label": "显微镜暗场观察",
+      "style_ref": "microscope_darkfield/STYLE.md",
+      "sample": "../../../../engines/three_npr_3d/templates/microscope_darkfield.mjs",
+      "implementation": "three_npr_3d_v3",
+      "theme_preset": "microscope_darkfield",
+      "medical_qualified": false
+    },
+    {
+      "style_id": "thermal_xray_cutaway",
+      "label": "热成像与透视剖面",
+      "style_ref": "thermal_xray_cutaway/STYLE.md",
+      "sample": "../../../../engines/three_npr_3d/templates/thermal_xray_cutaway.mjs",
+      "implementation": "three_npr_3d_v3",
+      "theme_preset": "thermal_radiometric",
+      "medical_qualified": false
     }
   ],
   "selection": "advisory; unknown styles remain open creative requests"

@@ -245,6 +245,7 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--music", type=Path)
     source.add_argument("--music-plan", type=Path, help="Stem paths relative to project root; gain and optional bus loudness")
+    source.add_argument("--score-music", type=Path, help="Optional JSON file containing `music_events` rendered via instrument_sampler.py")
     parser.add_argument("--music-gain", type=float, default=.085)
     parser.add_argument("--sample-rate", type=int, default=48000)
     parser.add_argument("--retain-intermediates", action="store_true", help="诊断需要时保留无损分轨；默认在最终混音及回执校验后清理")
@@ -257,7 +258,21 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     rate, duration = args.sample_rate, score["duration"]
     events, unresolved_foley = foley(project, score, audio / "foley.flac", rate, return_unresolved=True)
-    music, tracks, duck = music_bus(project, score, audio, rate, args.music, args.music_gain, args.music_plan)
+    effective_music = args.music
+    score_music_receipt = None
+    score_events = None
+    if args.score_music is not None:
+        sm_doc = json.loads(args.score_music.read_text(encoding="utf-8"))
+        score_events = sm_doc.get("music_events", sm_doc if isinstance(sm_doc, list) else [])
+    elif not args.music and not args.music_plan and isinstance(score.get("music_events"), list) and score["music_events"]:
+        score_events = score["music_events"]
+    if score_events:
+        from instrument_sampler import write_score_wav
+
+        scored_wav = audio / "score-music.wav"
+        score_music_receipt = write_score_wav(score_events, duration, scored_wav, rate=rate)
+        effective_music = scored_wav
+    music, tracks, duck = music_bus(project, score, audio, rate, effective_music, args.music_gain, args.music_plan)
     duck = {"threshold": .035, "ratio": 3., "attack_ms": 45, "release_ms": 480, **duck}
     compressor = f"threshold={float(duck['threshold'])}:ratio={float(duck['ratio'])}:attack={float(duck['attack_ms'])}:release={float(duck['release_ms'])}:detection=rms:link=average:makeup=1"
     filters = (
@@ -276,6 +291,7 @@ def main():
         "score": "score.json", "score_sha256": hashlib.sha256((project / "score.json").read_bytes()).hexdigest(),
         "events": events, "unresolved_foley": unresolved_foley, "music": str(args.music) if args.music else None,
         "music_plan": str(args.music_plan) if args.music_plan else None,
+        "score_music": score_music_receipt,
         "music_tracks": tracks, "ducking": duck, "sample_rate": rate, "channels": 2,
         "intermediate_audio_format": "flac_lossless",
         "intermediate_audio": {
