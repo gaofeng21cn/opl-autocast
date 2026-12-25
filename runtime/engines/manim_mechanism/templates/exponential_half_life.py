@@ -49,13 +49,13 @@ class ExponentialHalfLifeScene(OplMechanismScene):
         header = self.make_header(kicker_s, title_s, kicker_color=accent_col, title_color=fg_ink)
         ax_h = 2.65 if (self.chrome_mode == "external" and self.pixel_height >= 680) else (3.05 if is_compact else 3.70)
         ax_w = 7.6 if is_compact else 8.4
-        axes = self.make_axes([0, 10, 2], [0, c0 * 1.15, 50], x_length=ax_w, y_length=ax_h)
+        axes = self.make_axes([0, 10, 2], [0, c0 * 1.28, 50], x_length=ax_w, y_length=ax_h)
         axes.move_to(LEFT * 2.05 + UP * (safe_y - 0.36))
 
-        hour_labels = [(0, "16:00"), (2, "18:00"), (4, "20:00"), (7, "23:00"), (8, "00:00"), (10, "02:00")]
+        hour_labels = [(0, "16:00"), (2, "18:00"), (4, "20:00"), (6, "22:00"), (8, "00:00"), (10, "02:00")]
         x_ticks = VGroup(
             *[
-                self.cjk_text(lbl, font_size=13, color=alert_col if xv == 7 else fg_muted).next_to(
+                self.cjk_text(lbl, font_size=13, color=fg_muted).next_to(
                     axes.c2p(xv, 0), DOWN, buff=0.14
                 )
                 for xv, lbl in hour_labels
@@ -76,6 +76,7 @@ class ExponentialHalfLifeScene(OplMechanismScene):
         c_slow_dashed = DashedVMobject(c_slow, num_dashes=34)
 
         v_line = DashedLine(axes.c2p(7, 0), axes.c2p(7, fast_fn(7)), color=alert_col, stroke_width=3.5)
+        mark_23 = DashedLine(axes.c2p(7, -10), axes.c2p(7, 10), color=alert_col, stroke_width=3.5)
         h_line = DashedLine(axes.c2p(0, fast_fn(7)), axes.c2p(7, fast_fn(7)), color=alert_col, stroke_width=2.5)
         dot_23 = Dot(axes.c2p(7, fast_fn(7)), radius=0.11, color=alert_col)
         lbl_23 = self.cjk_text(
@@ -86,7 +87,7 @@ class ExponentialHalfLifeScene(OplMechanismScene):
             dot_0, RIGHT, buff=0.20
         )
         eq_lbl = self.cjk_text(f"C(t) = {int(c0)} · 2^(−t / {int(hl)}h)", font_size=13, color=fg_muted).next_to(
-            axes.c2p(3.8, 212), RIGHT, buff=0.10
+            axes.c2p(3.8, c0 * 1.14), RIGHT, buff=0.10
         )
         slow_lbl = self.cjk_text(
             f"慢代谢 T½={int(hl_slow)}h ({int(round(slow_fn(7)))}mg)", font_size=12, weight=BOLD, color=slow_col
@@ -124,7 +125,7 @@ class ExponentialHalfLifeScene(OplMechanismScene):
 
         self.play(FadeIn(header[0]), Write(header[1]), Create(axes), FadeIn(x_ticks), FadeIn(y_ticks), run_time=0.8)
         self.play(FadeIn(dot_0), FadeIn(lbl_0), Create(c_fast), FadeIn(c_fast_area), FadeIn(eq_lbl), run_time=1.3)
-        self.play(Create(v_line), Create(h_line), FadeIn(dot_23, scale=1.35), FadeIn(lbl_23), run_time=1.0)
+        self.play(Create(v_line), Create(mark_23), Create(h_line), FadeIn(dot_23, scale=1.35), FadeIn(lbl_23), run_time=1.0)
         self.play(Create(c_slow_dashed), FadeIn(slow_lbl), run_time=1.0)
         self.play(FadeIn(bar_bg), FadeIn(b_title), GrowFromEdge(b_norm, DOWN), FadeIn(b_l1), FadeIn(b_p1), run_time=0.9)
         self.play(GrowFromEdge(b_caff, DOWN), FadeIn(b_l2), FadeIn(b_p2), run_time=0.9)

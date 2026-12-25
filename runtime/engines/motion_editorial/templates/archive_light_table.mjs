@@ -168,11 +168,11 @@ export function renderScene(ctx, _rc, params = {}, sdk = {}, t = 0, dur = 4) {
     drawArchiveCard(ctx, 886 - driftX * 0.3, 158 + (1 - enter) * 34, 334, 286, 0.035 - p * 0.018, cards[2], pal, font, hilite * 0.7);
   }
 
-  // Optical loupe sweeping smoothly over the centre evidence sheet
+  // Optical loupe sweeping cleanly across the lower chart strip of FIG-02 (avoids body text lines)
   const loupeP = easeIO(clamp((p - 0.05) / 0.90, 0, 1));
-  const lx = 505 + 250 * loupeP + Math.sin(t * 2.2) * 8;
-  const ly = 266 + 64 * Math.sin(loupeP * Math.PI * 1.15);
-  const lr = 76;
+  const lx = 540 + 235 * loupeP + Math.sin(t * 2.2) * 6;
+  const ly = 384 + 18 * Math.sin(loupeP * Math.PI);
+  const lr = 64;
 
   ctx.save();
   // Loupe shadow
@@ -200,27 +200,27 @@ export function renderScene(ctx, _rc, params = {}, sdk = {}, t = 0, dur = 4) {
   ctx.stroke();
 
   ctx.fillStyle = accent;
-  ctx.font = `900 13px ${font}`;
+  ctx.font = `900 12px ${font}`;
   ctx.textAlign = 'center';
-  ctx.fillText(String(params.loupeLabel || 'ZOOM ×1.8'), lx, ly - 24);
+  ctx.fillText(String(params.loupeLabel || 'ZOOM ×1.8'), lx, ly - 20);
   ctx.fillStyle = ink;
-  ctx.font = `900 22px ${font}`;
-  ctx.fillText(String(params.loupeValue || '核心证据'), lx, ly + 8);
+  ctx.font = `900 19px ${font}`;
+  ctx.fillText(String(params.loupeValue || '核心证据'), lx, ly + 6);
   ctx.fillStyle = muted;
-  ctx.font = `700 12px ${font}`;
-  ctx.fillText(String(params.loupeSub || '原页放大核验'), lx, ly + 32);
+  ctx.font = `700 11px ${font}`;
+  ctx.fillText(String(params.loupeSub || '原页放大核验'), lx, ly + 26);
 
   // Glass specular arc
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-  ctx.lineWidth = 6;
+  ctx.lineWidth = 5;
   ctx.beginPath();
-  ctx.arc(lx, ly, lr - 14, -Math.PI * 0.78, -Math.PI * 0.42);
+  ctx.arc(lx, ly, lr - 12, -Math.PI * 0.78, -Math.PI * 0.42);
   ctx.stroke();
   ctx.restore();
 
   // Aluminium lens rim & red indicator ring
   ctx.strokeStyle = '#334155';
-  ctx.lineWidth = 7;
+  ctx.lineWidth = 6;
   ctx.beginPath();
   ctx.arc(lx, ly, lr, 0, Math.PI * 2);
   ctx.stroke();
@@ -228,16 +228,16 @@ export function renderScene(ctx, _rc, params = {}, sdk = {}, t = 0, dur = 4) {
   ctx.strokeStyle = accent;
   ctx.lineWidth = 2.5;
   ctx.beginPath();
-  ctx.arc(lx, ly, lr + 7, p * Math.PI * 2, p * Math.PI * 2 + Math.PI * 0.75);
+  ctx.arc(lx, ly, lr + 6, p * Math.PI * 2, p * Math.PI * 2 + Math.PI * 0.75);
   ctx.stroke();
 
-  // Handle shaft
+  // Handle shaft (compact so tip stays well above y=556 apron)
   ctx.strokeStyle = '#1E293B';
-  ctx.lineWidth = 14;
+  ctx.lineWidth = 12;
   ctx.lineCap = 'round';
   ctx.beginPath();
   ctx.moveTo(lx + lr * 0.72, ly + lr * 0.72);
-  ctx.lineTo(lx + lr * 0.72 + 54, ly + lr * 0.72 + 54);
+  ctx.lineTo(lx + lr * 0.72 + 36, ly + lr * 0.72 + 36);
   ctx.stroke();
   ctx.restore();
 
