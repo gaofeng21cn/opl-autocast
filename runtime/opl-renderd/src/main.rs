@@ -13,8 +13,6 @@ mod cas;
 mod engines;
 mod pipeline;
 mod qa50;
-#[cfg(feature = "native-vello")]
-mod vello_bench;
 
 use axum::{
     Json, Router,
@@ -961,13 +959,6 @@ async fn render_http(
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-
-    #[cfg(feature = "native-vello")]
-    if args.iter().any(|a| a == "--bench-vello") {
-        let frames = parse_arg(&args, "--frames").and_then(|s| s.parse().ok()).unwrap_or(120);
-        vello_bench::run_vello_paper_theatre_bench(1280, 720, frames);
-        return;
-    }
 
     let workbench_dir = parse_arg(&args, "--workbench")
         .map(PathBuf::from)

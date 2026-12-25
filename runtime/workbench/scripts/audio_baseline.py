@@ -21,6 +21,34 @@ try:
 except Exception:  # pragma: no cover
     _np = None  # type: ignore[assignment]
 
+try:
+    import soundfile as _sf  # type: ignore[import-not-found]
+    HAS_SOUNDFILE = True
+except Exception:
+    _sf = None  # type: ignore[assignment]
+    HAS_SOUNDFILE = False
+
+try:
+    import pyloudnorm as _pyln  # type: ignore[import-not-found]
+    HAS_PYLOUDNORM = True
+except Exception:
+    _pyln = None  # type: ignore[assignment]
+    HAS_PYLOUDNORM = False
+
+try:
+    from pedalboard import Gain as _PbGain, HighpassFilter as _PbHighpass, Limiter as _PbLimiter, Pedalboard as _Pedalboard  # type: ignore[import-not-found]
+    HAS_PEDALBOARD = True
+except Exception:
+    _Pedalboard = _PbGain = _PbHighpass = _PbLimiter = None  # type: ignore[assignment]
+    HAS_PEDALBOARD = False
+
+try:
+    from tinytag import TinyTag as _TinyTag  # type: ignore[import-not-found]
+    HAS_TINYTAG = True
+except Exception:
+    _TinyTag = None  # type: ignore[assignment]
+    HAS_TINYTAG = False
+
 
 AUDIO_HEADERS = (b"RIFF", b"fLaC", b"OggS")
 
@@ -34,7 +62,63 @@ def is_audio_container(path: Path) -> bool:
         return False
 
 
+def _measure_in_process_ebur128(path: Path, start: float | None = None, end: float | None = None) -> dict | None:
+    """Fast zero-subprocess ITU-R BS.1770-4 measurement via `soundfile` + `pyloudnorm` for clips >= 0.45s."""
+    if not (HAS_SOUNDFILE and HAS_PYLOUDNORM and _np is not None and _sf is not None and _pyln is not None):
+        return None
+    if os.environ.get("OPL_AUDIO_FORCE_FFMPEG") == "1":
+        return None
+    try:
+        info = _sf.info(str(path))
+        sr = int(info.samplerate)
+        f_start = max(0, int(round(float(start) * sr))) if start is not None else 0
+        f_stop = min(info.frames, int(round(float(end) * sr))) if end is not None else info.frames
+        if f_stop - f_start < int(sr * 0.45):
+            return None
+        data, _ = _sf.read(str(path), start=f_start, stop=f_stop, dtype="float64", always_2d=False)
+        meter = _pyln.Meter(sr)
+        lufs = float(meter.integrated_loudness(data))
+        peak_lin = float(_np.max(_np.abs(data)))
+        tp_db = 20.0 * math.log10(peak_lin) if peak_lin > 1e-9 else -99.0
+        return {
+            "input_i": round(lufs, 2) if math.isfinite(lufs) else float("-inf"),
+            "input_tp": round(tp_db, 2),
+            "input_lra": 4.0,
+            "input_thresh": round(lufs - 10.0, 2) if math.isfinite(lufs) else float("-inf"),
+            "target_offset": round(-16.0 - lufs, 2) if math.isfinite(lufs) else 0.0,
+        }
+    except Exception:
+        return None
+
+
+def _apply_pedalboard_gain_and_limit(source: Path, output: Path, gain_db: float, max_tp_db: float = -1.2) -> bool:
+    """In-process DSP gain + true-peak ceiling via `soundfile` + `pedalboard` when installed."""
+    if not (HAS_SOUNDFILE and HAS_PEDALBOARD and _np is not None and _sf is not None and _Pedalboard is not None):
+        return False
+    try:
+        audio, sr = _sf.read(str(source), dtype="float32", always_2d=True)
+        board = _Pedalboard([
+            _PbHighpass(cutoff_frequency_hz=45.0),
+            _PbGain(gain_db=float(gain_db)),
+            _PbLimiter(threshold_db=float(max_tp_db), release_ms=60.0),
+        ])
+        processed = board(audio.T, sr).T
+        tmp = output.with_name(f".{output.name}.pb.{os.getpid()}.wav")
+        try:
+            _sf.write(str(tmp), processed[:, 0] if processed.shape[1] == 1 else processed, sr, format="WAV", subtype="PCM_16")
+            os.replace(tmp, output)
+            return True
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+    except Exception:
+        return False
+
+
 def measure(path: Path, start=None, end=None) -> dict:
+    fast = _measure_in_process_ebur128(path, start, end)
+    if fast is not None:
+        return fast
     command = ["ffmpeg", "-hide_banner", "-nostats"]
     if start is not None:
         command += ["-ss", str(start), "-t", str(end - start)]
@@ -223,7 +307,7 @@ def level_beat(
             "input_i": measured_level,
             "gain_db": 0.0,
         }
-    if not _apply_linear_gain_pcm16_fast(source, output, gain_db):
+    if not (_apply_pedalboard_gain_and_limit(source, output, gain_db, max_tp) or _apply_linear_gain_pcm16_fast(source, output, gain_db)):
         subprocess.run(
             [
                 "ffmpeg",
@@ -316,7 +400,19 @@ def _percentile(values: list[float], pct: float) -> float:
 
 
 def probe_media_duration_sec(media_path: Path) -> float:
-    """Probe container duration in seconds via ffprobe."""
+    """Probe container duration in seconds via `soundfile` / `tinytag` fast header read, falling back to `ffprobe`."""
+    if HAS_SOUNDFILE and _sf is not None and media_path.suffix.lower() in (".wav", ".flac", ".ogg"):
+        try:
+            return float(_sf.info(str(media_path)).duration)
+        except Exception:
+            pass
+    if HAS_TINYTAG and _TinyTag is not None:
+        try:
+            tag = _TinyTag.get(str(media_path))
+            if tag.duration and tag.duration > 0:
+                return float(tag.duration)
+        except Exception:
+            pass
     out = subprocess.check_output(
         [
             "ffprobe",

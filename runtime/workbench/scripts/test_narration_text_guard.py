@@ -583,22 +583,26 @@ class NarrationTextGuardTests(unittest.TestCase):
                 "cues_spec": [
                     {
                         "text": "十个头晕的人里有八个误以为是颈椎退变或所谓脑供血不足",
-                        "subtext": "8 in 10 dizzy patients blame cervical spondylosis or 'poor brain blood flow' —",
+                        "subtext": "Eight out of ten dizzy patients blame cervical spondylosis or poor brain blood flow,",
                     },
                     {
                         "text": "拍片见颈椎生理曲度变直，没查内耳就急着去做颈部按压复位",
-                        "subtext": "seeing a straightened neck curve on X-ray, many rush for blind neck massage.",
+                        "subtext": "and many rush for blind neck massage before checking their inner ears.",
                     },
                 ],
             },
             {
                 "id": "B06",
-                "text": "Trap two is routine seasonal preventive infusions. Clinical guidelines confirm routine fluid drips cannot clear plaques or prevent stroke, and carry allergy and phlebitis risks.",
+                "text": "Trap two is routine seasonal preventive infusions. Clinical guidelines confirm routine fluid drips cannot clear plaques or prevent stroke.",
                 "cues_spec": [
                     {
                         "text": "第二个误区是换季盲目挂预防性点滴，临床指南早已明确提醒",
-                        "subtext": "Trap 2: Routine seasonal preventive infusions — clinical guidelines confirm",
-                    }
+                        "subtext": "Trap two is routine seasonal preventive infusions. Clinical guidelines confirm",
+                    },
+                    {
+                        "text": "常规挂水既清不掉斑块也防不了卒中",
+                        "subtext": "routine fluid drips cannot clear plaques or prevent stroke.",
+                    },
                 ],
             },
         ]

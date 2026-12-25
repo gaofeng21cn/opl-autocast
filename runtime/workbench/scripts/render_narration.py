@@ -1133,7 +1133,7 @@ def synthesize(
                         )
             else:
                 import asyncio
-                from render_edge_tts import synthesize as edge
+                raise ValueError("edge_tts backend has been retired; configure voxcpm or openai_compat")  # edge retired
 
                 for b in jobs:
                     raw = Path(b["output"]).with_suffix(".mp3")

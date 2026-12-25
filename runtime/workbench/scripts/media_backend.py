@@ -64,14 +64,40 @@ def torch_devices() -> dict[str, Any]:
     return result
 
 
+try:
+    import httpx as _httpx  # type: ignore[import-not-found]
+    HAS_HTTPX = True
+except Exception:
+    _httpx = None  # type: ignore[assignment]
+    HAS_HTTPX = False
+
+try:
+    from tenacity import Retrying as _Retrying, stop_after_attempt as _stop_after_attempt, wait_fixed as _wait_fixed  # type: ignore[import-not-found]
+    HAS_TENACITY = True
+except Exception:
+    _Retrying = _stop_after_attempt = _wait_fixed = None  # type: ignore[assignment]
+    HAS_TENACITY = False
+
+
 def endpoint_status(endpoint: str) -> dict[str, Any]:
     if not endpoint:
         return {"state": "not_configured"}
-    try:
-        import urllib.request
+    target_url = endpoint.rstrip("/") + "/system_stats"
 
-        with urllib.request.urlopen(endpoint.rstrip("/") + "/system_stats", timeout=3) as response:
+    def _probe_once() -> dict[str, Any]:
+        if HAS_HTTPX and _httpx is not None:
+            resp = _httpx.get(target_url, timeout=3.0, trust_env=False)
+            return {"state": "reachable", "http_status": int(resp.status_code)}
+        import urllib.request
+        with urllib.request.urlopen(target_url, timeout=3) as response:
             return {"state": "reachable", "http_status": response.status}
+
+    try:
+        if HAS_TENACITY and _Retrying is not None:
+            for attempt in _Retrying(stop=_stop_after_attempt(2), wait=_wait_fixed(0.15), reraise=True):
+                with attempt:
+                    return _probe_once()
+        return _probe_once()
     except Exception as exc:  # noqa: BLE001 - network is optional for local doctor
         return {"state": "unreachable", "error": f"{type(exc).__name__}: {exc}"}
 

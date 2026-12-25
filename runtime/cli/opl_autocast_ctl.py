@@ -139,7 +139,7 @@ def default_vault_root() -> Path:
 
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
-    styles = load_json(AGENT_ROOT / "contracts/animation_style_registry.json")
+    engine_ids = sorted(p.parent.name for p in (AGENT_ROOT / "runtime/engines").glob("*/engine.manifest.json"))
     durations = load_json(AGENT_ROOT / "contracts/duration_profiles.json")
     domains = load_json(AGENT_ROOT / "contracts/domain_packs.json")
     assets_root = resolve_companion_assets_root()
@@ -151,7 +151,8 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
                 "ok": True,
                 "agent_id": "opl-autocast",
                 "version": load_json(AGENT_ROOT / "opl-package.json")["identity"]["version"],
-                "default_style": styles.get("default_style_id"),
+                "default_style": "papercut_theatre",
+                "registered_engines": engine_ids,
                 "unconstrained_custom_duration": durations.get("unconstrained_custom_duration"),
                 "duration_profiles": list((durations.get("profiles") or {}).keys()),
                 "domain_packs": list((domains.get("domains") or {}).keys()),

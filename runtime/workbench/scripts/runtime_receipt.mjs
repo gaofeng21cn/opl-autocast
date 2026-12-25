@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveBrowserExecutable } from './remotion_runtime.mjs';
+import { resolveBrowserExecutable } from './playwright_runtime.mjs';
 
 function toolVersion(name, args = ['-version']) {
   try {
@@ -47,7 +47,7 @@ export async function collectRuntimeReceipt({ project, entry = 'index.html', aud
       seek_api: 'window.__seek(t_seconds)',
       random_access_required: true,
       master_clock: 'score.json',
-      frame_capture: config.engine === '@remotion/renderer' ? 'Remotion (@remotion/renderer) -> FFmpeg' : 'Chrome screenshot -> FFmpeg',
+      frame_capture: config.engine === 'skia' ? 'Skia -> FFmpeg' : 'Playwright Chromium -> FFmpeg',
       config: { fps: config.fps ?? null, width: config.width ?? null, height: config.height ?? null },
     },
   };

@@ -7,6 +7,20 @@ import json
 import re
 import subprocess
 from pathlib import Path
+
+try:
+    import pysubs2 as _pysubs2  # type: ignore[import-not-found]
+    HAS_PYSUBS2 = True
+except Exception:
+    _pysubs2 = None  # type: ignore[assignment]
+    HAS_PYSUBS2 = False
+
+try:
+    from PIL import Image as _PilImage, ImageStat as _PilImageStat  # type: ignore[import-not-found]
+    HAS_PILLOW = True
+except Exception:
+    _PilImage = _PilImageStat = None  # type: ignore[assignment]
+    HAS_PILLOW = False
 from _opl_file_hash import sha256_file as sha256
 
 from build_episode_video import parse_srt as _parse_srt_tuples
@@ -28,6 +42,16 @@ def alignment_text(text: str) -> str:
 
 
 def parse_srt(path: Path) -> list[dict]:
+    if HAS_PYSUBS2 and _pysubs2 is not None and path.is_file():
+        try:
+            subs = _pysubs2.load(str(path), encoding="utf-8")
+            return [
+                {"index": i, "start": round(ev.start / 1000.0, 3), "end": round(ev.end / 1000.0, 3), "text": ev.plaintext.strip()}
+                for i, ev in enumerate(subs, 1)
+                if ev.plaintext.strip()
+            ]
+        except Exception:
+            pass
     return [
         {
             "start": start,
@@ -275,6 +299,13 @@ def probe(path: Path) -> dict:
 
 
 def image_mean(path: Path) -> float:
+    if HAS_PILLOW and _PilImage is not None and _PilImageStat is not None and path.is_file():
+        try:
+            with _PilImage.open(path) as im:
+                gray = im.convert("L")
+                return round(float(_PilImageStat.Stat(gray).mean[0]) / 255.0, 6)
+        except Exception:
+            pass
     result = subprocess.run(
         ["magick", "identify", "-format", "%[fx:mean]", str(path)],
         check=True,

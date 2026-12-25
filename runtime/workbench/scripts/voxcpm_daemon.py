@@ -41,6 +41,22 @@ from fastapi.responses import JSONResponse, Response
 import uvicorn
 
 try:
+    import pynvml as _pynvml  # type: ignore[import-not-found]
+    HAS_PYNVML = True
+except Exception:
+    _pynvml = None  # type: ignore[assignment]
+    HAS_PYNVML = False
+_NVML_INITIALIZED = False
+
+try:
+    from packaging.version import InvalidVersion as _InvalidVersion, Version as _PkgVersion  # type: ignore[import-not-found]
+    HAS_PACKAGING = True
+except Exception:
+    _InvalidVersion = ValueError  # type: ignore[assignment,misc]
+    _PkgVersion = None  # type: ignore[assignment]
+    HAS_PACKAGING = False
+
+try:
     import _opl_audio_codec as _audio_codec  # type: ignore
 except Exception:
     _audio_codec = None  # type: ignore
@@ -105,9 +121,20 @@ _SUB_ENGINES_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
 
 
 def parse_semver_tuple(raw: Any) -> tuple[int, int, int]:
+    text = str(raw or "0.0.0").strip()
+    if HAS_PACKAGING and _PkgVersion is not None and text:
+        try:
+            rel = _PkgVersion(text.lstrip("vV")).release
+            return (
+                int(rel[0]) if len(rel) > 0 else 0,
+                int(rel[1]) if len(rel) > 1 else 0,
+                int(rel[2]) if len(rel) > 2 else 0,
+            )
+        except _InvalidVersion:
+            pass
     import re as _re
 
-    nums = [int(x) for x in _re.findall(r"\d+", str(raw or "0.0.0"))[:3]]
+    nums = [int(x) for x in _re.findall(r"\d+", text)[:3]]
     return (
         nums[0] if len(nums) > 0 else 0,
         nums[1] if len(nums) > 1 else 0,
@@ -423,6 +450,45 @@ def _query_gpu_telemetry(device: str, owned_pids: set[int], *, min_interval_sec:
         "worker_vram_mib": 0,
         "foreign_vram_mib": 0,
     }
+    global _NVML_INITIALIZED
+    if HAS_PYNVML and _pynvml is not None and not _is_wsl2_dxg() and os.environ.get("OPL_DISABLE_PYNVML") != "1":
+        try:
+            if not _NVML_INITIALIZED:
+                _pynvml.nvmlInit()
+                _NVML_INITIALIZED = True
+            handle = _pynvml.nvmlDeviceGetHandleByIndex(0)
+            g_name = _pynvml.nvmlDeviceGetName(handle)
+            info["gpu_name"] = g_name.decode("utf-8", errors="replace") if isinstance(g_name, bytes) else str(g_name)
+            info["temp_c"] = int(_pynvml.nvmlDeviceGetTemperature(handle, _pynvml.NVML_TEMPERATURE_GPU))
+            mem_info = _pynvml.nvmlDeviceGetMemoryInfo(handle)
+            info["total_vram_mib"] = int(mem_info.total // (1024 * 1024))
+            info["used_vram_mib"] = int(mem_info.used // (1024 * 1024))
+            try:
+                util = _pynvml.nvmlDeviceGetUtilizationRates(handle)
+                info["gpu_util_pct"] = int(util.gpu)
+            except Exception:
+                pass
+            worker_mib = 0
+            foreign_mib = 0
+            try:
+                procs = _pynvml.nvmlDeviceGetComputeRunningProcesses(handle) or []
+                for pr in procs:
+                    pmem = int((getattr(pr, "usedGpuMemory", 0) or 0) // (1024 * 1024))
+                    if int(pr.pid) in owned_tree:
+                        worker_mib += pmem
+                    else:
+                        foreign_mib += pmem
+                info["worker_vram_mib"] = worker_mib
+                info["foreign_vram_mib"] = foreign_mib
+            except Exception:
+                info["foreign_vram_mib"] = max(0, info["used_vram_mib"] - info["worker_vram_mib"])
+            with _GPU_TELEMETRY_LOCK:
+                _GPU_TELEMETRY_CACHE["ts"] = time.monotonic()
+                _GPU_TELEMETRY_CACHE["owned"] = owned_key
+                _GPU_TELEMETRY_CACHE["data"] = dict(info)
+            return info
+        except Exception:
+            pass
     try:
         r = subprocess.run(
             [

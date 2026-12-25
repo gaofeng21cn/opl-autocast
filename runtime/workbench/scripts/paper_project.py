@@ -202,7 +202,7 @@ def project_style_selection(project, config):
             style.get("styleProfileRef")
             or style.get("style_profile_ref")
             or config.get("style_profile_ref")
-            or "templates/animation/animation_style_registry.json"
+            or "runtime/engines/papercut_theatre/engine.manifest.json"
         ),
     }
 
@@ -277,7 +277,7 @@ def adopt(a):
         or score_style.get("styleProfileRef")
         or score_style.get("style_profile_ref")
         or visual.get("style_profile_ref")
-        or "templates/animation/animation_style_registry.json"
+        or "runtime/engines/papercut_theatre/engine.manifest.json"
     )
     score["style"] = {
         **score_style,
@@ -439,7 +439,7 @@ def initialize(a):
             getattr(a, "style_profile_ref", None)
             or score_style.get("styleProfileRef")
             or visual.get("style_profile_ref")
-            or "templates/animation/animation_style_registry.json"
+            or "runtime/engines/papercut_theatre/engine.manifest.json"
         ),
     }
     if applied_style_id:
@@ -838,7 +838,7 @@ def align(a):
     run(
         [
             a.python,
-            BUNDLE / "scripts/align_narration.py",
+            BUNDLE / "scripts/chinese_prosody_lexicon.py",
             "--receipt",
             p / "audio/narration_beats.json",
             "--output",

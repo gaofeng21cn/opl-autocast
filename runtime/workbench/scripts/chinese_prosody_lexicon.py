@@ -12,8 +12,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import ctypes
-import ctypes.util
 import json
 import os
 import re
@@ -24,8 +22,88 @@ from typing import Any
 
 try:
     import jieba  # type: ignore
+    HAS_JIEBA = True
 except ModuleNotFoundError:
     jieba = None  # type: ignore
+    HAS_JIEBA = False
+
+try:
+    from pypinyin import Style as _PypinyinStyle, pinyin as _pypinyin_fn  # type: ignore
+    HAS_PYPINYIN = True
+except ModuleNotFoundError:
+    _PypinyinStyle = None  # type: ignore
+    _pypinyin_fn = None  # type: ignore
+    HAS_PYPINYIN = False
+
+try:
+    import pysubs2 as _pysubs2  # type: ignore
+    HAS_PYSUBS2 = True
+except ModuleNotFoundError:
+    _pysubs2 = None  # type: ignore
+    HAS_PYSUBS2 = False
+
+_BROKEN_COMMA_LEXICON_PATH = Path(__file__).resolve().parents[1] / "data" / "chinese_prosody_broken_commas.json"
+_BROKEN_COMMA_MAP_CACHE: dict[str, str] | None = None
+_BROKEN_COMMA_UNION_RX: re.Pattern[str] | None = None
+
+
+def load_broken_comma_lexicon() -> dict[str, str]:
+    """Load 966 declarative Mandarin TTS broken-comma mappings from `data/chinese_prosody_broken_commas.json`."""
+    global _BROKEN_COMMA_MAP_CACHE, _BROKEN_COMMA_UNION_RX
+    if _BROKEN_COMMA_MAP_CACHE is not None:
+        return _BROKEN_COMMA_MAP_CACHE
+    mapping: dict[str, str] = {}
+    if _BROKEN_COMMA_LEXICON_PATH.is_file():
+        try:
+            doc = json.loads(_BROKEN_COMMA_LEXICON_PATH.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                raw_map = doc.get("mid_word_broken_comma_map")
+                if isinstance(raw_map, dict):
+                    mapping = {str(k): str(v) for k, v in raw_map.items() if k}
+                elif isinstance(doc.get("rewrites"), list):
+                    for item in doc["rewrites"]:
+                        if isinstance(item, dict) and item.get("pattern"):
+                            mapping[str(item["pattern"])] = str(item.get("replacement") or "")
+        except Exception:
+            mapping = {}
+    _BROKEN_COMMA_MAP_CACHE = mapping
+    if mapping:
+        ordered = sorted(mapping.keys(), key=len, reverse=True)
+        _BROKEN_COMMA_UNION_RX = re.compile("|".join(re.escape(k) for k in ordered))
+    else:
+        _BROKEN_COMMA_UNION_RX = None
+    return mapping
+
+
+def heal_tts_broken_commas(text: str) -> str:
+    """Single-pass O(N) broken-comma healing from `data/chinese_prosody_broken_commas.json`."""
+    if not text or "，" not in text:
+        return text
+    mapping = load_broken_comma_lexicon()
+    if not mapping or _BROKEN_COMMA_UNION_RX is None:
+        return text
+    return _BROKEN_COMMA_UNION_RX.sub(lambda m: mapping.get(m.group(0), m.group(0)), text)
+
+
+def infer_voxcpm_pinyin(word: str) -> str | None:
+    """Infer VoxCPM2 uppercase numbered pinyin (`QIU1 CI2`) via `POLYPHONE_LEXICON` first, then `pypinyin`."""
+    clean = (word or "").strip()
+    if not clean:
+        return None
+    if clean in POLYPHONE_LEXICON:
+        return POLYPHONE_LEXICON[clean][0]
+    if HAS_PYPINYIN and _pypinyin_fn is not None and _PypinyinStyle is not None:
+        sylls = _pypinyin_fn(clean, style=_PypinyinStyle.TONE3, heteronym=False, neutral_tone_with_five=True)
+        tokens: list[str] = []
+        for s_item in sylls:
+            if not s_item or not s_item[0]:
+                continue
+            tok = s_item[0].upper().replace("Ü", "V")
+            if tok and not tok[-1].isdigit():
+                tok += "5"
+            tokens.append(tok)
+        return " ".join(tokens) if tokens else None
+    return None
 
 ANNOTATION_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -483,110 +561,6 @@ AUTO_ANNOTATE_SORTED: list[tuple[str, str]] = sorted(
 )
 
 _TOKENIZER = None
-_CF_ICU_HANDLE: tuple[Any, Any, Any] | bool | None = None
-_FALLBACK_WORD_SET: set[str] | None = None
-_FALLBACK_MAX_LEN: int = 8
-
-
-class _CFRange(ctypes.Structure):
-    _fields_ = [("location", ctypes.c_long), ("length", ctypes.c_long)]
-
-
-def _get_cf_icu_tokenizer_handle() -> tuple[Any, Any] | None:
-    """Load macOS native CoreFoundation ICU `CFStringTokenizer` (`zh-Hans`) with zero external dependencies."""
-    global _CF_ICU_HANDLE
-    if _CF_ICU_HANDLE is False:
-        return None
-    if isinstance(_CF_ICU_HANDLE, tuple):
-        return _CF_ICU_HANDLE[0], _CF_ICU_HANDLE[1]
-    if sys.platform != "darwin":
-        _CF_ICU_HANDLE = False
-        return None
-    try:
-        lib_path = ctypes.util.find_library("CoreFoundation")
-        if not lib_path:
-            _CF_ICU_HANDLE = False
-            return None
-        cf = ctypes.cdll.LoadLibrary(lib_path)
-        cf.CFStringCreateWithBytes.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-            ctypes.c_long,
-            ctypes.c_uint32,
-            ctypes.c_bool,
-        ]
-        cf.CFStringCreateWithBytes.restype = ctypes.c_void_p
-        cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
-        cf.CFStringGetLength.restype = ctypes.c_long
-        cf.CFLocaleCreate.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        cf.CFLocaleCreate.restype = ctypes.c_void_p
-        cf.CFStringTokenizerCreate.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            _CFRange,
-            ctypes.c_ulong,
-            ctypes.c_void_p,
-        ]
-        cf.CFStringTokenizerCreate.restype = ctypes.c_void_p
-        cf.CFStringTokenizerAdvanceToNextToken.argtypes = [ctypes.c_void_p]
-        cf.CFStringTokenizerAdvanceToNextToken.restype = ctypes.c_ulong
-        cf.CFStringTokenizerGetCurrentTokenRange.argtypes = [ctypes.c_void_p]
-        cf.CFStringTokenizerGetCurrentTokenRange.restype = _CFRange
-        cf.CFRelease.argtypes = [ctypes.c_void_p]
-        loc_bytes = b"zh-Hans"
-        loc_str = cf.CFStringCreateWithBytes(None, loc_bytes, len(loc_bytes), 0x08000100, False)
-        locale_ref = cf.CFLocaleCreate(None, loc_str)
-        _CF_ICU_HANDLE = (cf, locale_ref, loc_str)
-        return cf, locale_ref
-    except Exception:
-        _CF_ICU_HANDLE = False
-        return None
-
-
-def _cf_segment_cjk_run(run: str) -> list[str] | None:
-    """Tokenize a contiguous CJK run using macOS CoreFoundation ICU dictionary segmentation."""
-    handle = _get_cf_icu_tokenizer_handle()
-    if handle is None or not run:
-        return None
-    cf, locale_ref = handle
-    raw_b = run.encode("utf-8")
-    s_ref = cf.CFStringCreateWithBytes(None, raw_b, len(raw_b), 0x08000100, False)
-    if not s_ref:
-        return None
-    tok_ref = None
-    try:
-        n_u16 = cf.CFStringGetLength(s_ref)
-        tok_ref = cf.CFStringTokenizerCreate(None, s_ref, _CFRange(0, n_u16), 0, locale_ref)
-        if not tok_ref:
-            return None
-        u16_to_py: list[int] = []
-        for idx, ch in enumerate(run):
-            u16_to_py.append(idx)
-            if ord(ch) > 0xFFFF:
-                u16_to_py.append(idx)
-        u16_to_py.append(len(run))
-        tokens: list[str] = []
-        prev_end = 0
-        while cf.CFStringTokenizerAdvanceToNextToken(tok_ref) != 0:
-            rng = cf.CFStringTokenizerGetCurrentTokenRange(tok_ref)
-            st = u16_to_py[max(0, min(len(u16_to_py) - 1, rng.location))]
-            en = u16_to_py[max(0, min(len(u16_to_py) - 1, rng.location + rng.length))]
-            if st > prev_end:
-                for ch in run[prev_end:st]:
-                    tokens.append(ch)
-            if en > st:
-                tokens.append(run[st:en])
-                prev_end = en
-        if prev_end < len(run):
-            for ch in run[prev_end:]:
-                tokens.append(ch)
-        return tokens
-    finally:
-        if tok_ref:
-            cf.CFRelease(tok_ref)
-        cf.CFRelease(s_ref)
-
-
 def _get_jieba_tokenizer():
     global _TOKENIZER
     if jieba is None:
@@ -639,7 +613,7 @@ def _fallback_segment_cjk_run(run: str, extra_set: set[str]) -> list[str]:
 
 
 def _segment_cjk_run(run: str, extra_cjk_set: set[str]) -> list[str]:
-    """3-Tier zero-degradation Mandarin lexical segmenter: `jieba` -> macOS CoreFoundation ICU -> domain fallback."""
+    """3-Tier zero-degradation Mandarin lexical segmenter: `jieba` -> domain dictionary longest-match fallback."""
     tok = _get_jieba_tokenizer()
     if tok is not None:
         if not extra_cjk_set:
@@ -667,41 +641,6 @@ def _segment_cjk_run(run: str, extra_cjk_set: set[str]) -> list[str]:
         if buf_start < n:
             out.extend(tok.cut(run[buf_start:], HMM=False))
         return out
-
-    cf_words = _cf_segment_cjk_run(run)
-    if cf_words is not None:
-        priority_vocab = (
-            {w for w in DOMAIN_COMPOUND_WORDS if CJK_RUN_RE.fullmatch(w) and len(w) >= 2}
-            | {w for w in POLYPHONE_LEXICON if len(w) >= 2}
-            | extra_cjk_set
-        )
-        if not priority_vocab:
-            return cf_words
-        max_p = max((len(w) for w in priority_vocab), default=2)
-        out_cf: list[str] = []
-        buf_start = 0
-        i = 0
-        n = len(run)
-        while i < n:
-            hit = None
-            for ln in range(min(max_p, n - i), 1, -1):
-                cand = run[i : i + ln]
-                if cand in priority_vocab:
-                    hit = cand
-                    break
-            if hit:
-                if i > buf_start:
-                    sub_cf = _cf_segment_cjk_run(run[buf_start:i])
-                    out_cf.extend(sub_cf if sub_cf is not None else list(run[buf_start:i]))
-                out_cf.append(hit)
-                i += len(hit)
-                buf_start = i
-            else:
-                i += 1
-        if buf_start < n:
-            sub_cf = _cf_segment_cjk_run(run[buf_start:])
-            out_cf.extend(sub_cf if sub_cf is not None else list(run[buf_start:]))
-        return out_cf
 
     return _fallback_segment_cjk_run(run, extra_cjk_set)
 
@@ -858,7 +797,7 @@ def iter_protected_word_spans(
 ) -> list[tuple[int, int, str]]:
     """Return merged lexical & structural multi-character spans `(start, end, surface)` over `plain_text`.
 
-    Uses 3-tier segmentation (`jieba` HMM=False -> macOS CoreFoundation ICU -> domain fallback) over
+    Uses 3-tier segmentation (`jieba` HMM=False -> domain dictionary longest-match fallback) over
     each maximal CJK run, overlaid with book titles/quotes, middle-dot foreign names, numeral+quantifiers,
     numeric ranges, domain compounds, and (when `include_clitics=True`) syntactic enclitic/proclitic attachments.
     """
@@ -1615,7 +1554,7 @@ def split_zh_clause_word_safe(
     if cjk_count(clause) <= max_cjk:
         return clause
 
-    has_full_lexicon = (_get_jieba_tokenizer() is not None) or (_get_cf_icu_tokenizer_handle() is not None)
+    has_full_lexicon = _get_jieba_tokenizer() is not None
     if not has_full_lexicon and cjk_count(clause) <= 26:
         return clause
 
@@ -1696,7 +1635,7 @@ def heal_zh_spoken_text(
     By default `insert_commas=False` so TTS spoken prose is NEVER chopped with artificial
     subtitle-width commas; subtitle wrapping runs strictly post-TTS via forced alignment.
     """
-    plain = normalize_zh_punctuation_anomalies(strip_annotations(text or "").strip())
+    plain = heal_tts_broken_commas(normalize_zh_punctuation_anomalies(strip_annotations(text or "").strip()))
     if not plain or cjk_count(plain) == 0:
         return plain
 
@@ -3194,6 +3133,22 @@ def format_bilingual_srt(cues: list[dict[str, Any]]) -> str:
 
 
 def _parse_srt_blocks_for_audit(srt_text: str) -> list[dict[str, str]]:
+    if HAS_PYSUBS2 and _pysubs2 is not None and (srt_text or "").strip():
+        try:
+            subs = _pysubs2.SSAFile.from_string(srt_text, format_="srt")
+            parsed_out: list[dict[str, str]] = []
+            for ev in subs:
+                lines = [ln.strip() for ln in ev.plaintext.splitlines() if ln.strip()]
+                if not lines:
+                    continue
+                if len(lines) >= 2:
+                    parsed_out.append({"text": lines[0], "subtext": " ".join(lines[1:])})
+                else:
+                    parsed_out.append({"text": lines[0], "subtext": ""})
+            if parsed_out:
+                return parsed_out
+        except Exception:
+            pass
     out: list[dict[str, str]] = []
     for blk in re.split(r"\r?\n\s*\r?\n", (srt_text or "").strip()):
         lines = [ln.strip() for ln in blk.strip().splitlines() if ln.strip()]

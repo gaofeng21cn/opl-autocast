@@ -1357,7 +1357,7 @@ def acquire_cuda_pool(
                 vram_total_mib = int(gpu_info.get("vram_total_mib") or 0)
                 is_4090 = "4090" in gpu_name
                 is_24gb_dual_shard = is_4090 or ("3090" in gpu_name) or (vram_total_mib >= 22000)
-                daemon_url, daemon_snap = _probe_voxcpm_daemon(node_id, route)
+                daemon_url, daemon_snap = (None, {}) if _node_requires_cooling_software(meta) else _probe_voxcpm_daemon(node_id, route)
                 raw_fmts = daemon_snap.get("formats") if isinstance(daemon_snap, dict) else None
                 daemon_fmts = tuple(str(x).lower() for x in raw_fmts) if isinstance(raw_fmts, list) and raw_fmts else ("json", "tar")
                 if daemon_url and isinstance(daemon_snap, dict):

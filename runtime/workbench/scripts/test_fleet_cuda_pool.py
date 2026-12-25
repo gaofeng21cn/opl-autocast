@@ -62,6 +62,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                     "_ssh_run",
                     return_value=mock.Mock(returncode=0, stdout=b"", stderr=b""),
                 ),
+                mock.patch.object(fcp, "_probe_voxcpm_daemon", return_value=(None, {})),
                 mock.patch.object(fcp, "_collect_live_remote_inventory", return_value=stopped_inv),
             ):
                 with self.assertRaisesRegex(RuntimeError, "cooling_fancontrol_not_running"):

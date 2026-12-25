@@ -92,3 +92,31 @@ test('standalone reads and notes use the authoritative contribution broker with 
   assert.equal(v2Calls[1][1][1], 'media');
   assert.equal(v2Calls[1][3].OPL_PROFILE_WORKSPACE, '/production');
 });
+
+
+test('brand parameterization serves med-autocast package identity, URI, and HTML wordmark from single SSOT bundle', async () => {
+  const { resolveBrandConfig, invoke } = await import('../server.mjs');
+  const medEnv = {
+    OPL_MEDIA_REVIEW_PACKAGE_ID: 'med-autocast',
+    OPL_MEDIA_REVIEW_BRAND: 'Med Auto Cast',
+    OPL_MEDIA_REVIEW_PACKAGE_ROOT: '/tmp/med-domain-pack',
+    OPL_BIN: '/framework/bin/opl',
+  };
+  const cfg = resolveBrandConfig(medEnv);
+  assert.equal(cfg.packageId, 'med-autocast');
+  assert.equal(cfg.brandName, 'Med Auto Cast');
+  assert.equal(cfg.resourceUri, 'ui://med-autocast/media-review.html');
+  assert.match(cfg.html, /Med AutoCast/);
+  assert.doesNotMatch(cfg.html, /opl-autocast-media-review/);
+
+  const calls = [];
+  const focus = { workspace_path: '/med-ws', series_id: 's01', episode_id: 'ep01' };
+  const run = async (...args) => {
+    calls.push(args);
+    return { opl_app_contribution: { response: { result: { state: 'ready', data: { items: [] } } } } };
+  };
+  await invoke('media', focus, medEnv, run);
+  assert.deepEqual(calls[0].slice(0, 3), ['/framework/bin/opl', [
+    'app', 'contribution', 'read', '--package-id', 'med-autocast', '--ref', 'med-autocast.workspace.v1#media', '--input-stdin', '--json',
+  ], focus]);
+});
