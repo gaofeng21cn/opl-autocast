@@ -2410,18 +2410,81 @@ def ensure_host_rig_present(project_dir: Path, is_medical: bool) -> str:
         return "./anthropologist-rig.json"
 
 
+def _discover_shared_esbuild_bin() -> Path | None:
+    """Resolve `esbuild` across configured studio root, `OPL_STUDIO_REPO_ROOT`, `~/.opl/scratch`, and PATH."""
+    for cand in SHARED_ESBUILD_CANDIDATES:
+        if cand.is_file():
+            return cand
+    search_bases: list[Path] = [GSV_ROOT, MSV_ROOT]
+    env_studio_root = (os.environ.get("OPL_STUDIO_REPO_ROOT") or "").strip()
+    if env_studio_root:
+        sr = Path(env_studio_root).expanduser()
+        search_bases.extend([sr / "studios/general-science-video", sr / "studios/med-science-video"])
+    scratch_root = Path.home() / ".opl/scratch"
+    search_bases.extend([scratch_root / "general-science-video", scratch_root / "med-science-video"])
+    seen: set[str] = set()
+    preferred: list[Path] = []
+    discovered: list[tuple[float, Path]] = []
+    for base in search_bases:
+        key_b = str(base)
+        if key_b in seen:
+            continue
+        seen.add(key_b)
+        p_pref = base / ".cache/node-deps/9c3c9463ddcd2e87/node_modules/.bin/esbuild"
+        if p_pref.is_file():
+            preferred.append(p_pref)
+        nd_dir = base / ".cache/node-deps"
+        if nd_dir.is_dir():
+            for cand in nd_dir.glob("*/node_modules/.bin/esbuild"):
+                if cand.is_file():
+                    try:
+                        mt = cand.stat().st_mtime
+                    except OSError:
+                        mt = 0.0
+                    discovered.append((mt, cand))
+    if preferred:
+        return preferred[0]
+    if discovered:
+        discovered.sort(key=lambda x: x[0], reverse=True)
+        return discovered[0][1]
+    which_bin = shutil.which("esbuild")
+    return Path(which_bin) if which_bin else None
+
+
+def _discover_shared_node_path_dirs() -> list[str]:
+    entries: list[str] = []
+    for p in SHARED_NODE_PATH_DIRS:
+        if p.is_dir():
+            sp = str(p)
+            if sp not in entries:
+                entries.append(sp)
+    bases: list[Path] = [GSV_ROOT, MSV_ROOT]
+    env_studio_root = (os.environ.get("OPL_STUDIO_REPO_ROOT") or "").strip()
+    if env_studio_root:
+        sr = Path(env_studio_root).expanduser()
+        bases.extend([sr / "studios/general-science-video", sr / "studios/med-science-video"])
+    scratch_root = Path.home() / ".opl/scratch"
+    bases.extend([scratch_root / "general-science-video", scratch_root / "med-science-video"])
+    for base in bases:
+        nd_dir = base / ".cache/node-deps"
+        if not nd_dir.is_dir():
+            continue
+        for cand_nm in sorted(nd_dir.glob("*/node_modules")):
+            sc = str(cand_nm)
+            if cand_nm.is_dir() and sc not in entries:
+                entries.append(sc)
+    return entries
+
+
 def compile_project_film_bundle(project_dir: Path) -> Path:
     """Compile `src/main.ts` -> `dist/film.js` and write fresh `dist/build-receipt.json`."""
-    esbuild_bin = next((p for p in SHARED_ESBUILD_CANDIDATES if p.is_file()), None)
+    esbuild_bin = _discover_shared_esbuild_bin()
     if esbuild_bin is None:
         raise FileNotFoundError("esbuild binary not found in shared node-deps cache")
     dist_dir = project_dir / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
     out_js = dist_dir / "film.js"
-    node_path_entries = [str(p) for p in SHARED_NODE_PATH_DIRS if p.is_dir()]
-    for cand_nm in sorted((GSV_ROOT / ".cache/node-deps").glob("*/node_modules")):
-        if str(cand_nm) not in node_path_entries:
-            node_path_entries.append(str(cand_nm))
+    node_path_entries = _discover_shared_node_path_dirs()
     if os.environ.get("NODE_PATH"):
         node_path_entries.append(os.environ["NODE_PATH"])
     build_env = {**os.environ, "NODE_PATH": os.pathsep.join(node_path_entries)}

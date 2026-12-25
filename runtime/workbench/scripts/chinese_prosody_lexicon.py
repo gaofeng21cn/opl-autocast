@@ -618,6 +618,10 @@ def _get_jieba_tokenizer():
     return _TOKENIZER
 
 
+_FALLBACK_WORD_SET: set[str] | None = None
+_FALLBACK_MAX_LEN: int = 6
+
+
 def _fallback_segment_cjk_run(run: str, extra_set: set[str]) -> list[str]:
     global _FALLBACK_WORD_SET, _FALLBACK_MAX_LEN
     if _FALLBACK_WORD_SET is None:
