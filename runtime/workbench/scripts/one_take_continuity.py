@@ -819,7 +819,7 @@ def generate_pink_brown_room_tone(
     sr: int = 24000,
     *,
     alpha: float = 0.70,
-    target_dbfs: float = -68.0,
+    target_dbfs: float = -82.0,
     seed: int = 7,
 ) -> np.ndarray:
     """Generate a seamless continuous pink-brown (`1/f^alpha`) studio air bed across the full episode."""
@@ -847,10 +847,10 @@ def apply_shared_stage_acoustics(
     *,
     rt60: float = 0.19,
     wet_db: float = -25.0,
-    room_tone_dbfs: float = -68.0,
+    room_tone_dbfs: float = -82.0,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Apply shared wooden-stage early reflections and continuous `-68.0 dBFS` room-tone bed after loudness norm."""
+    """Apply shared wooden-stage early reflections and continuous `-82.0 dBFS` room-tone bed after loudness norm."""
     audio, sr = _read_wav_f64(voice_wav)
     if audio.ndim > 1:
         audio = audio.mean(axis=1)

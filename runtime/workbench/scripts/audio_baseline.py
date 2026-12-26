@@ -333,16 +333,20 @@ def level_beat(
     }
 
 
-def normalize(source: Path, output: Path) -> dict:
+def normalize(source: Path, output: Path, *, rate: int | None = None) -> dict:
     values = measure(source)
     if not all(math.isfinite(v) for v in values.values()):
         raise ValueError("Cannot normalize silent or invalid audio")
+    eff_rate = int(rate) if rate else 0
+    if eff_rate <= 0:
+        pcm_info = _read_pcm16_mono(source)
+        eff_rate = int(pcm_info[1]) if (pcm_info is not None and pcm_info[1] >= 16000) else 24000
     filter_text = ("loudnorm=I=-16:TP=-1:LRA=7:linear=true:"
                    f"measured_I={values['input_i']}:measured_TP={values['input_tp']}:"
                    f"measured_LRA={values['input_lra']}:measured_thresh={values['input_thresh']}:"
                    f"offset={values['target_offset']}")
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(source), "-af", filter_text,
-                    "-ar", "24000", "-ac", "1", str(output)], check=True)
+                    "-ar", str(eff_rate), "-ac", "1", str(output)], check=True)
     return measure(output)
 
 

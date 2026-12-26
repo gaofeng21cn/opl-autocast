@@ -1266,6 +1266,35 @@ def _render_cover_canvas(
     return base, h_lines, sub_lines, pill_text, layout_qa
 
 
+FORBIDDEN_COVER_CRAFT_JARGON_RE = re.compile(
+    r"(?:2\.5\s*[dD]|立体剪纸(?:评书|脱口秀|茶楼讲古|科普|健康)?(?:剧场)?|剪纸(?:评书|科普)?剧场|手工剪纸|纸偶剧场|paper_theatre|papercut_theatre|重制版|净音重制)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_viewer_cover_text(raw_text: str) -> str:
+    """Strip internal AutoCast production/craft jargon and orphan leading punctuation from viewer-facing cover text."""
+    s = str(raw_text or "").strip()
+    if not s:
+        return ""
+    s = FORBIDDEN_COVER_CRAFT_JARGON_RE.sub("", s)
+    s = re.sub(r"\s*[·｜|—\-:：]+\s*[·｜|—\-:：]+", " · ", s)
+    s = re.sub(r"^[。.,，、·｜|—\-:：;；!！?？\s]+", "", s)
+    s = re.sub(r"[·｜|—\-:：\s]+$", "", s)
+    return re.sub(r"\s{2,}", " ", s).strip()
+
+
+def audit_cover_craft_jargon(*texts: str) -> list[str]:
+    """Return any internal craft jargon hits remaining in viewer-facing cover text fields."""
+    hits: list[str] = []
+    for t in texts:
+        for m in FORBIDDEN_COVER_CRAFT_JARGON_RE.finditer(str(t or "")):
+            tok = m.group(0)
+            if tok not in hits:
+                hits.append(tok)
+    return hits
+
+
 def compose_episode_cover(
     *,
     series_id: str,
@@ -1289,7 +1318,7 @@ def compose_episode_cover(
     allow_slug_series_title: bool = False,
     allow_ep_num_mismatch: bool = False,
 ) -> dict[str, Any]:
-    """Render native `1440x1080` (`4:3`) museum-editorial 2.5D papercut cover with fail-closed guards."""
+    """Render native `1440x1080` (`4:3`) museum-editorial cover with 6 framed layouts, fail-closed guards & zero craft-jargon gate."""
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow is required for compose_episode_cover")
 
@@ -1304,13 +1333,14 @@ def compose_episode_cover(
     base_pal_idx = palette_override % len(palette_bank) if palette_override is not None else (s_hash + ep_num * 3) % len(palette_bank)
     base_layout = layout_override % 6 if layout_override is not None else (s_hash + ep_num) % 6
 
-    sig = account_signature or (
+    raw_sig = account_signature or (
         str(cover_theme.get("bilingual_signature") or cover_theme.get("default_signature") or "OPL AutoCast")
         if is_en
-        else str(cover_theme.get("default_signature") or "OPL AutoCast · 立体剪纸剧场")
+        else str(cover_theme.get("default_signature") or "通识人文博物志")
     )
-    raw_series_title = str(series_title or series_id).strip()
-    s_short = clean_series_short(raw_series_title)
+    sig = sanitize_viewer_cover_text(raw_sig) or ("Clinical & Humanities Archive" if is_en else "人文科普档案")
+    raw_series_title = sanitize_viewer_cover_text(series_title) or str(series_id).strip()
+    s_short = clean_series_short(raw_series_title) or "精选特集"
     has_cjk_context = bool(_CJK_CHAR_RE.search(f"{xhs_title} {full_title} {subtitle_text} {sig}"))
     if not allow_slug_series_title and has_cjk_context and (
         _SNAKE_SLUG_RE.fullmatch(s_short) or (s_short == series_id and "_" in s_short)
@@ -1330,11 +1360,14 @@ def compose_episode_cover(
 
     ep_badge = f"EN 第 {ep_num:02d} 集" if is_en else f"第 {ep_num:02d} 集"
     hook_raw, sub_clean = _prepare_headline_and_subtitle(
-        xhs_title=xhs_title,
-        full_title=full_title,
-        subtitle_text=subtitle_text,
+        xhs_title=sanitize_viewer_cover_text(xhs_title),
+        full_title=sanitize_viewer_cover_text(full_title),
+        subtitle_text=sanitize_viewer_cover_text(subtitle_text),
         episode_id=episode_id,
     )
+    jargon_hits = audit_cover_craft_jargon(sig, s_short, hook_raw, sub_clean)
+    if jargon_hits:
+        raise ValueError(f"Viewer cover zero-craft-jargon gate failed ({series_id}/{episode_id}): {jargon_hits}")
 
     out_resolved: Path | None = None
     try:
@@ -1559,7 +1592,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--spec", type=Path, help="JSON episode spec file")
     ap.add_argument("--series-id", default="demo_series_s01")
     ap.add_argument("--episode-id", default="01_demo")
-    ap.add_argument("--series-title", default="通识立体剪纸剧场")
+    ap.add_argument("--series-title", default="通识人文博物志")
     ap.add_argument("--ep-num", type=int, default=1)
     ap.add_argument("--xhs-title", default="")
     ap.add_argument("--full-title", default="")
