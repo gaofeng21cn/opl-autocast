@@ -897,14 +897,24 @@ def _verify_layout_bounds(
                 issues.append(f"{name}_overlaps_sticker:{tb}_vs_{st_b}")
 
     # Quote balance and dangling punctuation check across rendered text.
-    for ln in rendered_lines:
+    # Allow mid-wrap commas on non-final lines (e.g., "Same LDL 3.1 mmol/L," / "two different risks"),
+    # while rejecting dangling colons/commas on the pill, final headline line, and final subtitle line.
+    pill_text = rendered_lines[0] if rendered_lines else ""
+    head_lines = rendered_lines[1 : 1 + len(head_boxes)]
+    sub_lines = rendered_lines[1 + len(head_boxes) : 1 + len(head_boxes) + len(sub_boxes)]
+    terminal_candidates = [
+        pill_text,
+        head_lines[-1] if head_lines else "",
+        sub_lines[-1] if sub_lines else "",
+    ]
+    for ln in terminal_candidates:
         clean_ln = ln.strip()
         if not clean_ln:
             continue
         if clean_ln.endswith(("：", ":", "，", ",")):
             issues.append(f"dangling_punct:{clean_ln}")
-    joined_head = "".join(rendered_lines[1 : 1 + len(head_boxes)])
-    joined_sub = "".join(rendered_lines[1 + len(head_boxes) : 1 + len(head_boxes) + len(sub_boxes)])
+    joined_head = "".join(head_lines)
+    joined_sub = "".join(sub_lines)
     if _unbalanced_brackets(joined_head):
         issues.append(f"unbalanced_head_brackets:{joined_head}")
     if _unbalanced_brackets(joined_sub):
