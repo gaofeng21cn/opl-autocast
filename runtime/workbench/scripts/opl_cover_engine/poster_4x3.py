@@ -2535,21 +2535,19 @@ def compose_episode_cover(
         for p_off in range(len(palette_bank)):
             candidates.append((base_layout, (base_pal_idx + p_off) % len(palette_bank)))
     elif tfam == "auto":
-        # Heterogeneous candidate mix prioritized by topic semantics & video frame availability.
+        # Heterogeneous candidate mix (excludes lm=6 cinema_fullbleed because AutoCast video frames contain baked stage text).
         is_contrast = bool(_CONTRAST_TOPIC_RE.search(f"{hook_raw} {full_title}"))
         fam_order: list[int] = []
-        if vframe_p is not None:
-            fam_order.append(6)
         if is_contrast:
             fam_order.append(7)
         fam_order.append(8)
-        for lm_extra in (7, 6, 2, 4, 0, 1, 3, 5):
+        for lm_extra in (7, 8, 2, 4, 0, 1, 3, 5):
             if lm_extra not in fam_order:
                 fam_order.append(lm_extra)
-        # Rotate slightly by ep_num so consecutive non-video/non-contrast episodes also alternate families naturally.
-        if not vframe_p and not is_contrast and len(fam_order) >= 3:
+        # Rotate slightly by ep_num so consecutive non-contrast episodes also alternate families naturally.
+        if not is_contrast and len(fam_order) >= 3:
             rot = (s_hash + ep_num) % 4
-            lead = [8, 7, 6, 2]
+            lead = [7, 8, 2, 4]
             lead_rot = lead[rot:] + lead[:rot]
             fam_order = lead_rot + [x for x in fam_order if x not in lead_rot]
         seen_pairs: set[tuple[int, int]] = set()
