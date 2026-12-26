@@ -180,10 +180,10 @@ class TestVoiceNoiseGuard(unittest.TestCase):
         idx_220 = int(np.argmin(np.abs(f_grid - 220.0)))
         self.assertGreater(float(spec_after[idx_220]), float(spec_before[idx_220]) * 0.65)
 
-    def test_room_tone_default_lowered_to_minus_68_dbfs(self) -> None:
+    def test_room_tone_default_lowered_to_minus_82_dbfs(self) -> None:
         bed = otc.generate_pink_brown_room_tone(24000, sr=24000)
         rms_db = 20.0 * math.log10(float(np.sqrt(np.mean(bed * bed))) + 1e-12)
-        self.assertAlmostEqual(rms_db, -68.0, delta=0.5)
+        self.assertAlmostEqual(rms_db, -82.0, delta=0.5)
 
 
 if __name__ == "__main__":
