@@ -74,8 +74,8 @@ export function createScene(studio, params = {}) {
       const p = Math.max(0, Math.min(1, t / safeDur));
 
       const camAng = 0.28 - p * 0.72;
-      camera.position.set(Math.sin(camAng) * 6.8, 0.9 + Math.cos(t * 1.1) * 0.22, Math.cos(camAng) * 6.8);
-      camera.lookAt(0, -0.1, 0);
+      camera.position.set(Math.sin(camAng) * 8.4, 0.85 + Math.cos(t * 1.1) * 0.18, Math.cos(camAng) * 8.4);
+      camera.lookAt(0, 0.05, 0);
 
       // Reveal thermal intensity smoothly from baseline -> peak -> equilibrium
       const heatPhase = Math.sin(p * Math.PI);
@@ -110,11 +110,21 @@ export function createScene(studio, params = {}) {
       hctx.lineWidth = 1.6;
       hctx.stroke();
 
-      hctx.fillStyle = '#FEF3C7';
       hctx.font = `800 12px ${fontStack}`;
       hctx.textAlign = 'center';
-      hctx.fillText('高热', barX + barW * 0.5, barY - 10);
-      hctx.fillText('基准', barX + barW * 0.5, barY + barH + 18);
+      hctx.textBaseline = 'middle';
+      for (const [pillText, pillCy] of [['高热', barY - 14], ['基准', barY + barH + 16]]) {
+        const pillW = 46;
+        const pillH = 20;
+        const pillX = barX + barW * 0.5 - pillW * 0.5;
+        hctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+        hctx.beginPath();
+        hctx.roundRect(pillX, pillCy - pillH * 0.5, pillW, pillH, 6);
+        hctx.fill();
+        hctx.fillStyle = '#FEF3C7';
+        hctx.fillText(pillText, barX + barW * 0.5, pillCy + 0.5);
+      }
+      hctx.textBaseline = 'alphabetic';
 
       // Moving peak marker tick on scale
       const tickY = barY + (1 - Math.max(0.05, Math.min(0.95, normTemp))) * barH;
