@@ -34,6 +34,8 @@ REQUIRED_V3_SHOT = ["shot_id", "silent_read"]
 ALLOWED_CHROME_PRESETS = {"papercut_walnut", "editorial_clean", "clinical_minimal", "none", "legacy_inset"}
 ALLOWED_CHROME_MODES = {"external", "legacy_inset", "none"}
 ALLOWED_TRANSITION_TYPES = {"cut", "fade", "wipeleft", "slideleft", "smoothleft"}
+NARRATIVE_FORMAT_MODES = frozenset({"solo_storyteller", "cantonese_storyteller", "solo_standup", "solo_standup_social"})
+CONTINUOUS_NARRATIVE_MECHANISMS = frozenset({"drawStoryPuppetTheatreStage", "drawComicPanelStrip"})
 
 REQUIRED_V2_ROOT = ["schema", "episode_id", "title", "shots"]
 REQUIRED_V2_SHOT = [
@@ -253,6 +255,9 @@ def validate_v3(data: dict, path: Path) -> dict:
                 errors.append(f"{prefix} t_start/t_end must be numeric")
 
     # Apply papercut-specific staging checks strictly to papercut_theatre shots when >=4 papercut shots exist.
+    format_mode = str(data.get("format_mode") or "standard").strip() or "standard"
+    director_profile = str(data.get("director_profile") or "").strip()
+    is_narrative = format_mode in NARRATIVE_FORMAT_MODES or director_profile in ("narrative_storyteller", "narrative_standup")
     if len(papercut_shots) >= 4:
         blockings = {str(s.get("host_blocking") or (s.get("engine_params") or {}).get("host_blocking") or "").strip() for s in papercut_shots}
         blockings.discard("")
@@ -261,10 +266,12 @@ def validate_v3(data: dict, path: Path) -> dict:
             for s in papercut_shots
             if str(s.get("host_blocking") or (s.get("engine_params") or {}).get("host_blocking") or "").strip() == "offstage"
         )
-        if len(blockings) < 3:
-            errors.append(f"papercut_theatre shots require >=3 distinct host_blocking modes (got {sorted(blockings)})")
-        if (offstage / len(papercut_shots)) < 0.20:
-            errors.append(f"papercut_theatre shots require >=20% offstage (got {offstage}/{len(papercut_shots)})")
+        min_blks = 2 if is_narrative else 3
+        min_off = 0.35 if is_narrative else 0.20
+        if len(blockings) < min_blks:
+            errors.append(f"papercut_theatre shots require >={min_blks} distinct host_blocking modes (got {sorted(blockings)})")
+        if (offstage / len(papercut_shots)) < min_off:
+            errors.append(f"papercut_theatre shots require >={int(min_off * 100)}% offstage (got {offstage}/{len(papercut_shots)})")
 
     return {
         "status": "passed" if not errors else "blocked",
@@ -288,6 +295,10 @@ def validate_v2(data: dict, path: Path) -> dict:
         errors.append(f"root.shots must contain at least {min_shots} shots for autocast_storyboard/v2")
         shots = shots if isinstance(shots, list) else []
 
+    format_mode = str(data.get("format_mode") or "standard").strip() or "standard"
+    director_profile = str(data.get("director_profile") or "").strip()
+    is_narrative = format_mode in NARRATIVE_FORMAT_MODES or director_profile in ("narrative_storyteller", "narrative_standup")
+
     mechanisms: list[str] = []
     blockings: set[str] = set()
     offstage_count = 0
@@ -301,7 +312,8 @@ def validate_v2(data: dict, path: Path) -> dict:
             errors.append(f"root.shots[{index}].silent_read must describe a concrete >=12-char silent visual event")
         mech = str(shot.get("visual_mechanism") or "").strip()
         if mech:
-            if mechanisms and mechanisms[-1] == mech and not mech.startswith("freeform_canvas:"):
+            allow_repeat = mech.startswith("freeform_canvas:") or (is_narrative and mech in CONTINUOUS_NARRATIVE_MECHANISMS)
+            if mechanisms and mechanisms[-1] == mech and not allow_repeat:
                 errors.append(f"root.shots[{index}].visual_mechanism repeats previous shot mechanism ({mech})")
             mechanisms.append(mech)
         blk = str(shot.get("host_blocking") or "").strip()
@@ -311,12 +323,15 @@ def validate_v2(data: dict, path: Path) -> dict:
                 offstage_count += 1
 
     if shots:
-        if len(set(mechanisms)) < min(4, len(shots)):
-            errors.append(f"autocast_storyboard/v2 requires >=4 distinct visual_mechanism values (got {len(set(mechanisms))})")
-        if len(blockings) < 3:
-            errors.append(f"autocast_storyboard/v2 requires >=3 distinct host_blocking modes (got {sorted(blockings)})")
-        if (offstage_count / len(shots)) < 0.20:
-            errors.append(f"autocast_storyboard/v2 requires >=20% offstage shots (got {offstage_count}/{len(shots)})")
+        min_mechs = min(2 if len(shots) <= 4 else 3, len(shots)) if is_narrative else min(4, len(shots))
+        min_blks = 2 if is_narrative else 3
+        min_off = 0.35 if is_narrative else 0.20
+        if len(set(mechanisms)) < min_mechs:
+            errors.append(f"autocast_storyboard/v2 requires >={min_mechs} distinct visual_mechanism values (got {len(set(mechanisms))})")
+        if len(blockings) < min_blks:
+            errors.append(f"autocast_storyboard/v2 requires >={min_blks} distinct host_blocking modes (got {sorted(blockings)})")
+        if (offstage_count / len(shots)) < min_off:
+            errors.append(f"autocast_storyboard/v2 requires >={int(min_off * 100)}% offstage shots (got {offstage_count}/{len(shots)})")
 
     return {
         "status": "passed" if not errors else "blocked",

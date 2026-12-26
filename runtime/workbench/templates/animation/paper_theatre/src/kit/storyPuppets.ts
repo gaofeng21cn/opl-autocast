@@ -1,0 +1,966 @@
+import type { Point, ShotContext } from "./types";
+import { clamp, mix } from "./motion";
+import { contactShadow } from "./staging";
+
+export type StoryPuppetArchetype =
+  | "historical_doctor"
+  | "pompous_authority"
+  | "citizen_patient"
+  | "cantonese_elder"
+  | "organ_worker"
+  | "midwife_nurse";
+
+export type StoryPuppetMood =
+  | "neutral"
+  | "happy"
+  | "shocked"
+  | "smug"
+  | "annoyed"
+  | "panicked";
+
+export type StoryPuppetAction =
+  | "idle"
+  | "talk"
+  | "argue"
+  | "point"
+  | "hold_prop"
+  | "panic_wave"
+  | "bow"
+  | "work_lever"
+  | "recoil";
+
+export type StoryPuppetProp =
+  | "none"
+  | "clipboard"
+  | "flask"
+  | "loupe"
+  | "soap_basin"
+  | "wrench"
+  | "signboard"
+  | "paintbrush"
+  | "teacup"
+  | "fan"
+  | "bell"
+  | "magnet_wand";
+
+export type StoryPuppetActorSpec = {
+  id: string;
+  archetype: StoryPuppetArchetype;
+  variant?: "a" | "b";
+  x: number;
+  y: number;
+  walkFromX?: number;
+  walkDuration?: number;
+  scale?: number;
+  facing: "left" | "right";
+  mood: StoryPuppetMood;
+  action: StoryPuppetAction;
+  prop?: StoryPuppetProp;
+  lookAt?: Point;
+  pointAt?: Point;
+  speaking?: boolean;
+  label?: string;
+  accentColor?: string;
+  enterAt?: number;
+};
+
+export type StoryPuppetVignetteOpts = {
+  cx?: number;
+  cy?: number;
+  floorY?: number;
+  layout?: "confrontation" | "discovery" | "assembly_chaos" | "teahouse_chat" | "solo_mime";
+  actors: readonly StoryPuppetActorSpec[];
+};
+
+export type SolvedStoryPuppetPose = {
+  visible: boolean;
+  curX: number;
+  footY: number;
+  lowerBodyY: number;
+  lowerBodyRot: number;
+  torsoRot: number;
+  torsoBobY: number;
+  headRot: number;
+  armNearUpper: number;
+  armNearFore: number;
+  armFarUpper: number;
+  armFarFore: number;
+  mouthOpen01: number;
+  isWalking: boolean;
+  walkProgress: number;
+};
+
+type ArchetypePalette = {
+  coat: string;
+  coatTrim: string;
+  trousers: string;
+  skin: string;
+  hair: string;
+  hatColor: string;
+  badgeColor: string;
+  cardBorder: string;
+};
+
+const ARCHETYPE_PALETTES: Record<StoryPuppetArchetype, ArchetypePalette> = {
+  historical_doctor: {
+    coat: "#2e4857",
+    coatTrim: "#ede2c8",
+    trousers: "#1f2e38",
+    skin: "#f2c69c",
+    hair: "#4a3324",
+    hatColor: "#24343f",
+    badgeColor: "#c8974b",
+    cardBorder: "#f8efda",
+  },
+  pompous_authority: {
+    coat: "#5c272c",
+    coatTrim: "#d9b066",
+    trousers: "#2d1e21",
+    skin: "#ecc09d",
+    hair: "#e8e3d9",
+    hatColor: "#1f191b",
+    badgeColor: "#e2b869",
+    cardBorder: "#f8efda",
+  },
+  citizen_patient: {
+    coat: "#5a7d78",
+    coatTrim: "#e8dec8",
+    trousers: "#35494b",
+    skin: "#f4caa3",
+    hair: "#3c2b21",
+    hatColor: "#b88f64",
+    badgeColor: "#c76c52",
+    cardBorder: "#f8efda",
+  },
+  cantonese_elder: {
+    coat: "#7a5338",
+    coatTrim: "#dfd0b2",
+    trousers: "#3a2e28",
+    skin: "#e9be95",
+    hair: "#d9d4cc",
+    hatColor: "#5b412e",
+    badgeColor: "#b4833e",
+    cardBorder: "#f8efda",
+  },
+  organ_worker: {
+    coat: "#cf694c",
+    coatTrim: "#f5e3be",
+    trousers: "#314c61",
+    skin: "#f7d4ae",
+    hair: "#4a3225",
+    hatColor: "#e4b342",
+    badgeColor: "#2f6b5f",
+    cardBorder: "#fff5df",
+  },
+  midwife_nurse: {
+    coat: "#dce3e2",
+    coatTrim: "#3d7a72",
+    trousers: "#2f5756",
+    skin: "#f3c79f",
+    hair: "#4e3425",
+    hatColor: "#f3eee3",
+    badgeColor: "#3d7a72",
+    cardBorder: "#f8efda",
+  },
+};
+
+function smoothCos01(u: number): number {
+  const c = clamp(u, 0, 1);
+  return 0.5 - 0.5 * Math.cos(c * Math.PI);
+}
+
+function stableHash(str: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h >>> 0);
+}
+
+function roundedRect(
+  g: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const rr = Math.min(r, w * 0.5, h * 0.5);
+  g.beginPath();
+  g.moveTo(x + rr, y);
+  g.arcTo(x + w, y, x + w, y + h, rr);
+  g.arcTo(x + w, y + h, x, y + h, rr);
+  g.arcTo(x, y + h, x, y, rr);
+  g.arcTo(x, y, x + w, y, rr);
+  g.closePath();
+}
+
+function brassPin(g: CanvasRenderingContext2D, x: number, y: number, r = 3.1): void {
+  g.fillStyle = "#5c3e18";
+  g.beginPath();
+  g.arc(x + 0.5, y + 0.7, r + 0.6, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = "#e2bc6b";
+  g.beginPath();
+  g.arc(x, y, r, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = "#fff1cc";
+  g.beginPath();
+  g.arc(x - r * 0.3, y - r * 0.3, r * 0.35, 0, Math.PI * 2);
+  g.fill();
+}
+
+/**
+ * Pure deterministic pose solver for modular 2D papercut story NPC puppets.
+ * Uses 12fps stop-motion quantization and spring-like easing so every frame is random-seek-safe.
+ */
+export function solveStoryPuppetPose(
+  t: number,
+  spec: StoryPuppetActorSpec,
+  span = 6.0,
+): SolvedStoryPuppetPose {
+  const enterAt = spec.enterAt ?? 0;
+  if (t < enterAt) {
+    return {
+      visible: false,
+      curX: spec.walkFromX ?? spec.x,
+      footY: spec.y,
+      lowerBodyY: 0,
+      lowerBodyRot: 0,
+      torsoRot: 0,
+      torsoBobY: 0,
+      headRot: 0,
+      armNearUpper: 0.15,
+      armNearFore: -0.2,
+      armFarUpper: -0.18,
+      armFarFore: -0.15,
+      mouthOpen01: 0,
+      isWalking: false,
+      walkProgress: 0,
+    };
+  }
+
+  const rawDt = Math.max(0, t - enterAt);
+  const qT = Math.floor(rawDt * 12) / 12;
+  const seedPhase = (stableHash(spec.id) % 628) / 100;
+  const walkDur = Math.max(0.35, spec.walkDuration ?? 0.95);
+  const hasWalk = spec.walkFromX !== undefined && Math.abs(spec.walkFromX - spec.x) > 6;
+  const walkU = hasWalk ? smoothCos01(qT / walkDur) : 1;
+  const isWalking = hasWalk && qT < walkDur;
+  const curX = hasWalk ? mix(spec.walkFromX!, spec.x, walkU) : spec.x;
+
+  let lowerBodyY = 0;
+  let lowerBodyRot = 0;
+  let walkSwing = 0;
+  if (isWalking) {
+    const damp = Math.sin(walkU * Math.PI);
+    const steps = Math.max(2, Math.min(5, Math.round(Math.abs(spec.x - (spec.walkFromX ?? spec.x)) / 42)));
+    const ph = walkU * steps * Math.PI;
+    lowerBodyY = -Math.abs(Math.sin(ph)) * 11 * damp;
+    lowerBodyRot = Math.sin(ph) * 0.08 * damp;
+    walkSwing = Math.sin(ph) * 0.45 * damp;
+  }
+
+  const breath = Math.sin(qT * 2.1 + seedPhase);
+  let torsoRot = 0.015 * breath;
+  let torsoBobY = breath * 1.4 - (isWalking ? Math.abs(lowerBodyY) * 0.42 : 0);
+  let headRot = 0.025 * Math.sin(qT * 1.65 + seedPhase + 0.8);
+  let armNearUpper = 0.16 + walkSwing;
+  let armNearFore = -0.22;
+  let armFarUpper = -0.18 - walkSwing * 0.8;
+  let armFarFore = -0.16;
+
+  switch (spec.action) {
+    case "talk":
+      armNearUpper = -0.45 + Math.sin(qT * 5.2 + seedPhase) * 0.18;
+      armNearFore = -0.58 + Math.cos(qT * 5.2 + seedPhase) * 0.16;
+      armFarUpper = 0.12 + Math.sin(qT * 3.1 + seedPhase) * 0.1;
+      torsoRot += Math.sin(qT * 2.6 + seedPhase) * 0.03;
+      break;
+    case "argue":
+      torsoRot += 0.09 + Math.sin(qT * 7.4 + seedPhase) * 0.045;
+      headRot += -0.05 + Math.sin(qT * 8.2 + seedPhase) * 0.06;
+      armNearUpper = -1.08 + Math.sin(qT * 9.0 + seedPhase) * 0.24;
+      armNearFore = -0.28 + Math.cos(qT * 9.0 + seedPhase) * 0.2;
+      armFarUpper = -0.65 + Math.cos(qT * 6.5 + seedPhase) * 0.18;
+      break;
+    case "point":
+      torsoRot += 0.06;
+      armNearUpper = -1.18 + Math.sin(qT * 2.5 + seedPhase) * 0.05;
+      armNearFore = -0.1;
+      armFarUpper = -0.25;
+      break;
+    case "hold_prop":
+      armNearUpper = -0.68 + Math.sin(qT * 2.2 + seedPhase) * 0.06;
+      armNearFore = -0.78 + Math.cos(qT * 2.2 + seedPhase) * 0.05;
+      armFarUpper = -0.22;
+      break;
+    case "panic_wave":
+      torsoRot += Math.sin(qT * 10.5 + seedPhase) * 0.07;
+      torsoBobY += -Math.abs(Math.sin(qT * 8.0 + seedPhase)) * 6.5;
+      armNearUpper = -2.25 + Math.sin(qT * 14.0 + seedPhase) * 0.42;
+      armNearFore = -0.3 + Math.cos(qT * 14.0 + seedPhase) * 0.25;
+      armFarUpper = -2.1 + Math.cos(qT * 13.0 + seedPhase) * 0.42;
+      armFarFore = -0.32;
+      break;
+    case "bow": {
+      const bowU = Math.sin(clamp(qT / Math.max(1.2, span * 0.65), 0, 1) * Math.PI);
+      torsoRot += bowU * 0.36;
+      headRot += bowU * 0.16;
+      armNearUpper = -0.1 + bowU * 0.35;
+      armNearFore = -0.4;
+      break;
+    }
+    case "work_lever": {
+      const pump = Math.sin(qT * 6.2 + seedPhase);
+      torsoRot += 0.12 + pump * 0.08;
+      armNearUpper = -0.95 + pump * 0.42;
+      armNearFore = -0.45 - pump * 0.24;
+      armFarUpper = -0.75 - pump * 0.32;
+      armFarFore = -0.4;
+      break;
+    }
+    case "recoil": {
+      const recU = smoothCos01(qT / 0.28);
+      torsoRot += -0.22 * recU + Math.sin(qT * 12) * 0.025 * (1 - recU * 0.5);
+      headRot += -0.14 * recU;
+      armNearUpper = -1.42 * recU;
+      armNearFore = -0.85 * recU;
+      armFarUpper = -1.1 * recU;
+      torsoBobY += -5 * Math.sin(recU * Math.PI);
+      break;
+    }
+    case "idle":
+    default:
+      break;
+  }
+
+  const facingSign = spec.facing === "right" ? 1 : -1;
+  const sc = spec.scale ?? 1;
+  if (spec.lookAt) {
+    const dx = (spec.lookAt.x - curX) * facingSign;
+    const dy = spec.lookAt.y - (spec.y - 122 * sc);
+    const pitch = Math.atan2(dy, Math.max(60, Math.abs(dx)));
+    headRot += clamp(pitch * 0.42, -0.28, 0.28);
+  }
+  if (spec.pointAt && (spec.action === "point" || spec.action === "hold_prop")) {
+    const dx = (spec.pointAt.x - curX) * facingSign;
+    const dy = spec.pointAt.y - (spec.y - 96 * sc);
+    const angle = Math.atan2(dy, Math.max(40, Math.abs(dx)));
+    armNearUpper = clamp(angle - 1.35, -2.25, -0.25);
+  }
+
+  const speakActive = Boolean(spec.speaking) || spec.action === "talk" || spec.action === "argue";
+  const mouthOpen01 = speakActive
+    ? 0.2 + 0.8 * Math.abs(Math.sin(qT * 8.6 + seedPhase))
+    : spec.mood === "shocked" || spec.mood === "panicked"
+      ? 0.85
+      : 0;
+
+  return {
+    visible: true,
+    curX,
+    footY: spec.y,
+    lowerBodyY,
+    lowerBodyRot,
+    torsoRot,
+    torsoBobY,
+    headRot,
+    armNearUpper,
+    armNearFore,
+    armFarUpper,
+    armFarFore,
+    mouthOpen01,
+    isWalking,
+    walkProgress: walkU,
+  };
+}
+
+function drawHeldProp(
+  g: CanvasRenderingContext2D,
+  prop: StoryPuppetProp,
+  accent: string,
+): void {
+  if (prop === "none") return;
+  g.save();
+  g.translate(0, 26);
+  g.shadowColor = "rgba(20,14,10,0.22)";
+  g.shadowBlur = 4;
+  g.shadowOffsetY = 2;
+
+  switch (prop) {
+    case "clipboard":
+      roundedRect(g, -11, -18, 22, 28, 3);
+      g.fillStyle = "#b07f4c";
+      g.fill();
+      g.strokeStyle = "#f8eed7";
+      g.lineWidth = 1.6;
+      g.stroke();
+      g.fillStyle = "#faf3e3";
+      g.fillRect(-8, -12, 16, 19);
+      g.fillStyle = "#6e5a49";
+      g.fillRect(-5, -8, 10, 2);
+      g.fillRect(-5, -3, 10, 2);
+      g.fillRect(-5, 2, 7, 2);
+      break;
+    case "flask":
+      g.fillStyle = "#f8f4e8";
+      g.beginPath();
+      g.moveTo(-4, -18);
+      g.lineTo(4, -18);
+      g.lineTo(4, -6);
+      g.lineTo(13, 10);
+      g.arcTo(13, 14, 0, 14, 5);
+      g.lineTo(-9, 14);
+      g.arcTo(-13, 14, -13, 10, 5);
+      g.lineTo(-4, -6);
+      g.closePath();
+      g.fill();
+      g.fillStyle = accent;
+      g.beginPath();
+      g.moveTo(-7, 2);
+      g.lineTo(7, 2);
+      g.lineTo(11, 11);
+      g.lineTo(-11, 11);
+      g.closePath();
+      g.fill();
+      g.strokeStyle = "#617c85";
+      g.lineWidth = 1.4;
+      g.stroke();
+      break;
+    case "loupe":
+      g.strokeStyle = "#8c6131";
+      g.lineWidth = 4;
+      g.beginPath();
+      g.moveTo(0, -2);
+      g.lineTo(0, 16);
+      g.stroke();
+      g.fillStyle = "rgba(182, 224, 232, 0.72)";
+      g.strokeStyle = "#d9b066";
+      g.lineWidth = 3.2;
+      g.beginPath();
+      g.arc(0, -14, 12, 0, Math.PI * 2);
+      g.fill();
+      g.stroke();
+      break;
+    case "soap_basin":
+      roundedRect(g, -20, -4, 40, 14, 6);
+      g.fillStyle = "#d8e5e5";
+      g.fill();
+      g.strokeStyle = "#4b7b7c";
+      g.lineWidth = 2;
+      g.stroke();
+      g.fillStyle = "#89c2c9";
+      g.beginPath();
+      g.ellipse(0, -2, 16, 4.5, 0, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#ffffff";
+      g.beginPath();
+      g.arc(-6, -6, 3.8, 0, Math.PI * 2);
+      g.arc(4, -7, 4.2, 0, Math.PI * 2);
+      g.arc(10, -4, 2.8, 0, Math.PI * 2);
+      g.fill();
+      break;
+    case "wrench":
+      g.strokeStyle = "#8e99a0";
+      g.lineWidth = 6;
+      g.lineCap = "round";
+      g.beginPath();
+      g.moveTo(0, 16);
+      g.lineTo(0, -14);
+      g.stroke();
+      g.fillStyle = "#b8c2c7";
+      g.strokeStyle = "#f7f3e8";
+      g.lineWidth = 1.4;
+      g.beginPath();
+      g.arc(0, -17, 9, Math.PI * 0.25, Math.PI * 1.75);
+      g.lineTo(0, -17);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      break;
+    case "signboard":
+      g.fillStyle = "#6c4829";
+      g.fillRect(-2, -16, 4, 34);
+      roundedRect(g, -18, -28, 36, 18, 4);
+      g.fillStyle = "#d9503b";
+      g.fill();
+      g.strokeStyle = "#fff1d6";
+      g.lineWidth = 2;
+      g.stroke();
+      g.fillStyle = "#fff5df";
+      g.fillRect(-10, -21, 20, 4);
+      break;
+    case "paintbrush":
+      g.fillStyle = "#9c6b3b";
+      g.fillRect(-2.5, -6, 5, 22);
+      g.fillStyle = "#c9b394";
+      g.fillRect(-4, -10, 8, 5);
+      g.fillStyle = accent;
+      g.beginPath();
+      g.moveTo(-6, -10);
+      g.lineTo(6, -10);
+      g.lineTo(4, -22);
+      g.lineTo(-4, -22);
+      g.closePath();
+      g.fill();
+      break;
+    case "teacup":
+      roundedRect(g, -10, -6, 20, 14, 5);
+      g.fillStyle = "#f7efe0";
+      g.fill();
+      g.strokeStyle = "#7a5b3e";
+      g.lineWidth = 1.6;
+      g.stroke();
+      g.fillStyle = "#8a5a32";
+      g.beginPath();
+      g.ellipse(0, -4, 7.5, 2.5, 0, 0, Math.PI * 2);
+      g.fill();
+      break;
+    case "fan":
+      g.fillStyle = "#f1e3c4";
+      g.strokeStyle = "#8b5d33";
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.moveTo(0, 8);
+      g.arc(0, 8, 22, -Math.PI * 0.85, -Math.PI * 0.15);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      break;
+    case "bell":
+      g.fillStyle = "#d6ab56";
+      g.strokeStyle = "#fff3d0";
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.arc(0, -4, 10, Math.PI, 0);
+      g.lineTo(13, 10);
+      g.lineTo(-13, 10);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      g.fillStyle = "#704d23";
+      g.beginPath();
+      g.arc(0, 12, 3.2, 0, Math.PI * 2);
+      g.fill();
+      break;
+    case "magnet_wand":
+      g.fillStyle = "#3f3834";
+      g.fillRect(-3, -6, 6, 22);
+      g.strokeStyle = "#c94336";
+      g.lineWidth = 5;
+      g.beginPath();
+      g.arc(0, -14, 9, Math.PI, 0);
+      g.stroke();
+      g.fillStyle = "#dfe5e8";
+      g.fillRect(-11.5, -14, 5, 5);
+      g.fillRect(6.5, -14, 5, 5);
+      break;
+  }
+  g.restore();
+}
+
+function drawPuppetHeadAccessories(
+  g: CanvasRenderingContext2D,
+  spec: StoryPuppetActorSpec,
+  pal: ArchetypePalette,
+): void {
+  const isB = spec.variant === "b";
+  if (spec.archetype === "historical_doctor") {
+    // Classic side hair + small round spectacles
+    g.fillStyle = pal.hair;
+    g.beginPath();
+    g.arc(-4, -10, 22, Math.PI * 0.85, Math.PI * 2.1);
+    g.fill();
+    if (!isB) {
+      g.strokeStyle = "#c3934d";
+      g.lineWidth = 1.8;
+      g.beginPath();
+      g.arc(7, -2, 6, 0, Math.PI * 2);
+      g.stroke();
+    } else {
+      // Short scholarly brimmed hat
+      g.fillStyle = pal.hatColor;
+      g.fillRect(-26, -24, 52, 6);
+      roundedRect(g, -16, -42, 32, 20, 5);
+      g.fill();
+    }
+  } else if (spec.archetype === "pompous_authority") {
+    // Tall Victorian top hat + fluffy white mutton beard
+    g.fillStyle = pal.hatColor;
+    g.fillRect(-29, -22, 58, 6);
+    roundedRect(g, -18, -56, 36, 36, 3);
+    g.fill();
+    g.fillStyle = "#d9b066";
+    g.fillRect(-18, -28, 36, 5);
+    g.fillStyle = pal.hair;
+    g.beginPath();
+    g.arc(-4, 14, 12, 0, Math.PI);
+    g.arc(10, 14, 11, 0, Math.PI);
+    g.fill();
+  } else if (spec.archetype === "cantonese_elder") {
+    // Soft silver hair bun or flat cap
+    g.fillStyle = pal.hair;
+    g.beginPath();
+    g.arc(-2, -12, 21, Math.PI * 0.9, Math.PI * 2.08);
+    g.fill();
+    if (isB) {
+      g.beginPath();
+      g.arc(-20, -10, 8, 0, Math.PI * 2);
+      g.fill();
+    } else {
+      g.fillStyle = pal.hatColor;
+      roundedRect(g, -22, -26, 44, 10, 5);
+      g.fill();
+      g.fillRect(10, -20, 16, 4);
+    }
+  } else if (spec.archetype === "organ_worker") {
+    // Hardhat with safety ridge + tiny leaf/emblem on front
+    g.fillStyle = pal.hatColor;
+    g.beginPath();
+    g.arc(0, -12, 23, Math.PI, 0);
+    g.closePath();
+    g.fill();
+    roundedRect(g, -26, -15, 54, 7, 3);
+    g.fill();
+    g.strokeStyle = "#fff5df";
+    g.lineWidth = 1.6;
+    g.stroke();
+    g.fillStyle = isB ? "#2f6b5f" : "#d9503b";
+    g.fillRect(-6, -29, 12, 12);
+  } else if (spec.archetype === "midwife_nurse") {
+    g.fillStyle = pal.hair;
+    g.beginPath();
+    g.arc(-2, -11, 21, Math.PI * 0.92, Math.PI * 2.05);
+    g.fill();
+    g.fillStyle = pal.hatColor;
+    g.strokeStyle = "#3d7a72";
+    g.lineWidth = 1.6;
+    g.beginPath();
+    g.moveTo(-20, -18);
+    g.lineTo(20, -18);
+    g.lineTo(14, -36);
+    g.lineTo(-14, -36);
+    g.closePath();
+    g.fill();
+    g.stroke();
+  } else {
+    // Citizen / patient headscarf or soft cap
+    g.fillStyle = isB ? pal.hatColor : pal.hair;
+    g.beginPath();
+    g.arc(-2, -10, 22, Math.PI * 0.88, Math.PI * 2.08);
+    g.fill();
+  }
+}
+
+function drawStoryPuppetFace(
+  g: CanvasRenderingContext2D,
+  mood: StoryPuppetMood,
+  mouthOpen01: number,
+): void {
+  const ink = "#2e2017";
+  // Eyes
+  if (mood === "happy") {
+    g.strokeStyle = ink;
+    g.lineWidth = 2.6;
+    g.beginPath();
+    g.arc(7, -2, 4.5, Math.PI * 1.1, Math.PI * 1.9);
+    g.stroke();
+  } else if (mood === "shocked" || mood === "panicked") {
+    g.fillStyle = "#fffaf0";
+    g.strokeStyle = ink;
+    g.lineWidth = 1.8;
+    g.beginPath();
+    g.arc(7, -2, 5.8, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+    g.fillStyle = ink;
+    g.beginPath();
+    g.arc(8.2, -2, 2.2, 0, Math.PI * 2);
+    g.fill();
+  } else {
+    g.fillStyle = ink;
+    g.beginPath();
+    g.arc(7, -2, 3.0, 0, Math.PI * 2);
+    g.fill();
+  }
+
+  // Expressive brows (OverSimplified-style emotional punch)
+  g.strokeStyle = ink;
+  g.lineWidth = 2.8;
+  g.lineCap = "round";
+  g.beginPath();
+  if (mood === "annoyed") {
+    g.moveTo(0, -13);
+    g.lineTo(14, -7);
+  } else if (mood === "smug") {
+    g.moveTo(1, -11);
+    g.quadraticCurveTo(8, -16, 15, -11);
+  } else if (mood === "shocked" || mood === "panicked") {
+    g.moveTo(1, -14);
+    g.quadraticCurveTo(8, -21, 15, -13);
+  } else {
+    g.moveTo(2, -10);
+    g.lineTo(13, -10);
+  }
+  g.stroke();
+
+  // Mouth
+  if (mouthOpen01 > 0.15) {
+    const mh = 3.2 + mouthOpen01 * 5.8;
+    g.fillStyle = "#7c3027";
+    g.beginPath();
+    g.ellipse(8.5, 10.5, 5.5, mh, 0, 0, Math.PI * 2);
+    g.fill();
+  } else {
+    g.strokeStyle = "#8a4236";
+    g.lineWidth = 2.2;
+    g.beginPath();
+    if (mood === "happy" || mood === "smug") {
+      g.moveTo(3, 10);
+      g.quadraticCurveTo(9, 14, 15, 9);
+    } else if (mood === "annoyed") {
+      g.moveTo(3, 12);
+      g.quadraticCurveTo(9, 8, 15, 12);
+    } else {
+      g.moveTo(3, 10);
+      g.lineTo(13, 10);
+    }
+    g.stroke();
+  }
+
+  // Cheek warmth
+  g.fillStyle = "rgba(214, 108, 92, 0.28)";
+  g.beginPath();
+  g.ellipse(-1, 5, 4.8, 2.8, 0, 0, Math.PI * 2);
+  g.fill();
+}
+
+/**
+ * Draw a single articulated procedural 2D papercut story puppet with brass joint pins,
+ * cream cardstock borders, contact shadow, and optional clean role badge (suppressed on `c.clean`).
+ */
+export function drawStoryPuppet(
+  c: ShotContext,
+  spec: StoryPuppetActorSpec,
+): { headPt: Point; handPt: Point; footPt: Point } {
+  const span = Math.max(2.0, c.beat.end - c.beat.start);
+  const pose = solveStoryPuppetPose(c.t, spec, span);
+  const sc = spec.scale ?? 1;
+  const footPt: Point = { x: pose.curX, y: pose.footY };
+  const headPt: Point = { x: pose.curX, y: pose.footY - 122 * sc };
+  const signX = spec.facing === "right" ? 1 : -1;
+  const handPt: Point = { x: pose.curX + signX * 36 * sc, y: pose.footY - 82 * sc };
+
+  if (!pose.visible) {
+    return { headPt, handPt, footPt };
+  }
+
+  const pal = ARCHETYPE_PALETTES[spec.archetype];
+  const accent = spec.accentColor ?? pal.badgeColor;
+  const g = c.stage.g;
+  const prevTrack = c.stage.tracking;
+  c.stage.tracking = false;
+
+  try {
+    contactShadow(c.stage, pose.curX, pose.footY, 32 * sc, 7.5 * sc, 0.34);
+
+    g.save();
+    g.translate(pose.curX, pose.footY);
+    g.scale(signX * sc, sc);
+    g.shadowColor = "rgba(22, 14, 10, 0.26)";
+    g.shadowBlur = 7;
+    g.shadowOffsetX = 2 * signX;
+    g.shadowOffsetY = 4;
+
+    // 1. Lower body / legs cardstock block
+    g.save();
+    g.translate(0, pose.lowerBodyY);
+    g.rotate(pose.lowerBodyRot);
+    roundedRect(g, -18, -48, 15, 46, 5);
+    g.fillStyle = pal.trousers;
+    g.fill();
+    g.strokeStyle = pal.cardBorder;
+    g.lineWidth = 2.2;
+    g.stroke();
+    roundedRect(g, 3, -48, 15, 46, 5);
+    g.fillStyle = pal.trousers;
+    g.fill();
+    g.stroke();
+    // Shoes
+    roundedRect(g, -19, -9, 20, 9, 4);
+    g.fillStyle = "#261d18";
+    g.fill();
+    roundedRect(g, 2, -9, 22, 9, 4);
+    g.fill();
+    g.restore();
+
+    // 2. Torso group
+    g.save();
+    g.translate(0, -44 + pose.torsoBobY);
+    g.rotate(pose.torsoRot);
+
+    // Far arm behind torso
+    g.save();
+    g.translate(10, -48);
+    g.rotate(pose.armFarUpper);
+    roundedRect(g, -6, -4, 12, 32, 5);
+    g.fillStyle = pal.coat;
+    g.globalAlpha *= 0.88;
+    g.fill();
+    g.strokeStyle = pal.cardBorder;
+    g.lineWidth = 1.8;
+    g.stroke();
+    g.translate(0, 26);
+    g.rotate(pose.armFarFore);
+    roundedRect(g, -5, -3, 10, 26, 4);
+    g.fillStyle = pal.coat;
+    g.fill();
+    g.stroke();
+    g.fillStyle = pal.skin;
+    g.beginPath();
+    g.arc(0, 24, 6.2, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+
+    // Torso cardstock coat
+    g.beginPath();
+    g.moveTo(-22, -56);
+    g.lineTo(22, -56);
+    g.lineTo(28, 6);
+    g.lineTo(-28, 6);
+    g.closePath();
+    g.fillStyle = pal.coat;
+    g.fill();
+    g.strokeStyle = pal.cardBorder;
+    g.lineWidth = 2.6;
+    g.stroke();
+
+    // Coat collar / sash trim
+    g.fillStyle = pal.coatTrim;
+    g.beginPath();
+    g.moveTo(-10, -56);
+    g.lineTo(10, -56);
+    g.lineTo(2, -16);
+    g.lineTo(-4, -16);
+    g.closePath();
+    g.fill();
+    brassPin(g, 0, -48, 2.8);
+
+    // Head group
+    g.save();
+    g.translate(0, -76);
+    g.rotate(pose.headRot);
+    // Neck collar
+    g.fillStyle = pal.skin;
+    g.fillRect(-6, 12, 12, 12);
+    // Head circle with cream cardstock border
+    g.fillStyle = pal.skin;
+    g.beginPath();
+    g.arc(0, 0, 22, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = pal.cardBorder;
+    g.lineWidth = 2.6;
+    g.stroke();
+    drawPuppetHeadAccessories(g, spec, pal);
+    drawStoryPuppetFace(g, spec.mood, pose.mouthOpen01);
+    g.restore();
+
+    // Near arm (in front of torso) + held prop
+    g.save();
+    g.translate(-4, -46);
+    g.rotate(pose.armNearUpper);
+    roundedRect(g, -6.5, -5, 13, 33, 5);
+    g.fillStyle = pal.coat;
+    g.fill();
+    g.strokeStyle = pal.cardBorder;
+    g.lineWidth = 2.2;
+    g.stroke();
+    brassPin(g, 0, 0, 3.0);
+
+    g.translate(0, 26);
+    g.rotate(pose.armNearFore);
+    roundedRect(g, -5.5, -4, 11, 28, 4.5);
+    g.fillStyle = pal.coat;
+    g.fill();
+    g.stroke();
+    brassPin(g, 0, 0, 2.6);
+
+    g.fillStyle = pal.skin;
+    g.beginPath();
+    g.arc(0, 25, 6.8, 0, Math.PI * 2);
+    g.fill();
+    if (spec.prop && spec.prop !== "none") {
+      drawHeldProp(g, spec.prop, accent);
+    }
+    g.restore();
+
+    g.restore(); // end torso
+    g.restore(); // end actor
+
+    // Optional clean role badge below feet (suppressed in `?clean=1` verification renders)
+    if (spec.label && !c.clean) {
+      const lbl = spec.label.trim().slice(0, 8);
+      if (lbl) {
+        const bw = Math.max(66, lbl.length * 16 + 24);
+        const bx = clamp(pose.curX, 90, 1190) - bw * 0.5;
+        const by = Math.min(506, pose.footY + 8);
+        g.save();
+        g.shadowColor = "rgba(18, 12, 8, 0.22)";
+        g.shadowBlur = 4;
+        g.shadowOffsetY = 2;
+        roundedRect(g, bx, by, bw, 26, 6);
+        g.fillStyle = "#faf2e2";
+        g.fill();
+        g.strokeStyle = accent;
+        g.lineWidth = 2;
+        g.stroke();
+        g.restore();
+        c.stage.text(lbl, bx + bw * 0.5, by + 14.5, 14, "#2c2219", { weight: 760 });
+      }
+    }
+  } finally {
+    c.stage.tracking = prevTrack;
+  }
+
+  return { headPt, handPt, footPt };
+}
+
+/**
+ * Coordinate 1–3 modular papercut story puppets in a clean theatrical vignette.
+ */
+export function actStoryPuppetVignette(
+  c: ShotContext,
+  opts: StoryPuppetVignetteOpts,
+): { leftPt: Point; centerPt: Point; rightPt: Point; actorHeadPts: Record<string, Point> } {
+  const cx = opts.cx ?? 640;
+  const floorY = Math.min(488, opts.floorY ?? 458);
+  const count = opts.actors.length;
+  const actorHeadPts: Record<string, Point> = {};
+
+  let leftPt: Point = { x: cx - 160, y: floorY - 120 };
+  let rightPt: Point = { x: cx + 160, y: floorY - 120 };
+  let centerPt: Point = { x: cx, y: floorY - 120 };
+
+  opts.actors.forEach((rawSpec, idx) => {
+    const defaultX =
+      count === 1
+        ? cx
+        : count === 2
+          ? cx + (idx === 0 ? -155 : 155)
+          : cx + (idx - 1) * 205;
+    const spec: StoryPuppetActorSpec = {
+      ...rawSpec,
+      x: rawSpec.x || defaultX,
+      y: rawSpec.y || floorY,
+    };
+    const out = drawStoryPuppet(c, spec);
+    actorHeadPts[spec.id] = out.headPt;
+    if (idx === 0) leftPt = out.headPt;
+    if (idx === count - 1) rightPt = out.headPt;
+    if (idx === Math.floor(count / 2)) centerPt = out.headPt;
+  });
+
+  return { leftPt, centerPt, rightPt, actorHeadPts };
+}

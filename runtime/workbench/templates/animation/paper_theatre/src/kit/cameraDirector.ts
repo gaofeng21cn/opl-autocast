@@ -195,3 +195,153 @@ export function cameraTabletopDrift(
     };
   };
 }
+
+/**
+ * Crisp comic punch-in for stand-up punchlines, deadpan reaction cuts, and dramatic reveals.
+ * Pure & deterministic: random-seeking to any `t` yields identical camera coordinates.
+ */
+export function cameraPunchIn(
+  target: Point,
+  opts: {
+    punchAt?: number;
+    fromZoom?: number;
+    toZoom?: number;
+    attackSec?: number;
+    holdSec?: number;
+    releaseSec?: number;
+    shakePx?: number;
+  } = {},
+): (c: ShotContext) => Camera {
+  const punchAt = opts.punchAt ?? 0.35;
+  const fromZoom = clamp(opts.fromZoom ?? 1.02, 1.0, 1.48);
+  const toZoom = clamp(opts.toZoom ?? 1.32, 1.0, 1.48);
+  const attack = Math.max(0.08, opts.attackSec ?? 0.22);
+  const hold = Math.max(0.2, opts.holdSec ?? 2.4);
+  const release = Math.max(0.18, opts.releaseSec ?? 0.65);
+  const shakePx = Math.max(0, opts.shakePx ?? 0);
+
+  return (c: ShotContext): Camera => {
+    const dt = c.t - punchAt;
+    let u = 0;
+    if (dt >= 0 && dt < attack) {
+      const k = dt / attack;
+      u = 1 - Math.pow(1 - k, 3);
+    } else if (dt >= attack && dt < attack + hold) {
+      u = 1;
+    } else if (dt >= attack + hold && dt < attack + hold + release) {
+      u = 1 - smoothCosine((dt - attack - hold) / release);
+    }
+
+    let dx = 0;
+    let dy = 0;
+    if (shakePx > 0 && dt >= 0 && dt < 0.26) {
+      const env = Math.exp(-dt * 14.0);
+      dx = Math.sin(dt * 42.0) * shakePx * env;
+      dy = Math.cos(dt * 37.0) * shakePx * 0.55 * env;
+    }
+
+    return {
+      x: clamp(mix(DEFAULT_X, target.x, u) + dx, 210, 1070),
+      y: clamp(mix(DEFAULT_Y, target.y, u) + dy, 190, 420),
+      zoom: clamp(mix(fromZoom, toZoom, u), 1.0, 1.48),
+    };
+  };
+}
+
+/**
+ * Underdamped spring impact shake for storyteller gavel strikes (`醒木`) and sudden plot twists.
+ */
+export function cameraImpactShake(
+  base: Point | ((c: ShotContext) => Camera),
+  opts: {
+    impactAt?: number;
+    zoom?: number;
+    amplitudePx?: number;
+    rotRad?: number;
+    duration?: number;
+    freqHz?: number;
+  } = {},
+): (c: ShotContext) => Camera {
+  const impactAt = opts.impactAt ?? 0.32;
+  const amp = opts.amplitudePx ?? 9.5;
+  const rotRad = opts.rotRad ?? 0.008;
+  const dur = Math.max(0.08, opts.duration ?? 0.28);
+  const freqHz = Math.max(4, opts.freqHz ?? 14);
+  const baseZoom = clamp(opts.zoom ?? 1.06, 1.0, 1.48);
+
+  return (c: ShotContext): Camera => {
+    const camBase: Camera =
+      typeof base === "function"
+        ? base(c)
+        : { x: base.x, y: base.y, zoom: baseZoom };
+    const dt = c.t - impactAt;
+    if (dt < 0 || dt > dur) {
+      return {
+        ...camBase,
+        x: clamp(camBase.x, 210, 1070),
+        y: clamp(camBase.y, 190, 420),
+        zoom: clamp(camBase.zoom, 1.0, 1.48),
+      };
+    }
+    const u = clamp(dt / dur, 0, 1);
+    const decay = Math.exp(-u * 4.5) * (1 - u);
+    const osc = Math.sin(dt * Math.PI * 2 * freqHz);
+    const oscY = Math.cos(dt * Math.PI * 2 * (freqHz * 0.87));
+    const rot = (camBase.rotation ?? 0) + osc * rotRad * decay;
+    return {
+      x: clamp(camBase.x + osc * amp * decay, 210, 1070),
+      y: clamp(camBase.y + oscY * amp * 0.7 * decay, 190, 420),
+      zoom: clamp(camBase.zoom + 0.03 * decay, 1.0, 1.48),
+      ...(Math.abs(rot) > 1e-5 ? { rotation: rot } : {}),
+    };
+  };
+}
+
+/**
+ * Smooth comic-strip camera sweep across 2–4 sequential panel anchor points with brief dwell holds.
+ */
+export function cameraComicPanelSweep(
+  panelPts: readonly Point[],
+  opts: {
+    zoom?: number;
+    startAt?: number;
+    dwellRatio?: number;
+  } = {},
+): (c: ShotContext) => Camera {
+  const pts: readonly Point[] = panelPts.length
+    ? panelPts
+    : [{ x: DEFAULT_X, y: DEFAULT_Y }];
+  const zoom = clamp(opts.zoom ?? 1.16, 1.0, 1.48);
+  const startAt = Math.max(0, opts.startAt ?? 0.25);
+  const dwellRatio = clamp(opts.dwellRatio ?? 0.58, 0.2, 0.85);
+
+  return (c: ShotContext): Camera => {
+    if (pts.length === 1) {
+      return {
+        x: clamp(pts[0].x, 210, 1070),
+        y: clamp(pts[0].y, 190, 420),
+        zoom,
+      };
+    }
+    const span = shotSpan(c);
+    const activeDur = Math.max(0.8, span - startAt - 0.35);
+    const segDur = activeDur / pts.length;
+    const rel = clamp((c.t - startAt) / Math.max(0.1, activeDur), 0, 0.9999);
+    const idx = Math.min(pts.length - 1, Math.floor((rel * activeDur) / segDur));
+    const localU = clamp(((c.t - startAt) - idx * segDur) / segDur, 0, 1);
+
+    let px = pts[idx].x;
+    let py = pts[idx].y;
+    if (idx < pts.length - 1 && localU > dwellRatio) {
+      const moveU = smoothCosine((localU - dwellRatio) / Math.max(0.05, 1 - dwellRatio));
+      px = mix(pts[idx].x, pts[idx + 1].x, moveU);
+      py = mix(pts[idx].y, pts[idx + 1].y, moveU);
+    }
+
+    return {
+      x: clamp(px, 210, 1070),
+      y: clamp(py, 190, 420),
+      zoom,
+    };
+  };
+}

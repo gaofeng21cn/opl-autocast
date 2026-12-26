@@ -43,6 +43,11 @@ PHYSICAL_MECHANISM_TOKENS = (
     "drawEvidenceDossierCard",
     "drawArticulatedRig",
     "drawComposableAssembly",
+    "drawStoryPuppetTheatreStage",
+    "drawComicPanelStrip",
+    "drawChapterScrollInterlude",
+    "actStoryPuppetVignette",
+    "drawComicFxBadge",
     "turnPage",
     "unfoldMap",
     "tearSheet",
@@ -87,6 +92,11 @@ PLACEHOLDER_LEAK_RE = re.compile(
 )
 DUMMY_BADGE_RE = re.compile(
     r"^(?:KEY|STAR|OBS|SEA|PORT|LAYER|TOP|GRID|LOAD|RAW|CAST|TONE|ROOT|BP|MMHG|IN|OUT|GUARD|RISK)$"
+)
+NARRATIVE_STORYTELLER_MODES = frozenset({"solo_storyteller", "cantonese_storyteller"})
+NARRATIVE_STANDUP_MODES = frozenset({"solo_standup", "solo_standup_social"})
+NARRATIVE_FILLER_TAG_RE = re.compile(
+    r"(?:我是\s*Dr\.?\s*咩|醒木一拍|各位好|大家好|欢迎回到|啥也没吃|听着是不是|先问大家|且听下回)"
 )
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 LETTER_OR_CJK_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]")
@@ -175,7 +185,10 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
     sb_p = pdir / "preproduction/storyboard.json"
     sb_shots_by_id: dict[str, dict[str, Any]] = {}
     sb_leaks: list[str] = []
+    narrative_filler_leaks: list[str] = []
     is_v3_storyboard = False
+    format_mode = "standard"
+    director_profile = "standard"
     v3_papercut_shot_ids: set[str] = set()
     v3_non_papercut_mechanisms: set[str] = set()
     if not sb_p.is_file():
@@ -192,6 +205,14 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
                 "message": f"Expected schema 'autocast_storyboard/v2' or 'autocast_storyboard/v3', got {sb_schema!r}",
             })
         is_v3_storyboard = sb_schema == "autocast_storyboard/v3"
+        format_mode = str(sb.get("format_mode") or "standard").strip() or "standard"
+        director_profile = str(sb.get("director_profile") or (
+            "narrative_storyteller"
+            if format_mode in NARRATIVE_STORYTELLER_MODES
+            else "narrative_standup"
+            if format_mode in NARRATIVE_STANDUP_MODES
+            else "standard"
+        )).strip() or "standard"
         min_sr_len = 8 if is_v3_storyboard else 10
         root_eng = str(sb.get("engine_id") or "papercut_theatre").strip() or "papercut_theatre"
         for s_item in sb.get("shots") or []:
@@ -224,6 +245,11 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
                     continue
                 if PLACEHOLDER_LEAK_RE.search(s_txt) or _has_unbalanced_quotes(s_txt):
                     sb_leaks.append(f"{sid}:{s_txt[:34]}")
+            if format_mode in (NARRATIVE_STORYTELLER_MODES | NARRATIVE_STANDUP_MODES):
+                for tag_val in (s_item.get("object_tags") or []):
+                    t_str = str(tag_val or "").strip()
+                    if t_str and NARRATIVE_FILLER_TAG_RE.search(t_str):
+                        narrative_filler_leaks.append(f"{sid}:{t_str[:24]}")
         missing_sb_ids = [s["id"] for s in score_shots if s["id"] not in sb_shots_by_id]
         if missing_sb_ids:
             violations.append({
@@ -459,15 +485,25 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
             "message": f"Placeholder tag, dummy badge, internal recipe title, or unbalanced quote leaked onto stage: {dedup_leaks[:6]}",
         })
 
+    is_narrative_storyteller = format_mode in NARRATIVE_STORYTELLER_MODES or director_profile == "narrative_storyteller"
+    is_narrative_standup = format_mode in NARRATIVE_STANDUP_MODES or director_profile == "narrative_standup"
+    is_narrative_format = is_narrative_storyteller or is_narrative_standup
+
+    if narrative_filler_leaks:
+        violations.append({
+            "code": "conversational_filler_stage_tag",
+            "message": f"Conversational filler fragment leaked into narrative stage object_tags: {narrative_filler_leaks[:5]}",
+        })
+
     if enforce_papercut_ts_rules:
-        min_mechs = 3 if denom <= 6 else 5
+        min_mechs = (2 if denom <= 4 else 3) if is_narrative_format else (3 if denom <= 6 else 5)
         if len(mechanisms_used) < min_mechs:
             violations.append({
                 "code": "low_physical_mechanism_diversity",
                 "message": f"Only {len(mechanisms_used)} physical paper mechanisms used ({sorted(mechanisms_used)}); require >= {min_mechs}.",
             })
 
-    # 3. Host Blocking Diversity Check (via storyboard recipes; scoped to papercut shots in v3)
+    # 3. Host Blocking Diversity Check (via storyboard recipes; format-aware for storyteller/stand-up)
     if sb_shots_by_id and enforce_papercut_ts_rules:
         scoped_score_shots = (
             [s for s in score_shots if s["id"] in v3_papercut_shot_ids]
@@ -479,24 +515,49 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
             blockings = [str(sb_shots_by_id.get(s["id"], {}).get("host_blocking") or "unknown") for s in scoped_score_shots]
             offstage_cnt = sum(1 for b in blockings if b == "offstage")
             distinct_blockings = {b for b in blockings if b != "unknown"}
-            if offstage_cnt < max(1, int(math.floor(scoped_cnt * 0.20))):
-                violations.append({
-                    "code": "missing_offstage_fullbleed_shots",
-                    "message": f"Host puppet appears in almost every shot (offstage={offstage_cnt}/{scoped_cnt}, require >= 20% full-stage visual shots).",
-                })
-            if len(distinct_blockings) < 3:
-                violations.append({
-                    "code": "monotonous_puppet_blocking",
-                    "message": f"Only {len(distinct_blockings)} host blocking modes ({sorted(distinct_blockings)}); require >= 3 (e.g. left, right, desk, offstage).",
-                })
+            if is_narrative_format:
+                min_offstage_ratio = 0.40 if is_narrative_storyteller else 0.35
+                if offstage_cnt < max(1, int(math.floor(scoped_cnt * min_offstage_ratio))):
+                    violations.append({
+                        "code": "missing_offstage_fullbleed_shots",
+                        "message": f"Narrative mode requires >= {int(min_offstage_ratio * 100)}% offstage story-world shots (got {offstage_cnt}/{scoped_cnt}).",
+                    })
+                if len(distinct_blockings) < 2:
+                    violations.append({
+                        "code": "monotonous_puppet_blocking",
+                        "message": f"Narrative mode requires >= 2 blocking modes (fixed anchor + offstage, got {sorted(distinct_blockings)}).",
+                    })
+                if is_narrative_storyteller and not any(b.startswith("storyteller_desk") for b in blockings):
+                    violations.append({
+                        "code": "missing_storyteller_anchor_blocking",
+                        "message": f"Storyteller mode must anchor host at storyteller_desk / storyteller_desk_closeup (got {sorted(distinct_blockings)}).",
+                    })
+                if is_narrative_standup and not any(b.startswith(("standup_mic", "standup_spotlight")) for b in blockings):
+                    violations.append({
+                        "code": "missing_standup_anchor_blocking",
+                        "message": f"Stand-up mode must anchor host at standup_mic_* / standup_spotlight_center (got {sorted(distinct_blockings)}).",
+                    })
+                max_run = 4
+            else:
+                if offstage_cnt < max(1, int(math.floor(scoped_cnt * 0.20))):
+                    violations.append({
+                        "code": "missing_offstage_fullbleed_shots",
+                        "message": f"Host puppet appears in almost every shot (offstage={offstage_cnt}/{scoped_cnt}, require >= 20% full-stage visual shots).",
+                    })
+                if len(distinct_blockings) < 3:
+                    violations.append({
+                        "code": "monotonous_puppet_blocking",
+                        "message": f"Only {len(distinct_blockings)} host blocking modes ({sorted(distinct_blockings)}); require >= 3 (e.g. left, right, desk, offstage).",
+                    })
+                max_run = 3
             run_len = 1
             for i in range(1, len(blockings)):
                 if blockings[i] == blockings[i - 1] and blockings[i] != "offstage":
                     run_len += 1
-                    if run_len > 3:
+                    if run_len > max_run:
                         violations.append({
                             "code": "pinned_host_slot_run",
-                            "message": f"Host stuck in identical blocking '{blockings[i]}' for > 3 consecutive shots around shot #{i + 1}.",
+                            "message": f"Host stuck in identical blocking '{blockings[i]}' for > {max_run} consecutive shots around shot #{i + 1}.",
                         })
                         break
                 else:
@@ -507,6 +568,8 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
         "project": str(pdir),
         "shot_count": shot_cnt,
         "metrics": {
+            "format_mode": format_mode,
+            "director_profile": director_profile,
             "flat_depth_ratio": round(flat_ratio, 3),
             "camera_choreography_ratio": round(camera_ratio, 3),
             "checklist_card_ratio": round(checklist_ratio, 3),

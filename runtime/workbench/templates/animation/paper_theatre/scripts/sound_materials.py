@@ -17,6 +17,10 @@ PALETTE = {
     "gavel": (0.24, 285, 0.052),
     "fan_snap": (0.21, 520, 0.038),
     "bell_cue": (0.46, 660, 0.024),
+    "rimshot": (0.26, 390, 0.036),
+    "whoosh_flip": (0.34, 0, 0.032),
+    "stamp_thud": (0.20, 140, 0.044),
+    "record_stop": (0.28, 440, 0.030),
 }
 
 
@@ -56,6 +60,32 @@ def material_sound(kind: str, rate: int, seed: int) -> np.ndarray | None:
             0.72 * np.sin(t * math.tau * tone) * np.exp(-t * 8.5)
             + 0.28 * np.sin(t * math.tau * (tone * 2.01)) * np.exp(-t * 14.0)
         )
+    elif kind == "rimshot":
+        # Crisp stand-up woodblock/brush-snare double tap (`ba-dum`)
+        tap1 = np.sin(t * math.tau * tone) * np.exp(-t * 52.0) * 0.72
+        dt2 = np.maximum(0.0, t - 0.095)
+        tap2 = np.where(
+            t >= 0.095,
+            (0.65 * np.sin(dt2 * math.tau * (tone * 1.48)) + 0.45 * band) * np.exp(-dt2 * 28.0),
+            0.0,
+        )
+        value = tap1 + tap2
+    elif kind == "whoosh_flip":
+        # Kamishibai card slide / comic panel swipe
+        sweep = np.sin(np.pi * np.clip(t / duration, 0.0, 1.0)) ** 1.4
+        value = band * sweep * (0.65 + 0.35 * np.sin(t * math.tau * 9.0))
+    elif kind == "stamp_thud":
+        # Solid carved woodblock stamp impact
+        thud = (
+            0.78 * np.sin(t * math.tau * tone) * np.exp(-t * 32.0)
+            + 0.32 * np.sin(t * math.tau * 76.0) * np.exp(-t * 20.0)
+        )
+        value = thud + band * np.exp(-t * 82.0) * 0.42
+    elif kind == "record_stop":
+        # Brief descending comic beat-stop chirp
+        inst_freq = tone * np.exp(-t * 7.5)
+        phase = np.cumsum(math.tau * inst_freq / rate)
+        value = np.sin(phase) * np.exp(-t * 11.0) * 0.85
     elif kind == "print":
         value = (np.sin(t * math.tau * tone) * 0.5 + band) * np.exp(-t * 18.0)
     elif kind == "pencil":

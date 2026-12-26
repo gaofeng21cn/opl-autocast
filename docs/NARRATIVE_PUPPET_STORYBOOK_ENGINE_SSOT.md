@@ -1,0 +1,95 @@
+# 叙事木偶与连环画立体剪纸剧场引擎 SSOT（Narrative Puppet & Storybook Engine）
+
+> 适用范围：`opl-autocast` 中单人长视频叙事与演艺体裁（`solo_storyteller`、`cantonese_storyteller`、`solo_standup`、`solo_standup_social`），作为传统 `standard` 科普模式之外的**独立体裁导演层**。  
+> 兼容承诺：`format_mode` 缺省或为 `"standard"` 时，既有 `BLOCKING_CYCLE`、`CAMERA_CYCLE`、`BACKDROP_THEMES`、6 个基础 `GESTURE_PRESETS` 与 `anti_ppt_gate` 规则保持 100% 不变。
+
+---
+
+## 1. 背景与 6 个已实测根因
+
+对 Dr.咩（`dr-mie`）单人长视频实片（`s101` 医学评书、`s102` 人体 Bug 脱口秀、`s103` 养生考古脱口秀）的源码级排查发现，将 90 秒科普展板轮播范式直接套用于 4–6 分钟叙事/演艺长片会产生以下 6 个结构性问题：
+
+1. **无关医疗图库硬凑穿帮**：`autocast_v2_rebuilder.py` 在找不到匹配资产时兜底强凑 `flat_target = 6` 与 `r_rank == 0` 临床骨架，导致维也纳产房洗手悬案里出现 SMILE/LASIK 角膜、ICL、避孕器与认知时钟，咽喉十字路口脱口秀里出现 CPR/AED 与癫痫急救。
+2. **现成书场道具未接通**：`theatreDirector.ts` 虽已实现 `storyteller_desk`（含醒木 `gavelAt`、折扇）和 `standup_mic_left`，`sound_materials.py` 已有 `gavel`/`fan_snap`，但自动编排器仍按 `BLOCKING_CYCLE` 取模轮转，导致实片中 `storyteller_desk` 与 `standup_mic_left` 使用次数均为 `0`，主持偶每 6 秒在左右两侧瞬移。
+3. **短科普反 PPT 规则造成的 6.4s 等距轮盘赌**：每集把 15–16 种科普装置均匀播一遍，缺乏“固定书场 + 连续大幕”的叙事连贯性，包袱与反转处缺少视觉重音。
+4. **口播碎片重复贴签**：`object_tags` 截取 `"我是Dr.咩"`、`"醒木一拍"`、`"啥也没吃"` 等半截口播词重复贴在舞台上，与底部逐字字幕形成噪声冗余。
+5. **主持偶表情与群演偶不足**：主持偶缺少 `shock`/`deadpan`/`smirk`/`sigh` 喜剧/戏剧差分与近景特写机位，且缺乏纯程序化可动剧情群演纸偶（`storyPuppets.ts`）来表演历史人物与拟人化器官小品。
+6. **程序化拟音未落盘 `score.json`**：`sound_materials.py` 具备醒木/折扇合成能力，但重建器未向 `shot["events"]` 与 `score.json["sounds"]` 写入事件绑定。
+
+---
+
+## 2. 社区经验对齐的 4 条核心设计原则
+
+1. **纸芝居 / 木偶箱剧场（Kamishibai / Toy Theatre）**：说书人/脱口秀主持保持**固定空间锚点**（书桌或话筒），绝不左右瞬移；把 **60–75%** 的舞台完整让渡给书中连环画与木偶戏台。
+2. **OverSimplified 模块化纸偶短剧**：不依赖逐帧原画，以少量高复用原型纸偶（医生、老学究/权威、市民/患者、岭南长者、拟人器官工人、助产士/护士）叠加夸张眉眼与 12fps 定格肢体，把枯燥叙述演成微短剧。
+3. **Sam O'Nella 字面化隐喻（Literalized Metaphors）**：脱口秀吐槽与比喻直接以情景小品与漫画符号呈现，配合包袱瞬间的急推特写与阻尼微震。
+4. **宏观大幕稳定（15–40s）、幕内微变化（3–5s）**：同一幕内保持统一背景氛围与色彩基调，通过角色入场/转念、表情切换、漫画分格递进、印章落下与镜头推拉维持注意力。
+
+---
+
+## 3. 四层改造技术契约
+
+### Layer 1：主持偶戏剧表情扩展 + 通用程序化剪纸群演偶
+
+1. **`src/kit/puppetRig.ts`**：
+   - `PuppetMood` 扩展：`neutral | focus | warm | shock | deadpan | smirk | sigh`。
+   - `PuppetGesture` 扩展：新增 `gavel_strike | fan_point | shrug | facepalm | mic_lean`（保留原有 6 种预设值逐字段不变）。
+   - `PuppetRigSpec.expressions` 新增可选键 `shock? | deadpan? | smirk? | sigh?`。当图集缺少对应 PNG 头图时，自动回退基础头图并在 `drawPuppetRig` 中叠加**纯剪纸眉眼/汗滴情绪贴片**（`drawMoodExpressionOverlay`），并在 `PuppetSolvedPose.expressionOverlayMood` 中显式标记。
+2. **`src/kit/storyPuppets.ts`**（零外部 PNG 依赖，双兼容 `esbuild` 与 `node --experimental-strip-types`）：
+   - 6 类原型 `StoryPuppetArchetype`：`historical_doctor | pompous_authority | citizen_patient | cantonese_elder | organ_worker | midwife_nurse`。
+   - 6 种情绪 `StoryPuppetMood`：`neutral | happy | shocked | smug | annoyed | panicked`。
+   - 9 种动作 `StoryPuppetAction`：`idle | talk | argue | point | hold_prop | panic_wave | bow | work_lever | recoil`。
+   - 12 种道具 `StoryPuppetProp`：`none | clipboard | flask | loupe | soap_basin | wrench | signboard | paintbrush | teacup | fan | bell | magnet_wand`。
+   - 导出 `solveStoryPuppetPose`、`drawStoryPuppet` 与 `actStoryPuppetVignette`（支持 1–3 名群演纸偶走位、对视、持械、12fps 定格动画与黄铜铆钉关节；`c.clean === true` 时隐藏角色短签）。
+
+### Layer 2：戏剧化摄影机 + 连环画/木偶戏台原语 + 叙事拟音
+
+1. **`src/kit/cameraDirector.ts`**（原有 5 个导出保持不变）：
+   - `cameraPunchIn(target, opts)`：包袱/惊雷急推特写（默认 `toZoom: 1.32`，安全夹紧 `zoom ∈ [1.0, 1.48]`、`x ∈ [210, 1070]`、`y ∈ [190, 420]`）。
+   - `cameraImpactShake(base, opts)`：醒木落桌与反转瞬间的欠阻尼弹簧微震（默认 `0.28s`）。
+   - `cameraComicPanelSweep(panelPts, opts)`：2–4 格连环画顺序横移扫格并短暂停留。
+2. **`src/kit/theatreDirector.ts`**：
+   - `HostBlockingMode` 扩展：`storyteller_desk_closeup`、`standup_mic_closeup`、`standup_spotlight_center`。
+   - `StagePuppetOptions` 扩展：`dramaStyle?`、`punchAt?`、`moodPunch?`、`gesturePunch?`、`fanSnapAt?`、`fxBadge?`。
+   - 新增 4 个第一类叙事视觉原语（所有装饰层 `stage.tracking = false`，`c.clean === true` 自动退隐全部文字/印章）：
+     - `drawComicFxBadge`（`exclamation | question | shock_bolts | sweat_drop | steam_puff | sparkle_eureka | stamp_seal`）
+     - `drawChapterScrollInterlude`（章回篆印卡 + 醒木拍击波纹）
+     - `drawComicPanelStrip`（2–3 格剪纸连环画递进板，兼容 `assetId` 与程序化 `StoryPuppet` 迷你格）
+     - `drawStoryPuppetTheatreStage`（内拱纸剧场 2.5D 多层实景底板：`vienna_snow_street | hospital_twin_doors | anatomy_crossroad | laboratory_bench | victorian_salon | teahouse_parlor | evolution_blueprint | generic_theatre` + 动态雪花/蒸汽/网格/灯笼视差 + 群演偶演出 + 可选核心数据铭牌）
+3. **`scripts/sound_materials.py`**：
+   - 新增 4 类程序化叙事/喜剧拟音：`rimshot`、`whoosh_flip`、`stamp_thud`、`record_stop`（原有 10 类保持不变）。
+
+### Layer 3：体裁感知自动编排、严格资产隔离与拟音事件接线
+
+`runtime/workbench/scripts/autocast_v2_rebuilder.py` 新增：
+
+1. `resolve_format_mode(nar_doc, proj_doc, series_slug)`：识别 `solo_storyteller`、`cantonese_storyteller`、`solo_standup`、`solo_standup_social` 或默认 `standard`。
+2. **严格医疗资产隔离（`asset_policy: "narrative_strict_quarantine"`）**：
+   - 叙事/演艺体裁下，仅允许 `overlap >= 2`（或显式同系列 `s_match`）的医疗资产入镜，**禁止** `r_rank == 0` 强行填充骨架，**禁止**用零重合临床图补齐 `flat_target = 6`。
+   - 重建旧工程时若检测到此前未启用 `narrative_strict_quarantine`，自动剔除零重合旧医疗图并刷新 `asset_manifest.json` 与 `qa/asset_fitness_gap.json`。
+3. **宏观大幕规划与固定空间地理（`plan_narrative_acts` / `_build_narrative_episode_shots`）**：
+   - 整集切分为 3–5 幕连贯大幕，幕内共享统一背景与主题色彩。
+   - **评书/讲古（`solo_storyteller` / `cantonese_storyteller`）**：开场 `storyteller_desk_closeup` 拍醒木；章回切换/点评锁定 `storyteller_desk`（占比 ~20–25%，零右台瞬移）；其余 ~70–75% 为 `offstage` 全屏 `drawStoryPuppetTheatreStage` 与 `drawComicPanelStrip` 连续演戏。
+   - **脱口秀（`solo_standup` / `solo_standup_social`）**：开场 `standup_spotlight_center` 或 `standup_mic_closeup`；吐槽/包袱镜在 `standup_mic_left` 与 `standup_mic_closeup` 之间自然切景（占比 ~35–45%，零右台瞬移）并触发 `moodPunch`/`gesturePunch`；其余 ~55–65% 为 `offstage` 隐喻小品舞台与 3 格反转漫画。
+4. **干净锚点文案（`extract_narrative_stage_copy`）**：过滤 `我是Dr.咩`、`醒木一拍`、`啥也没吃`、`各位好` 等口语寒暄碎片，仅提取年份、百分比、比值或关键短词（`<= 10` 字）作为画面锚点/印章。
+5. **真实音效接线**：在 `score.json` 中同步写入 `shot["events"]` 与 `score["sounds"]`（`gavel_strike` -> `gavel`、`chapter_flip` -> `paper`、`fan_snap` -> `fan_snap`、`panel_sweep` -> `whoosh_flip`、`punch_hit` -> `rimshot`/`stamp_thud`），确保 `mix_audio.foley()` 零未解析 Cue。
+6. **分镜扩展元数据**：在 `preproduction/storyboard.json` 顶层写入 `format_mode`、`director_profile`（`narrative_storyteller` / `narrative_standup`）、`asset_policy`、`acts[]`，单镜写入 `act_id` 与 `narrative_role`（向后兼容既有 `autocast_storyboard/v2`）。
+
+### Layer 4：体裁感知质量门禁
+
+1. **`runtime/workbench/scripts/anti_ppt_gate.py`**：
+   - 将 `drawStoryPuppetTheatreStage`、`drawComicPanelStrip`、`drawChapterScrollInterlude`、`actStoryPuppetVignette`、`drawComicFxBadge` 纳入 `PHYSICAL_MECHANISM_TOKENS`。
+   - 对叙事体裁独立校验：至少 `>= 3` 种视觉机制（`<= 4` 镜至少 `>= 2` 种）、至少 `>= 2` 种走位模式、**强制锚点到位**（评书含 `storyteller_desk*`，脱口秀含 `standup_mic*`/`standup_spotlight*`）、`offstage` 比例门槛（评书 `>= 40%`，脱口秀 `>= 35%`）、连站同一机位放宽至 `<= 4` 镜，并拦截口语寒暄碎片贴签（`conversational_filler_stage_tag`）。
+2. **`runtime/workbench/scripts/validate_paper_theatre_storyboard.py`**：
+   - 叙事体裁允许连续镜头复用 `drawStoryPuppetTheatreStage` 或 `drawComicPanelStrip` 以保持大幕连贯；其余 `standard` 模式校验完全不变。
+
+---
+
+## 4. 验收与后续试点流程
+
+- **工程层验收（本阶段）**：
+  - `node --experimental-strip-types --test tests/*.test.ts`（含 `narrativePuppetTheatre.test.ts`）全绿。
+  - `tests/test_narrative_puppet_storybook_engine.py` 端到端覆盖 `solo_storyteller` / `solo_standup` 重建、严格隔离、拟音零未解析、门禁正反用例及 `esbuild` 打包验证。
+  - `bash scripts/verify.sh fast` 全绿。
+- **样板成片验收（下一阶段，用户确认后触发）**：
+  - 重建并实渲染 1 集评书样板（如 `s101-01`）与 1 集脱口秀样板（如 `s102-01`），对比审视节奏、群演表演、表情贴片位置与醒木/抖包袱拟音效果，确认满意后再批量推开四赛道。
