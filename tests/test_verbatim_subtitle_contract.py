@@ -330,6 +330,28 @@ class TestVerbatimSubtitleContract(unittest.TestCase):
         errs_fr = cpl.audit_timed_cues_and_srt_verbatim(nar_doc, cues=None, srt_text=dropped_fr_srt)
         self.assertEqual({e["code"] for e in errs_fr}, {"compiled_zh_cues_not_verbatim"})
 
+    def test_overlong_parenthetical_splits_verbatim_while_short_paren_stays_intact(self) -> None:
+        b12 = (
+            "偏偏骨化醇阳光维生素在日常天然食物里少得可怜，除了深海肥鱼、蛋黄和日晒干香菇里有一点点，"
+            "普通蔬菜肉类几乎不含它；要是身体里缺了骨化醇阳光维生素这位搬运队长，你喝再多牛奶、吃再多豆腐，"
+            "肠道吸收钙的效率都高不起来（顺便再念叨一句，白花花的浓猪骨头汤里飘的全是脂肪和嘌呤，游离钙还没自来水多呢）！"
+        )
+        cues = cpl.split_zh_cues_word_safe(b12, max_units=20.8)
+        self.assertTrue(cues)
+        self.assertLessEqual(max(cpl.display_char_units(c) for c in cues), 20.8)
+        self.assertTrue(cpl.is_zh_cues_verbatim(b12, cues))
+        self.assertEqual(cpl.detect_cross_cue_word_splits(cues), [])
+        self.assertFalse(any(c in ("！", "。", "？") for c in cues))
+
+        standalone = "（顺便再念叨一句，白花花的浓猪骨头汤里飘的全是脂肪和嘌呤，游离钙还没自来水多呢）"
+        s_cues = cpl.split_zh_cues_word_safe(standalone, max_units=20.8)
+        self.assertGreaterEqual(len(s_cues), 2)
+        self.assertLessEqual(max(cpl.display_char_units(c) for c in s_cues), 20.8)
+        self.assertTrue(cpl.is_zh_cues_verbatim(standalone, s_cues))
+
+        short_line = "公元前（约两百年前）的记载很短"
+        self.assertEqual(cpl.split_zh_cues_word_safe(short_line, max_units=20.8), [short_line])
+
 
 if __name__ == "__main__":
     unittest.main()
