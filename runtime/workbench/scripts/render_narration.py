@@ -1262,6 +1262,7 @@ def synthesize(
                                                     for _ci, _sd in enumerate(_w_seeds):
                                                         _cname = f"{_bjb['key']}_bw{_w_idx}_{_ci}.wav"
                                                         _w_beats.append({
+                                                            "key": f"{_bjb['key']}_bw{_w_idx}_{_ci}",
                                                             "id": f"{_bjb['id']}_bw{_w_idx}_{_ci}",
                                                             "text": _bjb["text"],
                                                             "model_text": _w_txt,
@@ -1293,6 +1294,10 @@ def synthesize(
                                                     finally:
                                                         _wconn.close()
                                                     if _wresp.status != 200:
+                                                        print(
+                                                            f"[brand-gate] WARN wave {_w_idx} HTTP {_wresp.status}: {_wraw[:200].decode('utf-8', 'replace')}",
+                                                            flush=True,
+                                                        )
                                                         continue
                                                     _wdoc = json.loads(_wraw.decode("utf-8"))
                                                     _wout_map = {

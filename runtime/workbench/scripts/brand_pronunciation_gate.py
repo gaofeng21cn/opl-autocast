@@ -343,6 +343,26 @@ def _locate_brand_word_spans(
                 syl_span = (tok["start"], cleaned[idx + 1]["end"])
                 break
 
+    # Fallback: match `expected_asr_regex` against concatenated word stream so glued tokens
+    # like `Dr.Me`, `Me咱`, or `M`+`e,` still resolve exact Whisper timestamps.
+    if syl_idx is None:
+        raw_exp = str(rule.get("expected_asr_regex") or r"(?i)(?:dr\.?|doctor|doc\.?)\s*[-·]?\s*(?:me+|mie|mia|咩|咪|米)")
+        spans_char: list[tuple[int, int, int]] = []
+        joined = ""
+        for idx, tok in enumerate(cleaned):
+            s0 = len(joined)
+            joined += tok["word"]
+            spans_char.append((s0, len(joined), idx))
+        m_j = re.search(raw_exp, joined)
+        if m_j:
+            m_tail = re.search(r"(?i)(?:me+|mie|mia|咩|咪|米)", m_j.group(0))
+            t_c0 = m_j.start() + (m_tail.start() if m_tail else 0)
+            t_c1 = m_j.start() + (m_tail.end() if m_tail else len(m_j.group(0)))
+            hit_idxs = [idx for s0, s1, idx in spans_char if s1 > t_c0 and s0 < t_c1]
+            if hit_idxs:
+                syl_idx = hit_idxs[0]
+                syl_span = (cleaned[hit_idxs[0]]["start"], cleaned[hit_idxs[-1]]["end"])
+
     if syl_idx is None:
         return (None, None)
 
