@@ -2647,6 +2647,9 @@ export function drawComicFxBadge(
 
 function splitScrollTitleLines(title: string): string[] {
   const clean = title.trim();
+  if (clean.includes("\n")) {
+    return clean.split(/\n+/).map((s) => s.trim()).filter(Boolean).slice(0, 2);
+  }
   if (clean.length <= 11) return [clean];
   const mid = Math.floor(clean.length / 2);
   let best = -1;
@@ -2685,9 +2688,9 @@ export function drawNarrativePointCard(
     at?: number;
   },
 ): { centerPt: Point } {
-  const cx = opts.cx ?? 856;
+  const cx = opts.cx ?? 816;
   const cy = opts.cy ?? 296;
-  const w = opts.w ?? 486;
+  const w = opts.w ?? 468;
   const h = opts.h ?? 256;
   const accent = opts.accent ?? "#9b2f24";
   const at = opts.at ?? 0.14;
@@ -2900,7 +2903,7 @@ export function drawChapterScrollInterlude(
       g.scale(0.6 + 0.4 * sealU, 0.6 + 0.4 * sealU);
       g.rotate(-0.08);
       roundRectPath(g, -37, -37, 74, 74, 6);
-      g.fillStyle = accent;
+      g.fillStyle = "#a83226";
       g.fill();
       g.strokeStyle = "#f9ebd0";
       g.lineWidth = 2.6;
@@ -2957,22 +2960,21 @@ export function drawComicPanelStrip(
       const revealAt = panel.revealAt ?? idx * 0.62;
       const isRevealed = c.t >= revealAt;
       const u = isRevealed ? clamp((c.t - revealAt) / 0.36, 0, 1) : 0;
-      const ease = isRevealed ? springEase(u, SPRING.card) : 0;
-      const cardAlpha = isRevealed ? 0.52 + 0.48 * clamp(u * 1.6, 0, 1) : 0.42;
+      const ease = isRevealed ? springEase(u, SPRING.card) : 1;
+      const dy = isRevealed ? (1 - ease) * 14 : 0;
+      const psc = isRevealed ? 0.96 + 0.04 * ease : 1;
 
       g.save();
-      g.translate(pCenter.x, pCenter.y + (isRevealed ? (1 - ease) * 18 : 0));
-      g.scale(isRevealed ? 0.94 + 0.06 * ease : 0.98, isRevealed ? 0.94 + 0.06 * ease : 0.98);
-      g.globalAlpha *= cardAlpha;
-
-      // Hand-cut thick cream comic frame (always visible as storyboard preview!)
+      // Draw every panel 100% opaque first (eliminates X-ray joint bleed on unrevealed panels)
+      g.translate(pCenter.x, pCenter.y + dy);
+      g.scale(psc, psc);
       g.shadowColor = "rgba(18, 12, 8, 0.30)";
       g.shadowBlur = 12;
       g.shadowOffsetY = 6;
       roundRectPath(g, -pw * 0.5, -panelH * 0.5, pw, panelH, 10);
       g.fillStyle = "#f9f1de";
       g.fill();
-      g.strokeStyle = isRevealed ? (panel.accent ?? "#3a2c22") : "#8a7c66";
+      g.strokeStyle = isRevealed ? (panel.accent ?? "#3a2c22") : "#7a6e5c";
       g.lineWidth = isRevealed ? 3.2 : 2.2;
       g.stroke();
 
@@ -2982,16 +2984,15 @@ export function drawComicPanelStrip(
       g.fill();
       g.restore();
 
-      // Clip interior & draw miniature backdrop scenery + asset or procedural StoryPuppet actor
+      // Clip interior & draw miniature backdrop scenery + asset or procedural StoryPuppet actor (opaque)
       g.save();
-      g.globalAlpha *= cardAlpha;
-      roundRectPath(g, px + 14, py + 14, pw - 28, panelH - 60, 5);
+      roundRectPath(g, px + 14, py + 14 + dy, pw - 28, panelH - 60, 5);
       g.clip();
       if (panel.backdropTheme) {
-        drawStoryBackdropScenery(g, panel.backdropTheme, px + 14, py + 14, pw - 28, panelH - 60, c.t);
+        drawStoryBackdropScenery(g, panel.backdropTheme, px + 14, py + 14 + dy, pw - 28, panelH - 60, c.t);
       } else {
         g.fillStyle = "rgba(122, 80, 50, 0.55)";
-        g.fillRect(px + 14, py + panelH - 64, pw - 28, 22);
+        g.fillRect(px + 14, py + panelH - 64 + dy, pw - 28, 22);
       }
       const im = panel.assetId ? c.stage.images[panel.assetId] : undefined;
       if (im && isRevealed) {
@@ -3000,22 +3001,22 @@ export function drawComicPanelStrip(
         const sc = Math.min((pw - 44) / iw, (panelH - 78) / ih);
         const dw = iw * sc;
         const dh = ih * sc;
-        g.drawImage(im, pCenter.x - dw * 0.5, py + 24 + (panelH - 82 - dh) * 0.5, dw, dh);
+        g.drawImage(im, pCenter.x - dw * 0.5, py + 24 + dy + (panelH - 82 - dh) * 0.5, dw, dh);
       } else if (panel.actor) {
         c.stage.tracking = false;
         drawStoryPuppet(c, {
           ...panel.actor,
           x: pCenter.x,
-          y: py + panelH - 58,
+          y: py + panelH - 58 + dy,
           scale: Math.min(1.0, panel.actor.scale ?? 0.94),
           label: undefined,
           enterAt: 0,
         });
       } else {
         g.fillStyle = panel.accent ?? "#c3934d";
-        g.globalAlpha *= 0.28;
+        g.globalAlpha = 0.28;
         g.beginPath();
-        g.arc(pCenter.x, py + panelH * 0.4, Math.min(pw, panelH) * 0.22, 0, Math.PI * 2);
+        g.arc(pCenter.x, py + panelH * 0.4 + dy, Math.min(pw, panelH) * 0.22, 0, Math.PI * 2);
         g.fill();
       }
       g.restore();
@@ -3024,7 +3025,7 @@ export function drawComicPanelStrip(
         drawComicFxBadge(c, {
           kind: panel.fxBadge,
           x: px + pw - 38,
-          y: py + 44,
+          y: py + 44 + dy,
           at: revealAt + 0.22,
           scale: 0.68,
           accent: panel.accent,
@@ -3034,21 +3035,26 @@ export function drawComicPanelStrip(
       if (!c.clean) {
         // Numbered comic index badge in top-left corner
         g.save();
-        g.globalAlpha *= cardAlpha;
-        roundRectPath(g, px + 16, py + 16, 32, 28, 6);
+        roundRectPath(g, px + 16, py + 16 + dy, 32, 28, 6);
         g.fillStyle = isRevealed ? (panel.accent ?? "#9b2f24") : "#6f6353";
         g.fill();
-        c.stage.text(String(idx + 1), px + 32, py + 31.5, 16, "#fff5df", { weight: 800 });
+        c.stage.text(String(idx + 1), px + 32, py + 31.5 + dy, 16, "#fff5df", { weight: 800 });
         g.restore();
 
         const caption = (panel.title ?? panel.stampText ?? "").trim().slice(0, 10);
         if (caption) {
           const capFit = fitCanvasFontSize(g, caption, 20, pw - 28, { minSize: 15, weight: 780 });
-          g.save();
-          g.globalAlpha *= isRevealed ? 1 : 0.68;
-          c.stage.text(caption, pCenter.x, py + panelH - 23, capFit.size, "#2a1f16", { weight: 780 });
-          g.restore();
+          c.stage.text(caption, pCenter.x, py + panelH - 23 + dy, capFit.size, "#2a1f16", { weight: 780 });
         }
+      }
+
+      // Single uniform veil over unrevealed panels (no overlapping semi-transparent joints)
+      if (!isRevealed) {
+        g.save();
+        roundRectPath(g, px, py, pw, panelH, 10);
+        g.fillStyle = "rgba(16, 22, 32, 0.54)";
+        g.fill();
+        g.restore();
       }
     });
   } finally {
@@ -3105,32 +3111,40 @@ function drawStoryBackdropScenery(
       g.fillRect(x + 42, floorY - 88, 24, 34);
       g.fillRect(x + 88, floorY - 88, 24, 34);
       g.fillRect(x + w - 120, floorY - 94, 26, 38);
-      // Midground hospital stone archway + iron vertical bars
+      // Midground hospital stone archway + iron vertical bars meeting arch curve cleanly
       const ax = x + w * 0.5;
       const aw = Math.min(260, w * 0.34);
-      const ah = Math.min(138, h * 0.45);
-      g.fillStyle = "#203347";
+      const archR = aw * 0.48;
+      const ah = Math.min(148, h * 0.48);
+      const archCy = floorY - ah + archR * 0.72;
+      g.fillStyle = "#1c2d3f";
       g.beginPath();
-      g.arc(ax, floorY - ah + 48, aw * 0.48, Math.PI, 0);
-      g.lineTo(ax + aw * 0.48, floorY);
-      g.lineTo(ax - aw * 0.48, floorY);
+      g.arc(ax, archCy, archR, Math.PI, 0);
+      g.lineTo(ax + archR, floorY);
+      g.lineTo(ax - archR, floorY);
       g.closePath();
       g.fill();
-      g.strokeStyle = "#8a99a8";
-      g.lineWidth = 3;
+      g.strokeStyle = "#9aa9b8";
+      g.lineWidth = 6;
       g.stroke();
-      g.strokeStyle = "#0f1924";
+      g.strokeStyle = "#2b3d4f";
+      g.lineWidth = 1.6;
+      g.stroke();
+      g.strokeStyle = "#0e1722";
       g.lineWidth = 2.6;
-      for (let bx = ax - aw * 0.42; bx <= ax + aw * 0.42; bx += 22) {
+      for (let bx = ax - archR + 14; bx <= ax + archR - 14; bx += 22) {
+        const dx = bx - ax;
+        const topY = archCy - Math.sqrt(Math.max(0, archR * archR - dx * dx)) + 2;
         g.beginPath();
         g.moveTo(bx, floorY);
-        g.lineTo(bx, floorY - ah + 32);
+        g.lineTo(bx, topY);
         g.stroke();
       }
-      g.fillRect(ax - aw * 0.46, floorY - ah * 0.46, aw * 0.92, 5);
+      g.fillStyle = "#0e1722";
+      g.fillRect(ax - archR + 2, archCy + 14, archR * 2 - 4, 5);
     }
-    // Warm radial-glow European wrought-iron streetlamp
-    const lx = x + w * 0.5;
+    // Warm radial-glow European wrought-iron streetlamp (shift left in narrow comic panels so pole clears centered actor head)
+    const lx = w < 460 ? x + w * 0.18 : x + w * 0.5;
     const ly = y + Math.min(92, h * 0.28);
     const halo = g.createRadialGradient(lx, ly, 4, lx, ly, 78);
     halo.addColorStop(0, "rgba(255, 242, 186, 0.72)");

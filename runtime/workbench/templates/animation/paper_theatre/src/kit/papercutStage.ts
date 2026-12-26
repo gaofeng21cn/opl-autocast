@@ -2311,17 +2311,51 @@ export function drawEvidenceDossierCard(
       const textLeft = -stripW / 2 + 58;
       const availW = stripW - 74;
       const hasDetail = Boolean(item.detail && item.detail.trim());
-      const citFit = fitCanvasFontSize(g, item.citation, hasDetail ? 16.5 : 17.5, availW, {
-        minSize: 11.5,
-        weight: 760,
-      });
-      g.font = `760 ${citFit.size}px "Avenir Next",${PAPERCUT_FONT_STACK}`;
       g.fillStyle = "#122c27";
       g.textAlign = "left";
       g.textBaseline = "middle";
-      g.fillText(item.citation, textLeft, hasDetail ? -10 : -1);
-
-      if (hasDetail) {
+      if (!hasDetail) {
+        const oneFit = fitCanvasFontSize(g, item.citation, 16.5, availW, { minSize: 13.5, weight: 760 });
+        if (oneFit.width <= availW + 1) {
+          g.font = `760 ${oneFit.size}px "Avenir Next",${PAPERCUT_FONT_STACK}`;
+          g.fillText(item.citation, textLeft, -1);
+        } else {
+          // Wrap long English/Chinese citations cleanly onto max 2 lines inside strip bounds
+          const wrapSz = 14;
+          g.font = `740 ${wrapSz}px "Avenir Next",${PAPERCUT_FONT_STACK}`;
+          const tokens = item.citation.includes(" ") ? item.citation.split(/\s+/) : Array.from(item.citation);
+          const sep = item.citation.includes(" ") ? " " : "";
+          const lines: string[] = [];
+          let cur = "";
+          for (const tk of tokens) {
+            const cand = cur ? `${cur}${sep}${tk}` : tk;
+            if (g.measureText(cand).width <= availW || !cur) {
+              cur = cand;
+            } else {
+              lines.push(cur);
+              cur = tk;
+              if (lines.length === 1) continue;
+              break;
+            }
+          }
+          if (lines.length < 2 && cur) lines.push(cur);
+          else if (lines.length === 2 && cur && !lines[1].endsWith(cur)) {
+            lines[1] = `${lines[1]} ${cur}`.trim();
+          }
+          if (lines.length >= 2 && g.measureText(lines[1]).width > availW) {
+            let trimmed = lines[1];
+            while (trimmed.length > 4 && g.measureText(`${trimmed}…`).width > availW) {
+              trimmed = trimmed.slice(0, -1).trimEnd();
+            }
+            lines[1] = `${trimmed}…`;
+          }
+          g.fillText(lines[0] || "", textLeft, lines.length > 1 ? -10 : -1);
+          if (lines.length > 1) g.fillText(lines[1], textLeft, 10);
+        }
+      } else {
+        const citFit = fitCanvasFontSize(g, item.citation, 16.5, availW, { minSize: 11.5, weight: 760 });
+        g.font = `760 ${citFit.size}px "Avenir Next",${PAPERCUT_FONT_STACK}`;
+        g.fillText(item.citation, textLeft, -10);
         const detStr = item.detail!.trim();
         const detFit = fitCanvasFontSize(g, detStr, 13.5, availW, { minSize: 10.5, weight: 620 });
         g.font = `620 ${detFit.size}px "Avenir Next",${PAPERCUT_FONT_STACK}`;

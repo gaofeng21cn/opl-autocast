@@ -1343,6 +1343,38 @@ def _infer_puppet_pair_mood_action(shot_txt: str, idx: int) -> tuple[str, str, s
     )
 
 
+def _insert_balanced_zh_break(title: str) -> str:
+    clean = title.strip()
+    if len(clean) <= 11 or "\n" in clean:
+        return clean
+    mid = len(clean) / 2.0
+    if jieba is not None:
+        toks = [t for t in jieba.lcut(clean, HMM=False) if t]
+        if len(toks) >= 2:
+            acc = 0
+            best_pos = -1
+            best_dist = 1e9
+            for t in toks[:-1]:
+                acc += len(t)
+                if 3 <= acc <= len(clean) - 3:
+                    d = abs(acc - mid)
+                    if d < best_dist:
+                        best_dist = d
+                        best_pos = acc
+            if best_pos > 0:
+                return f"{clean[:best_pos]}\n{clean[best_pos:]}"
+    cut = int(round(mid))
+    return f"{clean[:cut]}\n{clean[cut:]}"
+
+
+def _pick_complete_scroll_subtitle(shot_txt: str, fallback: str) -> str:
+    for seg in _split_clauses_preserving_quotes(shot_txt, "。！？；：，"):
+        cand = re.sub(r"[\"'“”《》]", "", seg).strip()
+        if 6 <= len(cand) <= 18 and not _NARRATIVE_FILLER_TAG_RE.search(cand):
+            return cand
+    return re.sub(r"[，。！？；：、…\"'“”《》]", "", fallback).strip()[:16]
+
+
 def _build_narrative_episode_shots(
     *,
     shots: list[dict[str, Any]],
@@ -1440,10 +1472,11 @@ def _build_narrative_episode_shots(
                 events_dict["gavel_strike"] = 0.32
                 sounds.append({"shot": sid, "event": "gavel_strike", "kind": "gavel", "gain": 1.0})
                 score_changed = True
-                subtitle_txt = re.sub(r"[，。！？；：、…\"'“”《》]", " ", shot_txt).strip()[:18] or act["title"]
+                subtitle_txt = _pick_complete_scroll_subtitle(shot_txt, act["title"])
+                scroll_title = _insert_balanced_zh_break(heading)
                 body_ts = (
                     f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(act['chapter_label'])}, "
-                    f"title: {_ts_str(heading)}, subtitle: {_ts_str(subtitle_txt)}, sealText: '开讲', gavelAt: 0.32, accent: {_ts_str(accent_hex)}, dark: true }});\n"
+                    f"title: {_ts_str(scroll_title)}, subtitle: {_ts_str(subtitle_txt)}, sealText: '开讲', gavelAt: 0.32, accent: {_ts_str(accent_hex)}, dark: true }});\n"
                     f"      actStagePuppet(c, {{ blocking: 'storyteller_desk_closeup', rig: HOST_RIG, "
                     f"dramaStyle: 'storyteller', gavelAt: 0.32, focusTarget: scroll.centerPt, "
                     f"moodOpen: 'focus', moodPeak: 'warm', seed: {31 + idx * 7} }});"
@@ -1477,10 +1510,11 @@ def _build_narrative_episode_shots(
             events_dict["fan_snap"] = 0.52
             sounds.append({"shot": sid, "event": "fan_snap", "kind": "fan_snap", "gain": 0.85})
             score_changed = True
-            subtitle_txt = re.sub(r"[，。！？；：、…\"'“”《》]", " ", shot_txt).strip()[:18] or act["title"]
+            subtitle_txt = _pick_complete_scroll_subtitle(shot_txt, act["title"])
+            scroll_title = _insert_balanced_zh_break(heading)
             body_ts = (
                 f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(act['chapter_label'])}, "
-                f"title: {_ts_str(heading)}, subtitle: {_ts_str(subtitle_txt)}, sealText: '续讲', gavelAt: 0.25, accent: {_ts_str(accent_hex)}, dark: true }});\n"
+                f"title: {_ts_str(scroll_title)}, subtitle: {_ts_str(subtitle_txt)}, sealText: '续讲', gavelAt: 0.25, accent: {_ts_str(accent_hex)}, dark: true }});\n"
                 f"      actStagePuppet(c, {{ blocking: 'storyteller_desk', rig: HOST_RIG, "
                 f"dramaStyle: 'storyteller', fanSnapAt: 0.52, focusTarget: scroll.centerPt, "
                 f"moodOpen: 'focus', moodPeak: 'smirk', seed: {31 + idx * 7} }});"
@@ -1492,9 +1526,10 @@ def _build_narrative_episode_shots(
             m0, a0, _m1, _a1 = _infer_puppet_pair_mood_action(shot_txt, idx)
             if use_closeup:
                 mech = "drawNarrativePointCard"
+                stage_heading = f"{act['chapter_label']} · {act['title'][:12]}"
                 punch_t = round(min(1.9, span * 0.40), 2)
                 cam_mode = "punch_in"
-                cam_expr = f'cameraPunchIn({{ x: 316, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.22, shakePx: 3 }})'
+                cam_expr = f'cameraPunchIn({{ x: 590, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.0, toZoom: 1.06, shakePx: 2.5 }})'
                 slot_k = (idx // 5) % 4
                 use_gavel = (slot_k == 0)
                 ev_name = "gavel_strike" if use_gavel else "fan_snap"
@@ -1506,10 +1541,10 @@ def _build_narrative_episode_shots(
                 gest_p = ("gavel_strike", "fan_point", "shrug", "facepalm")[slot_k]
                 fx_k = ("shock_bolts", "sparkle_eureka", "sweat_drop", "exclamation")[slot_k]
                 prop_timing = f"gavelAt: {punch_t}" if use_gavel else f"fanSnapAt: {punch_t}"
-                silent_read = "说书人近景拍案点评并展开右侧宣纸线索卡与朱红印章，镜头急推落定核心悬念。"
+                silent_read = "说书人近景拍案点评并展开右侧宣纸线索卡与朱红印章，镜头微推完整保留四边。"
                 body_ts = (
-                    f"const card = drawNarrativePointCard(c, {{ cx: 856, cy: 296, w: 486, h: 256, "
-                    f"stampText: {_ts_str(stamp_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'][:10])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                    f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, "
+                    f"stampText: {_ts_str(stamp_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'][:8])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
                     f"actStagePuppet(c, {{ blocking: 'storyteller_desk_closeup', rig: HOST_RIG, "
                     f"dramaStyle: 'storyteller', punchAt: {punch_t}, {prop_timing}, "
                     f"moodOpen: 'focus', moodPeak: 'warm', moodPunch: {_ts_str(mood_p)}, "
@@ -1540,22 +1575,24 @@ def _build_narrative_episode_shots(
             punch_t = round(min(2.1, span * 0.42), 2)
             cam_mode = "punch_in" if use_closeup else "tabletop_drift"
             cam_expr = (
-                f'cameraPunchIn({{ x: 308, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.22, shakePx: 3 }})'
+                f'cameraPunchIn({{ x: 590, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.0, toZoom: 1.06, shakePx: 2.5 }})'
                 if use_closeup
                 else 'cameraTabletopDrift(640, 302, 1.04, 20)'
             )
+            if use_closeup:
+                stage_heading = f"{act['chapter_label']} · {act['title'][:12]}"
             slot_u = (idx // 3) % 4
             mood_p = ("deadpan", "shock", "smirk", "sigh")[slot_u]
             gest_p = ("shrug", "facepalm", "mic_lean", "shrug")[slot_u]
             fx_k = ("sweat_drop", "shock_bolts", "sparkle_eureka", "steam_puff")[slot_u]
             stamp_u = metric_val[:6] if metric_val else ("离谱", "破防", "真相", "草台")[slot_u]
-            silent_read = "聚光灯下主持偶扶麦吐槽，右侧线索卡同步盖下点评红章并触发轻推特写。"
+            silent_read = "聚光灯下主持偶扶麦吐槽，右侧线索卡同步盖下点评红章且四边完整入框。"
             events_dict["punch_hit"] = punch_t
             sounds.append({"shot": sid, "event": "punch_hit", "kind": "rimshot" if idx % 2 == 0 else "stamp_thud", "gain": 0.92})
             score_changed = True
             host_note_ts = (
-                f"const card = drawNarrativePointCard(c, {{ cx: 856, cy: 296, w: 486, h: 256, "
-                f"stampText: {_ts_str(stamp_u)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'][:10])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, "
+                f"stampText: {_ts_str(stamp_u)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'][:8])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
                 if use_closeup
                 else f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 836, cy: 306, w: 716, h: 368, actors: [{json.dumps({**cast[0], 'x': 836, 'y': 458, 'scale': 0.94}, ensure_ascii=False)}], dark: true }});\n      "
             )
@@ -1613,10 +1650,10 @@ def _build_narrative_episode_shots(
                 ],
                 ensure_ascii=False,
             )
-            cam_expr = 'cameraComicPanelSweep([{ x: 380, y: 302 }, { x: 640, y: 302 }, { x: 900, y: 302 }], { zoom: 1.12, startAt: 0.2 })'
-            silent_read = "三格剪纸连环画预显纸框并依次高亮弹入，群演纸偶在微缩实景格内完成起承转合表演。"
+            cam_expr = 'cameraComicPanelSweep([{ x: 584, y: 302 }, { x: 640, y: 302 }, { x: 696, y: 302 }], { zoom: 1.04, startAt: 0.2 })'
+            silent_read = "三格剪纸连环画不透明预显并用暗幕区分未亮格，镜头温和横移保证三格四边完整。"
             body_ts = (
-                f"drawComicPanelStrip(c, {{ cx: 640, cy: 302, w: 1030, h: 318, panels: {panels_js}, dark: true }});"
+                f"drawComicPanelStrip(c, {{ cx: 640, cy: 302, w: 940, h: 316, panels: {panels_js}, dark: true }});"
             )
         else:
             role = "puppet_scene"
@@ -3222,14 +3259,16 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
     for r_idx, r_item in enumerate(raw_refs[:3], start=1):
         if isinstance(r_item, dict) and str(r_item.get("citation") or "").strip():
             r_num = int(r_item.get("index") or r_idx)
+            cit_clean = re.sub(r"^(?:\[\d+\]|\(\d+\)|（\d+）|\d+[.、)])\s*", "", str(r_item.get("citation")).strip())
             norm_refs.append({
                 "index": r_num,
                 "idxLabel": str(r_item.get("idxLabel") or f"[{r_num}]"),
-                "citation": str(r_item.get("citation")).strip(),
+                "citation": cit_clean,
                 **({"detail": str(r_item.get("detail")).strip()} if str(r_item.get("detail") or "").strip() else {}),
             })
         elif isinstance(r_item, str) and r_item.strip():
-            norm_refs.append({"index": r_idx, "idxLabel": f"[{r_idx}]", "citation": r_item.strip()})
+            cit_clean = re.sub(r"^(?:\[\d+\]|\(\d+\)|（\d+）|\d+[.、)])\s*", "", r_item.strip())
+            norm_refs.append({"index": r_idx, "idxLabel": f"[{r_idx}]", "citation": cit_clean})
 
     # 0. Auto-project 100% verbatim subtitles (`score.json["cues"]`, `captions.json`, `subtitles.srt`) from spoken `narration.json` (`0.000s` drift)
     cues = score_doc.get("cues") or []
