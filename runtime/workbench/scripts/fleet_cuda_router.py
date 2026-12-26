@@ -590,12 +590,13 @@ def auto_fleet_cuda_proxy_scope(
     proxies: list[FleetCudaWholeEpisodeProxy] = []
     router: DualCudaRoundRobinRouter | None = None
     try:
+        auto_max_nodes = max(1, int(os.environ.get("OPL_AUTO_FLEET_CUDA_MAX_NODES", "1") or "1"))
         cuda_pool = _fcp.acquire_cuda_pool(
             owner_prefix="autocast-v281-cuda",
             local_worker_py=worker_py,
             local_anchor_wavs=anchors,
             required_sub_engines={"voice_engine": "2.8.0"},
-            max_nodes=2,
+            max_nodes=auto_max_nodes,
             ttl_seconds=1800,
             allow_wake=True,
             wait_if_busy=True,
