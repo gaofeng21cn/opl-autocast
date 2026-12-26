@@ -103,14 +103,14 @@ type ArchetypePalette = {
 
 const ARCHETYPE_PALETTES: Record<StoryPuppetArchetype, ArchetypePalette> = {
   historical_doctor: {
-    coat: "#2e4857",
-    coatTrim: "#ede2c8",
-    trousers: "#1f2e38",
+    coat: "#ece6d8",
+    coatTrim: "#2b4d5c",
+    trousers: "#263642",
     skin: "#f2c69c",
     hair: "#4a3324",
     hatColor: "#24343f",
     badgeColor: "#c8974b",
-    cardBorder: "#f8efda",
+    cardBorder: "#d2c4a8",
   },
   pompous_authority: {
     coat: "#5c272c",
@@ -726,12 +726,12 @@ function drawStoryPuppetFace(
   }
   g.stroke();
 
-  // Mouth
+  // Mouth (moderate vertical range so speech stays expressive without cartoonish O-mouths)
   if (mouthOpen01 > 0.15) {
-    const mh = 3.2 + mouthOpen01 * 5.8;
+    const mh = 2.6 + mouthOpen01 * 3.6;
     g.fillStyle = "#7c3027";
     g.beginPath();
-    g.ellipse(8.5, 10.5, 5.5, mh, 0, 0, Math.PI * 2);
+    g.ellipse(8.5, 10.5, 5.0, mh, 0, 0, Math.PI * 2);
     g.fill();
   } else {
     g.strokeStyle = "#8a4236";
@@ -900,23 +900,33 @@ export function drawStoryPuppet(
       g.lineWidth = 1.4;
       g.stroke();
     } else if (spec.archetype === "historical_doctor") {
-      g.fillStyle = "#f4efe4";
+      // Crisp ivory lab coat V-lapel + dark navy shirt tie + bold brass stethoscope
+      g.fillStyle = "#2b4d5c";
       g.beginPath();
-      g.moveTo(-14, -56);
-      g.lineTo(14, -56);
-      g.lineTo(3, -12);
-      g.lineTo(-5, -12);
+      g.moveTo(-11, -56);
+      g.lineTo(11, -56);
+      g.lineTo(2, -14);
+      g.lineTo(-4, -14);
       g.closePath();
       g.fill();
-      g.strokeStyle = "#d9b066";
+      g.strokeStyle = "#1d3540";
+      g.lineWidth = 3.2;
+      g.beginPath();
+      g.arc(0, -48, 13.5, 0.15, Math.PI - 0.15);
+      g.stroke();
+      g.strokeStyle = "#1d3540";
       g.lineWidth = 2.2;
       g.beginPath();
-      g.arc(0, -48, 12, 0.2, Math.PI - 0.2);
+      g.moveTo(10, -39);
+      g.lineTo(12, -26);
       g.stroke();
       g.fillStyle = "#e2bc6b";
+      g.strokeStyle = "#1d3540";
+      g.lineWidth = 1.4;
       g.beginPath();
-      g.arc(10, -34, 3.8, 0, Math.PI * 2);
+      g.arc(12, -25, 4.6, 0, Math.PI * 2);
       g.fill();
+      g.stroke();
     } else {
       g.fillStyle = pal.coatTrim;
       g.beginPath();

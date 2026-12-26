@@ -453,7 +453,16 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             for forbidden in ("cpr_sternal", "burn_cool_running_water", "contraception", "lipids_risk", "PART 1", "midwife_nurse"):
                 self.assertNotIn(forbidden, ts_u)
             self.assertIn("drawNarrativePointCard", ts_u)
+            self.assertIn("cx: 816", ts_u)
             self.assertIn("第一幕", ts_u)
+            # Check semantic break helper & citation prefix stripping
+            br_txt = autocast_v2_rebuilder._insert_balanced_zh_break("风雪夜维也纳街头产妇跪求别进第一产科")
+            self.assertIn("\n", br_txt)
+            self.assertNotIn("产\n妇", br_txt)
+            self.assertEqual(
+                autocast_v2_rebuilder._pick_complete_scroll_subtitle("更诡异的线索还在后头，那些因为路途遥远而拖延的人反而没事。", "默认"),
+                "那些因为路途遥远而拖延的人反而没事",
+            )
             if _HAS_AUDIO_DEPS:
                 wf = sound_materials.material_sound("whoosh_flip", 48000, 1701)
                 self.assertGreater(float(abs(wf).max()), 0.025)
