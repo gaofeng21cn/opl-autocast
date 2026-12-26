@@ -343,6 +343,9 @@ def _get_compiled_rule195_audit_plan(
     pre_re: re.Pattern[str] | None = None
     suf_re: re.Pattern[str] | None = None
     direct_res: list[re.Pattern[str]] = []
+    med_non_subtitle_rules: list[tuple[str, re.Pattern[str], int | None]] = []
+    med_all_surface_rules: list[tuple[str, re.Pattern[str]]] = []
+    med_guideline_guard: tuple[str, str, re.Pattern[str]] | None = None
     if isinstance(r195, dict):
         inh = r195.get("inhalant_slang")
         if isinstance(inh, dict) and inh.get("pattern"):
@@ -366,6 +369,29 @@ def _get_compiled_rule195_audit_plan(
                 fl_d = re.IGNORECASE if "i" in str(dr.get("flags") or "").lower() else 0
                 direct_res.append(re.compile(str(dr["pattern"]), fl_d))
 
+    med = pack_doc.get("medical_science_rules")
+    if isinstance(med, dict):
+        for mr in med.get("non_subtitle_rules") or []:
+            if isinstance(mr, dict) and mr.get("pattern"):
+                fl_m = re.IGNORECASE if "i" in str(mr.get("flags") or "").lower() else 0
+                cap_g = int(mr["capture_group"]) if mr.get("capture_group") is not None else None
+                med_non_subtitle_rules.append(
+                    (str(mr.get("code") or "medical_science_violation"), re.compile(str(mr["pattern"]), fl_m), cap_g)
+                )
+        for ma in med.get("all_surface_rules") or []:
+            if isinstance(ma, dict) and ma.get("pattern"):
+                fl_ma = re.IGNORECASE if "i" in str(ma.get("flags") or "").lower() else 0
+                med_all_surface_rules.append(
+                    (str(ma.get("code") or "medical_science_violation"), re.compile(str(ma["pattern"]), fl_ma))
+                )
+        raw_gg = med.get("guideline_context_guard")
+        if isinstance(raw_gg, dict) and raw_gg.get("citation_term") and raw_gg.get("required_context_pattern"):
+            med_guideline_guard = (
+                str(raw_gg.get("code") or "mismatched_clinical_guideline_citation"),
+                str(raw_gg["citation_term"]),
+                re.compile(str(raw_gg["required_context_pattern"])),
+            )
+
     plan = {
         "terms": tuple(dict.fromkeys(t for t in terms if t)),
         "inhalant_re": inhalant_re,
@@ -375,6 +401,9 @@ def _get_compiled_rule195_audit_plan(
         "pre_re": pre_re,
         "suf_re": suf_re,
         "direct_res": tuple(direct_res),
+        "med_non_subtitle_rules": tuple(med_non_subtitle_rules),
+        "med_all_surface_rules": tuple(med_all_surface_rules),
+        "med_guideline_guard": med_guideline_guard,
     }
     with _STAGE_CACHE_LOCK:
         if len(_RULE195_COMPILED_AUDIT_CACHE) > 64:
@@ -383,13 +412,28 @@ def _get_compiled_rule195_audit_plan(
     return plan
 
 
+def _normalize_compliance_profile(profile: str | None) -> str:
+    raw = str(profile or "").strip().lower()
+    if raw in ("off", "none", "false", "0"):
+        return "off"
+    if raw in ("medical", "medical-science", "medical-popular-science", "clinical", "clinical-peer", "rule195"):
+        return "medical-science"
+    return "general"
+
+
 def _audit_rule195_pack_violations(
     text: str,
     pack_doc: dict[str, Any],
     extra_terms: tuple[str, ...] = (),
     *,
     cache_tag: str = "",
+    compliance_profile: str = "general",
+    is_subtitle_surface: bool = False,
+    context_hint: str = "",
 ) -> list[str]:
+    eff_prof = _normalize_compliance_profile(compliance_profile)
+    if eff_prof == "off":
+        return []
     cleaned = _strip_tts_annotations(str(text or ""))
     if not cleaned.strip():
         return []
@@ -430,6 +474,32 @@ def _audit_rule195_pack_violations(
             if m.group(0) not in seen:
                 seen.add(m.group(0))
                 hits.append(m.group(0))
+    if eff_prof == "medical-science":
+        if not is_subtitle_surface:
+            for _code, m_re, cap_g in plan["med_non_subtitle_rules"]:
+                for m in m_re.finditer(cleaned):
+                    tok = (
+                        m.group(cap_g)
+                        if (cap_g is not None and cap_g <= (m.lastindex or 0) and m.group(cap_g))
+                        else m.group(0)
+                    )
+                    if tok and tok not in seen:
+                        seen.add(tok)
+                        hits.append(tok)
+        for _code, ma_re in plan["med_all_surface_rules"]:
+            for m in ma_re.finditer(cleaned):
+                tok = m.group(0)
+                if tok and tok not in seen:
+                    seen.add(tok)
+                    hits.append(tok)
+        gg = plan["med_guideline_guard"]
+        if not is_subtitle_surface and gg is not None:
+            _g_code, citation_term, req_ctx_re = gg
+            if citation_term in cleaned:
+                ctx_without_citation = f"{context_hint or ''}\n{cleaned}".replace(citation_term, "")
+                if not req_ctx_re.search(ctx_without_citation) and citation_term not in seen:
+                    seen.add(citation_term)
+                    hits.append(citation_term)
     return hits
 
 
@@ -627,24 +697,53 @@ def compile_effective_digest(
         cover_payload["package_engine"] = eff_sub["package_engine"]
     cover_digest = "v3:cover:" + _canonical_sha256(cover_payload)[:32]
 
-    combined_surface = "\n".join(
-        [
-            str(episode_spec.get("title") or ""),
-            str(episode_spec.get("xhs_title") or ""),
-            str(episode_spec.get("copy_text") or ""),
-            full_subtitle,
-        ]
+    ep_raw = episode_spec.get("episode_raw") if isinstance(episode_spec.get("episode_raw"), dict) else {}
+    eff_profile = _normalize_compliance_profile(str(episode_spec.get("compliance_profile") or "general"))
+    title_hint = " ".join(
+        str(x).strip()
+        for x in (
+            episode_spec.get("title"),
+            episode_spec.get("xhs_title"),
+            ep_raw.get("channels_title"),
+        )
+        if isinstance(x, str) and x.strip()
     )
+    meta_parts: list[str] = []
+    for fld in ("title", "xhs_title", "channels_title", "copy_text", "xhs_copy", "channels_copy", "pinned_comment"):
+        val = episode_spec.get(fld)
+        if not val and fld in ep_raw:
+            val = ep_raw.get(fld)
+        if isinstance(val, str) and val.strip():
+            meta_parts.append(val)
+    meta_surface = "\n".join(meta_parts)
+    sub_surface = "\n".join(p for p in (full_subtitle, full_spoken) if p.strip())
     _, active_policy_sha, active_policy_rev, active_pack_doc = _discover_active_rule195_pack(resolved_pack)
     explicit_terms = tuple(str(t) for t in (episode_spec.get("prohibited_terms") or ()) if str(t).strip())
     if not explicit_terms and not active_pack_doc:
         explicit_terms = _load_compliance_prohibited_terms(resolved_pack)
-    violations = _audit_rule195_pack_violations(
-        combined_surface,
+    violations: list[str] = []
+    for v_tok in _audit_rule195_pack_violations(
+        meta_surface,
         active_pack_doc,
         extra_terms=explicit_terms,
         cache_tag=active_policy_sha,
-    )
+        compliance_profile=eff_profile,
+        is_subtitle_surface=False,
+        context_hint=title_hint,
+    ):
+        if v_tok not in violations:
+            violations.append(v_tok)
+    for v_tok in _audit_rule195_pack_violations(
+        sub_surface,
+        active_pack_doc,
+        extra_terms=explicit_terms,
+        cache_tag=active_policy_sha,
+        compliance_profile=eff_profile,
+        is_subtitle_surface=True,
+        context_hint=title_hint,
+    ):
+        if v_tok not in violations:
+            violations.append(v_tok)
     compliance_ok = 0 if violations else 1
     eff_policy_sha = str(policy_sha256 or episode_spec.get("policy_sha256") or active_policy_sha)
     raw_eval_files = evaluated_files_sha256 if evaluated_files_sha256 is not None else episode_spec.get("evaluated_files_sha256")

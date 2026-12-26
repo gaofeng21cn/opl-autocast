@@ -54,6 +54,37 @@ class Mwp3LeaseCacheAndCompliancePackTests(unittest.TestCase):
             hot_errs = ntg.audit_platform_compliance_text("喝一口神秘量子神水就能好。", surface="copy", pack_path=custom_pack)
             self.assertTrue(any(e["code"] == "xhs_custom_hotfix_phrase" for e in hot_errs))
 
+        with tempfile.TemporaryDirectory() as td:
+            med_pack = Path(td) / "med_rule195.json"
+            doc = json.loads(pack_file.read_text(encoding="utf-8"))
+            doc["medical_science_rules"] = {
+                "non_subtitle_rules": [
+                    {"code": "uncertified_doctor_persona_claim", "pattern": r"(?<![住出医])本院", "flags": "g"}
+                ],
+                "all_surface_rules": [
+                    {"code": "medical_efficacy_or_drug_absolute", "pattern": r"铁律", "flags": "g"}
+                ],
+            }
+            med_pack.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            errs_meta = ntg.audit_platform_compliance_text(
+                "本院内测AUC 0.95与停药铁律",
+                surface="episode.title",
+                pack_path=med_pack,
+                compliance_profile="medical-science",
+            )
+            codes_meta = {e["code"] for e in errs_meta}
+            self.assertIn("uncertified_doctor_persona_claim", codes_meta)
+            self.assertIn("medical_efficacy_or_drug_absolute", codes_meta)
+            self.assertEqual(
+                ntg.audit_platform_compliance_text(
+                    "本院内测AUC 0.95",
+                    surface="subtitle/01",
+                    pack_path=med_pack,
+                    compliance_profile="medical-science",
+                ),
+                [],
+            )
+
     def test_zero_fork_lease_snapshot_eliminates_subprocess_and_handles_sm_r4_adversarial_states(self) -> None:
         """SM-R4(a/b/c): Concurrent contention/CAS, interrupted expired lease recovery, and post-terminal release."""
         with tempfile.TemporaryDirectory() as td:
