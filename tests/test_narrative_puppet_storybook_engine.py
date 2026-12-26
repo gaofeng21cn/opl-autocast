@@ -450,8 +450,13 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             self.assertTrue(res_u["ok"])
             ts_u = (ep_up / "src/episodeshots.ts").read_text(encoding="utf-8")
             self.assertIn("pharynx_sagittal_airway_patent_papercut_v1", ts_u)
-            for forbidden in ("cpr_sternal", "burn_cool_running_water", "contraception", "lipids_risk"):
+            for forbidden in ("cpr_sternal", "burn_cool_running_water", "contraception", "lipids_risk", "PART 1", "midwife_nurse"):
                 self.assertNotIn(forbidden, ts_u)
+            self.assertIn("drawNarrativePointCard", ts_u)
+            self.assertIn("第一幕", ts_u)
+            if _HAS_AUDIO_DEPS:
+                wf = sound_materials.material_sound("whoosh_flip", 48000, 1701)
+                self.assertGreater(float(abs(wf).max()), 0.025)
 
 
 if __name__ == "__main__":

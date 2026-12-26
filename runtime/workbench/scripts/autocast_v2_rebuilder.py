@@ -1128,7 +1128,7 @@ NARRATIVE_STANDUP_MODES = frozenset({"solo_standup", "solo_standup_social"})
 _NARRATIVE_FILLER_TAG_RE = re.compile(
     r"(?:我是\s*Dr\.?\s*咩|醒木一拍|各位好|大家好|欢迎回到|啥也没吃|听着是不是|先问大家|"
     r"更诡异的线索|先别急着|你是不是|怎么老百姓|有没有在安静|哭着哀求|让我生在|"
-    r"且听下回|咱们今天|今天咱们|话说回)"
+    r"且听下回|咱们今天|今天咱们|话说回|纯粹咽了一口|在座各位作为|先问大家一个)"
 )
 _NARRATIVE_METRIC_RE = re.compile(
     r"(?:\d{4}\s*年|十九世纪|二十世纪|十八世纪|\d+\s*%\s*(?:vs\.?\s*\d+\s*%)?|"
@@ -1160,6 +1160,15 @@ def _pick_narrative_backdrop_and_cast(text_blob: str, format_mode: str) -> tuple
                 {"id": "elder_b", "archetype": "cantonese_elder", "variant": "b", "facing": "left", "mood": "neutral", "action": "hold_prop", "prop": "fan", "label": "街坊阿婆"},
             ],
         )
+    # Prioritize human-body / evolution stand-up scenes BEFORE hospital/maternity cues so stand-up never casts midwives
+    if any(k in text_blob for k in ("气管", "食道", "会厌", "眼球", "视网膜", "鼻窦", "喉头", "十字路口", "鱼鳔", "演化", "草台班子", "呛咳", "咽喉", "口水", "喉返神经", "阑尾", "晕车")):
+        return (
+            "anatomy_crossroad" if any(k in text_blob for k in ("气管", "食道", "会厌", "十字路口", "鼻窦", "咽喉", "呛咳", "口水")) else "evolution_blueprint",
+            [
+                {"id": "worker_a", "archetype": "organ_worker", "variant": "a", "facing": "right", "mood": "panicked", "action": "work_lever", "prop": "wrench", "label": "值班器官"},
+                {"id": "worker_b", "archetype": "organ_worker", "variant": "b", "facing": "left", "mood": "annoyed", "action": "argue", "prop": "signboard", "label": "演化施工"},
+            ],
+        )
     if any(k in text_blob for k in ("风雪", "马车", "街头", "铁门", "产妇")) and any(k in text_blob for k in ("维也纳", "产科", "医院")):
         return (
             "vienna_snow_street",
@@ -1168,20 +1177,12 @@ def _pick_narrative_backdrop_and_cast(text_blob: str, format_mode: str) -> tuple
                 {"id": "doc_s", "archetype": "historical_doctor", "variant": "a", "facing": "left", "mood": "neutral", "action": "hold_prop", "prop": "clipboard", "label": "住院医生"},
             ],
         )
-    if any(k in text_blob for k in ("产房", "助产士", "洗手", "漂白粉", "石灰水", "解剖", "教授", "产科")):
+    if any(k in text_blob for k in ("产房", "助产士", "产褥热", "漂白粉", "石灰水", "产科", "塞麦尔维斯")):
         return (
             "hospital_twin_doors",
             [
                 {"id": "midwife_a", "archetype": "midwife_nurse", "variant": "a", "facing": "right", "mood": "happy", "action": "hold_prop", "prop": "soap_basin", "label": "助产士"},
                 {"id": "auth_p", "archetype": "pompous_authority", "variant": "a", "facing": "left", "mood": "smug", "action": "argue", "prop": "bell", "label": "权威教授"},
-            ],
-        )
-    if any(k in text_blob for k in ("气管", "食道", "会厌", "眼球", "视网膜", "鼻窦", "喉头", "十字路口", "鱼鳔", "演化", "草台班子")):
-        return (
-            "anatomy_crossroad" if any(k in text_blob for k in ("气管", "食道", "会厌", "十字路口", "鼻窦")) else "evolution_blueprint",
-            [
-                {"id": "worker_a", "archetype": "organ_worker", "variant": "a", "facing": "right", "mood": "panicked", "action": "work_lever", "prop": "wrench", "label": "值班器官"},
-                {"id": "worker_b", "archetype": "organ_worker", "variant": "b", "facing": "left", "mood": "annoyed", "action": "argue", "prop": "signboard", "label": "演化施工"},
             ],
         )
     if any(k in text_blob for k in ("富兰克林", "磁疗", "木桶", "巴黎", "贵妇", "盲测", "骗局", "头骨", "灌肠")):
@@ -1198,6 +1199,14 @@ def _pick_narrative_backdrop_and_cast(text_blob: str, format_mode: str) -> tuple
             [
                 {"id": "researcher_a", "archetype": "historical_doctor", "variant": "a", "facing": "right", "mood": "shocked", "action": "hold_prop", "prop": "flask", "label": "青年医生"},
                 {"id": "peer_b", "archetype": "pompous_authority", "variant": "a", "facing": "left", "mood": "annoyed", "action": "argue", "prop": "clipboard", "label": "学界权威"},
+            ],
+        )
+    if format_mode in NARRATIVE_STANDUP_MODES:
+        return (
+            "evolution_blueprint",
+            [
+                {"id": "worker_a", "archetype": "organ_worker", "variant": "a", "facing": "right", "mood": "panicked", "action": "work_lever", "prop": "wrench", "label": "值班器官"},
+                {"id": "patient_a", "archetype": "citizen_patient", "variant": "a", "facing": "left", "mood": "annoyed", "action": "argue", "prop": "signboard", "label": "现代打工人"},
             ],
         )
     return (
@@ -1250,7 +1259,7 @@ def plan_narrative_acts(
             "chapter_label": (
                 f"第{cn_nums[a_idx]}回"
                 if format_mode in NARRATIVE_STORYTELLER_MODES
-                else f"PART {a_idx + 1}"
+                else f"第{cn_nums[a_idx]}幕"
             ),
             "title": clean_title,
             "backdrop_theme": theme,
@@ -1431,9 +1440,10 @@ def _build_narrative_episode_shots(
                 events_dict["gavel_strike"] = 0.32
                 sounds.append({"shot": sid, "event": "gavel_strike", "kind": "gavel", "gain": 1.0})
                 score_changed = True
+                subtitle_txt = re.sub(r"[，。！？；：、…\"'“”《》]", " ", shot_txt).strip()[:18] or act["title"]
                 body_ts = (
                     f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(act['chapter_label'])}, "
-                    f"title: {_ts_str(heading)}, sealText: '开讲', gavelAt: 0.32, accent: {_ts_str(accent_hex)}, dark: true }});\n"
+                    f"title: {_ts_str(heading)}, subtitle: {_ts_str(subtitle_txt)}, sealText: '开讲', gavelAt: 0.32, accent: {_ts_str(accent_hex)}, dark: true }});\n"
                     f"      actStagePuppet(c, {{ blocking: 'storyteller_desk_closeup', rig: HOST_RIG, "
                     f"dramaStyle: 'storyteller', gavelAt: 0.32, focusTarget: scroll.centerPt, "
                     f"moodOpen: 'focus', moodPeak: 'warm', seed: {31 + idx * 7} }});"
@@ -1443,15 +1453,15 @@ def _build_narrative_episode_shots(
                 mech = "standup_cold_open"
                 cam_mode = "punch_in"
                 punch_t = round(min(1.6, span * 0.38), 2)
-                cam_expr = f'cameraPunchIn({{ x: 640, y: 292 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.30, shakePx: 4 }})'
-                silent_read = "顶置聚光灯打亮单口话筒与主持偶，包袱落点急推特写并弹出吐槽情绪符号。"
+                cam_expr = f'cameraPunchIn({{ x: 640, y: 292 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.24, shakePx: 3 }})'
+                silent_read = "顶置聚光灯打亮单口话筒与主持偶，包袱落点轻推特写完成冷开场。"
                 events_dict["punch_hit"] = punch_t
                 sounds.append({"shot": sid, "event": "punch_hit", "kind": "rimshot", "gain": 0.9})
                 score_changed = True
                 body_ts = (
                     f"actStagePuppet(c, {{ blocking: 'standup_spotlight_center', rig: HOST_RIG, "
                     f"dramaStyle: 'standup', punchAt: {punch_t}, moodOpen: 'warm', moodPeak: 'smirk', "
-                    f"moodPunch: 'deadpan', gesturePunch: 'shrug', fxBadge: 'exclamation', "
+                    f"moodPunch: 'deadpan', gesturePunch: 'shrug', "
                     f"focusTarget: {{ x: 640, y: 280 }}, seed: {31 + idx * 7} }});"
                 )
         elif is_storyteller and is_act_start and idx >= 2 and (n - idx) >= 2:
@@ -1467,9 +1477,10 @@ def _build_narrative_episode_shots(
             events_dict["fan_snap"] = 0.52
             sounds.append({"shot": sid, "event": "fan_snap", "kind": "fan_snap", "gain": 0.85})
             score_changed = True
+            subtitle_txt = re.sub(r"[，。！？；：、…\"'“”《》]", " ", shot_txt).strip()[:18] or act["title"]
             body_ts = (
                 f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(act['chapter_label'])}, "
-                f"title: {_ts_str(heading)}, sealText: '续讲', gavelAt: 0.25, accent: {_ts_str(accent_hex)}, dark: true }});\n"
+                f"title: {_ts_str(heading)}, subtitle: {_ts_str(subtitle_txt)}, sealText: '续讲', gavelAt: 0.25, accent: {_ts_str(accent_hex)}, dark: true }});\n"
                 f"      actStagePuppet(c, {{ blocking: 'storyteller_desk', rig: HOST_RIG, "
                 f"dramaStyle: 'storyteller', fanSnapAt: 0.52, focusTarget: scroll.centerPt, "
                 f"moodOpen: 'focus', moodPeak: 'smirk', seed: {31 + idx * 7} }});"
@@ -1480,10 +1491,10 @@ def _build_narrative_episode_shots(
             blocking = "storyteller_desk_closeup" if use_closeup else "storyteller_desk"
             m0, a0, _m1, _a1 = _infer_puppet_pair_mood_action(shot_txt, idx)
             if use_closeup:
-                mech = "drawComicFxBadge"
+                mech = "drawNarrativePointCard"
                 punch_t = round(min(1.9, span * 0.40), 2)
                 cam_mode = "punch_in"
-                cam_expr = f'cameraPunchIn({{ x: 326, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.26, shakePx: 4 }})'
+                cam_expr = f'cameraPunchIn({{ x: 316, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.22, shakePx: 3 }})'
                 slot_k = (idx // 5) % 4
                 use_gavel = (slot_k == 0)
                 ev_name = "gavel_strike" if use_gavel else "fan_snap"
@@ -1495,61 +1506,66 @@ def _build_narrative_episode_shots(
                 gest_p = ("gavel_strike", "fan_point", "shrug", "facepalm")[slot_k]
                 fx_k = ("shock_bolts", "sparkle_eureka", "sweat_drop", "exclamation")[slot_k]
                 prop_timing = f"gavelAt: {punch_t}" if use_gavel else f"fanSnapAt: {punch_t}"
-                silent_read = "说书人近景拍案点评并触发表情贴片与漫画印章，镜头急推落定核心悬念。"
+                silent_read = "说书人近景拍案点评并展开右侧宣纸线索卡与朱红印章，镜头急推落定核心悬念。"
                 body_ts = (
-                    f"drawComicFxBadge(c, {{ kind: 'stamp_seal', x: 848, y: 266, at: {punch_t}, stampText: {_ts_str(stamp_txt)} }});\n      "
+                    f"const card = drawNarrativePointCard(c, {{ cx: 856, cy: 296, w: 486, h: 256, "
+                    f"stampText: {_ts_str(stamp_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'][:10])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
                     f"actStagePuppet(c, {{ blocking: 'storyteller_desk_closeup', rig: HOST_RIG, "
                     f"dramaStyle: 'storyteller', punchAt: {punch_t}, {prop_timing}, "
                     f"moodOpen: 'focus', moodPeak: 'warm', moodPunch: {_ts_str(mood_p)}, "
                     f"gesturePunch: {_ts_str(gest_p)}, fxBadge: {_ts_str(fx_k)}, "
-                    f"focusTarget: {{ x: 760, y: 288 }}, seed: {31 + idx * 7} }});"
+                    f"focusTarget: card.centerPt, seed: {31 + idx * 7} }});"
                 )
             else:
                 mech = "drawStoryPuppetTheatreStage"
                 fan_t = round(min(1.6, span * 0.36), 2)
                 cam_mode = "tabletop_drift"
-                cam_expr = 'cameraTabletopDrift(640, 302, 1.04, 22)'
+                cam_expr = 'cameraTabletopDrift(640, 302, 1.04, 20)'
                 events_dict["fan_snap"] = fan_t
-                sounds.append({"shot": sid, "event": "fan_snap", "kind": "fan_snap", "gain": 0.82})
+                sounds.append({"shot": sid, "event": "fan_snap", "kind": "fan_snap", "gain": 0.85})
                 score_changed = True
-                silent_read = "说书人案前合扇点拨，右侧纸剧场内群演纸偶同步演绎当前悬念情绪。"
+                silent_read = "说书人案前合扇点拨，右侧独立纸剧场内群演纸偶同步演绎当前悬念情绪。"
                 body_ts = (
-                    f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 738, cy: 306, "
-                    f"actors: [{json.dumps({**cast[0], 'mood': m0, 'action': a0, 'x': 738, 'y': 458, 'scale': 0.92}, ensure_ascii=False)}], dark: true }});\n      "
+                    f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 836, cy: 306, w: 716, h: 368, "
+                    f"actors: [{json.dumps({**cast[0], 'mood': m0, 'action': a0, 'x': 836, 'y': 458, 'scale': 0.94}, ensure_ascii=False)}], dark: true }});\n      "
                     f"actStagePuppet(c, {{ blocking: 'storyteller_desk', rig: HOST_RIG, "
                     f"dramaStyle: 'storyteller', fanSnapAt: {fan_t}, moodOpen: 'focus', moodPeak: 'smirk', "
-                    f"focusTarget: {{ x: 738, y: 292 }}, seed: {31 + idx * 7} }});"
+                    f"focusTarget: {{ x: 836, y: 292 }}, seed: {31 + idx * 7} }});"
                 )
         elif (not is_storyteller) and (idx % 3 == 2):
             role = "standup_commentary"
             use_closeup = (idx // 3) % 2 == 0
             blocking = "standup_mic_closeup" if use_closeup else "standup_mic_left"
-            mech = "standup_reaction_cut"
+            mech = "drawNarrativePointCard" if use_closeup else "drawStoryPuppetTheatreStage"
             punch_t = round(min(2.1, span * 0.42), 2)
             cam_mode = "punch_in" if use_closeup else "tabletop_drift"
             cam_expr = (
-                f'cameraPunchIn({{ x: 318, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.28, shakePx: 3 }})'
+                f'cameraPunchIn({{ x: 308, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.22, shakePx: 3 }})'
                 if use_closeup
-                else 'cameraTabletopDrift(640, 302, 1.04, 24)'
+                else 'cameraTabletopDrift(640, 302, 1.04, 20)'
             )
-            mood_p = ("deadpan", "shock", "smirk", "sigh")[(idx // 3) % 4]
-            gest_p = ("shrug", "facepalm", "mic_lean", "shrug")[(idx // 3) % 4]
-            fx_k = ("sweat_drop", "shock_bolts", "sparkle_eureka", "steam_puff")[(idx // 3) % 4]
-            silent_read = "聚光灯下主持偶扶麦吐槽，包袱时刻切换夸张表情并触发漫画符号与镜头急推。"
+            slot_u = (idx // 3) % 4
+            mood_p = ("deadpan", "shock", "smirk", "sigh")[slot_u]
+            gest_p = ("shrug", "facepalm", "mic_lean", "shrug")[slot_u]
+            fx_k = ("sweat_drop", "shock_bolts", "sparkle_eureka", "steam_puff")[slot_u]
+            stamp_u = metric_val[:6] if metric_val else ("离谱", "破防", "真相", "草台")[slot_u]
+            silent_read = "聚光灯下主持偶扶麦吐槽，右侧线索卡同步盖下点评红章并触发轻推特写。"
             events_dict["punch_hit"] = punch_t
-            sounds.append({"shot": sid, "event": "punch_hit", "kind": "rimshot" if idx % 2 == 0 else "stamp_thud", "gain": 0.88})
+            sounds.append({"shot": sid, "event": "punch_hit", "kind": "rimshot" if idx % 2 == 0 else "stamp_thud", "gain": 0.92})
             score_changed = True
             host_note_ts = (
-                f"drawComicFxBadge(c, {{ kind: 'stamp_seal', x: 840, y: 266, at: {punch_t}, stampText: {_ts_str(metric_val[:6] or '离谱')} }});\n      "
+                f"const card = drawNarrativePointCard(c, {{ cx: 856, cy: 296, w: 486, h: 256, "
+                f"stampText: {_ts_str(stamp_u)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'][:10])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
                 if use_closeup
-                else f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 738, cy: 306, actors: [{json.dumps({**cast[0], 'x': 738, 'y': 458, 'scale': 0.92}, ensure_ascii=False)}], dark: true }});\n      "
+                else f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 836, cy: 306, w: 716, h: 368, actors: [{json.dumps({**cast[0], 'x': 836, 'y': 458, 'scale': 0.94}, ensure_ascii=False)}], dark: true }});\n      "
             )
+            focus_expr = "card.centerPt" if use_closeup else "{ x: 836, y: 292 }"
             body_ts = (
                 f"{host_note_ts}"
                 f"actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, "
                 f"dramaStyle: 'standup', punchAt: {punch_t}, moodOpen: 'neutral', moodPeak: 'focus', "
                 f"moodPunch: {_ts_str(mood_p)}, gesturePunch: {_ts_str(gest_p)}, fxBadge: {_ts_str(fx_k)}, "
-                f"focusTarget: {{ x: 730, y: 292 }}, seed: {31 + idx * 7} }});"
+                f"focusTarget: {focus_expr}, seed: {31 + idx * 7} }});"
             )
         elif idx % 4 == 3:
             role = "comic_strip"
@@ -1557,19 +1573,20 @@ def _build_narrative_episode_shots(
             mech = "drawComicPanelStrip"
             cam_mode = "comic_panel_sweep"
             events_dict["panel_sweep"] = 0.35
-            sounds.append({"shot": sid, "event": "panel_sweep", "kind": "whoosh_flip", "gain": 0.85})
+            sounds.append({"shot": sid, "event": "panel_sweep", "kind": "whoosh_flip", "gain": 0.95})
             score_changed = True
             c0 = cast[0]
             c1 = cast[1] if len(cast) > 1 else cast[0]
             p_titles = [
-                metric_val[:8] if metric_val else act["chapter_label"],
-                "反差反转",
-                "实证落定",
+                "现场困境",
+                metric_val[:8] if metric_val else "反差冲突",
+                "关键实证",
             ]
             panels_js = json.dumps(
                 [
                     {
                         "id": f"{sid}_p1",
+                        "backdropTheme": act_theme,
                         "actor": {**c0, "id": f"{sid}_a1", "x": 0, "y": 0, "action": "talk", "mood": "neutral"},
                         "title": p_titles[0],
                         "accent": "#2e5f5a",
@@ -1577,25 +1594,27 @@ def _build_narrative_episode_shots(
                     },
                     {
                         "id": f"{sid}_p2",
+                        "backdropTheme": act_theme,
                         "actor": {**c1, "id": f"{sid}_a2", "x": 0, "y": 0, "action": "argue", "mood": "shocked"},
                         "title": p_titles[1],
                         "fxBadge": "exclamation",
                         "accent": "#c43f31",
-                        "revealAt": round(min(1.4, span * 0.28), 2),
+                        "revealAt": round(min(0.72, span * 0.16), 2),
                     },
                     {
                         "id": f"{sid}_p3",
+                        "backdropTheme": act_theme,
                         "actor": {**c0, "id": f"{sid}_a3", "x": 0, "y": 0, "action": "hold_prop", "mood": "happy"},
                         "title": p_titles[2],
                         "fxBadge": "sparkle_eureka",
                         "accent": "#c8933e",
-                        "revealAt": round(min(2.8, span * 0.56), 2),
+                        "revealAt": round(min(1.40, span * 0.32), 2),
                     },
                 ],
                 ensure_ascii=False,
             )
-            cam_expr = 'cameraComicPanelSweep([{ x: 380, y: 302 }, { x: 640, y: 302 }, { x: 900, y: 302 }], { zoom: 1.14, startAt: 0.25 })'
-            silent_read = "三格剪纸连环画自左向右依次弹入并随镜头横移扫格，群演纸偶在分格内完成起承转合表演。"
+            cam_expr = 'cameraComicPanelSweep([{ x: 380, y: 302 }, { x: 640, y: 302 }, { x: 900, y: 302 }], { zoom: 1.12, startAt: 0.2 })'
+            silent_read = "三格剪纸连环画预显纸框并依次高亮弹入，群演纸偶在微缩实景格内完成起承转合表演。"
             body_ts = (
                 f"drawComicPanelStrip(c, {{ cx: 640, cy: 302, w: 1030, h: 318, panels: {panels_js}, dark: true }});"
             )
@@ -1605,9 +1624,9 @@ def _build_narrative_episode_shots(
             mech = "drawStoryPuppetTheatreStage"
             cam_mode = "push_in" if idx % 2 == 0 else "two_point_rack"
             cam_expr = (
-                'cameraPushIn({ x: 640, y: 304 }, 1.10, { startAt: 0.2 })'
+                'cameraPushIn({ x: 640, y: 304 }, 1.08, { startAt: 0.2 })'
                 if idx % 2 == 0
-                else 'cameraTwoPointRack({ x: 470, y: 304 }, { x: 810, y: 304 }, { zoom: 1.10, switchRatio: 0.48 })'
+                else 'cameraTwoPointRack({ x: 548, y: 304 }, { x: 732, y: 304 }, { zoom: 1.08, switchRatio: 0.48 })'
             )
             m0, a0, m1, a1 = _infer_puppet_pair_mood_action(shot_txt, idx)
             a0 = {
@@ -1634,8 +1653,8 @@ def _build_narrative_episode_shots(
                 "scale": 1.04,
             }
             fx_list = (
-                [{"kind": "question" if idx % 2 == 0 else "shock_bolts", "x": 640, "y": 212, "at": round(min(1.8, span * 0.35), 2)}]
-                if idx % 3 == 1
+                [{"kind": "question" if idx % 2 == 0 else "shock_bolts", "anchorActorId": f"{sid}_l", "at": round(min(1.8, span * 0.35), 2)}]
+                if (idx % 3 == 1 and m0 in ("shocked", "panicked"))
                 else []
             )
             metric_ts = (
@@ -1645,9 +1664,9 @@ def _build_narrative_episode_shots(
             )
             fx_ts = f", fxBadges: {json.dumps(fx_list, ensure_ascii=False)}" if fx_list else ""
             prop_ts = f", propAssetId: {_ts_str(prop_ref)}" if prop_ref else ""
-            silent_read = "内拱纸剧场实景舞台上两名关节群演纸偶对视走位并持械演绎剧情冲突，关键时刻弹出情绪符号。"
+            silent_read = "内拱纸剧场实景舞台上两名关节群演纸偶对视走位并持械演绎剧情冲突，关键时刻在角色头侧弹出情绪符号。"
             body_ts = (
-                f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 640, cy: 304, "
+                f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 640, cy: 304, w: 960, "
                 f"actors: {json.dumps([a0, a1], ensure_ascii=False)}{prop_ts}{metric_ts}{fx_ts}, dark: true }});"
             )
 
@@ -3781,6 +3800,7 @@ import {{
   drawDetectiveEvidenceBoard,
   drawKineticDialAndRevealStage,
   drawComicFxBadge,
+  drawNarrativePointCard,
   drawChapterScrollInterlude,
   drawComicPanelStrip,
   drawStoryPuppetTheatreStage,

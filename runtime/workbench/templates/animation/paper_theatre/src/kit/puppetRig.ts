@@ -877,22 +877,22 @@ function drawMoodExpressionOverlay(
     g.quadraticCurveTo(eyeSpan, browY - 29, eyeSpan + browW * 0.55, browY - 12);
     g.stroke();
 
-    // Cream backing halo ticks for unmistakable cut-paper contrast at small framing
-    const haloX = eyeSpan + browW * 0.95;
-    const haloY = browY - 28;
+    // Cream backing halo ticks tucked cleanly near temple edge
+    const haloX = eyeSpan + browW * 0.52;
+    const haloY = browY - 12;
     for (let i = 0; i < 3; i++) {
-      const ang = -0.75 + i * 0.42;
+      const ang = -0.68 + i * 0.4;
       g.strokeStyle = "#f7ebd1";
-      g.lineWidth = 7.5;
+      g.lineWidth = 5.5;
       g.beginPath();
-      g.moveTo(haloX + Math.cos(ang) * 10, haloY + Math.sin(ang) * 10);
-      g.lineTo(haloX + Math.cos(ang) * 28, haloY + Math.sin(ang) * 28);
+      g.moveTo(haloX + Math.cos(ang) * 7, haloY + Math.sin(ang) * 7);
+      g.lineTo(haloX + Math.cos(ang) * 18, haloY + Math.sin(ang) * 18);
       g.stroke();
       g.strokeStyle = "#c94635";
-      g.lineWidth = 3.8;
+      g.lineWidth = 2.8;
       g.beginPath();
-      g.moveTo(haloX + Math.cos(ang) * 10, haloY + Math.sin(ang) * 10);
-      g.lineTo(haloX + Math.cos(ang) * 26, haloY + Math.sin(ang) * 26);
+      g.moveTo(haloX + Math.cos(ang) * 7, haloY + Math.sin(ang) * 7);
+      g.lineTo(haloX + Math.cos(ang) * 17, haloY + Math.sin(ang) * 17);
       g.stroke();
     }
   } else if (mood === "deadpan") {
@@ -942,22 +942,27 @@ function drawMoodExpressionOverlay(
     g.lineTo(eyeSpan + browW * 0.55, browY + 5);
     g.stroke();
 
-    const sx = eyeSpan + browW * 0.85;
-    const sy = browY - 6;
+    const sx = eyeSpan + browW * 0.62;
+    const sy = browY - 4;
+    g.save();
+    g.translate(sx, sy);
+    g.rotate(0.2);
+    g.scale(0.72, 0.72);
     g.fillStyle = "#f7f3ea";
     g.beginPath();
-    g.moveTo(sx, sy - 16);
-    g.quadraticCurveTo(sx + 13, sy + 4, sx, sy + 16);
-    g.quadraticCurveTo(sx - 13, sy + 4, sx, sy - 16);
+    g.moveTo(0, -16);
+    g.quadraticCurveTo(13, 4, 0, 16);
+    g.quadraticCurveTo(-13, 4, 0, -16);
     g.closePath();
     g.fill();
     g.fillStyle = "#6ca8c7";
     g.beginPath();
-    g.moveTo(sx, sy - 12);
-    g.quadraticCurveTo(sx + 9, sy + 4, sx, sy + 12);
-    g.quadraticCurveTo(sx - 9, sy + 4, sx, sy - 12);
+    g.moveTo(0, -12);
+    g.quadraticCurveTo(9, 4, 0, 12);
+    g.quadraticCurveTo(-9, 4, 0, -12);
     g.closePath();
     g.fill();
+    g.restore();
   }
 
   g.restore();
