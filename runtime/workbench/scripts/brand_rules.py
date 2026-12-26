@@ -180,8 +180,11 @@ def apply_tts_brand_pronunciations(text: str, *, lang: str | None = None) -> str
                 out = re.sub(str(row["pattern"]), str(row["replacement"]), out)
             except re.error:
                 pass
-    for dr_pat in _build_dr_honorific_tts_patterns():
-        out = dr_pat.sub("doctor", out)
+    norm_l = str(lang or "zh").strip().lower()
+    is_yue = norm_l in ("yue", "cantonese", "zh-yue") or norm_l.split("-")[0] in ("yue", "cantonese")
+    if not is_yue:
+        for dr_pat in _build_dr_honorific_tts_patterns():
+            out = dr_pat.sub("<Dr.|D AA1 K T ER0> ", out)
     return out
 
 

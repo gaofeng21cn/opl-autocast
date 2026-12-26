@@ -197,13 +197,43 @@ def _voxcpm_pinyin_token(token, word):
     return value
 
 
-def voxcpm_text(value, *, lang=None):
-    """Convert editorial ``<词|拼音>`` annotations to native VoxCPM input.
+def _is_valid_cmu_arpabet_tokens(tokens):
+    if not tokens:
+        return False
+    has_vowel = False
+    for tok in tokens:
+        u = tok.strip().upper()
+        if u in CMU_CONSONANTS:
+            continue
+        if len(u) >= 3 and u[-1] in "012" and u[:-1] in CMU_VOWELS:
+            has_vowel = True
+            continue
+        return False
+    return has_vowel
 
-    The Chinese word is intentionally replaced by one brace-wrapped syllable
-    per requested phone.  This is the syntax used by the upstream VoxCPM
-    demo; the editorial annotation and the generated model input are kept
-    separate in the receipt so subtitles remain the approved Chinese text.
+
+def _normalize_arpabet_brace_spacing(text):
+    """Ensure VoxCPM2 SentencePiece emits canonical `['▁{', ..., '}', '▁{', ...]` tokens without `'}{'` fusion."""
+    if "{" not in text:
+        return text
+    # Separate adjacent brace blocks whenever either block contains uppercase ARPAbet phones
+    out = re.sub(r"(\{[A-Z0-9 ]+\})\s*(\{[^}]+\})", r"\1 \2", text)
+    out = re.sub(r"(\{[^}]+\})\s*(\{[A-Z0-9 ]+\})", r"\1 \2", out)
+    # Prefix `{ARPABET}` with a single space after CJK or word characters so SentencePiece always tokenizes `'▁{'`
+    out = re.sub(r"(?<=[\u3400-\u9fffA-Za-z0-9}])(\{[A-Z0-9 ]+\})", r" \1", out)
+    # Collapse duplicate horizontal spaces around `{ARPABET}` and strip space before CJK punctuation
+    out = re.sub(r"[ \t]+(\{[A-Z0-9 ]+\})", r" \1", out)
+    out = re.sub(r"(\{[A-Z0-9 ]+\})[ \t]+", r"\1 ", out)
+    out = re.sub(r"[ \t]+(?=[，。！？；：、）】》])", "", out)
+    return out.strip() if text == text.strip() else out
+
+
+def voxcpm_text(value, *, lang=None):
+    """Convert editorial ``<词|拼音>`` and honorific ``<Dr.|D AA1 K T ER0>`` annotations to native VoxCPM2 input.
+
+    Chinese words map to one brace-wrapped numbered pinyin syllable per character (``{mie1}``), while
+    honorific abbreviations like ``<Dr.|D AA1 K T ER0>`` map to VoxCPM2's native space-separated CMUDict
+    ARPAbet brace block (``{D AA1 K T ER0}``), separated by a single space so SentencePiece never fuses ``}{``.
     """
     def replace(match):
         word, phones = match.groups()
@@ -221,18 +251,22 @@ def voxcpm_text(value, *, lang=None):
             )
         ):
             return "".join(f"{{{_voxcpm_pinyin_token(token, word)}}}" for token in tokens)
+        if re.fullmatch(r"(?i)dr\.?", word.strip()) and _is_valid_cmu_arpabet_tokens(tokens):
+            return "{" + " ".join(t.strip().upper() for t in tokens) + "}"
         raise ValueError(
-            f"VoxCPM2 原生花括号 {{...}} 仅支持中文带调拼音（如 <茶|CHA2>、<5mg|WU3 HAO2 KE4>），"
+            f"VoxCPM2 原生花括号 {{...}} 仅支持中文带调拼音（如 <茶|CHA2>、<5mg|WU3 HAO2 KE4>）及称谓缩写 <Dr.|D AA1 K T ER0>，"
             f"不支持英文 CMU 音素 {phones!r}（{word}）；外语词汇请直接书写原语种拼写或使用 segments 分语种合成"
         )
 
     validate_annotations(value)
     # Declarative brand pronunciation overrides from OPL_BRAND_RULES_JSON (empty by default).
-    # Run before ANNOTATION.sub as well so `Dr.<字|PINYIN>Pro` expands `Dr.` -> `doctor` cleanly.
     from brand_rules import apply_tts_brand_pronunciations
     pre_brand = apply_tts_brand_pronunciations(value, lang=lang)
     converted = ANNOTATION.sub(replace, pre_brand)
     converted = apply_tts_brand_pronunciations(converted, lang=lang)
+    if ANNOTATION.search(converted):
+        converted = ANNOTATION.sub(replace, converted)
+    converted = _normalize_arpabet_brace_spacing(converted)
     # Preserve Latin contractions/elisions (don’t -> don't, l’osteria -> l'osteria) before stripping wrappers
     converted = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])[’‘](?=[A-Za-zÀ-ÖØ-öø-ÿ])", "'", converted)
     # Strip non-spoken orthographic quote/book-title wrappers so VoxCPM2 never stalls on 《...》 or “...”
@@ -249,7 +283,7 @@ def voxcpm_text(value, *, lang=None):
     else:
         converted = re.sub(r"\s*—+\s*", ", ", converted)
         converted = re.sub(r",\s*,+", ", ", converted)
-    return converted
+    return _normalize_arpabet_brace_spacing(converted)
 
 
 def prepare_model_text(value, definition, model_root=None, *, lang=None):
@@ -916,22 +950,33 @@ def synthesize(
                         }
                         s_eff_settings["runtime_profile"] = s_eff_rt
                         s_rt_override = s_eff_rt
-                s_brand_rule = _bpg.match_brand_anchor_rule(s_actual, s_lang, root) if not s_clear_mismatched_prompt else None
+                s_brand_rule = (
+                    _bpg.match_brand_anchor_rule(
+                        s_actual,
+                        s_lang,
+                        root,
+                        reference_path=s_eff_settings.get("reference") or s_eff_settings.get("prompt_wav_path"),
+                        current_prompt_text=s_eff_settings.get("prompt_text"),
+                    )
+                    if not s_clear_mismatched_prompt
+                    else None
+                )
                 if s_brand_rule is not None:
                     s_rt_override = {
                         **(s_rt_override if isinstance(s_rt_override, dict) else dict(s_eff_settings.get("runtime_profile") or {})),
                         "rolling_beat_continuation": False,
                     }
                     s_eff_settings["runtime_profile"] = s_rt_override
-                    s_eff_settings["prompt_wav_path"] = s_brand_rule["prompt_wav_path"]
-                    s_eff_settings["prompt_wav_sha256"] = s_brand_rule["prompt_wav_sha256"]
-                    s_eff_settings["prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
+                    if s_brand_rule.get("apply_anchor_override", True) and s_brand_rule.get("prompt_wav_path"):
+                        s_eff_settings["prompt_wav_path"] = s_brand_rule["prompt_wav_path"]
+                        s_eff_settings["prompt_wav_sha256"] = s_brand_rule["prompt_wav_sha256"]
+                        s_eff_settings["prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
                 s_cache_in = {
                     "text": seg_obj["text"],
                     "settings": s_eff_settings,
                     "voice_engine_series": "2.8",
                 }
-                if s_brand_rule is not None:
+                if s_brand_rule is not None and s_brand_rule.get("apply_anchor_override", True) and s_brand_rule.get("prompt_wav_sha256"):
                     s_cache_in["brand_anchor_sha256"] = s_brand_rule["prompt_wav_sha256"]
                     s_cache_in["brand_anchor_prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
                 if eff_rolling and s_lang_prim in ("zh", "cmn") and s_brand_rule is None:
@@ -968,8 +1013,9 @@ def synthesize(
                 if s_clear_mismatched_prompt:
                     cand_job_row["prompt_text"] = ""
                 if s_brand_rule is not None:
-                    cand_job_row["prompt_wav_path"] = s_brand_rule["prompt_wav_path"]
-                    cand_job_row["prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
+                    if s_brand_rule.get("apply_anchor_override", True) and s_brand_rule.get("prompt_wav_path"):
+                        cand_job_row["prompt_wav_path"] = s_brand_rule["prompt_wav_path"]
+                        cand_job_row["prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
                     brand_jobs_meta[s_key] = s_brand_rule
                 if s_rt_override is not None:
                     cand_job_row["runtime_profile"] = s_rt_override
@@ -1042,7 +1088,13 @@ def synthesize(
         if isinstance(b.get("runtime_profile"), dict):
             b_rt_override = _merge_voxcpm_runtime_profile(settings.get("runtime_profile", {}), b["runtime_profile"])
             eff_settings = {**eff_settings, "runtime_profile": b_rt_override}
-        b_brand_rule = _bpg.match_brand_anchor_rule(actual, b_lang, root)
+        b_brand_rule = _bpg.match_brand_anchor_rule(
+            actual,
+            b_lang,
+            root,
+            reference_path=eff_settings.get("reference") or eff_settings.get("prompt_wav_path"),
+            current_prompt_text=eff_settings.get("prompt_text"),
+        )
         if b_brand_rule is not None:
             b_rt_override = {
                 **(b_rt_override if isinstance(b_rt_override, dict) else dict(eff_settings.get("runtime_profile") or {})),
@@ -1051,16 +1103,17 @@ def synthesize(
             eff_settings = {
                 **eff_settings,
                 "runtime_profile": b_rt_override,
-                "prompt_wav_path": b_brand_rule["prompt_wav_path"],
-                "prompt_wav_sha256": b_brand_rule["prompt_wav_sha256"],
-                "prompt_text": str(b_brand_rule.get("prompt_text") or ""),
             }
+            if b_brand_rule.get("apply_anchor_override", True) and b_brand_rule.get("prompt_wav_path"):
+                eff_settings["prompt_wav_path"] = b_brand_rule["prompt_wav_path"]
+                eff_settings["prompt_wav_sha256"] = b_brand_rule["prompt_wav_sha256"]
+                eff_settings["prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
         cache_input = {
             "text": b["text"],
             "settings": eff_settings,
             "voice_engine_series": "2.8",
         }
-        if b_brand_rule is not None:
+        if b_brand_rule is not None and b_brand_rule.get("apply_anchor_override", True) and b_brand_rule.get("prompt_wav_sha256"):
             cache_input["brand_anchor_sha256"] = b_brand_rule["prompt_wav_sha256"]
             cache_input["brand_anchor_prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
         if eff_rolling and b_lang_prim in ("zh", "cmn") and b_brand_rule is None:
@@ -1091,8 +1144,9 @@ def synthesize(
             )
         cand_b_job = {**b, "direction": b_dir, "lang": b_lang, "model_text": actual, "output": str(target), "key": key}
         if b_brand_rule is not None:
-            cand_b_job["prompt_wav_path"] = b_brand_rule["prompt_wav_path"]
-            cand_b_job["prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
+            if b_brand_rule.get("apply_anchor_override", True) and b_brand_rule.get("prompt_wav_path"):
+                cand_b_job["prompt_wav_path"] = b_brand_rule["prompt_wav_path"]
+                cand_b_job["prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
             brand_jobs_meta[key] = b_brand_rule
         if b_rt_override is not None:
             cand_b_job["runtime_profile"] = b_rt_override
@@ -1259,9 +1313,16 @@ def synthesize(
                                                     _base_rt = dict(_bjb.get("runtime_profile") or settings.get("runtime_profile") or {})
                                                     _base_rt["rolling_beat_continuation"] = False
                                                     _base_rt["f0_guard"] = False
+                                                    _use_ov = bool(_brule.get("apply_anchor_override", True)) and bool(_brule.get("prompt_wav_path"))
+                                                    _w_pwav = _brule["prompt_wav_path"] if _use_ov else (_bjb.get("prompt_wav_path") or settings.get("prompt_wav_path"))
+                                                    _w_ptxt = (
+                                                        str(_brule.get("prompt_text") or "")
+                                                        if _use_ov
+                                                        else str(_bjb.get("prompt_text") if "prompt_text" in _bjb else (settings.get("prompt_text") or ""))
+                                                    )
                                                     for _ci, _sd in enumerate(_w_seeds):
                                                         _cname = f"{_bjb['key']}_bw{_w_idx}_{_ci}.wav"
-                                                        _w_beats.append({
+                                                        _wb_row = {
                                                             "key": f"{_bjb['key']}_bw{_w_idx}_{_ci}",
                                                             "id": f"{_bjb['id']}_bw{_w_idx}_{_ci}",
                                                             "text": _bjb["text"],
@@ -1269,18 +1330,22 @@ def synthesize(
                                                             "lang": _bjb.get("lang", settings.get("language", "zh")),
                                                             "direction": _bjb.get("direction", settings.get("direction", "")),
                                                             "seed": _sd,
-                                                            "prompt_wav_path": _brule["prompt_wav_path"],
-                                                            "prompt_text": str(_brule.get("prompt_text") or ""),
                                                             "output": str(_cand_tmp / _cname),
                                                             "runtime_profile": _base_rt,
-                                                        })
-                                                    _w_body = json.dumps({
+                                                        }
+                                                        if _w_pwav:
+                                                            _wb_row["prompt_wav_path"] = _w_pwav
+                                                            _wb_row["prompt_text"] = _w_ptxt
+                                                        _w_beats.append(_wb_row)
+                                                    _w_req = {
                                                         **settings,
-                                                        "prompt_wav_path": _brule["prompt_wav_path"],
-                                                        "prompt_text": str(_brule.get("prompt_text") or ""),
                                                         "runtime_profile": _base_rt,
                                                         "beats": _w_beats,
-                                                    }, ensure_ascii=False).encode("utf-8")
+                                                    }
+                                                    if _w_pwav:
+                                                        _w_req["prompt_wav_path"] = _w_pwav
+                                                        _w_req["prompt_text"] = _w_ptxt
+                                                    _w_body = json.dumps(_w_req, ensure_ascii=False).encode("utf-8")
                                                     _wconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=600.0)
                                                     try:
                                                         _wconn.request(

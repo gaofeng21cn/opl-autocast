@@ -54,15 +54,46 @@ def normalize_continuation_prompt_text(prompt_text: str | None) -> str:
     return val + " "
 
 
+_CMU_ARPABET_VOWELS = frozenset("AA AE AH AO AW AY EH ER EY IH IY OW OY UH UW".split())
+_CMU_ARPABET_CONSONANTS = frozenset("B CH D DH F G HH JH K L M N NG P R S SH T TH V W Y Z ZH".split())
+
+
+def _count_brace_phoneme_units(text: str) -> float:
+    """Count spoken syllabic units inside VoxCPM2 `{...}` pinyin / CMUDict ARPAbet blocks."""
+    units = 0.0
+    for m in _BRACE_ANNOTATION_RE.finditer(text):
+        inner = m.group(0)[1:-1].strip()
+        if not inner:
+            continue
+        toks = inner.split()
+        is_cmu = True
+        vowel_count = 0
+        for tok in toks:
+            u = tok.upper()
+            if u in _CMU_ARPABET_CONSONANTS:
+                continue
+            if len(u) >= 3 and u[-1] in "012" and u[:-1] in _CMU_ARPABET_VOWELS:
+                vowel_count += 1
+                continue
+            is_cmu = False
+            break
+        if is_cmu and vowel_count > 0:
+            units += float(vowel_count)
+        else:
+            units += float(len(toks))
+    return units
+
+
 def estimate_spoken_units(text: str | None) -> float:
     """Estimate spoken syllabic units for generation-time articulation-rate (`voiced_cps`) gating."""
     cleaned = _LEADING_STYLE_PAREN_RE.sub("", str(text or "").strip())
-    cleaned = _BRACE_ANNOTATION_RE.sub("", cleaned)
+    brace_units = _count_brace_phoneme_units(cleaned)
+    cleaned = _BRACE_ANNOTATION_RE.sub(" ", cleaned)
     cjk_n = len(_CJK_UNIT_RE.findall(cleaned))
     rest = _CJK_UNIT_RE.sub(" ", cleaned)
     words = _WORD_UNIT_RE.findall(rest)
     word_units = sum(max(1.0, min(3.2, len(w) / 3.2)) for w in words)
-    return float(cjk_n) + float(word_units)
+    return float(cjk_n) + float(word_units) + float(brace_units)
 
 
 def _is_wsl2_dxg() -> bool:
