@@ -716,6 +716,21 @@ class WorkerSlot:
             pass
 
 
+def _resolve_configured_inference_timesteps(device: str, effective_backend: str) -> int:
+    """Resolve effective VoxCPM2 diffusion steps (CUDA defaults to 25, MPS defaults to 10)."""
+    default_steps = 25 if str(device or "").startswith("cuda") else 10
+    if effective_backend == "nano_vllm":
+        raw = os.environ.get("OPL_NANOVLLM_INFERENCE_TIMESTEPS", "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return default_steps
+
+
 class WorkerPool:
     def __init__(
         self,
@@ -761,6 +776,10 @@ class WorkerPool:
         )
         self.streams_per_worker = max(1, int(streams_per_worker)) if int(streams_per_worker) > 0 else auto_streams
         self.optimize = False if device == "mps" else bool(optimize)
+        self.configured_inference_timesteps = _resolve_configured_inference_timesteps(
+            self.device, self.effective_backend
+        )
+        self._worker_inference_timesteps: int | None = None
         self.nice_increment = int(nice_increment)
         self.idle_unload_sec = float(idle_unload_sec)
         self.max_temp_c = int(max_temp_c)
@@ -876,6 +895,8 @@ class WorkerPool:
             },
             "tts_backend": self.effective_backend,
             "requested_tts_backend": self.requested_backend,
+            "inference_timesteps": self.configured_inference_timesteps,
+            "inference_timesteps_source": "daemon_config",
             "backend_fallback_reason": self.backend_fallback_reason,
             "available_tts_backends": self.tts_probe.get("available_backends", []),
             "tts_capabilities": self.tts_probe.get("capabilities", {}),
@@ -923,6 +944,12 @@ class WorkerPool:
         snap["effective_streams_per_worker"] = self.effective_streams_per_worker()
         snap["streams_max"] = s_max
         snap["streams_busy"] = s_busy
+        if loaded > 0 and self._worker_inference_timesteps is not None:
+            snap["inference_timesteps"] = int(self._worker_inference_timesteps)
+            snap["inference_timesteps_source"] = "worker_ready"
+        else:
+            snap["inference_timesteps"] = int(self.configured_inference_timesteps)
+            snap["inference_timesteps_source"] = "daemon_config"
         snap["thermal_throttled"] = self._thermal_throttled
         snap["worker_pids"] = list(pids)
         snap["idle_seconds"] = round(idle_s, 1)
@@ -1121,6 +1148,13 @@ class WorkerPool:
             slot.terminate(grace_sec=1.0)
             raise RuntimeError(f"voxcpm worker slot {slot.slot_id} unexpected init frame: {doc}")
         slot.ready_info = doc
+        if doc.get("inference_timesteps"):
+            try:
+                val = int(doc["inference_timesteps"])
+                if val > 0:
+                    self._worker_inference_timesteps = val
+            except (TypeError, ValueError):
+                pass
         if doc.get("max_streams") is not None:
             slot.max_streams = max(1, min(self.streams_per_worker, int(doc["max_streams"])))
         slot.start_stdout_router()
@@ -1391,6 +1425,10 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
         receipt["device"] = POOL.device
         receipt["tts_backend"] = POOL.effective_backend
         receipt["requested_tts_backend"] = POOL.requested_backend
+        if receipt.get("inference_timesteps") is None:
+            receipt["inference_timesteps"] = int(
+                slot.ready_info.get("inference_timesteps") or POOL.configured_inference_timesteps
+            )
         if POOL.backend_fallback_reason:
             receipt["backend_fallback_reason"] = POOL.backend_fallback_reason
         receipt["wall_seconds"] = round(time.perf_counter() - t0, 3)

@@ -1431,9 +1431,15 @@ def synthesize_job_with_model(
         del pending_boundary_ctx
 
     elapsed_gen_s = time.perf_counter() - started_job
+    actual_inference_timesteps = (
+        int(backend.inference_timesteps)
+        if backend.backend_id == "nano_vllm" and getattr(backend, "inference_timesteps", None)
+        else int(settings.get("inference_timesteps") or 10)
+    )
     return {
         "ok": True,
         "tts_backend": backend.backend_id,
+        "inference_timesteps": actual_inference_timesteps,
         "beats_count": len(beat_events),
         "outputs": outputs_written,
         "total_audio_seconds": round(total_audio_s, 3),
@@ -1464,10 +1470,11 @@ def _load_backend_for_job(
     if fallback_reason:
         print(f"[voxcpm_worker] INFO: {fallback_reason}", file=sys.stderr, flush=True)
     if eff_b == "nano_vllm":
+        req_steps = runtime_profile.get("inference_timesteps")
         b_nv = _tts_backends.NanoVllmTTSBackend(
             model_root,
             device=device,
-            inference_timesteps=int(runtime_profile.get("inference_timesteps", 10)),
+            inference_timesteps=(int(req_steps) if req_steps is not None else None),
             max_streams=max(1, int(max_streams)),
         )
         return b_nv, True, b_nv.load_seconds, fallback_reason
@@ -1542,6 +1549,7 @@ def _run_daemon_worker_loop(
         "pid": os.getpid(),
         "device": device,
         "tts_backend": backend.backend_id,
+        "inference_timesteps": (int(getattr(backend, "inference_timesteps", 0) or 0) or None),
         "backend_fallback_reason": fallback_reason,
         "optimize": use_opt,
         "max_streams": eff_streams,

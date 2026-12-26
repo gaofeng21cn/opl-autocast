@@ -101,6 +101,206 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
         self.assertEqual(key_map["k1"], Path("/tmp/local/k1.wav"))
         self.assertFalse(fcr.should_auto_route_fleet_cuda({"definition": "voxcpm_2", "model_root": "/nonexistent"}))
 
+    def test_nanovllm_defaults_25_steps_daemon_health_and_router_heartbeat(self) -> None:
+        import http.client as _hc
+        import os
+        import types
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from unittest import mock
+        import tts_backends as tb
+
+        try:
+            import voxcpm_daemon as vd
+        except ModuleNotFoundError:
+            fake_fastapi = types.ModuleType("fastapi")
+            fake_fastapi.FastAPI = lambda *a, **kw: type("_App", (), {"get": lambda *x, **y: (lambda f: f), "post": lambda *x, **y: (lambda f: f)})()
+            fake_fastapi.HTTPException = Exception
+            fake_fastapi.Query = lambda default=None, **kw: default
+            fake_fastapi.Request = object
+            fake_resp = types.ModuleType("fastapi.responses")
+            fake_resp.JSONResponse = lambda data, **kw: data
+            fake_resp.Response = lambda content=b"", **kw: content
+            fake_uvicorn = types.ModuleType("uvicorn")
+            fake_uvicorn.run = lambda *a, **kw: None
+            with mock.patch.dict(
+                sys.modules,
+                {"fastapi": fake_fastapi, "fastapi.responses": fake_resp, "uvicorn": fake_uvicorn},
+            ):
+                import voxcpm_daemon as vd
+
+        captured_init: list[dict] = []
+
+        class _FakeSrv:
+            def __init__(self, kw):
+                captured_init.append(kw)
+                self.loop = None
+                self.server_pool = None
+
+            def get_model_info(self):
+                return {"sample_rate": 48000}
+
+            def stop(self):
+                pass
+
+        fake_mod = types.ModuleType("nanovllm_voxcpm")
+        fake_mod.VoxCPM = type("_FV", (), {"from_pretrained": staticmethod(lambda **kw: _FakeSrv(kw))})
+        with mock.patch.dict(sys.modules, {"nanovllm_voxcpm": fake_mod}):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("OPL_NANOVLLM_INFERENCE_TIMESTEPS", None)
+                be_def = tb.NanoVllmTTSBackend("/tmp/m", device="cuda:0")
+                self.assertEqual(be_def.inference_timesteps, 25)
+                self.assertEqual(captured_init[-1]["inference_timesteps"], 25)
+                be_def.close()
+
+                be_exp = tb.NanoVllmTTSBackend("/tmp/m", device="cuda:0", inference_timesteps=8)
+                self.assertEqual(be_exp.inference_timesteps, 8)
+                self.assertEqual(captured_init[-1]["inference_timesteps"], 8)
+                be_exp.close()
+
+            with mock.patch.dict(os.environ, {"OPL_NANOVLLM_INFERENCE_TIMESTEPS": "16"}, clear=False):
+                be_env = tb.NanoVllmTTSBackend("/tmp/m", device="cuda:0")
+                self.assertEqual(be_env.inference_timesteps, 16)
+                self.assertEqual(captured_init[-1]["inference_timesteps"], 16)
+                be_env.close()
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPL_NANOVLLM_INFERENCE_TIMESTEPS", None)
+            self.assertEqual(vd._resolve_configured_inference_timesteps("cuda", "nano_vllm"), 25)
+            self.assertEqual(vd._resolve_configured_inference_timesteps("mps", "mlx"), 10)
+        with tempfile.TemporaryDirectory() as td:
+            pool = vd.WorkerPool(
+                runtime_root=Path(td),
+                model_root=Path(td),
+                device="cuda",
+                requested_backend="nano_vllm",
+                max_workers=1,
+                optimize=False,
+                idle_unload_sec=60,
+                max_temp_c=82,
+                yield_foreign_vram_mib=4096,
+                reject_foreign_vram_mib=6144,
+            )
+            try:
+                snap = pool.health_snapshot_nonblocking()
+                self.assertEqual(snap["inference_timesteps"], 25)
+                self.assertEqual(snap["inference_timesteps_source"], "daemon_config")
+            finally:
+                pool.shutdown()
+
+        # Verify router heartbeat posts `worker_node` and prefers server receipt `inference_timesteps`.
+        hb_seen: list[dict] = []
+
+        class _HbHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                hb_seen.append({"path": self.path, "body": body, "auth": self.headers.get("Authorization")})
+                out = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _HbHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "OPL_ACTIVE_V3_LEASE_ID": "lease_test_1",
+                    "OPL_ACTIVE_V3_CLAIM_TOKEN": "ctok_test_1",
+                    "OPL_STATE_API_URL": url,
+                    "OPL_STATE_BEARER_TOKEN": "tok123",
+                },
+                clear=False,
+            ):
+                self.assertTrue(fcr._report_active_v3_lease_worker_node("ws-4090"))
+            self.assertEqual(len(hb_seen), 1)
+            self.assertEqual(hb_seen[0]["path"], "/v1/leases/heartbeat")
+            self.assertEqual(hb_seen[0]["body"]["worker_node"], "ws-4090")
+            self.assertEqual(hb_seen[0]["auth"], "Bearer tok123")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Verify proxy prefers truthful server receipt `inference_timesteps` (e.g. 10) over requested 25.
+        import io as _io
+        import tarfile as _tf
+        import urllib.parse as _up
+
+        class _TtsHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                raw = b'{"ok":true,"streams_max":1}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(cl)
+                buf = _io.BytesIO()
+                payload_wav = b"RIFF" + b"\x00" * 600
+                with _tf.open(fileobj=buf, mode="w") as tf:
+                    ti = _tf.TarInfo(name="k1.wav")
+                    ti.size = len(payload_wav)
+                    tf.addfile(ti, _io.BytesIO(payload_wav))
+                tb_bytes = buf.getvalue()
+                hdr = _up.quote(json.dumps({"ok": True, "tts_backend": "nano_vllm", "inference_timesteps": 10, "rtf": 0.4}))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-tar")
+                self.send_header("X-Opl-Voxcpm-Receipt", hdr)
+                self.send_header("Content-Length", str(len(tb_bytes)))
+                self.end_headers()
+                self.wfile.write(tb_bytes)
+
+        tsrv = ThreadingHTTPServer(("127.0.0.1", 0), _TtsHandler)
+        tth = threading.Thread(target=tsrv.serve_forever, daemon=True)
+        tth.start()
+        try:
+            fake_node = fcp.LeasedCudaNode(
+                node_id="gaofeng-workstation",
+                ssh_alias="gaofeng-workstation",
+                gpu_name="RTX 4090",
+                score=100,
+                lease_id="l1",
+                generation=1,
+                nonce="n1",
+                owner_task="t1",
+                ttl_seconds=300,
+                daemon_url=f"http://127.0.0.1:{tsrv.server_address[1]}",
+                daemon_formats=("tar",),
+                max_shards=1,
+            )
+            px = fcr.FleetCudaWholeEpisodeProxy(fake_node, min_cuda_timesteps=25)
+            try:
+                with tempfile.TemporaryDirectory() as td2:
+                    out_wav = Path(td2) / "k1.wav"
+                    body = json.dumps({"reference": "/tmp/ref.wav", "beats": [{"key": "k1", "output": str(out_wav)}], "runtime_profile": {}}).encode("utf-8")
+                    conn = _hc.HTTPConnection("127.0.0.1", px.port, timeout=10)
+                    conn.request("POST", "/synthesize-shard", body=body, headers={"Content-Type": "application/json", "Content-Length": str(len(body))})
+                    resp = conn.getresponse()
+                    rdoc = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(rdoc["cuda_receipt"]["inference_timesteps"], 10)
+            finally:
+                px.close()
+        finally:
+            tsrv.shutdown()
+            tsrv.server_close()
+
     def test_mix_looped_bgm_harmonic_master_denoise_default_on(self) -> None:
         if otc.np is None:
             self.skipTest("numpy not installed")

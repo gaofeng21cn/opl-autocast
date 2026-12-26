@@ -43,6 +43,55 @@ def dashboard_node_id(raw_node_id: str) -> str:
     return low or "ws-m5"
 
 
+def _report_active_v3_lease_worker_node(worker_node: str) -> bool:
+    """Best-effort fail-open heartbeat updating active V3 lease `worker_node` to the actual CUDA node."""
+    lease_id = os.environ.get("OPL_ACTIVE_V3_LEASE_ID", "").strip()
+    claim_token = os.environ.get("OPL_ACTIVE_V3_CLAIM_TOKEN", "").strip()
+    clean_node = str(worker_node or "").strip()
+    if not lease_id or not claim_token or not clean_node:
+        return False
+    api_url = (os.environ.get("OPL_STATE_API_URL") or "http://127.0.0.1:18950").strip().rstrip("/")
+    token = os.environ.get("OPL_STATE_BEARER_TOKEN", "").strip()
+    if not token:
+        tok_path = Path.home() / ".config/opl/matrix-state-api.token"
+        try:
+            if tok_path.is_file():
+                token = tok_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            token = ""
+    conn = None
+    try:
+        parsed = urllib.parse.urlparse(api_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=2.0)
+        body = json.dumps(
+            {
+                "lease_id": lease_id,
+                "claim_token": claim_token,
+                "extend_sec": 300,
+                "worker_node": clean_node,
+            }
+        ).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        conn.request("POST", f"{base_path}/v1/leases/heartbeat", body=body, headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 200
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def map_remote_anchor_path(local_ref_str: str | None, remote_root: str | None = None) -> str | None:
     if not local_ref_str:
         return None
@@ -243,6 +292,8 @@ class FleetCudaWholeEpisodeProxy:
                     out_raw = json.dumps(remote_payload, ensure_ascii=False).encode("utf-8")
 
                     with outer._hw_sem:
+                        if not outer.is_local_daemon:
+                            _report_active_v3_lease_worker_node(outer.short_id)
                         t0 = time.perf_counter()
                         status_code = 0
                         tar_raw = b""
@@ -317,10 +368,14 @@ class FleetCudaWholeEpisodeProxy:
                             rec_info = json.loads(urllib.parse.unquote(rec_hdr))
                         except Exception:
                             rec_info = {}
-                    eff_steps = int(
-                        (remote_payload.get("runtime_profile") or {}).get("inference_timesteps")
-                        or outer.min_cuda_timesteps
-                    )
+                    rec_steps_raw = rec_info.get("inference_timesteps")
+                    if rec_steps_raw is not None:
+                        eff_steps = int(rec_steps_raw)
+                    else:
+                        eff_steps = int(
+                            (remote_payload.get("runtime_profile") or {}).get("inference_timesteps")
+                            or outer.min_cuda_timesteps
+                        )
                     rec_summary = {
                         "node_id": outer.short_id,
                         "gpu_name": outer.node.gpu_name,
