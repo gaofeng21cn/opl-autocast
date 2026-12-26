@@ -1253,14 +1253,25 @@ def plan_narrative_acts(
         ])
         theme, cast = _pick_narrative_backdrop_and_cast(blob, format_mode)
         raw_title = str(act_shots[0].get("title") or ep_title).strip()
-        clean_title = re.sub(r"[，。！？；：、…\"'“”《》]", "", raw_title)[:14] or f"第{cn_nums[a_idx]}幕"
+        extra_cands = [str(s.get("title") or "") for s in act_shots[1:]] + [
+            str(q.get("text") or "")
+            for q in cues
+            if float(q["end"]) > t0 and float(q["start"]) < t1
+        ][:6]
+        ch_label = (
+            f"第{cn_nums[a_idx]}回"
+            if format_mode in NARRATIVE_STORYTELLER_MODES
+            else f"第{cn_nums[a_idx]}幕"
+        )
+        clean_title = _extract_clean_short_phrase(
+            raw_title,
+            16,
+            ch_label,
+            extra_candidates=extra_cands,
+        )
         acts.append({
             "act_id": f"ACT{a_idx + 1}",
-            "chapter_label": (
-                f"第{cn_nums[a_idx]}回"
-                if format_mode in NARRATIVE_STORYTELLER_MODES
-                else f"第{cn_nums[a_idx]}幕"
-            ),
+            "chapter_label": ch_label,
             "title": clean_title,
             "backdrop_theme": theme,
             "shot_start_idx": s_start,
@@ -1367,12 +1378,95 @@ def _insert_balanced_zh_break(title: str) -> str:
     return f"{clean[:cut]}\n{clean[cut:]}"
 
 
-def _pick_complete_scroll_subtitle(shot_txt: str, fallback: str) -> str:
+_DANGLING_TAIL_CHARS = set("的了把被在将与和而到向从着过给让对过于之也又都就才却但可")
+
+
+def _extract_clean_short_phrase(
+    raw: str,
+    max_chars: int,
+    fallback: str,
+    *,
+    min_chars: int = 4,
+    extra_candidates: list[str] | None = None,
+) -> str:
+    """Extract a complete grammatical short phrase without mid-word slicing or dangling particles."""
+    def _clean_text(s: str) -> str:
+        t = _strip_annotations_and_meta(str(s or ""))
+        t = re.sub(r"[\"'“”‘’《》「」『』]", "", t)
+        t = re.sub(r"^(?:也|却|但|可|又|而|并)(?!(?:且|许|惜|能|见|然|而))(?=.{4,})", "", t).strip()
+        return t
+
+    def _fit_word_boundary(seg: str) -> str:
+        s = re.sub(r"[，。！？；：、…\s]+", "", seg).strip()
+        if not s:
+            return ""
+        if len(s) <= max_chars:
+            trimmed = s
+            while len(trimmed) > min_chars and trimmed[-1] in _DANGLING_TAIL_CHARS:
+                trimmed = trimmed[:-1]
+            return trimmed if len(trimmed) >= min_chars else ""
+        if jieba is not None:
+            toks = [tok for tok in jieba.lcut(s, HMM=False) if tok]
+            acc = ""
+            for tok in toks:
+                if len(acc) + len(tok) > max_chars:
+                    break
+                acc += tok
+            while len(acc) > 0 and acc[-1] in _DANGLING_TAIL_CHARS:
+                acc = acc[:-1]
+            return acc if len(acc) >= min_chars else ""
+        # Without jieba, do not hard-slice mid-word; return empty to fall through cleanly.
+        return ""
+
+    raw_pool: list[str] = [_clean_text(raw)]
+    if extra_candidates:
+        raw_pool.extend(_clean_text(c) for c in extra_candidates if c)
+
+    # First pass: prefer complete un-shortened clauses within [min_chars, max_chars]
+    clauses: list[str] = []
+    for item in raw_pool:
+        if not item:
+            continue
+        for seg in re.split(r"[，。！？；：、…\s]+", item):
+            sc = _clean_text(seg)
+            if not sc:
+                continue
+            clauses.append(sc)
+            if min_chars <= len(sc) <= max_chars and not _NARRATIVE_FILLER_TAG_RE.search(sc):
+                trimmed = sc
+                while len(trimmed) > min_chars and trimmed[-1] in _DANGLING_TAIL_CHARS:
+                    trimmed = trimmed[:-1]
+                if min_chars <= len(trimmed) <= max_chars:
+                    return trimmed
+
+    # Second pass: word-boundary prefix on non-filler clauses
+    for sc in clauses:
+        if _NARRATIVE_FILLER_TAG_RE.search(sc):
+            continue
+        fitted = _fit_word_boundary(sc)
+        if fitted:
+            return fitted
+
+    return fallback
+
+
+def _pick_complete_scroll_subtitle(shot_txt: str, fallback: str, *, exclude_text: str = "") -> str:
+    ex_norm = re.sub(r"[\s，。！？；：、…\"'“”《》·]", "", exclude_text or "")
+
+    def _is_dup(cand: str) -> bool:
+        if not ex_norm:
+            return False
+        cn = re.sub(r"[\s，。！？；：、…\"'“”《》·]", "", cand)
+        return bool(cn) and (cn == ex_norm or cn in ex_norm or ex_norm in cn)
+
     for seg in _split_clauses_preserving_quotes(shot_txt, "。！？；：，"):
         cand = re.sub(r"[\"'“”《》]", "", seg).strip()
-        if 6 <= len(cand) <= 18 and not _NARRATIVE_FILLER_TAG_RE.search(cand):
+        if 6 <= len(cand) <= 18 and not _NARRATIVE_FILLER_TAG_RE.search(cand) and not _is_dup(cand):
             return cand
-    return re.sub(r"[，。！？；：、…\"'“”《》]", "", fallback).strip()[:16]
+    fb_clean = _extract_clean_short_phrase(fallback, 16, "")
+    if fb_clean and not _is_dup(fb_clean):
+        return fb_clean
+    return ""
 
 
 def _build_narrative_episode_shots(
@@ -1395,7 +1489,11 @@ def _build_narrative_episode_shots(
 
     used_tags: set[str] = set()
     used_headings: set[str] = set()
-    ep_short_title = re.sub(r"[：:？?！!，,。]", "", ep_title)[:14]
+    ep_short_title = _extract_clean_short_phrase(
+        ep_title,
+        14,
+        re.sub(r"[：:？?！!，,。]", "", ep_title)[:14],
+    )
     storyboard_shots: list[dict[str, Any]] = []
     ts_shot_entries: list[str] = []
     sounds: list[dict[str, Any]] = []
@@ -1420,7 +1518,7 @@ def _build_narrative_episode_shots(
         raw_heading = str(sh.get("title") or ep_title)
         heading, metric_val, metric_lbl = extract_narrative_stage_copy(raw_heading, shot_txt, used_tags)
         if heading in used_headings:
-            heading = f"{act['chapter_label']} · {heading[:14]}"
+            heading = f"{act['chapter_label']} · {_extract_clean_short_phrase(heading, 14, heading)}"
         used_headings.add(heading)
         if sh.get("title") != heading or sh.get("recipe") != heading:
             sh["title"] = heading
@@ -1472,7 +1570,7 @@ def _build_narrative_episode_shots(
                 events_dict["gavel_strike"] = 0.32
                 sounds.append({"shot": sid, "event": "gavel_strike", "kind": "gavel", "gain": 1.0})
                 score_changed = True
-                subtitle_txt = _pick_complete_scroll_subtitle(shot_txt, act["title"])
+                subtitle_txt = _pick_complete_scroll_subtitle(shot_txt, act["title"], exclude_text=heading)
                 scroll_title = _insert_balanced_zh_break(heading)
                 body_ts = (
                     f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(act['chapter_label'])}, "
@@ -1510,7 +1608,7 @@ def _build_narrative_episode_shots(
             events_dict["fan_snap"] = 0.52
             sounds.append({"shot": sid, "event": "fan_snap", "kind": "fan_snap", "gain": 0.85})
             score_changed = True
-            subtitle_txt = _pick_complete_scroll_subtitle(shot_txt, act["title"])
+            subtitle_txt = _pick_complete_scroll_subtitle(shot_txt, act["title"], exclude_text=heading)
             scroll_title = _insert_balanced_zh_break(heading)
             body_ts = (
                 f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(act['chapter_label'])}, "
@@ -1526,7 +1624,7 @@ def _build_narrative_episode_shots(
             m0, a0, _m1, _a1 = _infer_puppet_pair_mood_action(shot_txt, idx)
             if use_closeup:
                 mech = "drawNarrativePointCard"
-                stage_heading = f"{act['chapter_label']} · {act['title'][:12]}"
+                stage_heading = f"{act['chapter_label']} · {act['title']}"
                 punch_t = round(min(1.9, span * 0.40), 2)
                 cam_mode = "punch_in"
                 cam_expr = f'cameraPunchIn({{ x: 590, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.0, toZoom: 1.06, shakePx: 2.5 }})'
@@ -1544,7 +1642,7 @@ def _build_narrative_episode_shots(
                 silent_read = "说书人近景拍案点评并展开右侧宣纸线索卡与朱红印章，镜头微推完整保留四边。"
                 body_ts = (
                     f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, "
-                    f"stampText: {_ts_str(stamp_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'][:8])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                    f"stampText: {_ts_str(stamp_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
                     f"actStagePuppet(c, {{ blocking: 'storyteller_desk_closeup', rig: HOST_RIG, "
                     f"dramaStyle: 'storyteller', punchAt: {punch_t}, {prop_timing}, "
                     f"moodOpen: 'focus', moodPeak: 'warm', moodPunch: {_ts_str(mood_p)}, "
@@ -1580,7 +1678,7 @@ def _build_narrative_episode_shots(
                 else 'cameraTabletopDrift(640, 302, 1.04, 20)'
             )
             if use_closeup:
-                stage_heading = f"{act['chapter_label']} · {act['title'][:12]}"
+                stage_heading = f"{act['chapter_label']} · {act['title']}"
             slot_u = (idx // 3) % 4
             mood_p = ("deadpan", "shock", "smirk", "sigh")[slot_u]
             gest_p = ("shrug", "facepalm", "mic_lean", "shrug")[slot_u]
@@ -1592,7 +1690,7 @@ def _build_narrative_episode_shots(
             score_changed = True
             host_note_ts = (
                 f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, "
-                f"stampText: {_ts_str(stamp_u)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'][:8])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                f"stampText: {_ts_str(stamp_u)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
                 if use_closeup
                 else f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 836, cy: 306, w: 716, h: 368, actors: [{json.dumps({**cast[0], 'x': 836, 'y': 458, 'scale': 0.94}, ensure_ascii=False)}], dark: true }});\n      "
             )

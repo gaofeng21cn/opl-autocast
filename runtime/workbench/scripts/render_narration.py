@@ -780,6 +780,25 @@ def synthesize(
         rt_p["rolling_beat_continuation"] = True
         settings["runtime_profile"] = rt_p
 
+    import brand_pronunciation_gate as _bpg
+    _bpg_rules = _bpg.get_brand_anchor_rules()
+
+    def _expand_zh_with_brand_splits(p_txt: str, t_txt: str, s_lang_raw: str) -> list[tuple[str, str]]:
+        sent_pairs = split_zh_natural_sentences(p_txt, t_txt)
+        base_pairs = list(sent_pairs) if sent_pairs else [(p_txt, t_txt)]
+        if not _bpg_rules:
+            return base_pairs if sent_pairs else []
+        expanded: list[tuple[str, str]] = []
+        changed = bool(sent_pairs)
+        for ps, ts in base_pairs:
+            bs = _bpg.split_clause_before_brand(ps, ts, lang=s_lang_raw, rules=_bpg_rules)
+            if bs:
+                changed = True
+                expanded.extend(bs)
+            else:
+                expanded.append((ps, ts))
+        return expanded if changed else []
+
     effective_rows = []
     for b in rows:
         segs_orig = b.get("segments")
@@ -796,7 +815,7 @@ def synthesize(
                     "tts_text": str(seg.get("tts_text", s_txt)).strip(),
                 })
                 if s_lang_prim in ("zh", "cmn"):
-                    sent_pairs = split_zh_natural_sentences(s_txt, s_tts)
+                    sent_pairs = _expand_zh_with_brand_splits(s_txt, s_tts, s_lang_raw)
                     if sent_pairs:
                         any_subsplit = True
                         base_sid = str(seg.get("id") or f"s{orig_si + 1}")
@@ -825,7 +844,7 @@ def synthesize(
             effective_rows.append(b_copy)
             continue
         if eff_rolling and not segs_orig and prim_lang in ("zh", "cmn") and str(b.get("lang") or prim_lang).strip().lower().split("-")[0] in ("zh", "cmn"):
-            sent_pairs = split_zh_natural_sentences(str(b.get("text") or ""), tts_text(b))
+            sent_pairs = _expand_zh_with_brand_splits(str(b.get("text") or ""), tts_text(b), prim_lang)
             if sent_pairs:
                 b_copy = dict(b)
                 b_copy["intra_gap_seconds"] = float(b.get("intra_gap_seconds", 0.15))
@@ -842,6 +861,8 @@ def synthesize(
     jobs = []
     records = []
     composite_plans = {}
+    brand_jobs_meta: dict[str, dict[str, Any]] = {}
+    brand_audits_by_key: dict[str, dict[str, Any]] = {}
     rolling_prev_by_track = {}
     rolling_track_all_jobs = {}
     rolling_track_missed = set()
@@ -895,12 +916,25 @@ def synthesize(
                         }
                         s_eff_settings["runtime_profile"] = s_eff_rt
                         s_rt_override = s_eff_rt
+                s_brand_rule = _bpg.match_brand_anchor_rule(s_actual, s_lang, root) if not s_clear_mismatched_prompt else None
+                if s_brand_rule is not None:
+                    s_rt_override = {
+                        **(s_rt_override if isinstance(s_rt_override, dict) else dict(s_eff_settings.get("runtime_profile") or {})),
+                        "rolling_beat_continuation": False,
+                    }
+                    s_eff_settings["runtime_profile"] = s_rt_override
+                    s_eff_settings["prompt_wav_path"] = s_brand_rule["prompt_wav_path"]
+                    s_eff_settings["prompt_wav_sha256"] = s_brand_rule["prompt_wav_sha256"]
+                    s_eff_settings["prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
                 s_cache_in = {
                     "text": seg_obj["text"],
                     "settings": s_eff_settings,
                     "voice_engine_series": "2.8",
                 }
-                if eff_rolling and s_lang_prim in ("zh", "cmn"):
+                if s_brand_rule is not None:
+                    s_cache_in["brand_anchor_sha256"] = s_brand_rule["prompt_wav_sha256"]
+                    s_cache_in["brand_anchor_prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
+                if eff_rolling and s_lang_prim in ("zh", "cmn") and s_brand_rule is None:
                     s_cache_in["rolling_prev_model_text"] = rolling_prev_by_track.get(s_trk, "")
                 if s_spoken != seg_obj["text"]:
                     s_cache_in["tts_text"] = s_spoken
@@ -933,6 +967,10 @@ def synthesize(
                 }
                 if s_clear_mismatched_prompt:
                     cand_job_row["prompt_text"] = ""
+                if s_brand_rule is not None:
+                    cand_job_row["prompt_wav_path"] = s_brand_rule["prompt_wav_path"]
+                    cand_job_row["prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
+                    brand_jobs_meta[s_key] = s_brand_rule
                 if s_rt_override is not None:
                     cand_job_row["runtime_profile"] = s_rt_override
                 if eff_rolling and s_lang_prim in ("zh", "cmn") and not selected:
@@ -1004,12 +1042,28 @@ def synthesize(
         if isinstance(b.get("runtime_profile"), dict):
             b_rt_override = _merge_voxcpm_runtime_profile(settings.get("runtime_profile", {}), b["runtime_profile"])
             eff_settings = {**eff_settings, "runtime_profile": b_rt_override}
+        b_brand_rule = _bpg.match_brand_anchor_rule(actual, b_lang, root)
+        if b_brand_rule is not None:
+            b_rt_override = {
+                **(b_rt_override if isinstance(b_rt_override, dict) else dict(eff_settings.get("runtime_profile") or {})),
+                "rolling_beat_continuation": False,
+            }
+            eff_settings = {
+                **eff_settings,
+                "runtime_profile": b_rt_override,
+                "prompt_wav_path": b_brand_rule["prompt_wav_path"],
+                "prompt_wav_sha256": b_brand_rule["prompt_wav_sha256"],
+                "prompt_text": str(b_brand_rule.get("prompt_text") or ""),
+            }
         cache_input = {
             "text": b["text"],
             "settings": eff_settings,
             "voice_engine_series": "2.8",
         }
-        if eff_rolling and b_lang_prim in ("zh", "cmn"):
+        if b_brand_rule is not None:
+            cache_input["brand_anchor_sha256"] = b_brand_rule["prompt_wav_sha256"]
+            cache_input["brand_anchor_prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
+        if eff_rolling and b_lang_prim in ("zh", "cmn") and b_brand_rule is None:
             cache_input["rolling_prev_model_text"] = rolling_prev_by_track.get(b_trk, "")
         if spoken != b["text"]:
             cache_input["tts_text"] = spoken
@@ -1036,6 +1090,10 @@ def synthesize(
                 f"未选择的声段 {b['id']} 没有与当前文本和声线匹配的缓存；请先完整配音"
             )
         cand_b_job = {**b, "direction": b_dir, "lang": b_lang, "model_text": actual, "output": str(target), "key": key}
+        if b_brand_rule is not None:
+            cand_b_job["prompt_wav_path"] = b_brand_rule["prompt_wav_path"]
+            cand_b_job["prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
+            brand_jobs_meta[key] = b_brand_rule
         if b_rt_override is not None:
             cand_b_job["runtime_profile"] = b_rt_override
         if eff_rolling and b_lang_prim in ("zh", "cmn") and not selected:
@@ -1168,6 +1226,117 @@ def synthesize(
                                                     pass
                                         if all(Path(b["output"]).is_file() for b in jobs):
                                             used_local_daemon = True
+                                            # Declarative ASR + YIN Tone-1 Best-of-N verification for brand-anchored beats only
+                                            _brand_targets = [jb for jb in jobs if jb["key"] in brand_jobs_meta]
+                                            for _bjb in _brand_targets:
+                                                _brule = brand_jobs_meta[_bjb["key"]]
+                                                _bout = Path(_bjb["output"])
+                                                _beval = _bpg.evaluate_brand_take(_bout, _brule)
+                                                if _beval.get("passed"):
+                                                    brand_audits_by_key[_bjb["key"]] = {**_beval, "attempts": 1, "wave": 0}
+                                                    continue
+                                                _best_eval = _beval
+                                                _best_path = _bout
+                                                _base_seed = int(_bjb.get("seed", settings.get("seed", 1601)))
+                                                _max_cands = max(2, int(_brule.get("max_candidates", 8)))
+                                                _fb_sub = _brule.get("fallback_text_sub")
+                                                _waves: list[tuple[int, str, list[int]]] = [
+                                                    (1, str(_bjb["model_text"]), [_base_seed + (k + 1) * 997 for k in range(_max_cands - 1)])
+                                                ]
+                                                if isinstance(_fb_sub, list) and len(_fb_sub) == 2:
+                                                    try:
+                                                        _fb_txt = re.sub(str(_fb_sub[0]), str(_fb_sub[1]), str(_bjb["model_text"]))
+                                                    except re.error:
+                                                        _fb_txt = str(_bjb["model_text"])
+                                                    if _fb_txt != str(_bjb["model_text"]):
+                                                        _waves.append((2, _fb_txt, [_base_seed + (k + 11) * 1009 for k in range(6)]))
+                                                _total_att = 1
+                                                _chosen_wave = 0
+                                                _cand_tmp = Path(staging.name) / f"_brand_cands_{_bjb['key']}"
+                                                _cand_tmp.mkdir(parents=True, exist_ok=True)
+                                                for _w_idx, _w_txt, _w_seeds in _waves:
+                                                    _w_beats = []
+                                                    _base_rt = dict(_bjb.get("runtime_profile") or settings.get("runtime_profile") or {})
+                                                    _base_rt["rolling_beat_continuation"] = False
+                                                    _base_rt["f0_guard"] = False
+                                                    for _ci, _sd in enumerate(_w_seeds):
+                                                        _cname = f"{_bjb['key']}_bw{_w_idx}_{_ci}.wav"
+                                                        _w_beats.append({
+                                                            "id": f"{_bjb['id']}_bw{_w_idx}_{_ci}",
+                                                            "text": _bjb["text"],
+                                                            "model_text": _w_txt,
+                                                            "lang": _bjb.get("lang", settings.get("language", "zh")),
+                                                            "direction": _bjb.get("direction", settings.get("direction", "")),
+                                                            "seed": _sd,
+                                                            "prompt_wav_path": _brule["prompt_wav_path"],
+                                                            "prompt_text": str(_brule.get("prompt_text") or ""),
+                                                            "output": str(_cand_tmp / _cname),
+                                                            "runtime_profile": _base_rt,
+                                                        })
+                                                    _w_body = json.dumps({
+                                                        **settings,
+                                                        "prompt_wav_path": _brule["prompt_wav_path"],
+                                                        "prompt_text": str(_brule.get("prompt_text") or ""),
+                                                        "runtime_profile": _base_rt,
+                                                        "beats": _w_beats,
+                                                    }, ensure_ascii=False).encode("utf-8")
+                                                    _wconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=600.0)
+                                                    try:
+                                                        _wconn.request(
+                                                            "POST",
+                                                            "/synthesize-shard?format=json",
+                                                            body=_w_body,
+                                                            headers={"Content-Type": "application/json", "Content-Length": str(len(_w_body))},
+                                                        )
+                                                        _wresp = _wconn.getresponse()
+                                                        _wraw = _wresp.read()
+                                                    finally:
+                                                        _wconn.close()
+                                                    if _wresp.status != 200:
+                                                        continue
+                                                    _wdoc = json.loads(_wraw.decode("utf-8"))
+                                                    _wout_map = {
+                                                        Path(_op).name: Path(_op)
+                                                        for _op in (_wdoc.get("outputs") or [])
+                                                        if isinstance(_op, str) and _op.strip()
+                                                    }
+                                                    for _wb in _w_beats:
+                                                        _wp_local = Path(_wb["output"])
+                                                        _wsrc = _wout_map.get(_wp_local.name)
+                                                        if (_wsrc is None or not _wsrc.is_file()) and _rt_runs is not None:
+                                                            _wc = _rt_runs / _wp_local.parent.name / _wp_local.name
+                                                            if _wc.is_file():
+                                                                _wsrc = _wc
+                                                        if _wsrc is not None and _wsrc.is_file():
+                                                            _shutil.copy2(_wsrc, _wp_local)
+                                                            try:
+                                                                _wsrc.unlink()
+                                                            except OSError:
+                                                                pass
+                                                        if not _wp_local.is_file():
+                                                            continue
+                                                        _total_att += 1
+                                                        _cev = _bpg.evaluate_brand_take(_wp_local, _brule)
+                                                        if float(_cev.get("score", -999.0)) > float(_best_eval.get("score", -999.0)):
+                                                            _best_eval = _cev
+                                                            _best_path = _wp_local
+                                                            _chosen_wave = _w_idx
+                                                    if _best_eval.get("passed"):
+                                                        break
+                                                if _best_path != _bout and _best_path.is_file():
+                                                    _shutil.copy2(_best_path, _bout)
+                                                brand_audits_by_key[_bjb["key"]] = {
+                                                    **_best_eval,
+                                                    "attempts": _total_att,
+                                                    "wave": _chosen_wave,
+                                                }
+                                                if not _best_eval.get("passed"):
+                                                    print(
+                                                        f"[brand-gate] WARN {_bjb['id']}: failed after {_total_att} attempts ({_best_eval.get('reason')})",
+                                                        flush=True,
+                                                    )
+                                                    if os.environ.get("OPL_BRAND_PRONUNCIATION_STRICT", "0").strip() == "1":
+                                                        raise RuntimeError(f"brand_pronunciation_gate_failed:{_bjb['id']}:{_best_eval.get('reason')}")
                                         else:
                                             _missing_keys = [Path(b["output"]).name for b in jobs if not Path(b["output"]).is_file()]
                                             _local_daemon_err = f"missing_outputs({len(_missing_keys)}/{len(jobs)}):{_missing_keys[:3]}"
@@ -1303,6 +1472,7 @@ def synthesize(
                     ),
                     "baseline": settings,
                     "full_listening": "pending",
+                    **({"brand_pronunciation_audit": brand_audits_by_key[b["key"]]} if b["key"] in brand_audits_by_key else {}),
                 }
                 save(target.with_suffix(".json"), receipt_doc)
                 cas_pending.append((b["key"], target, receipt_doc))
