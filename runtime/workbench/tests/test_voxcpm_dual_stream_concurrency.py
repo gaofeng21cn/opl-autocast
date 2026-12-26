@@ -573,6 +573,88 @@ class TestVoxCpmDualStreamConcurrency(unittest.TestCase):
             finally:
                 pool.shutdown()
 
+    def test_auto_streams_scales_to_3_on_24gb_cuda_and_caps_warmup_batched_tokens(self) -> None:
+        self.assertEqual(vd._resolve_auto_streams_per_worker("cuda", "nano_vllm", total_vram_mib=24564), 3)
+        self.assertEqual(vd._resolve_auto_streams_per_worker("cuda", "nano_vllm", total_vram_mib=24576), 3)
+        self.assertEqual(vd._resolve_auto_streams_per_worker("cuda", "nano_vllm", total_vram_mib=16384), 2)
+        self.assertEqual(vd._resolve_auto_streams_per_worker("cuda", "nano_vllm", total_vram_mib=0), 2)
+        self.assertEqual(vd._resolve_auto_streams_per_worker("mps", "nano_vllm", total_vram_mib=65536), 1)
+        self.assertEqual(vd._resolve_auto_streams_per_worker("cuda", "pytorch_legacy", total_vram_mib=24564), 1)
+
+        fake_mod = mock.MagicMock()
+        fake_mod.VoxCPM = _StrictNonReentrantSyncServerPool
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(sys.modules, {"nanovllm_voxcpm": fake_mod}),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "OPL_NANOVLLM_MAX_NUM_SEQS": "8",
+                    "OPL_NANOVLLM_MAX_BATCHED_TOKENS": "8192",
+                },
+                clear=False,
+            ),
+        ):
+            _StrictNonReentrantSyncServerPool.last_instance = None
+            backend = tb.NanoVllmTTSBackend(model_root=str(tmp), device="cuda", max_streams=3)
+            try:
+                inst = _StrictNonReentrantSyncServerPool.last_instance
+                assert inst is not None
+                self.assertEqual(inst.kwargs["max_num_seqs"], 24)
+                self.assertEqual(inst.kwargs["max_num_batched_tokens"], 16384)
+            finally:
+                backend.close()
+
+        fake_probe = {
+            "default_backend": "nano_vllm",
+            "available_backends": ["nano_vllm"],
+            "capabilities": {"nano_vllm": {"available": True}},
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(vd._tts_backends, "probe_tts_backends", return_value=fake_probe),
+            mock.patch.object(
+                vd,
+                "_query_gpu_telemetry",
+                return_value={
+                    "gpu_name": "NVIDIA GeForce RTX 4090",
+                    "temp_c": 42,
+                    "gpu_util_pct": 0,
+                    "total_vram_mib": 24564,
+                    "used_vram_mib": 1000,
+                    "worker_vram_mib": 0,
+                    "foreign_vram_mib": 0,
+                },
+            ),
+        ):
+            rt = Path(tmp)
+            pool = vd.WorkerPool(
+                runtime_root=rt,
+                model_root=rt / "models",
+                device="cuda",
+                requested_backend="nano_vllm",
+                max_workers=1,
+                streams_per_worker=0,
+                optimize=True,
+                idle_unload_sec=180.0,
+                max_temp_c=82,
+                soft_throttle_temp_c=79,
+                soft_resume_temp_c=74,
+                yield_foreign_vram_mib=4096,
+                reject_foreign_vram_mib=6144,
+                healthz_refresh_sec=5.0,
+            )
+            try:
+                snap0 = pool.health_snapshot_nonblocking()
+                self.assertEqual(snap0["streams_per_worker"], 3)
+                self.assertEqual(snap0["streams_max"], 3)
+                self.assertTrue(pool.update_thermal_throttle(79))
+                self.assertEqual(pool.health_snapshot_nonblocking()["streams_max"], 1)
+                self.assertFalse(pool.update_thermal_throttle(74))
+                self.assertEqual(pool.health_snapshot_nonblocking()["streams_max"], 3)
+            finally:
+                pool.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

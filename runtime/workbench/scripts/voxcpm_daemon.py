@@ -732,6 +732,23 @@ def _resolve_configured_inference_timesteps(device: str, effective_backend: str)
     return default_steps
 
 
+def _resolve_auto_streams_per_worker(
+    device: str,
+    effective_backend: str,
+    *,
+    total_vram_mib: int | None = None,
+) -> int:
+    if not (device.startswith("cuda") and effective_backend in ("nano_vllm", "vllm_omni", "openai_compat")):
+        return 1
+    vram_mib = total_vram_mib
+    if vram_mib is None:
+        try:
+            vram_mib = int((_query_gpu_telemetry(device, set(), min_interval_sec=60.0) or {}).get("total_vram_mib") or 0)
+        except Exception:
+            vram_mib = 0
+    return 3 if int(vram_mib) >= 20480 else 2
+
+
 class WorkerPool:
     def __init__(
         self,
@@ -770,11 +787,7 @@ class WorkerPool:
             _tts_backends.resolve_effective_tts_backend(requested_backend, device=self.device, probe=self.tts_probe)
         )
         self.max_workers = max(1, int(max_workers))
-        auto_streams = (
-            2
-            if (self.device.startswith("cuda") and self.effective_backend in ("nano_vllm", "vllm_omni", "openai_compat"))
-            else 1
-        )
+        auto_streams = _resolve_auto_streams_per_worker(self.device, self.effective_backend)
         self.streams_per_worker = max(1, int(streams_per_worker)) if int(streams_per_worker) > 0 else auto_streams
         self.optimize = False if device == "mps" else bool(optimize)
         self.configured_inference_timesteps = _resolve_configured_inference_timesteps(
@@ -1559,7 +1572,7 @@ def main() -> None:
         "--streams-per-worker",
         type=int,
         default=int(os.environ.get("OPL_VOXCPM_STREAMS_PER_WORKER", "0")),
-        help="Concurrent synthesis streams multiplexed per worker subprocess (0 = auto: 2 on CUDA nano_vllm, 1 on MPS/legacy)",
+        help="Concurrent synthesis streams multiplexed per worker subprocess (0 = auto: 3 on >=20GiB CUDA nano_vllm, 2 on smaller CUDA nano_vllm, 1 on MPS/legacy)",
     )
     ap.add_argument("--optimize", type=int, default=int(os.environ.get("OPL_VOXCPM_OPTIMIZE", default_opt)))
     ap.add_argument("--nice", type=int, default=int(os.environ.get("OPL_VOXCPM_NICE", "10" if sys.platform == "darwin" else "0")))
