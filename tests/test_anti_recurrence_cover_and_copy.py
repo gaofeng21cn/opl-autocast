@@ -166,6 +166,10 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
                 for ln in res["headline"]:
                     self.assertFalse(ln.endswith(("：", ":", "，", ",")), ln)
 
+    def test_mid_sentence_question_mark_splits_without_breaking_compound_word(self) -> None:
+        lines = cec.split_chinese_two_lines_smart("原醛吃药只盯血压达标？肾素去抑制金标准")
+        self.assertEqual(lines, ["原醛吃药只盯血压达标？", "肾素去抑制金标准"])
+
     def test_priority_sibling_dedup_under_cross_series_noise(self) -> None:
         if cec.Image is None:
             self.skipTest("Pillow not available")

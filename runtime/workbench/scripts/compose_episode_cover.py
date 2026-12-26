@@ -108,7 +108,7 @@ NO_SPLIT_WORDS = (
     "脂肪肝", "转氨酶", "胆红素", "胆结石", "胰腺炎", "结直肠", "围绝经", "更年期",
     "颈椎病", "前列腺", "肾结石", "慢性肾病", "蛋白尿", "高尿酸", "白内障", "青光眼",
     "干眼症", "耳石症", "偏头痛", "鼻窦炎", "牙周炎", "种植牙", "胰岛素", "血常规",
-    "螺内酯", "醛固酮", "肾上腺", "糖耐量", "甲减", "双相", "小剂量",
+    "螺内酯", "醛固酮", "肾上腺", "糖耐量", "甲减", "双相", "小剂量", "达标",
 )
 BREAK_BEFORE_TOKENS = (
     "为什么", "为何", "如何", "怎么", "竟是", "竟然", "居然", "背后", "却是",
@@ -409,15 +409,20 @@ def split_chinese_two_lines_smart(hook: str) -> list[str]:
     n = len(text)
     mid = n / 2.0
     best_punc = None
+    best_strong_punc = None
     min_side = max(3, int(n * 0.22))
     for idx, ch in enumerate(text):
-        if ch in "，、？?！!：:｜| " and min_side <= idx <= n - min_side - 1:
+        if ch in "？?！!" and max(3, int(n * 0.25)) <= idx <= n - 3:
+            if best_strong_punc is None or abs(idx - mid) < abs(best_strong_punc - mid):
+                best_strong_punc = idx
+        elif ch in "，、：:｜| " and min_side <= idx <= n - min_side - 1:
             if best_punc is None or abs(idx - mid) < abs(best_punc - mid):
                 best_punc = idx
-    if best_punc is not None:
-        keep_p = text[best_punc] in "？?！!"
-        l1 = text[: best_punc + (1 if keep_p else 0)].strip("，、：:｜| ")
-        l2 = text[best_punc + 1 :].strip("，、：:｜| ")
+    chosen_punc = best_strong_punc if best_strong_punc is not None else best_punc
+    if chosen_punc is not None:
+        keep_p = text[chosen_punc] in "？?！!"
+        l1 = text[: chosen_punc + (1 if keep_p else 0)].strip("，、：:｜| ")
+        l2 = text[chosen_punc + 1 :].strip("，、：:｜| ")
         if l1 and l2:
             return [l1, l2]
 
@@ -783,12 +788,16 @@ def _draw_archival_grid(
     line_rgba: tuple[int, int, int, int],
     *,
     step: int = 48,
+    margin: int = 24,
 ) -> None:
     x0, y0, x1, y1 = box
+    gx0, gy0, gx1, gy1 = x0 + margin, y0 + margin, x1 - margin, y1 - margin
     for x in range(x0 + step, x1, step):
-        draw.line([(x, y0 + 2), (x, y1 - 2)], fill=line_rgba, width=1)
+        if gx0 <= x <= gx1:
+            draw.line([(x, gy0), (x, gy1)], fill=line_rgba, width=1)
     for y in range(y0 + step, y1, step):
-        draw.line([(x0 + 2, y), (x1 - 2, y)], fill=line_rgba, width=1)
+        if gy0 <= y <= gy1:
+            draw.line([(gx0, y), (gx1, y)], fill=line_rgba, width=1)
 
 
 def _draw_corner_brackets(
@@ -1060,36 +1069,38 @@ def _render_cover_canvas(
         head_serif = False
 
     # Place diecut stickers strictly inside `ill_box` (zero overlap with text zone or outer frame).
+    # Place diecut stickers cleanly inside `ill_box`:
+    # - Vertical layouts show ONE crisp centered hero cutout (zero 70-90% corner-peek occlusion).
+    # - Wide horizontal panoramic plinths may showcase two cutouts side-by-side with clear horizontal separation.
     ix0, iy0, ix1, iy1 = ill_box
     zone_w = max(80, ix1 - ix0)
     zone_h = max(80, iy1 - iy0)
     sticker_boxes: list[tuple[int, int, int, int]] = []
     if valid_cutouts:
-        if len(valid_cutouts) >= 2:
-            sec_raw = _get_sticker(valid_cutouts[1], sec_scale).rotate(
-                8 if lm % 2 == 0 else -8,
+        if is_horizontal and len(valid_cutouts) >= 2:
+            half_w = max(160, zone_w // 2 - 24)
+            main_st = _fit_sticker_to_zone(_get_sticker(valid_cutouts[0], 372), half_w, zone_h)
+            sec_raw = _get_sticker(valid_cutouts[1], 290).rotate(
+                5 if lm % 2 == 0 else -5,
                 expand=True,
                 resample=Image.Resampling.BICUBIC,
             )
-            sec = _fit_sticker_to_zone(sec_raw, min(zone_w, int(sec_scale * 1.45)), min(zone_h, int(sec_scale * 1.45)))
-            if is_horizontal:
-                sx = max(ix0, min(ix1 - sec.width, hero_cx + 265 - sec.width // 2))
-                sy = max(iy0, min(iy1 - sec.height, hero_cy - 18 - sec.height // 2))
-            else:
-                off_x = -126 if lm in (1, 4) else 128
-                sx = max(ix0, min(ix1 - sec.width, hero_cx + off_x - sec.width // 2))
-                sy = max(iy0, min(iy1 - sec.height, hero_cy - 140 - sec.height // 2))
+            sec = _fit_sticker_to_zone(sec_raw, half_w, zone_h)
+            mx = max(ix0, min(hero_cx - 24 - main_st.width, hero_cx - 210 - main_st.width // 2))
+            my = max(iy0, min(iy1 - main_st.height, hero_cy - main_st.height // 2))
+            sx = max(hero_cx + 24, min(ix1 - sec.width, hero_cx + 225 - sec.width // 2))
+            sy = max(iy0, min(iy1 - sec.height, hero_cy - sec.height // 2))
             base.alpha_composite(sec, (sx, sy))
             sticker_boxes.append(_visible_sticker_bbox_on_canvas(sec, sx, sy))
-        main_raw = _get_sticker(valid_cutouts[0], ill_scale)
-        main_st = _fit_sticker_to_zone(main_raw, zone_w, zone_h)
-        if is_horizontal and len(valid_cutouts) >= 2:
-            mx = max(ix0, min(ix1 - main_st.width, hero_cx - 86 - main_st.width // 2))
+            base.alpha_composite(main_st, (mx, my))
+            sticker_boxes.append(_visible_sticker_bbox_on_canvas(main_st, mx, my))
         else:
+            hero_box = ill_scale if is_horizontal else max(ill_scale, 468)
+            main_st = _fit_sticker_to_zone(_get_sticker(valid_cutouts[0], hero_box), zone_w, zone_h)
             mx = max(ix0, min(ix1 - main_st.width, hero_cx - main_st.width // 2))
-        my = max(iy0, min(iy1 - main_st.height, hero_cy - main_st.height // 2))
-        base.alpha_composite(main_st, (mx, my))
-        sticker_boxes.append(_visible_sticker_bbox_on_canvas(main_st, mx, my))
+            my = max(iy0, min(iy1 - main_st.height, hero_cy - main_st.height // 2))
+            base.alpha_composite(main_st, (mx, my))
+            sticker_boxes.append(_visible_sticker_bbox_on_canvas(main_st, mx, my))
 
     draw = ImageDraw.Draw(base, "RGBA")
     sx0, sy0, sx1, sy1 = text_safe_zone
