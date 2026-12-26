@@ -46,19 +46,32 @@ LEGACY_COVER_EDITION_V4 = "2026-12-22-editorial-v4-4x3"
 # SUPPORTED_COVER_EDITIONS so no degraded/bypassed v5 cover can be reused by locked-cover gates.
 DEPRECATED_COVER_EDITION_V5 = "2026-12-25-editorial-v5-diverse-4x3"
 COVER_EDITION = "2026-12-26-editorial-v6-museum-4x3"
+COVER_ENGINE_VERSION = "6.2"
 SUPPORTED_COVER_EDITIONS: frozenset[str] = frozenset({LEGACY_COVER_EDITION_V4, COVER_EDITION})
 COVER_WIDTH = 1440
 COVER_HEIGHT = 1080
 REQUIRED_COVER_DIMENSIONS: tuple[int, int] = (COVER_WIDTH, COVER_HEIGHT)
 
+TEMPLATE_FAMILY_BY_LAYOUT: dict[int, str] = {
+    0: "museum_framed",
+    1: "museum_framed",
+    2: "museum_framed",
+    3: "museum_framed",
+    4: "museum_framed",
+    5: "museum_framed",
+    6: "cinema_fullbleed",
+    7: "duel_split",
+    8: "editorial_bold",
+}
+
 EDITORIAL_PALETTES: list[tuple[str, str, str, str, str, str, str, bool]] = [
     ("#152842", "#1E385B", "#E8C170", "#FAF6EE", "#CBD8E8", "#E8C170", "#13233A", True),
     ("#F4EDE0", "#EAE0CE", "#94292B", "#1F2328", "#5A5247", "#94292B", "#FFF9F2", False),
-    ("#7E3322", "#96402C", "#F2D194", "#FFF8F0", "#F3D9C6", "#F2D194", "#592013", True),
+    ("#7E3322", "#833624", "#F2D194", "#FFF8F0", "#F3D9C6", "#F2D194", "#592013", True),
     ("#173A31", "#204D42", "#DCB46E", "#F7F4EC", "#C5DDD5", "#DCB46E", "#132F27", True),
     ("#221E1F", "#2F292B", "#E59A3C", "#FAF6EE", "#D3C8C0", "#E59A3C", "#1D1819", True),
-    ("#19404A", "#225360", "#E47156", "#F6F6F2", "#C4DCE2", "#E47156", "#FFFFFF", True),
-    ("#EFE3CA", "#E3D3B3", "#A4481B", "#241914", "#5C493C", "#241914", "#F6ECDA", False),
+    ("#19404A", "#225360", "#F9B096", "#F6F6F2", "#C4DCE2", "#F9B096", "#15282E", True),
+    ("#EFE3CA", "#E3D3B3", "#8B3912", "#241914", "#5C493C", "#241914", "#F6ECDA", False),
     ("#301F38", "#412B4C", "#E4C47E", "#FAF5EE", "#D8C7E0", "#E4C47E", "#26172D", True),
     ("#27323B", "#34424E", "#68BFA0", "#F5F8FA", "#C4D1DC", "#68BFA0", "#18232B", True),
     ("#691C1B", "#822524", "#EACA84", "#FFF8F0", "#EED1CC", "#EACA84", "#4E1211", True),
@@ -74,7 +87,7 @@ CLINICAL_PALETTES: list[tuple[str, str, str, str, str, str, str, bool]] = [
     ("#EEF3F4", "#DFE9EC", "#1F4B6E", "#182430", "#4B5D6E", "#1F4B6E", "#F7FAFC", False),
     ("#5E2226", "#782C31", "#F0CF92", "#FFF8F5", "#EED2CE", "#F0CF92", "#47171A", True),
     ("#F4ECDC", "#E7DAC1", "#8C4A22", "#241B14", "#5B4A3C", "#241B14", "#F8F1E3", False),
-    ("#1E2E38", "#293F4C", "#DF7A5E", "#F5F8FA", "#C4D3DC", "#DF7A5E", "#FFFFFF", True),
+    ("#1E2E38", "#293F4C", "#F49E80", "#F5F8FA", "#C4D3DC", "#F49E80", "#16232B", True),
 ]
 
 _USER_FONTS_DIR = Path.home() / "Library/Fonts"
@@ -305,7 +318,10 @@ def load_cjk_font(size: int, *, serif: bool = False, weight: str = "medium") -> 
                     return f
                 except Exception:
                     pass
-    f = ImageFont.load_default()
+    try:
+        f = ImageFont.load_default(size=key[0])
+    except TypeError:
+        f = ImageFont.load_default()
     _CJK_FONT_CACHE[key] = f
     return f
 
@@ -322,6 +338,319 @@ def _text_size(draw: Any, text: str, font: Any) -> tuple[int, int, tuple[int, in
 def _hex_rgba(h: str, alpha: int = 255) -> tuple[int, int, int, int]:
     c = h.lstrip("#")
     return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16), alpha)
+
+
+def _hex_rgb(h: str) -> tuple[int, int, int]:
+    c = h.lstrip("#")
+    return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+
+
+def relative_luminance_rgb(rgb: tuple[int, int, int] | list[int]) -> float:
+    """Standard WCAG 2.1 relative luminance for an 8-bit sRGB triplet."""
+    vals: list[float] = []
+    for ch in rgb[:3]:
+        c = max(0.0, min(1.0, float(ch) / 255.0))
+        vals.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+
+
+def wcag_contrast_ratio(
+    rgb1: tuple[int, int, int] | list[int],
+    rgb2: tuple[int, int, int] | list[int],
+) -> float:
+    """WCAG 2.1 contrast ratio in [1.0, 21.0]."""
+    l1 = relative_luminance_rgb(rgb1)
+    l2 = relative_luminance_rgb(rgb2)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def ensure_wcag_accent_color(
+    acc_hex: str,
+    bg_rgb: tuple[int, int, int],
+    *,
+    fallback_fg_hex: str,
+    min_ratio: float = 4.5,
+) -> tuple[int, int, int]:
+    """Adjust accent color luminance toward white/black until WCAG contrast vs `bg_rgb` passes."""
+    ar, ag, ab = _hex_rgb(acc_hex)
+    if wcag_contrast_ratio((ar, ag, ab), bg_rgb) >= min_ratio:
+        return (ar, ag, ab)
+    bg_lum = relative_luminance_rgb(bg_rgb)
+    target = (255, 250, 240) if bg_lum < 0.35 else (28, 22, 18)
+    for step in range(1, 11):
+        t = step / 10.0
+        cand = (
+            int(round(ar + (target[0] - ar) * t)),
+            int(round(ag + (target[1] - ag) * t)),
+            int(round(ab + (target[2] - ab) * t)),
+        )
+        if wcag_contrast_ratio(cand, bg_rgb) >= min_ratio:
+            return cand
+    return _hex_rgb(fallback_fg_hex)
+
+
+@lru_cache(maxsize=512)
+def measure_cutout_luminance(img_path_str: str) -> dict[str, float]:
+    """Compute alpha-weighted foreground relative luminance stats for a cutout image."""
+    p = Path(img_path_str)
+    if Image is None or not p.is_file():
+        return {"mean_luma": 0.5, "median_luma": 0.5, "sat_mean": 0.2}
+    try:
+        import numpy as np
+
+        with Image.open(p) as raw:
+            im = raw.convert("RGBA")
+            im.thumbnail((160, 160), Image.Resampling.BILINEAR)
+            arr = np.asarray(im, dtype=np.float32)
+        mask = arr[..., 3] >= 40
+        if not np.any(mask):
+            return {"mean_luma": 0.5, "median_luma": 0.5, "sat_mean": 0.2}
+        px = arr[mask, :3] / 255.0
+        lin = np.where(px <= 0.03928, px / 12.92, ((px + 0.055) / 1.055) ** 2.4)
+        lum = 0.2126 * lin[:, 0] + 0.7152 * lin[:, 1] + 0.0722 * lin[:, 2]
+        cmax = px.max(axis=1)
+        cmin = px.min(axis=1)
+        sat = np.where(cmax > 1e-4, (cmax - cmin) / np.maximum(cmax, 1e-4), 0.0)
+        return {
+            "mean_luma": round(float(lum.mean()), 4),
+            "median_luma": round(float(np.median(lum)), 4),
+            "sat_mean": round(float(sat.mean()), 4),
+        }
+    except Exception:
+        return {"mean_luma": 0.5, "median_luma": 0.5, "sat_mean": 0.2}
+
+
+@lru_cache(maxsize=6)
+def _get_paper_grain_overlay(w: int, h: int, alpha: int = 12) -> Any:
+    """Deterministic fine tactile paper-grain RGBA overlay (zero external files)."""
+    import numpy as np
+
+    rng = np.random.default_rng(20261226)
+    noise = rng.normal(loc=128.0, scale=42.0, size=(h // 2, w // 2)).clip(0, 255).astype(np.uint8)
+    tile = Image.fromarray(noise, mode="L").resize((w, h), Image.Resampling.BILINEAR)
+    # Warm-neutral subtle grain mask.
+    g_arr = np.zeros((h, w, 4), dtype=np.uint8)
+    n_u8 = np.asarray(tile)
+    g_arr[..., 0] = np.clip(n_u8.astype(np.int16) + 8, 0, 255).astype(np.uint8)
+    g_arr[..., 1] = n_u8
+    g_arr[..., 2] = np.clip(n_u8.astype(np.int16) - 10, 0, 255).astype(np.uint8)
+    g_arr[..., 3] = int(max(0, min(32, alpha)))
+    return Image.fromarray(g_arr, mode="RGBA")
+
+
+_CONTRAST_TOPIC_RE = re.compile(
+    r"(?:vs|VS|对比|区别|真假|真相|误区|谣言|哪[个种条]|还是|别再|反常识|红黑榜|二选一|双面| opposite )",
+    re.IGNORECASE,
+)
+_HIGHLIGHT_CUES = (
+    "误区", "真相", "真案", "红线", "禁练", "别拖", "底牌", "反常识", "金标准",
+    "信号", "密码", "禁忌", "死线", "凶手", "假货", "骗局", "关键", "核心", "自吸收",
+    "别硬扛", "别硬抠", "别乱吃", "必看", "警惕", "先查",
+)
+_HIGHLIGHT_NUM_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?\s*(?:mmol/L|mg/dL|mmHg|μmol/L|mmol|厘米|毫米|分钟|小时|天|年|岁|倍|次|种|条|步|级|大|%)|[一二三四五六七八九十两]+\s*(?:条|个|种|步|级|大|年|月))"
+)
+_HIGHLIGHT_QUOTE_RE = re.compile(r"[“《「『]([^”》」』]{2,8})[”》」』]")
+
+
+def distill_mobile_cover_hook(
+    headline: str,
+    subtitle: str,
+    *,
+    max_units: float = 15.0,
+) -> tuple[str, str]:
+    """Condense verbose >16-unit titles into a punchy mobile cover hook, preferring question/exclamation hooks."""
+    hook = _normalize_cjk_spacing(headline)
+    sub = _normalize_cjk_spacing(subtitle)
+    if _display_units(hook) <= max_units:
+        return hook, sub
+    # 1. If a comma/colon/pipe separates a neutral topic prefix from a punchy question/exclamation, promote the question!
+    for m in re.finditer(r"[，,：:｜|]", hook):
+        left = hook[: m.start()].strip(_TRAILING_DANGLING_PUNCT)
+        right = hook[m.end() :].strip(_TRAILING_DANGLING_PUNCT)
+        if left and right and right.endswith(("？", "?", "！", "!")) and 5.5 <= _display_units(right) <= max_units + 1.0:
+            new_sub = sub if (sub and sub != hook and right not in sub) else left
+            return _close_unbalanced_brackets(right), _close_unbalanced_brackets(new_sub)
+    # 2. Otherwise prefer natural clause split (colon, pipe, question, exclamation, comma).
+    best_left = ""
+    best_right = ""
+    for m in re.finditer(r"[？?！!：:｜|，,]", hook):
+        left = hook[: m.start() + (1 if m.group(0) in "？?！!" else 0)].strip(_TRAILING_DANGLING_PUNCT)
+        right = hook[m.end() :].strip(_TRAILING_DANGLING_PUNCT)
+        lu = _display_units(left)
+        ru = _display_units(right)
+        if 5.5 <= lu <= max_units and right:
+            best_left, best_right = left, right
+            break
+        if m.group(0) in "：:｜|" and 5.5 <= ru <= max_units:
+            best_left, best_right = right, left
+            break
+    if best_left:
+        new_sub = sub if (sub and sub != hook and best_left not in sub) else (best_right or sub)
+        return _close_unbalanced_brackets(best_left), _close_unbalanced_brackets(new_sub)
+    return hook, sub
+
+
+def extract_highlight_terms(
+    headline: str,
+    *,
+    explicit_terms: list[str] | None = None,
+    max_terms: int = 2,
+) -> list[str]:
+    """Pick 1-2 salient tokens (numeric thresholds, quoted terms, punchy cues) for accent highlighting."""
+    text = str(headline or "").strip()
+    if not text:
+        return []
+    picks: list[str] = []
+    if explicit_terms:
+        for t in explicit_terms:
+            ts = str(t or "").strip()
+            if ts and ts in text and ts not in picks:
+                picks.append(ts)
+            if len(picks) >= max_terms:
+                return picks
+    for m in _HIGHLIGHT_NUM_RE.finditer(text):
+        tok = m.group(0).strip()
+        if len(tok) >= 2 and tok not in picks and tok != text:
+            picks.append(tok)
+        if len(picks) >= max_terms:
+            return picks
+    for m in _HIGHLIGHT_QUOTE_RE.finditer(text):
+        tok = m.group(1).strip()
+        if 2 <= len(tok) <= 6 and tok not in picks and tok != text:
+            picks.append(tok)
+        if len(picks) >= max_terms:
+            return picks
+    for cue in _HIGHLIGHT_CUES:
+        if cue in text and cue not in picks and cue != text:
+            picks.append(cue)
+        if len(picks) >= max_terms:
+            return picks
+    return picks
+
+
+def _split_line_highlight_spans(line: str, terms: list[str]) -> list[tuple[str, bool]]:
+    """Split a rendered headline line into `(segment, is_highlighted)` spans without dropping chars."""
+    if not line or not terms:
+        return [(line, False)]
+    marks = [False] * len(line)
+    matched_any = False
+    for term in terms:
+        if not term or term == line:
+            continue
+        idx = line.find(term)
+        if idx >= 0:
+            for i in range(idx, min(len(line), idx + len(term))):
+                marks[i] = True
+            matched_any = True
+    if not matched_any:
+        return [(line, False)]
+    spans: list[tuple[str, bool]] = []
+    cur_flag = marks[0]
+    start = 0
+    for i in range(1, len(line)):
+        if marks[i] != cur_flag:
+            spans.append((line[start:i], cur_flag))
+            start = i
+            cur_flag = marks[i]
+    spans.append((line[start:], cur_flag))
+    return spans
+
+
+def _draw_rich_headline_line(
+    draw: Any,
+    text_x: int,
+    cur_y: int,
+    line: str,
+    font: Any,
+    fg_rgba: tuple[int, int, int, int],
+    acc_rgba: tuple[int, int, int, int],
+    highlight_terms: list[str],
+    *,
+    is_dark: bool,
+    shadow_alpha: int = 128,
+    underline_highlight: bool = False,
+) -> tuple[int, int, int, int]:
+    """Render headline line with optional WCAG-checked inline keyword accent color & underline."""
+    spans = _split_line_highlight_spans(line, highlight_terms)
+    full_w, full_h, full_bb = _text_size(draw, line, font)
+    if len(spans) == 1 and not spans[0][1]:
+        if is_dark and shadow_alpha > 0:
+            draw.text((text_x - full_bb[0] + 2, cur_y - full_bb[1] + 3), line, font=font, fill=(0, 0, 0, shadow_alpha))
+        draw.text((text_x - full_bb[0], cur_y - full_bb[1]), line, font=font, fill=fg_rgba)
+        return (text_x, cur_y, text_x + full_w, cur_y + full_h)
+
+    # Compute baseline-aligned x-offsets using prefix advance width (preserves kerning cleanly).
+    origin_x = text_x - full_bb[0]
+    origin_y = cur_y - full_bb[1]
+    prefix = ""
+    for seg, is_hi in spans:
+        if prefix:
+            adv = int(round(draw.textlength(prefix, font=font)))
+        else:
+            adv = 0
+        seg_x = origin_x + adv
+        if is_dark and shadow_alpha > 0:
+            draw.text((seg_x + 2, origin_y + 3), seg, font=font, fill=(0, 0, 0, shadow_alpha))
+        draw.text((seg_x, origin_y), seg, font=font, fill=(acc_rgba if is_hi else fg_rgba))
+        if is_hi and underline_highlight:
+            seg_adv = int(round(draw.textlength(seg, font=font)))
+            uy = cur_y + full_h + 4
+            draw.rounded_rectangle((seg_x + full_bb[0], uy, seg_x + full_bb[0] + seg_adv, uy + 5), radius=2, fill=acc_rgba)
+        prefix += seg
+    return (text_x, cur_y, text_x + full_w, cur_y + full_h)
+
+
+def _sample_region_median_rgb(canvas: Any, box: tuple[int, int, int, int]) -> tuple[int, int, int]:
+    """Sample median RGB of a background canvas box (before text is drawn) for exact WCAG check."""
+    w, h = canvas.size
+    x0 = max(0, min(w - 1, int(box[0])))
+    y0 = max(0, min(h - 1, int(box[1])))
+    x1 = max(x0 + 1, min(w, int(box[2])))
+    y1 = max(y0 + 1, min(h, int(box[3])))
+    import numpy as np
+
+    patch = np.asarray(canvas.crop((x0, y0, x1, y1)).convert("RGB"), dtype=np.float32)
+    med = np.median(patch.reshape(-1, 3), axis=0)
+    return (int(round(med[0])), int(round(med[1])), int(round(med[2])))
+
+
+def score_candidate_with_priors(
+    priors: dict[str, Any] | None,
+    *,
+    template_family: str,
+    layout_mode: int,
+    is_dark: bool,
+    palette_index: int,
+    headline_units: float,
+) -> float:
+    """Compute bounded [-0.25, +0.25] bandit reward bonus from offline CTR priors (zero external deps)."""
+    if not isinstance(priors, dict) or not priors:
+        return 0.0
+    buckets = priors.get("buckets") if isinstance(priors.get("buckets"), dict) else {}
+    if not buckets:
+        return 0.0
+    hl_bucket = "short_<=12" if headline_units <= 12.0 else ("mid_13_18" if headline_units <= 18.0 else "long_>18")
+    pol_key = "dark" if is_dark else "light"
+    total = 0.0
+    parts: list[tuple[str, str, float]] = [
+        ("template_family", template_family, 0.40),
+        ("polarity", pol_key, 0.25),
+        ("layout_mode", f"lm{layout_mode}", 0.15),
+        ("palette_id", f"pal{palette_index}", 0.10),
+        ("headline_len", hl_bucket, 0.10),
+    ]
+    for group_k, val_k, w in parts:
+        grp = buckets.get(group_k)
+        if not isinstance(grp, dict):
+            continue
+        row = grp.get(val_k)
+        if isinstance(row, dict):
+            total += w * float(row.get("bonus") or 0.0)
+        elif grp.get("_unseen_ucb") is not None:
+            total += w * float(grp["_unseen_ucb"])
+    return max(-0.25, min(0.25, round(total, 4)))
 
 
 def _display_units(s: str) -> float:
@@ -500,8 +829,12 @@ def split_chinese_two_lines_smart(hook: str) -> list[str]:
         for tok in BREAK_BEFORE_TOKENS:
             if text[cut:].startswith(tok):
                 score += 9.0
-        if text[cut - 1] in BREAK_AFTER_CHARS:
+        if text[cut - 1] in "与和及或":
+            score -= 5.5
+        elif text[cut - 1] in BREAK_AFTER_CHARS:
             score += 6.5
+        if text[cut : cut + 1] in "与和及或" and len(text[cut:]) >= 3:
+            score += 3.0
         if score > best_score:
             best_score = score
             best_cut = cut
@@ -568,6 +901,8 @@ def _wrap_text_lines_balanced(
                 score -= 28.0
             if remaining[cut - 1] in "，、：:；;！？!?｜| ":
                 score += 10.0
+            elif remaining[cut - 1] in "与和及或":
+                score -= 5.5
             elif remaining[cut - 1] in BREAK_AFTER_CHARS:
                 score += 4.5
             for tok in BREAK_BEFORE_TOKENS:
@@ -588,16 +923,30 @@ def _wrap_text_lines_balanced(
 
 
 def wrap_subtitle_lossless(draw: Any, sub_raw: str, font: Any, max_w: int) -> list[str]:
-    """Wrap cover subtitle cleanly across lines without ever truncating or dropping characters."""
+    """Wrap cover subtitle cleanly across lines without dropping characters or leaving short orphan tails."""
     text = _normalize_cjk_spacing(sub_raw)
     if not text:
         return []
     if _text_size(draw, text, font)[0] <= max_w:
         return [text]
+
+    # 1. Word-boundary balanced 2-line wrap (100% character conservation incl. commas).
+    bal_lines, bal_ok = _wrap_text_lines_balanced(draw, text, font, max_w, max_lines=2)
+    if bal_ok and len(bal_lines) == 2 and _display_units(bal_lines[-1]) >= 4.0:
+        return bal_lines
+
+    # 2. Smart semantic 2-line split (tolerate stripped soft break punctuation in conservation check).
     lines = [ln.strip() for ln in split_chinese_two_lines_smart(text) if ln.strip()]
-    conserved = "".join(lines[:2]).replace(" ", "") == text.replace(" ", "")
-    if lines and conserved and all(_text_size(draw, ln, font)[0] <= max_w for ln in lines[:2]):
-        return lines[:2]
+    soft_norm = lambda s: re.sub(r"[，、：:｜|\s]+", "", s)
+    if (
+        len(lines) == 2
+        and soft_norm("".join(lines)) == soft_norm(text)
+        and _display_units(lines[-1]) >= 4.0
+        and all(_text_size(draw, ln, font)[0] <= max_w for ln in lines)
+    ):
+        return lines
+
+    # 3. Char-by-char wrap fallback with orphan-tail rebalancer (prevents 1-3 char orphan last lines).
     out: list[str] = []
     cur = ""
     for ch in text:
@@ -613,6 +962,23 @@ def wrap_subtitle_lossless(draw: Any, sub_raw: str, font: Any, max_w: int) -> li
             cur = cand
     if cur.strip():
         out.append(cur.strip())
+    if len(out) >= 2 and _display_units(out[-1]) <= 3.5 and len(out[-2]) >= 8:
+        prev_ln = out[-2]
+        tail_ln = out[-1]
+        best_shift = 0
+        for shift in (4, 3, 5, 2, 6):
+            cut = len(prev_ln) - shift
+            if cut < 4:
+                continue
+            if _violates_word_or_quote_boundary(prev_ln, cut):
+                continue
+            cand_tail = prev_ln[cut:] + tail_ln
+            if _text_size(draw, cand_tail, font)[0] <= max_w:
+                best_shift = shift
+                break
+        if best_shift > 0:
+            out[-2] = prev_ln[: len(prev_ln) - best_shift].rstrip()
+            out[-1] = prev_ln[len(prev_ln) - best_shift :] + tail_ln
     return out
 
 
@@ -913,6 +1279,11 @@ def _verify_layout_bounds(
     divider_coord: tuple[str, int] | None,
     rendered_lines: list[str],
     is_horizontal: bool,
+    bg_snapshot: Any = None,
+    text_fg_colors: dict[str, tuple[int, int, int]] | None = None,
+    head_font_size: int = 64,
+    fg_bg_luma_delta: float | None = None,
+    enforce_wcag: bool = True,
 ) -> dict[str, Any]:
     issues: list[str] = []
     sx0, sy0, sx1, sy1 = text_safe_zone
@@ -958,8 +1329,6 @@ def _verify_layout_bounds(
                 issues.append(f"{name}_overlaps_sticker:{tb}_vs_{st_b}")
 
     # Quote balance and dangling punctuation check across rendered text.
-    # Allow mid-wrap commas on non-final lines (e.g., "Same LDL 3.1 mmol/L," / "two different risks"),
-    # while rejecting dangling colons/commas on the pill, final headline line, and final subtitle line.
     pill_text = rendered_lines[0] if rendered_lines else ""
     head_lines = rendered_lines[1 : 1 + len(head_boxes)]
     sub_lines = rendered_lines[1 + len(head_boxes) : 1 + len(head_boxes) + len(sub_boxes)]
@@ -981,6 +1350,39 @@ def _verify_layout_bounds(
     if _unbalanced_brackets(joined_sub):
         issues.append(f"unbalanced_sub_brackets:{joined_sub}")
 
+    # WCAG 2.1 contrast measurements against pre-text canvas background snapshot.
+    wcag_details: dict[str, float] = {}
+    wcag_min_ratio: float | None = None
+    if bg_snapshot is not None and isinstance(text_fg_colors, dict):
+        if "pill_fg" in text_fg_colors and "pill_bg" in text_fg_colors:
+            wcag_details["pill"] = round(wcag_contrast_ratio(text_fg_colors["pill_fg"], text_fg_colors["pill_bg"]), 2)
+        if head_boxes and "head_fg" in text_fg_colors:
+            ratios = [
+                wcag_contrast_ratio(text_fg_colors["head_fg"], _sample_region_median_rgb(bg_snapshot, hb))
+                for hb in head_boxes
+            ]
+            wcag_details["head"] = round(min(ratios), 2)
+        if sub_boxes and "sub_fg" in text_fg_colors:
+            ratios = [
+                wcag_contrast_ratio(text_fg_colors["sub_fg"], _sample_region_median_rgb(bg_snapshot, sb))
+                for sb in sub_boxes
+            ]
+            wcag_details["sub"] = round(min(ratios), 2)
+        if "sig_fg" in text_fg_colors:
+            wcag_details["sig"] = round(
+                wcag_contrast_ratio(text_fg_colors["sig_fg"], _sample_region_median_rgb(bg_snapshot, sig_box)), 2
+            )
+        if wcag_details:
+            wcag_min_ratio = min(wcag_details.values())
+            if enforce_wcag:
+                head_min_req = 3.5 if head_font_size >= 64 else 4.5
+                if wcag_details.get("head", 21.0) < head_min_req:
+                    issues.append(f"wcag_head_low:{wcag_details['head']}<{head_min_req}")
+                if wcag_details.get("pill", 21.0) < 4.0:
+                    issues.append(f"wcag_pill_low:{wcag_details['pill']}<4.0")
+                if wcag_details.get("sub", 21.0) < 4.0:
+                    issues.append(f"wcag_sub_low:{wcag_details['sub']}<4.0")
+
     return {
         "ok": len(issues) == 0,
         "issues": issues,
@@ -990,7 +1392,505 @@ def _verify_layout_bounds(
         "sub_boxes": [list(b) for b in sub_boxes],
         "sig_box": list(sig_box),
         "sticker_boxes": [list(b) for b in sticker_boxes],
+        "head_font_size": int(head_font_size),
+        "wcag_min_ratio": wcag_min_ratio,
+        "wcag_details": wcag_details,
+        "fg_bg_luma_delta": round(fg_bg_luma_delta, 4) if fg_bg_luma_delta is not None else None,
     }
+
+
+def _render_heterogeneous_canvas(
+    *,
+    lm: int,
+    palette: tuple[str, str, str, str, str, str, str, bool],
+    sig: str,
+    s_short: str,
+    ep_badge: str,
+    hook_raw: str,
+    sub_clean: str,
+    valid_cutouts: list[Path],
+    sticker_cache: dict[tuple[str, int], Any] | None,
+    video_frame_path: Path | None,
+    highlight_terms: list[str],
+    cutout_luma: float | None,
+    paper_grain: bool,
+) -> tuple[Any, list[str], list[str], str, dict[str, Any]]:
+    """Render P1 heterogeneous unframed templates: lm=6 cinema_fullbleed, lm=7 duel_split, lm=8 editorial_bold."""
+    from PIL import ImageOps
+
+    W, H = COVER_WIDTH, COVER_HEIGHT
+    bg_hex, card_hex, acc_hex, fg_hex, sub_hex, pill_bg_hex, pill_fg_hex, is_dark = palette
+
+    def _get_sticker(p: Path, max_box: int) -> Any:
+        key = (str(p), max_box)
+        if sticker_cache is not None and key in sticker_cache:
+            return sticker_cache[key]
+        st = prepare_diecut_sticker(p, max_box)
+        if sticker_cache is not None:
+            sticker_cache[key] = st
+        return st
+
+    def _adaptive_mount_hex(default_hex: str, alt_hex: str) -> str:
+        if cutout_luma is None:
+            return default_hex
+        dl = abs(cutout_luma - relative_luminance_rgb(_hex_rgb(default_hex)))
+        al = abs(cutout_luma - relative_luminance_rgb(_hex_rgb(alt_hex)))
+        return alt_hex if (dl < 0.24 and al >= dl + 0.14) else default_hex
+
+    sticker_boxes: list[tuple[int, int, int, int]] = []
+    fg_bg_luma_delta: float | None = None
+    divider_coord: tuple[str, int] | None = None
+    has_sub = bool(sub_clean and sub_clean != hook_raw)
+    pill_text = f"{s_short} · {ep_badge}"
+    eff_head_fg = _hex_rgb(fg_hex)
+    eff_sub_fg = _hex_rgb(sub_hex)
+    eff_sig_fg = _hex_rgb(acc_hex if is_dark else sub_hex)
+    eff_pill_bg = _hex_rgb(pill_bg_hex)
+    eff_pill_fg = _hex_rgb(pill_fg_hex)
+    eff_is_dark = is_dark
+    underline_hi = True
+
+    if lm == 6:
+        # 6: Cinema Full-Bleed (real video stage frame OR dramatic radial-lit gallery hero, ZERO museum frame)
+        has_vframe = video_frame_path is not None and Path(video_frame_path).is_file()
+        eff_is_dark = True
+        eff_head_fg = (255, 252, 245)
+        eff_sub_fg = (224, 230, 236)
+        eff_sig_fg = (232, 200, 130)
+        eff_pill_bg = (232, 193, 112)
+        eff_pill_fg = (18, 22, 28)
+
+        if has_vframe:
+            with Image.open(Path(video_frame_path)) as vraw:
+                base = ImageOps.fit(vraw.convert("RGB"), (W, H), method=Image.Resampling.LANCZOS).convert("RGBA")
+            # Directional cinema scrim: rich dark ramp reaching >=82% opacity by headline zone (y>=550)
+            # so even bright parchment stage frames guarantee WCAG >= 8:1 while top stage stays vivid.
+            scrim = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            sd = ImageDraw.Draw(scrim, "RGBA")
+            ramp_start = int(H * 0.34)
+            ramp_solid = int(H * 0.52)
+            for y in range(ramp_start, H, 2):
+                if y <= ramp_solid:
+                    t = max(0.0, (y - ramp_start) / float(max(1, ramp_solid - ramp_start)))
+                    alp = int(min(218, (t ** 0.85) * 218))
+                else:
+                    t2 = max(0.0, (y - ramp_solid) / float(max(1, H - ramp_solid)))
+                    alp = int(min(248, 218 + t2 * 30))
+                sd.line([(0, y), (W, y)], fill=(12, 16, 24, alp), width=2)
+            for y in range(0, 175, 2):
+                t_top = max(0.0, 1.0 - y / 175.0)
+                alp = int(178 * (t_top ** 1.15))
+                sd.line([(0, y), (W, y)], fill=(10, 14, 22, alp), width=2)
+            base = Image.alpha_composite(base, scrim)
+            fg_bg_luma_delta = 0.42
+            text_safe_zone = (72, 520, W - 72, H - 52)
+            text_x, max_text_w = 82, W - 164
+            pill_y = 66
+            sig_xy = (W - 82, H - 96)
+            head_start_y_fixed = 576
+            max_head_lines = 2
+            max_sub_lines = 1
+            head_start_sz = 90
+            sub_start_sz = 34
+            head_serif = True
+            is_horizontal = True
+            acc_bar_col = ensure_wcag_accent_color(acc_hex, (14, 18, 26), fallback_fg_hex="#F2D194", min_ratio=4.8)
+            pill_is_minimal = True
+        else:
+            # Radial-lit full-bleed dark gallery poster (zero rounded frame / zero corner brackets).
+            dark_bg = bg_hex if is_dark else "#162632"
+            dark_rgb = _hex_rgb(dark_bg)
+            base = Image.new("RGBA", (W, H), (*dark_rgb, 255))
+            if paper_grain:
+                base = Image.alpha_composite(base, _get_paper_grain_overlay(W, H, alpha=11))
+            glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            gd = ImageDraw.Draw(glow, "RGBA")
+            gr, gg, gb = _hex_rgb(acc_hex if is_dark else "#E8C170")
+            hero_cx, hero_cy = 1096, 510
+            for r_step in range(470, 60, -18):
+                frac = 1.0 - r_step / 470.0
+                gd.ellipse(
+                    (hero_cx - r_step, hero_cy - r_step, hero_cx + r_step, hero_cy + r_step),
+                    fill=(gr, gg, gb, int(10 + 38 * frac)),
+                )
+            base = Image.alpha_composite(base, glow)
+            # Subtle sweeping diagonal dark wash on left for clean text legibility.
+            wash = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            wd = ImageDraw.Draw(wash, "RGBA")
+            for x in range(0, 880, 4):
+                alp = int(96 * (1.0 - x / 880.0) ** 1.3)
+                wd.line([(x, 0), (x, H)], fill=(8, 12, 18, alp), width=4)
+            base = Image.alpha_composite(base, wash)
+            if valid_cutouts:
+                main_st = _fit_sticker_to_zone(_get_sticker(valid_cutouts[0], 560), 580, 820)
+                mx = max(800, min(W - 44 - main_st.width, hero_cx - main_st.width // 2))
+                my = max(72, min(H - 72 - main_st.height, hero_cy - main_st.height // 2))
+                base.alpha_composite(main_st, (mx, my))
+                sticker_boxes.append(_visible_sticker_bbox_on_canvas(main_st, mx, my))
+                if cutout_luma is not None:
+                    fg_bg_luma_delta = abs(cutout_luma - relative_luminance_rgb(dark_rgb))
+            text_safe_zone = (72, 68, 774, H - 68)
+            text_x, max_text_w = 82, 676
+            pill_y = 148
+            sig_xy = (82, H - 108)
+            head_start_y_fixed = None
+            max_head_lines = 3 if _display_units(hook_raw) > 15.0 else 2
+            max_sub_lines = 2
+            head_start_sz = 84
+            sub_start_sz = 32
+            head_serif = True
+            is_horizontal = False
+            acc_bar_col = ensure_wcag_accent_color(acc_hex, dark_rgb, fallback_fg_hex="#F2D194", min_ratio=4.8)
+            pill_is_minimal = True
+            divider_coord = ("x", 786)
+
+    elif lm == 7:
+        # 7: Full-Bleed Contrast Duel Split (54% editorial panel + 46% contrasting showcase field; honors light/dark!)
+        split_x = 768
+        left_hex = bg_hex
+        right_default = "#F4ECE0" if is_dark else "#1A2E38"
+        right_alt = "#1C2F39" if relative_luminance_rgb(_hex_rgb(right_default)) > 0.45 else "#F4ECE0"
+        right_hex = _adaptive_mount_hex(right_default, right_alt)
+        left_rgb = _hex_rgb(left_hex)
+        right_rgb = _hex_rgb(right_hex)
+        eff_is_dark = is_dark
+        eff_head_fg = (255, 252, 245) if is_dark else (24, 28, 34)
+        eff_sub_fg = (218, 228, 232) if is_dark else (68, 74, 80)
+        eff_sig_fg = ensure_wcag_accent_color(acc_hex, left_rgb, fallback_fg_hex="#E8C170" if is_dark else "#6B2A1E", min_ratio=4.6)
+        eff_pill_bg = _hex_rgb(acc_hex)
+        eff_pill_fg = (20, 24, 30) if relative_luminance_rgb(eff_pill_bg) > 0.30 else (255, 250, 242)
+
+        base = Image.new("RGBA", (W, H), (*left_rgb, 255))
+        draw_bg = ImageDraw.Draw(base, "RGBA")
+        draw_bg.rectangle((split_x, 0, W, H), fill=(*right_rgb, 255))
+        if paper_grain:
+            base = Image.alpha_composite(base, _get_paper_grain_overlay(W, H, alpha=11))
+        draw_bg = ImageDraw.Draw(base, "RGBA")
+        right_is_light = relative_luminance_rgb(right_rgb) > 0.45
+        grid_col = (118, 98, 72, 24) if right_is_light else (232, 210, 165, 22)
+        _draw_archival_grid(draw_bg, (split_x + 12, 16, W - 16, H - 16), grid_col, step=56, margin=20)
+        # Subtle contrasting circle halo behind hero cutout(s).
+        acc_bar_col = ensure_wcag_accent_color(acc_hex, left_rgb, fallback_fg_hex="#E8C170", min_ratio=4.8)
+        draw_bg.rectangle((split_x - 3, 0, split_x + 3, H), fill=(*acc_bar_col, 245))
+        if cutout_luma is not None:
+            fg_bg_luma_delta = abs(cutout_luma - relative_luminance_rgb(right_rgb))
+
+        if valid_cutouts:
+            if len(valid_cutouts) >= 2:
+                # Dual stacked exhibit comparison on right field.
+                st1 = _fit_sticker_to_zone(_get_sticker(valid_cutouts[0], 390), W - split_x - 96, 405)
+                st2 = _fit_sticker_to_zone(_get_sticker(valid_cutouts[1], 360), W - split_x - 96, 395)
+                cx = split_x + (W - split_x) // 2
+                mx1 = max(split_x + 32, min(W - 32 - st1.width, cx - st1.width // 2))
+                my1 = max(56, 286 - st1.height // 2)
+                mx2 = max(split_x + 32, min(W - 32 - st2.width, cx - st2.width // 2))
+                my2 = min(H - 56 - st2.height, 772 - st2.height // 2)
+                # Subtle horizontal separator with small VS badge.
+                mid_div_y = 532
+                div_line_col = (120, 96, 72, 120) if right_is_light else (232, 200, 130, 120)
+                draw_bg.line([(split_x + 56, mid_div_y), (W - 56, mid_div_y)], fill=div_line_col, width=2)
+                base.alpha_composite(st1, (mx1, my1))
+                sticker_boxes.append(_visible_sticker_bbox_on_canvas(st1, mx1, my1))
+                base.alpha_composite(st2, (mx2, my2))
+                sticker_boxes.append(_visible_sticker_bbox_on_canvas(st2, mx2, my2))
+                badge_d = ImageDraw.Draw(base, "RGBA")
+                vs_lbl = "对比"
+                f_vs = _load_font(22, serif=False, weight="bold")
+                vw, vh, vb = _text_size(badge_d, vs_lbl, f_vs)
+                badge_d.rounded_rectangle((cx - vw // 2 - 18, mid_div_y - 19, cx + vw // 2 + 18, mid_div_y + 19), radius=19, fill=(*left_rgb, 248), outline=(*acc_bar_col, 230), width=2)
+                badge_d.text((cx - vw // 2 - vb[0], mid_div_y - vh // 2 - vb[1]), vs_lbl, font=f_vs, fill=(255, 250, 240, 255))
+            else:
+                cx, cy = split_x + (W - split_x) // 2, H // 2
+                halo_col = (*acc_bar_col, 42) if right_is_light else (244, 236, 220, 32)
+                draw_bg.ellipse((cx - 244, cy - 244, cx + 244, cy + 244), fill=halo_col, outline=(*acc_bar_col, 140), width=2)
+                st1 = _fit_sticker_to_zone(_get_sticker(valid_cutouts[0], 500), W - split_x - 84, H - 140)
+                mx = max(split_x + 32, min(W - 32 - st1.width, cx - st1.width // 2))
+                my = max(64, min(H - 64 - st1.height, cy - st1.height // 2))
+                base.alpha_composite(st1, (mx, my))
+                sticker_boxes.append(_visible_sticker_bbox_on_canvas(st1, mx, my))
+
+        text_safe_zone = (68, 72, split_x - 36, H - 72)
+        text_x, max_text_w = 78, split_x - 128
+        pill_y = 148
+        sig_xy = (78, H - 110)
+        head_start_y_fixed = None
+        max_head_lines = 3 if _display_units(hook_raw) > 15.0 else 2
+        max_sub_lines = 2
+        head_start_sz = 82
+        sub_start_sz = 31
+        head_serif = False
+        is_horizontal = False
+        pill_is_minimal = False
+        divider_coord = ("x", split_x)
+
+    else:
+        # 8: Unframed Editorial Bold (Monocle/Economist-inspired giant typography poster for 360px feed)
+        default_bg = bg_hex
+        alt_bg = "#F5EFE3" if is_dark else "#182834"
+        if cutout_luma is not None:
+            dl = abs(cutout_luma - relative_luminance_rgb(_hex_rgb(default_bg)))
+            al = abs(cutout_luma - relative_luminance_rgb(_hex_rgb(alt_bg)))
+            if dl < 0.24 and al >= dl + 0.14:
+                eff_bg_hex = alt_bg
+                eff_is_dark = not is_dark
+            else:
+                eff_bg_hex = default_bg
+                eff_is_dark = is_dark
+        else:
+            eff_bg_hex = default_bg
+            eff_is_dark = is_dark
+
+        bg_rgb = _hex_rgb(eff_bg_hex)
+        eff_head_fg = (250, 246, 238) if eff_is_dark else (24, 28, 34)
+        eff_sub_fg = (206, 218, 226) if eff_is_dark else (68, 74, 80)
+        acc_bar_col = ensure_wcag_accent_color(acc_hex, bg_rgb, fallback_fg_hex="#E8C170" if eff_is_dark else "#8B2F1B", min_ratio=4.6)
+        eff_sig_fg = acc_bar_col if eff_is_dark else eff_sub_fg
+        eff_pill_bg = bg_rgb
+        eff_pill_fg = eff_head_fg
+
+        base = Image.new("RGBA", (W, H), (*bg_rgb, 255))
+        if paper_grain:
+            base = Image.alpha_composite(base, _get_paper_grain_overlay(W, H, alpha=13))
+        draw_bg = ImageDraw.Draw(base, "RGBA")
+        # Crisp masthead rule (zero rounded frame, zero corner brackets!).
+        draw_bg.rectangle((0, 0, W, 14), fill=(*acc_bar_col, 255))
+        draw_bg.line([(76, 128), (W - 76, 128)], fill=(*acc_bar_col, 190), width=2)
+        draw_bg.line([(76, H - 120), (W - 76, H - 120)], fill=(*eff_head_fg, 44), width=1)
+
+        # Unboxed large hero cutout resting cleanly in bottom-right zone with subtle ambient disc.
+        if valid_cutouts:
+            disc_cx, disc_cy = 1096, 650
+            disc_col = (*acc_bar_col, 32 if eff_is_dark else 26)
+            draw_bg.ellipse((disc_cx - 250, disc_cy - 250, disc_cx + 250, disc_cy + 250), fill=disc_col)
+            st1 = _fit_sticker_to_zone(_get_sticker(valid_cutouts[0], 500), 540, 560)
+            mx = max(810, min(W - 64 - st1.width, disc_cx - st1.width // 2))
+            my = max(210, min(H - 134 - st1.height, disc_cy - st1.height // 2))
+            base.alpha_composite(st1, (mx, my))
+            sticker_boxes.append(_visible_sticker_bbox_on_canvas(st1, mx, my))
+            if cutout_luma is not None:
+                fg_bg_luma_delta = abs(cutout_luma - relative_luminance_rgb(bg_rgb))
+
+        text_safe_zone = (64, 48, 796, H - 48)
+        text_x, max_text_w = 78, 706
+        pill_y = 64
+        sig_xy = (78, H - 96)
+        head_start_y_fixed = 198
+        max_head_lines = 3 if _display_units(hook_raw) > 14.0 else 2
+        max_sub_lines = 2
+        head_start_sz = 92
+        sub_start_sz = 33
+        head_serif = True
+        is_horizontal = False
+        pill_is_minimal = True
+        divider_coord = None
+
+    # Take pre-text background snapshot for exact WCAG verification!
+    bg_snapshot = base.convert("RGB")
+    draw = ImageDraw.Draw(base, "RGBA")
+
+    # 1. Signature
+    sig_sz = 25
+    f_sig = _load_font(sig_sz, serif=False, weight="medium")
+    sig_w, sig_h, sig_bb = _text_size(draw, sig, f_sig)
+    while sig_sz > 18 and sig_w > 540:
+        sig_sz -= 2
+        f_sig = _load_font(sig_sz, serif=False, weight="medium")
+        sig_w, sig_h, sig_bb = _text_size(draw, sig, f_sig)
+    sig_x = (sig_xy[0] - sig_w) if (lm == 6 and is_horizontal) else sig_xy[0]
+    sig_y = sig_xy[1]
+    draw.text((sig_x - sig_bb[0], sig_y - sig_bb[1]), sig, font=f_sig, fill=(*eff_sig_fg, 240))
+    sig_box = (sig_x, sig_y, sig_x + sig_w, sig_y + sig_h)
+
+    # 2. Top masthead badge / editorial pill
+    if lm == 8:
+        # Unboxed Monocle masthead: series_short on left, EP badge on right (below masthead bar).
+        pill_sz = 30
+        f_pill = _load_font(pill_sz, serif=False, weight="bold")
+        pw_txt, ph_txt, pb = _text_size(draw, s_short, f_pill)
+        while pw_txt > 520 and pill_sz > 22:
+            pill_sz -= 2
+            f_pill = _load_font(pill_sz, serif=False, weight="bold")
+            pw_txt, ph_txt, pb = _text_size(draw, s_short, f_pill)
+        draw.text((text_x - pb[0], pill_y - pb[1]), s_short, font=f_pill, fill=(*acc_bar_col, 255))
+        pill_box = (text_x, pill_y, text_x + pw_txt, pill_y + ph_txt)
+        # Right-side episode stamp outside text_safe_zone? Draw cleanly inside top-right masthead margin.
+        f_ep = _load_font(28, serif=False, weight="bold")
+        ew, eh, eb = _text_size(draw, ep_badge, f_ep)
+        draw.text((W - 78 - ew - eb[0], pill_y + 2 - eb[1]), ep_badge, font=f_ep, fill=(*eff_head_fg, 232))
+        pill_text = f"{s_short} · {ep_badge}"
+    elif pill_is_minimal:
+        pill_sz = 28
+        f_pill = _load_font(pill_sz, serif=False, weight="bold")
+        pw_txt, ph_txt, pb = _text_size(draw, pill_text, f_pill)
+        while (pw_txt + 36) > max_text_w and pill_sz > 20:
+            pill_sz -= 2
+            f_pill = _load_font(pill_sz, serif=False, weight="bold")
+            pw_txt, ph_txt, pb = _text_size(draw, pill_text, f_pill)
+        if lm == 6 and is_horizontal:
+            # Translucent dark backing plate over video frames so minimal badge always stays razor-sharp.
+            pill_box = (text_x, pill_y, text_x + pw_txt + 36, pill_y + ph_txt + 16)
+            draw.rounded_rectangle(pill_box, radius=10, fill=(10, 14, 22, 198))
+            draw.rounded_rectangle((text_x + 10, pill_y + 8, text_x + 16, pill_y + ph_txt + 8), radius=3, fill=(*acc_bar_col, 255))
+            draw.text((text_x + 26 - pb[0], pill_y + 8 - pb[1]), pill_text, font=f_pill, fill=(255, 252, 245, 255))
+            eff_pill_fg = (255, 252, 245)
+            eff_pill_bg = (14, 18, 26)
+        else:
+            draw.rounded_rectangle((text_x, pill_y + 2, text_x + 8, pill_y + ph_txt + 2), radius=3, fill=(*acc_bar_col, 255))
+            draw.text((text_x + 20 - pb[0], pill_y - pb[1]), pill_text, font=f_pill, fill=(*eff_head_fg, 245))
+            pill_box = (text_x, pill_y, text_x + 20 + pw_txt, pill_y + ph_txt + 4)
+            eff_pill_fg = eff_head_fg
+            eff_pill_bg = _sample_region_median_rgb(bg_snapshot, pill_box)
+    else:
+        pill_sz = 28
+        f_pill = _load_font(pill_sz, serif=False, weight="bold")
+        pw_txt, ph_txt, pb = _text_size(draw, pill_text, f_pill)
+        pad_x, pad_y = 22, 10
+        while (pw_txt + pad_x * 2) > max_text_w and pill_sz > 20:
+            pill_sz -= 2
+            f_pill = _load_font(pill_sz, serif=False, weight="bold")
+            pw_txt, ph_txt, pb = _text_size(draw, pill_text, f_pill)
+        pw, ph = pw_txt + pad_x * 2, ph_txt + pad_y * 2
+        pill_box = (text_x, pill_y, text_x + pw, pill_y + ph)
+        draw.rounded_rectangle(pill_box, radius=10, fill=(*eff_pill_bg, 255))
+        draw.text((text_x + pad_x - pb[0], pill_y + pad_y - pb[1]), pill_text, font=f_pill, fill=(*eff_pill_fg, 255))
+
+    # 3. Headline + subtitle fit (preferring >=48px readable mobile headline floor!)
+    head_start_y = head_start_y_fixed if head_start_y_fixed is not None else (pill_box[3] + 44)
+    bottom_limit_y = (H - 86) if (lm == 6 and is_horizontal) else (sig_y - 34)
+    if lm == 8:
+        bottom_limit_y = H - 150
+    avail_h = max(140, bottom_limit_y - head_start_y)
+
+    best_layout: tuple[Any, list[str], int, Any, list[str], int] | None = None
+    # On lm=6 cinema fullbleed with video frame, keep 1 concise subtitle line max and big headline.
+    for allow_drop_sub in (False, True):
+        use_sub = has_sub and (not allow_drop_sub)
+        for h_sz in range(head_start_sz, 39, -3):
+            f_head = _load_font(h_sz, serif=head_serif, weight="bold")
+            h_lines, h_ok = _wrap_text_lines_balanced(
+                draw,
+                hook_raw,
+                f_head,
+                max_text_w,
+                max_lines=max_head_lines,
+                prefer_single=(lm == 6 and is_horizontal and _display_units(hook_raw) <= 16.0),
+            )
+            if not h_ok:
+                continue
+            h_step = int(h_sz * (1.24 if is_horizontal else 1.28))
+            h_total = len(h_lines) * h_step
+            if not use_sub:
+                if h_total <= avail_h:
+                    best_layout = (f_head, h_lines, h_sz, None, [], 0)
+                    break
+                continue
+            accent_gap = 28 if is_horizontal else 40
+            for s_sz in range(sub_start_sz, 23, -2):
+                f_sub = _load_font(s_sz, serif=False, weight="medium")
+                s_lines, s_ok = _wrap_text_lines_balanced(
+                    draw,
+                    sub_clean,
+                    f_sub,
+                    (max_text_w - 580) if (lm == 6 and is_horizontal) else max_text_w,
+                    max_lines=max_sub_lines,
+                    prefer_single=is_horizontal,
+                )
+                if not s_ok:
+                    continue
+                s_step = int(s_sz * 1.42)
+                if h_total + accent_gap + len(s_lines) * s_step <= avail_h:
+                    best_layout = (f_head, h_lines, h_sz, f_sub, s_lines, s_sz)
+                    break
+            if best_layout is not None:
+                break
+        if best_layout is not None:
+            break
+
+    if best_layout is None:
+        # Final fallback with graceful clause ellipsis on subtitle.
+        for h_sz in range(60, 31, -3):
+            f_head = _load_font(h_sz, serif=head_serif, weight="bold")
+            h_lines, h_ok = _wrap_text_lines_balanced(draw, hook_raw, f_head, max_text_w, max_lines=max_head_lines)
+            if not h_ok:
+                continue
+            h_step = int(h_sz * 1.26)
+            h_total = len(h_lines) * h_step
+            sub_w_lim = (max_text_w - 580) if (lm == 6 and is_horizontal) else max_text_w
+            f_sub = _load_font(25, serif=False, weight="medium")
+            s_lines = _graceful_clause_ellipsis(draw, sub_clean, f_sub, sub_w_lim, max_sub_lines) if has_sub else []
+            s_total = len(s_lines) * 36
+            if h_total + (28 if s_lines else 0) + s_total <= avail_h:
+                best_layout = (f_head, h_lines, h_sz, f_sub if s_lines else None, s_lines, 25 if s_lines else 0)
+                break
+    if best_layout is None:
+        raise ValueError(f"cover_text_cannot_fit_zone:lm={lm}:hook={hook_raw!r}:sub={sub_clean!r}")
+
+    f_head, h_lines, h_sz, f_sub, sub_lines, s_sz = best_layout
+    cur_y = head_start_y
+    h_step = int(h_sz * (1.24 if is_horizontal else 1.28))
+    head_boxes: list[tuple[int, int, int, int]] = []
+    # Re-ensure accent contrast directly against sampled headline background.
+    head_sample_bg = _sample_region_median_rgb(bg_snapshot, (text_x, head_start_y, text_x + min(420, max_text_w), min(H - 20, head_start_y + h_step)))
+    hi_rgb = ensure_wcag_accent_color(acc_hex, head_sample_bg, fallback_fg_hex="#F2D194" if eff_is_dark else "#8B2F1B", min_ratio=4.6)
+
+    for ln in h_lines:
+        hb = _draw_rich_headline_line(
+            draw,
+            text_x,
+            cur_y,
+            ln,
+            f_head,
+            (*eff_head_fg, 255),
+            (*hi_rgb, 255),
+            highlight_terms,
+            is_dark=eff_is_dark,
+            shadow_alpha=155 if lm == 6 else 112,
+            underline_highlight=underline_hi,
+        )
+        head_boxes.append(hb)
+        cur_y += h_step
+
+    sub_boxes: list[tuple[int, int, int, int]] = []
+    if sub_lines and f_sub is not None:
+        cur_y += 14 if is_horizontal else 18
+        draw.rounded_rectangle((text_x, cur_y, text_x + 92, cur_y + 5), radius=2, fill=(*hi_rgb, 240))
+        cur_y += 18 if is_horizontal else 22
+        s_step = int(s_sz * 1.42)
+        for sln in sub_lines:
+            sw, sh, sb = _text_size(draw, sln, f_sub)
+            if eff_is_dark:
+                draw.text((text_x - sb[0] + 1, cur_y - sb[1] + 2), sln, font=f_sub, fill=(0, 0, 0, 120))
+            draw.text((text_x - sb[0], cur_y - sb[1]), sln, font=f_sub, fill=(*eff_sub_fg, 248))
+            sub_boxes.append((text_x, cur_y, text_x + sw, cur_y + sh))
+            cur_y += s_step
+
+    # On lm=6 with video_frame_path, pill is at top-left while headline/sub/sig are in lower strip — validate cleanly.
+    verify_safe_zone = (72, 48, W - 72, H - 48) if (lm == 6 and is_horizontal) else text_safe_zone
+    layout_qa = _verify_layout_bounds(
+        text_safe_zone=verify_safe_zone,
+        pill_box=pill_box,
+        head_boxes=head_boxes,
+        sub_boxes=sub_boxes,
+        sig_box=sig_box,
+        sticker_boxes=sticker_boxes,
+        divider_coord=divider_coord,
+        rendered_lines=[pill_text, *h_lines, *sub_lines],
+        is_horizontal=is_horizontal,
+        bg_snapshot=bg_snapshot,
+        text_fg_colors={
+            "pill_fg": eff_pill_fg,
+            "pill_bg": eff_pill_bg,
+            "head_fg": eff_head_fg,
+            "sub_fg": eff_sub_fg,
+            "sig_fg": eff_sig_fg,
+        },
+        head_font_size=h_sz,
+        fg_bg_luma_delta=fg_bg_luma_delta,
+        enforce_wcag=True,
+    )
+    if not layout_qa["ok"]:
+        raise ValueError(f"cover_layout_qa_failed:lm={lm}:{layout_qa['issues']}")
+    return base, h_lines, sub_lines, pill_text, layout_qa
 
 
 def _render_cover_canvas(
@@ -1004,11 +1904,36 @@ def _render_cover_canvas(
     sub_clean: str,
     valid_cutouts: list[Path],
     sticker_cache: dict[tuple[str, int], Any] | None = None,
+    video_frame_path: Path | None = None,
+    highlight_terms: list[str] | None = None,
+    paper_grain: bool = True,
 ) -> tuple[Any, list[str], list[str], str, dict[str, Any]]:
     W, H = COVER_WIDTH, COVER_HEIGHT
     bg_hex, card_hex, acc_hex, fg_hex, sub_hex, pill_bg_hex, pill_fg_hex, is_dark = palette
-    lm = layout_mode % 6
+    lm = int(layout_mode) % 9 if int(layout_mode) >= 6 else int(layout_mode) % 6
+    cutout_luma = measure_cutout_luminance(str(valid_cutouts[0]))["mean_luma"] if valid_cutouts else None
+    eff_hi_terms = extract_highlight_terms(hook_raw, explicit_terms=highlight_terms)
+
+    if lm in (6, 7, 8):
+        return _render_heterogeneous_canvas(
+            lm=lm,
+            palette=palette,
+            sig=sig,
+            s_short=s_short,
+            ep_badge=ep_badge,
+            hook_raw=hook_raw,
+            sub_clean=sub_clean,
+            valid_cutouts=valid_cutouts,
+            sticker_cache=sticker_cache,
+            video_frame_path=video_frame_path,
+            highlight_terms=eff_hi_terms,
+            cutout_luma=cutout_luma,
+            paper_grain=paper_grain,
+        )
+
     base = Image.new("RGBA", (W, H), _hex_rgba(bg_hex))
+    if paper_grain:
+        base = Image.alpha_composite(base, _get_paper_grain_overlay(W, H, alpha=10))
     draw = ImageDraw.Draw(base, "RGBA")
 
     def _get_sticker(p: Path, max_box: int) -> Any:
@@ -1020,11 +1945,23 @@ def _render_cover_canvas(
             sticker_cache[key] = st
         return st
 
-    # Contrasting museum showcase deck colors for framed exhibit plates (lm=2,3,4,5).
-    showcase_bg_hex = "#F5EFE3" if is_dark else "#1C2F39"
-    showcase_grid_rgba = (118, 98, 72, 26) if is_dark else (232, 210, 165, 24)
-    showcase_halo_rgba = _hex_rgba(acc_hex, 54 if is_dark else 42)
+    # Adaptive museum showcase deck polarity (P0-2): maximize foreground cutout luminance separation!
+    default_mount_is_light = is_dark
+    mount_is_light = default_mount_is_light
+    if cutout_luma is not None and lm in (2, 3, 4, 5):
+        light_luma = relative_luminance_rgb(_hex_rgb("#F5EFE3"))
+        dark_luma = relative_luminance_rgb(_hex_rgb("#1C2F39"))
+        cur_delta = abs(cutout_luma - (light_luma if default_mount_is_light else dark_luma))
+        alt_delta = abs(cutout_luma - (dark_luma if default_mount_is_light else light_luma))
+        if cur_delta < 0.24 and alt_delta >= cur_delta + 0.14:
+            mount_is_light = not default_mount_is_light
+
+    showcase_bg_hex = "#F5EFE3" if mount_is_light else "#1C2F39"
+    showcase_grid_rgba = (118, 98, 72, 26) if mount_is_light else (232, 210, 165, 24)
+    showcase_halo_rgba = _hex_rgba(acc_hex, 54 if mount_is_light else 42)
     showcase_ring_rgba = _hex_rgba(acc_hex, 152)
+    mount_luma = relative_luminance_rgb(_hex_rgb(showcase_bg_hex if lm in (2, 3, 4, 5) else bg_hex))
+    fg_bg_luma_delta = abs(cutout_luma - mount_luma) if cutout_luma is not None else None
 
     is_horizontal = lm in (3, 5)
     divider_coord: tuple[str, int] | None = None
@@ -1173,6 +2110,8 @@ def _render_cover_canvas(
             base.alpha_composite(main_st, (mx, my))
             sticker_boxes.append(_visible_sticker_bbox_on_canvas(main_st, mx, my))
 
+    # Snapshot pre-text canvas background for exact WCAG contrast measurement.
+    bg_snapshot = base.convert("RGB")
     draw = ImageDraw.Draw(base, "RGBA")
     sx0, sy0, sx1, sy1 = text_safe_zone
 
@@ -1318,12 +2257,31 @@ def _render_cover_canvas(
     cur_y = head_start_y
     h_step = int(h_sz * (1.26 if is_horizontal else 1.32))
     head_boxes: list[tuple[int, int, int, int]] = []
+    head_sample_bg = _sample_region_median_rgb(
+        bg_snapshot,
+        (text_x, head_start_y, text_x + min(420, max_text_w), min(H - 20, head_start_y + h_step)),
+    )
+    hi_rgb = ensure_wcag_accent_color(
+        acc_hex,
+        head_sample_bg,
+        fallback_fg_hex="#F2D194" if is_dark else "#8B2F1B",
+        min_ratio=4.6,
+    )
     for ln in h_lines:
-        lw, lh, lb = _text_size(draw, ln, f_head)
-        if is_dark:
-            draw.text((text_x - lb[0] + 2, cur_y - lb[1] + 3), ln, font=f_head, fill=(0, 0, 0, 128))
-        draw.text((text_x - lb[0], cur_y - lb[1]), ln, font=f_head, fill=_hex_rgba(fg_hex, 255))
-        head_boxes.append((text_x, cur_y, text_x + lw, cur_y + lh))
+        hb = _draw_rich_headline_line(
+            draw,
+            text_x,
+            cur_y,
+            ln,
+            f_head,
+            _hex_rgba(fg_hex, 255),
+            (*hi_rgb, 255),
+            eff_hi_terms,
+            is_dark=is_dark,
+            shadow_alpha=128 if is_dark else 0,
+            underline_highlight=False,
+        )
+        head_boxes.append(hb)
         cur_y += h_step
 
     if sub_lines:
@@ -1356,6 +2314,17 @@ def _render_cover_canvas(
         divider_coord=divider_coord,
         rendered_lines=[pill_text, *h_lines, *sub_lines],
         is_horizontal=is_horizontal,
+        bg_snapshot=bg_snapshot,
+        text_fg_colors={
+            "pill_fg": _hex_rgb(pill_fg_hex),
+            "pill_bg": _hex_rgb(pill_bg_hex),
+            "head_fg": _hex_rgb(fg_hex),
+            "sub_fg": _hex_rgb(sub_hex),
+            "sig_fg": _hex_rgb(acc_hex if is_dark else sub_hex),
+        },
+        head_font_size=h_sz,
+        fg_bg_luma_delta=fg_bg_luma_delta,
+        enforce_wcag=True,
     )
     if not layout_qa["ok"]:
         raise ValueError(f"cover_layout_qa_failed:lm={lm}:{layout_qa['issues']}")
@@ -1392,6 +2361,36 @@ def audit_cover_craft_jargon(*texts: str) -> list[str]:
     return hits
 
 
+def _load_ctr_priors_obj(ctr_priors: dict[str, Any] | Path | str | None) -> dict[str, Any] | None:
+    if isinstance(ctr_priors, dict):
+        return ctr_priors
+    if isinstance(ctr_priors, (str, Path)):
+        p = Path(ctr_priors)
+        if p.is_file():
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8"))
+                return doc if isinstance(doc, dict) else None
+            except Exception:
+                return None
+    return None
+
+
+def _style_balance_score(
+    lm: int,
+    pi: int,
+    recent_style_history: list[dict[str, Any]] | None,
+) -> float:
+    if not recent_style_history:
+        return 1.0
+    fam = TEMPLATE_FAMILY_BY_LAYOUT.get(lm, "museum_framed")
+    lm_hits = sum(1 for r in recent_style_history if r.get("layout_mode") == lm or r.get("layout_recipe") in (f"v6_museum_lm{lm}", f"v6_2_{fam}_lm{lm}"))
+    fam_hits = sum(1 for r in recent_style_history if r.get("template_family") == fam)
+    pal_hits = sum(1 for r in recent_style_history if r.get("palette_index") == pi or r.get("palette_id") == pi)
+    n = max(1, len(recent_style_history))
+    penalty = (0.45 * (lm_hits / n)) + (0.35 * (fam_hits / n)) + (0.20 * (pal_hits / n))
+    return max(0.0, 1.0 - min(1.0, penalty * 1.8))
+
+
 def compose_episode_cover(
     *,
     series_id: str,
@@ -1414,8 +2413,20 @@ def compose_episode_cover(
     allow_missing_cutouts: bool = False,
     allow_slug_series_title: bool = False,
     allow_ep_num_mismatch: bool = False,
+    template_family: str = "museum_framed",
+    video_frame_path: Path | str | None = None,
+    cover_hook: str | None = None,
+    mobile_hook_mode: bool = False,
+    highlight_terms: list[str] | None = None,
+    ctr_priors: dict[str, Any] | Path | str | None = None,
+    bandit_weight: float = 0.20,
+    enable_perceptual_embed: bool = True,
+    max_embed_sim: float = 0.90,
+    recent_style_history: list[dict[str, Any]] | None = None,
+    semantic_match_score: float | None = None,
+    enable_vlm_critic: bool = False,
 ) -> dict[str, Any]:
-    """Render native `1440x1080` (`4:3`) museum-editorial cover with 6 framed layouts, fail-closed guards & zero craft-jargon gate."""
+    """Render native `1440x1080` (`4:3`) v6.2 editorial cover with WCAG gate, heterogeneous layouts & Top-K MMR dedup."""
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow is required for compose_episode_cover")
 
@@ -1425,10 +2436,22 @@ def compose_episode_cover(
     is_clinical = str(cover_theme.get("palette_family") or "editorial") == "clinical"
     is_en = "_en_" in series_id or series_id.endswith("_en_s01") or episode_id.endswith("_en") or "英文" in series_title
     palette_bank = CLINICAL_PALETTES if is_clinical else EDITORIAL_PALETTES
+    priors_obj = _load_ctr_priors_obj(ctr_priors)
+    vframe_p = Path(video_frame_path) if video_frame_path and Path(video_frame_path).is_file() else None
 
     s_hash = int(hashlib.md5(f"{pack.get('id')}:{series_id}:{episode_id}".encode("utf-8")).hexdigest()[:6], 16)
     base_pal_idx = palette_override % len(palette_bank) if palette_override is not None else (s_hash + ep_num * 3) % len(palette_bank)
-    base_layout = layout_override % 6 if layout_override is not None else (s_hash + ep_num) % 6
+    tfam = str(template_family or "museum_framed").strip().lower()
+    if layout_override is not None:
+        base_layout = int(layout_override) % 9 if int(layout_override) >= 6 else int(layout_override) % 6
+    elif tfam == "cinema_fullbleed":
+        base_layout = 6
+    elif tfam == "duel_split":
+        base_layout = 7
+    elif tfam == "editorial_bold":
+        base_layout = 8
+    else:
+        base_layout = (s_hash + ep_num) % 6
 
     raw_sig = account_signature or (
         str(cover_theme.get("bilingual_signature") or cover_theme.get("default_signature") or "OPL AutoCast")
@@ -1452,16 +2475,19 @@ def compose_episode_cover(
                 raise ValueError(f"cover_ep_num_mismatch:episode_id={episode_id}:ep_num={ep_num}:expected={parsed_ep}")
 
     valid_cutouts = [Path(p) for p in (cutout_paths or []) if Path(p).is_file()]
-    if not valid_cutouts and not allow_missing_cutouts:
+    if not valid_cutouts and not allow_missing_cutouts and not (tfam == "cinema_fullbleed" and vframe_p is not None):
         raise ValueError(f"cover_missing_cutouts:series={series_id}:episode={episode_id}")
 
     ep_badge = f"EN 第 {ep_num:02d} 集" if is_en else f"第 {ep_num:02d} 集"
+    eff_xhs_in = sanitize_viewer_cover_text(cover_hook) if cover_hook else sanitize_viewer_cover_text(xhs_title)
     hook_raw, sub_clean = _prepare_headline_and_subtitle(
-        xhs_title=sanitize_viewer_cover_text(xhs_title),
+        xhs_title=eff_xhs_in,
         full_title=sanitize_viewer_cover_text(full_title),
         subtitle_text=sanitize_viewer_cover_text(subtitle_text),
         episode_id=episode_id,
     )
+    if (mobile_hook_mode or bool(cover_hook)) and layout_override is None:
+        hook_raw, sub_clean = distill_mobile_cover_hook(hook_raw, sub_clean, max_units=15.0)
     jargon_hits = audit_cover_craft_jargon(sig, s_short, hook_raw, sub_clean)
     if jargon_hits:
         raise ValueError(f"Viewer cover zero-craft-jargon gate failed ({series_id}/{episode_id}): {jargon_hits}")
@@ -1496,11 +2522,43 @@ def compose_episode_cover(
     secondary_hashes = _load_peer_hashes(avoid_cover_paths, seen_peer_paths)
     peer_hashes = priority_hashes + secondary_hashes
 
+    # Build candidate pool based on template_family.
     candidates: list[tuple[int, int]] = []
     if layout_override is not None and palette_override is not None:
         candidates.append((base_layout, base_pal_idx))
-    elif peer_hashes:
+    elif layout_override is not None:
+        for p_off in range(len(palette_bank)):
+            candidates.append((base_layout, (base_pal_idx + p_off) % len(palette_bank)))
+    elif tfam in ("cinema_fullbleed", "duel_split", "editorial_bold"):
+        for p_off in range(len(palette_bank)):
+            candidates.append((base_layout, (base_pal_idx + p_off) % len(palette_bank)))
+    elif tfam == "auto":
+        # Heterogeneous candidate mix prioritized by topic semantics & video frame availability.
+        is_contrast = bool(_CONTRAST_TOPIC_RE.search(f"{hook_raw} {full_title}"))
+        fam_order: list[int] = []
+        if vframe_p is not None:
+            fam_order.append(6)
+        if is_contrast:
+            fam_order.append(7)
+        fam_order.append(8)
+        for lm_extra in (7, 6, 2, 4, 0, 1, 3, 5):
+            if lm_extra not in fam_order:
+                fam_order.append(lm_extra)
+        # Rotate slightly by ep_num so consecutive non-video/non-contrast episodes also alternate families naturally.
+        if not vframe_p and not is_contrast and len(fam_order) >= 3:
+            rot = (s_hash + ep_num) % 4
+            lead = [8, 7, 6, 2]
+            lead_rot = lead[rot:] + lead[:rot]
+            fam_order = lead_rot + [x for x in fam_order if x not in lead_rot]
         seen_pairs: set[tuple[int, int]] = set()
+        for round_i in range(len(palette_bank)):
+            for idx_f, lm in enumerate(fam_order):
+                pi = (base_pal_idx + idx_f * 3 + round_i) % len(palette_bank)
+                if (lm, pi) not in seen_pairs:
+                    seen_pairs.add((lm, pi))
+                    candidates.append((lm, pi))
+    elif peer_hashes:
+        seen_pairs = set()
         for round_i in range(len(palette_bank)):
             for l_off in range(6):
                 lm = (base_layout + l_off) % 6
@@ -1512,41 +2570,85 @@ def compose_episode_cover(
         candidates.append((base_layout, base_pal_idx))
 
     sticker_cache: dict[tuple[str, int], Any] = {}
-    best_tuple: tuple[tuple[int, ...], Any, list[str], list[str], str, int, int, int, float, str, int, float, bool, dict[str, Any]] | None = None
-    for lm, pi in candidates:
-        base, h_lines, sub_lines, pill_text, layout_qa = _render_cover_canvas(
-            layout_mode=lm,
-            palette=palette_bank[pi],
-            sig=sig,
-            s_short=s_short,
-            ep_badge=ep_badge,
-            hook_raw=hook_raw,
-            sub_clean=sub_clean,
-            valid_cutouts=valid_cutouts,
-            sticker_cache=sticker_cache,
-        )
-        if not peer_hashes:
-            best_tuple = ((1, 1, 1, 1, 64, 0, 64, 0), base, h_lines, sub_lines, pill_text, lm, pi, 64, 0.0, "", 64, 0.0, True, layout_qa)
+    hook_units = _display_units(hook_raw)
+
+    def _measure_group(dh: int, vec: list[float], group: list[tuple[str, int, list[float]]]) -> tuple[int, float, str]:
+        g_min_d = 64
+        g_max_c = 0.0
+        g_closest = ""
+        for p_str, p_dh, p_vec in group:
+            d = dhash_hamming(dh, p_dh)
+            c = cosine_similarity(vec, p_vec)
+            if d < g_min_d:
+                g_min_d = d
+                g_closest = p_str
+            if c > g_max_c:
+                g_max_c = c
+        return g_min_d, g_max_c, g_closest
+
+    # Top-K MMR candidate evaluation (replaces first-hit greedy break).
+    eval_budget = 1 if len(candidates) == 1 else (16 if peer_hashes else min(6, len(candidates)))
+    target_passing = 6 if peer_hashes else 1
+    rendered_cands: list[dict[str, Any]] = []
+    passing_count = 0
+
+    last_cand_err: str = ""
+    for idx_c, (lm, pi) in enumerate(candidates):
+        if idx_c >= eval_budget and (passing_count >= 1 or idx_c >= len(candidates)):
             break
+        try:
+            base, h_lines, sub_lines, pill_text, layout_qa = _render_cover_canvas(
+                layout_mode=lm,
+                palette=palette_bank[pi],
+                sig=sig,
+                s_short=s_short,
+                ep_badge=ep_badge,
+                hook_raw=hook_raw,
+                sub_clean=sub_clean,
+                valid_cutouts=valid_cutouts,
+                sticker_cache=sticker_cache,
+                video_frame_path=vframe_p,
+                highlight_terms=highlight_terms,
+                paper_grain=True,
+            )
+        except ValueError as exc:
+            last_cand_err = str(exc)
+            if len(candidates) == 1:
+                raise
+            continue
+
+        if not peer_hashes:
+            rendered_cands.append({
+                "base": base,
+                "h_lines": h_lines,
+                "sub_lines": sub_lines,
+                "pill_text": pill_text,
+                "lm": lm,
+                "pi": pi,
+                "layout_qa": layout_qa,
+                "all_min_d": 64,
+                "all_max_c": 0.0,
+                "closest": "",
+                "pri_min_d": 64,
+                "pri_max_c": 0.0,
+                "pri_ok": True,
+                "pri_cos_ok": 1,
+                "pri_dh_ok": 1,
+                "all_passed": 1,
+                "max_emb_sim": 0.0,
+                "pri_max_emb_sim": 0.0,
+            })
+            if tfam != "auto" or priors_obj is None:
+                break
+            passing_count += 1
+            if passing_count >= 4:
+                break
+            continue
+
         dh = compute_cover_dhash(base)
         vec = compute_cover_rgb_vec(base)
-
-        def _measure_group(group: list[tuple[str, int, list[float]]]) -> tuple[int, float, str]:
-            g_min_d = 64
-            g_max_c = 0.0
-            g_closest = ""
-            for p_str, p_dh, p_vec in group:
-                d = dhash_hamming(dh, p_dh)
-                c = cosine_similarity(vec, p_vec)
-                if d < g_min_d:
-                    g_min_d = d
-                    g_closest = p_str
-                if c > g_max_c:
-                    g_max_c = c
-            return g_min_d, g_max_c, g_closest
-
         if priority_hashes:
-            pri_min_d, pri_max_c, _pri_closest = _measure_group(priority_hashes)
+            pri_min_d, pri_max_c, _pri_closest = _measure_group(dh, vec, priority_hashes)
             pri_cos_ok = 1 if pri_max_c < max_cos_sim else 0
             pri_dh_ok = 1 if pri_min_d >= min_dhash_dist else 0
             pri_passed = 1 if (pri_dh_ok and pri_cos_ok) else 0
@@ -1554,41 +2656,162 @@ def compose_episode_cover(
             pri_min_d, pri_max_c = 64, 0.0
             pri_cos_ok, pri_dh_ok, pri_passed = 1, 1, 1
 
-        all_min_d, all_max_c, closest = _measure_group(peer_hashes)
+        all_min_d, all_max_c, closest = _measure_group(dh, vec, peer_hashes)
         all_passed = 1 if (all_min_d >= min_dhash_dist and all_max_c < max_cos_sim) else 0
-        score = (
-            all_passed,
-            pri_passed,
-            pri_cos_ok,
-            pri_dh_ok,
-            pri_min_d,
-            -pri_max_c,
-            all_min_d,
-            -all_max_c,
-        )
-        if best_tuple is None or score > best_tuple[0]:
-            best_tuple = (
-                score,
-                base,
-                h_lines,
-                sub_lines,
-                pill_text,
-                lm,
-                pi,
-                all_min_d,
-                all_max_c,
-                closest,
-                pri_min_d,
-                pri_max_c,
-                bool(pri_passed),
-                layout_qa,
-            )
+        rendered_cands.append({
+            "base": base,
+            "h_lines": h_lines,
+            "sub_lines": sub_lines,
+            "pill_text": pill_text,
+            "lm": lm,
+            "pi": pi,
+            "layout_qa": layout_qa,
+            "all_min_d": all_min_d,
+            "all_max_c": all_max_c,
+            "closest": closest,
+            "pri_min_d": pri_min_d,
+            "pri_max_c": pri_max_c,
+            "pri_ok": bool(pri_passed),
+            "pri_cos_ok": pri_cos_ok,
+            "pri_dh_ok": pri_dh_ok,
+            "all_passed": all_passed,
+            "max_emb_sim": 0.0,
+            "pri_max_emb_sim": 0.0,
+        })
         if all_passed:
-            break
+            passing_count += 1
+            if passing_count >= target_passing:
+                break
 
-    assert best_tuple is not None
-    _score, base, h_lines, sub_lines, pill_text, layout_mode, pal_idx, min_d, max_c, closest, pri_min_d, pri_max_c, pri_ok, layout_qa = best_tuple
+    if not rendered_cands:
+        raise RuntimeError(f"cover_no_valid_candidate:{series_id}:{episode_id}:{last_cand_err}")
+
+    # P2-1: Single-batch Apple Vision 768-d (or HOG-LAB-256 fallback) embedding over pool + peers.
+    embed_backend = "disabled"
+    if enable_perceptual_embed and peer_hashes and len(rendered_cands) >= 1:
+        try:
+            import cover_perceptual_embed as cpe  # noqa: E402
+
+            # Shortlist top 8 by fast dHash+RGB to keep embedding call tiny (~1s total).
+            rendered_cands.sort(
+                key=lambda c: (c["all_passed"], int(c["pri_ok"]), c["pri_cos_ok"], c["pri_dh_ok"], c["pri_min_d"], -c["pri_max_c"], c["all_min_d"], -c["all_max_c"]),
+                reverse=True,
+            )
+            shortlist = rendered_cands[:8]
+            peer_paths = [p_str for p_str, _d, _v in peer_hashes]
+            pri_count = len(priority_hashes)
+            batch_items: list[Any] = [c["base"] for c in shortlist] + peer_paths
+            embed_backend, all_vecs = cpe.embed_images(batch_items, backend="auto")
+            cand_vecs = all_vecs[: len(shortlist)]
+            peer_vecs = all_vecs[len(shortlist) :]
+            for c, cv in zip(shortlist, cand_vecs):
+                if not cv:
+                    continue
+                mx_all = 0.0
+                mx_pri = 0.0
+                for j, pv in enumerate(peer_vecs):
+                    if not pv:
+                        continue
+                    sim = cpe.embed_cosine_sim(cv, pv)
+                    if sim > mx_all:
+                        mx_all = sim
+                    if j < pri_count and sim > mx_pri:
+                        mx_pri = sim
+                c["max_emb_sim"] = mx_all
+                c["pri_max_emb_sim"] = mx_pri
+            rendered_cands = shortlist
+        except Exception as exc:
+            embed_backend = f"unavailable:{type(exc).__name__}"
+
+    # Final Top-K MMR composite scoring (diversity + foreground pop + style balance + CTR Bandit prior).
+    best_item: dict[str, Any] | None = None
+    best_key: tuple[float, ...] | None = None
+    for c in rendered_cands:
+        lm_c = int(c["lm"])
+        pi_c = int(c["pi"])
+        fam_c = TEMPLATE_FAMILY_BY_LAYOUT.get(lm_c, "museum_framed")
+        is_dark_c = bool(palette_bank[pi_c][7]) if lm_c not in (6, 7) else True
+        d_eff = min(int(c["pri_min_d"]), int(c["all_min_d"])) if peer_hashes else 64
+        c_eff = max(float(c["pri_max_c"]), float(c["all_max_c"])) if peer_hashes else 0.0
+        e_eff = max(float(c["pri_max_emb_sim"]), float(c["max_emb_sim"])) if peer_hashes else 0.0
+        fg_delta = c["layout_qa"].get("fg_bg_luma_delta")
+        fg_norm = min(1.0, float(fg_delta) / 0.45) if fg_delta is not None else 0.65
+        bal_norm = _style_balance_score(lm_c, pi_c, recent_style_history)
+        bandit_bonus = score_candidate_with_priors(
+            priors_obj,
+            template_family=fam_c,
+            layout_mode=lm_c,
+            is_dark=is_dark_c,
+            palette_index=pi_c,
+            headline_units=hook_units,
+        )
+        emb_ok = 1 if (not peer_hashes or e_eff < max_embed_sim or c["max_emb_sim"] == 0.0) else 0
+        mmr_score = (
+            0.30 * min(1.0, d_eff / 32.0)
+            + 0.20 * max(0.0, 1.0 - c_eff)
+            + 0.20 * max(0.0, 1.0 - e_eff)
+            + 0.15 * fg_norm
+            + 0.15 * bal_norm
+            + float(bandit_weight) * bandit_bonus
+        )
+        c["mmr_score"] = round(mmr_score, 4)
+        c["bandit_bonus"] = round(bandit_bonus, 4)
+        c["template_family"] = fam_c
+        key = (
+            float(c["all_passed"]),
+            float(int(c["pri_ok"])),
+            float(emb_ok),
+            float(c["pri_cos_ok"]),
+            float(c["pri_dh_ok"]),
+            mmr_score,
+        )
+        if best_key is None or key > best_key:
+            best_key = key
+            best_item = c
+
+    assert best_item is not None
+    base = best_item["base"]
+    h_lines = best_item["h_lines"]
+    sub_lines = best_item["sub_lines"]
+    pill_text = best_item["pill_text"]
+    layout_mode = int(best_item["lm"])
+    pal_idx = int(best_item["pi"])
+    min_d = int(best_item["all_min_d"])
+    max_c = float(best_item["all_max_c"])
+    closest = str(best_item["closest"])
+    pri_min_d = int(best_item["pri_min_d"])
+    pri_max_c = float(best_item["pri_max_c"])
+    pri_ok = bool(best_item["pri_ok"])
+    layout_qa = best_item["layout_qa"]
+    max_emb_sim_v = float(best_item["max_emb_sim"])
+    pri_max_emb_sim_v = float(best_item["pri_max_emb_sim"])
+    win_family = str(best_item["template_family"])
     W, H = COVER_WIDTH, COVER_HEIGHT
+
+    # P1: Run Tier A 360px Mobile Thumbnail Critic (+ optional Tier B VLM Critic).
+    cover_critic: dict[str, Any] = {}
+    try:
+        import cover_visual_critic as cvc  # noqa: E402
+
+        cover_critic = cvc.evaluate_cover_mobile_critic(
+            base,
+            layout_qa=layout_qa,
+            head_font_size=int(layout_qa.get("head_font_size") or 64),
+            fg_bg_luma_delta=layout_qa.get("fg_bg_luma_delta"),
+            wcag_min_ratio=layout_qa.get("wcag_min_ratio"),
+            semantic_match_score=semantic_match_score,
+            target_width=360,
+        )
+        if enable_vlm_critic:
+            cover_critic["vlm"] = cvc.evaluate_cover_with_vlm(
+                base,
+                title=" ".join(h_lines),
+                subtitle=" ".join(sub_lines),
+                series_title=s_short,
+                target_width=360,
+            )
+    except Exception as exc:
+        cover_critic = {"ok": True, "skipped": f"critic_unavailable:{type(exc).__name__}"}
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     buf = io.BytesIO()
@@ -1621,6 +2844,8 @@ def compose_episode_cover(
     return {
         "domain_pack_id": pack.get("id"),
         "cover_edition": COVER_EDITION,
+        "cover_engine_version": COVER_ENGINE_VERSION,
+        "cover_template_family": win_family,
         "cover_dimensions": [W, H],
         "palette_index": pal_idx,
         "layout_mode": layout_mode,
@@ -1629,7 +2854,12 @@ def compose_episode_cover(
         "subtitle": sub_lines,
         "cutout_count": len(valid_cutouts),
         "cutout_ids": cutout_ids,
+        "used_video_frame": bool(win_family == "cinema_fullbleed" and vframe_p is not None),
         "layout_qa": layout_qa,
+        "cover_critic": cover_critic,
+        "cover_bandit_bonus": best_item["bandit_bonus"],
+        "mmr_score": best_item["mmr_score"],
+        "candidates_evaluated": len(rendered_cands),
         "cover_sha256": sha,
         "size_bytes": len(jpg_bytes),
         "visual_dedup": {
@@ -1642,6 +2872,9 @@ def compose_episode_cover(
             "priority_min_dhash_dist": pri_min_d,
             "priority_max_cos_sim": round(pri_max_c, 4),
             "priority_ok": bool(pri_ok),
+            "embed_backend": embed_backend,
+            "max_embed_sim": round(max_emb_sim_v, 4),
+            "priority_max_embed_sim": round(pri_max_emb_sim_v, 4),
         },
     }
 
@@ -1667,20 +2900,33 @@ def stamp_locked_cover_into_bundle_doc(
     cov_meta["sha256"] = actual_sha
     cov_meta["size_bytes"] = len(raw_bytes)
     bdoc["cover_edition"] = COVER_EDITION
+    bdoc["cover_engine_version"] = COVER_ENGINE_VERSION
     bdoc["cover_poster_sha256"] = actual_sha
     bdoc["cover_dimensions"] = [COVER_WIDTH, COVER_HEIGHT]
     bdoc["cover_updated_at"] = now_s
     if isinstance(cover_res, dict):
         if "layout_mode" in cover_res:
-            bdoc["cover_layout_recipe"] = f"v6_museum_lm{cover_res['layout_mode']}"
+            lm_v = int(cover_res["layout_mode"])
+            fam_v = str(cover_res.get("cover_template_family") or TEMPLATE_FAMILY_BY_LAYOUT.get(lm_v, "museum_framed"))
+            bdoc["cover_layout_recipe"] = f"v6_museum_lm{lm_v}" if lm_v < 6 else f"v6_2_{fam_v}_lm{lm_v}"
+            bdoc["cover_template_family"] = fam_v
         if "palette_index" in cover_res:
             bdoc["cover_palette_id"] = int(cover_res["palette_index"])
         if isinstance(cover_res.get("layout_qa"), dict):
+            lq = cover_res["layout_qa"]
             bdoc["cover_layout_qa"] = {
-                "ok": bool(cover_res["layout_qa"].get("ok")),
+                "ok": bool(lq.get("ok")),
                 "cutout_count": int(cover_res.get("cutout_count") or 0),
                 "cutout_ids": list(cover_res.get("cutout_ids") or []),
             }
+            if lq.get("wcag_min_ratio") is not None:
+                bdoc["cover_wcag_min_ratio"] = float(lq["wcag_min_ratio"])
+            if lq.get("fg_bg_luma_delta") is not None:
+                bdoc["cover_fg_bg_luma_delta"] = float(lq["fg_bg_luma_delta"])
+        if isinstance(cover_res.get("cover_critic"), dict) and cover_res["cover_critic"].get("overall_10") is not None:
+            bdoc["cover_critic_score_10"] = float(cover_res["cover_critic"]["overall_10"])
+        if cover_res.get("cover_bandit_bonus") is not None:
+            bdoc["cover_bandit_bonus"] = float(cover_res["cover_bandit_bonus"])
     return bdoc
 
 
