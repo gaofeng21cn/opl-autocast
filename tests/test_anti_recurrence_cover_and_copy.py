@@ -170,6 +170,42 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
         lines = cec.split_chinese_two_lines_smart("原醛吃药只盯血压达标？肾素去抑制金标准")
         self.assertEqual(lines, ["原醛吃药只盯血压达标？", "肾素去抑制金标准"])
 
+    def test_pill_series_short_and_word_boundary_no_split_on_dyslipidemia_en(self) -> None:
+        self.assertEqual(
+            cec.clean_series_short("血脂异常、他汀与家族性高胆固醇（英文双语版）"),
+            "血脂异常、他汀与家族性高胆固醇",
+        )
+        self.assertEqual(
+            cec.clean_series_short("原发性醛固酮增多症与肾上腺偶发瘤新共识"),
+            "原发性醛固酮增多症",
+        )
+        if cec.Image is None:
+            self.skipTest("Pillow not available")
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            cutouts = _make_sample_cutouts(out_dir)
+            for lm in range(6):
+                res = cec.compose_episode_cover(
+                    series_id="dyslipidemia_and_fh_en_s01",
+                    episode_id="03_one_number_two_people",
+                    series_title="血脂异常、他汀与家族性高胆固醇（英文双语版）",
+                    ep_num=3,
+                    xhs_title="英文科普｜同样血脂为何达标线不同",
+                    full_title="Same LDL 3.1 mmol/L, Opposite Advice! Find Your Personal LDL Target",
+                    subtitle_text="Same LDL 3.1 mmol/L, Opposite Advice! Find Your Personal LDL Target",
+                    out_jpg=out_dir / f"dys_lm{lm}.jpg",
+                    domain_pack="medical_science",
+                    account_signature="Dr. Mie · Evidence-Based",
+                    cutout_paths=cutouts,
+                    layout_override=lm,
+                    palette_override=lm % len(cec.CLINICAL_PALETTES),
+                )
+                self.assertTrue(res["layout_qa"]["ok"], f"lm={lm} failed: {res['layout_qa']}")
+                self.assertIn("血脂异常、他汀与家族性高胆固醇", res["pill_text"])
+                for ln in res["headline"]:
+                    self.assertFalse(ln.endswith("血"), f"lm={lm} split 血脂: {res['headline']}")
+                    self.assertFalse(ln.startswith("脂"), f"lm={lm} split 血脂: {res['headline']}")
+
     def test_verify_layout_bounds_allows_nonfinal_comma_rejects_terminal_punct(self) -> None:
         base_kwargs = {
             "text_safe_zone": (0, 0, 1000, 800),
