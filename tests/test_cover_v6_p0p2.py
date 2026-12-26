@@ -225,7 +225,10 @@ class TestCoverV6P0P2(unittest.TestCase):
         dr = cec.ImageDraw.Draw(im)
         font = cec.load_cjk_font(38, serif=False, weight="medium")
         sub = "荷马从未见过迈锡尼，为何能写对早他五百年失传的野猪牙头盔"
-        lines = cec.wrap_subtitle_lossless(dr, sub, font, 1020)
+        # Derive wrap width from actual glyph advance so the test triggers identically on macOS CJK & Linux CI fonts.
+        single_w = cec._text_size(dr, sub, font)[0]
+        target_max_w = max(80, int(single_w * 0.90))
+        lines = cec.wrap_subtitle_lossless(dr, sub, font, target_max_w)
         self.assertEqual(len(lines), 2, lines)
         self.assertGreaterEqual(cec._display_units(lines[-1]), 6.0, lines)
         for ch in ("荷马", "迈锡尼", "五百年", "野猪牙", "头盔"):
