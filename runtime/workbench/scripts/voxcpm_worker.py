@@ -415,6 +415,154 @@ def _timbre_distance(vec_a: list[float] | None, vec_b: list[float] | None) -> fl
     return float(math.sqrt(sum((a - b) * (a - b) for a, b in zip(vec_a, vec_b))))
 
 
+_RESCUE_SPLIT_PUNCT_RE = re.compile(r"(——|[，；：、。！？])")
+_RESCUE_PINYIN_TAG_RE = re.compile(r"<[^<>|]+\|[^<>|]+>")
+_RESCUE_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _split_clause_for_intra_rescue(text: str, *, min_half_cjk: int = 6) -> tuple[str, str] | None:
+    """Split a long Chinese clause at the natural punctuation closest to midpoint.
+
+    Never splits inside `<词|PIN1 YIN2>` pinyin annotations and requires at least
+    `min_half_cjk` CJK characters in both halves.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    protected_spans = [m.span() for m in _RESCUE_PINYIN_TAG_RE.finditer(raw)]
+    midpoint = len(raw) / 2.0
+    best_split: tuple[float, str, str] | None = None
+    for m in _RESCUE_SPLIT_PUNCT_RE.finditer(raw):
+        end_pos = m.end()
+        if any(s < end_pos < e for s, e in protected_spans):
+            continue
+        left = raw[:end_pos].strip()
+        right = raw[end_pos:].strip()
+        if not left or not right:
+            continue
+        left_cjk = len(_RESCUE_CJK_CHAR_RE.findall(_RESCUE_PINYIN_TAG_RE.sub("", left)))
+        right_cjk = len(_RESCUE_CJK_CHAR_RE.findall(_RESCUE_PINYIN_TAG_RE.sub("", right)))
+        if left_cjk < min_half_cjk or right_cjk < min_half_cjk:
+            continue
+        dist = abs(end_pos - midpoint)
+        if best_split is None or dist < best_split[0]:
+            best_split = (dist, left, right)
+    if best_split is None:
+        return None
+    return best_split[1], best_split[2]
+
+
+def _run_hard_gate_rescue_wave(
+    *,
+    backend: Any,
+    target_text: str,
+    studio_prompt_cache: Any,
+    base_seed: int,
+    base_cfg: float,
+    cand_batch_width: int,
+    call_base_settings: dict[str, Any],
+    eval_fn: Any,
+    best_tuple: tuple[float, Any, dict[str, Any], list[str], int, Any, int],
+    beat_f0_limits: dict[str, Any],
+    sample_rate: int,
+    spoken_units: float | None,
+) -> tuple[float, Any, dict[str, Any], list[str], int, Any, int, bool]:
+    """Two-stage rescue when Wave 0/retries still breach hard `voice_engine 2.8.0` bounds.
+
+    Stage 1: Reset to immutable `studio_prompt_cache` with orthogonal seed (`+10007`) and slightly firmer CFG.
+    Stage 2: If `intra_f0_span_st > 4.20`, split long clause at midpoint punctuation, synthesize halves
+             independently against `studio_prompt_cache`, and splice with a 120ms cushion + 15ms cosine fade.
+    """
+    best_penalty, best_audio, best_ac, best_reasons, attempts_used, best_feat_cpu, waves_used = best_tuple
+    lo_bound = float(beat_f0_limits["min_median_hz"]) - 5.0
+    hi_bound = float(beat_f0_limits["max_median_hz"]) + 7.0
+
+    def _is_oob(ac_d: dict[str, Any]) -> bool:
+        fm = ac_d.get("f0_med")
+        return fm is not None and (float(fm) < lo_bound or float(fm) > hi_bound)
+
+    cur_intra = float(best_ac.get("intra_f0_span_st") or 0.0)
+    cur_oob = _is_oob(best_ac)
+    if cur_intra <= 4.20 and not cur_oob:
+        return (*best_tuple, False)
+
+    rescued_used = False
+    # Stage 1: Immutable studio anchor reset + orthogonal seeds
+    r1_pen, r1_audio, r1_ac, r1_reasons, r1_att, r1_feat, r1_waves = _tts_backends.select_best_candidate_from_waves(
+        backend=backend,
+        target_text=target_text,
+        prompt_cache=studio_prompt_cache,
+        base_seed=int(base_seed) + 10007,
+        base_cfg=round(float(base_cfg) + 0.12, 3),
+        max_attempts=4,
+        batch_width=min(4, max(2, int(cand_batch_width))),
+        base_settings=call_base_settings,
+        eval_fn=eval_fn,
+        precomputed_wave0=None,
+    )
+    attempts_used += r1_att
+    waves_used += r1_waves
+    r1_intra = float(r1_ac.get("intra_f0_span_st") or 0.0)
+    r1_oob = _is_oob(r1_ac)
+    if (not r1_oob and cur_oob) or (
+        r1_oob == cur_oob and (r1_intra < cur_intra - 1e-3 or (abs(r1_intra - cur_intra) <= 1e-3 and r1_pen < best_penalty))
+    ):
+        best_penalty, best_audio, best_ac, best_reasons, best_feat_cpu = r1_pen, r1_audio, r1_ac, r1_reasons, r1_feat
+        cur_intra = r1_intra
+        cur_oob = r1_oob
+        rescued_used = True
+
+    # Stage 2: Punctuation sub-split rescue when single long clause still swings > 4.20 st
+    if cur_intra > 4.20:
+        parts = _split_clause_for_intra_rescue(target_text)
+        if parts is not None and np is not None:
+            left_txt, right_txt = parts
+            half_audios = []
+            half_att = 0
+            half_waves = 0
+            for idx, part_txt in enumerate(parts):
+                p_units = estimate_spoken_units(part_txt)
+                def _eval_half(a_arr: Any, _pu: float = p_units) -> tuple[float, dict[str, Any], list[str]]:
+                    ac_h = measure_waveform_acoustics(a_arr, sample_rate, spoken_units=_pu)
+                    return score_f0_guard(ac_h, beat_f0_limits.get("anchor_med"), beat_f0_limits)
+                _, h_audio, _h_ac, _h_reas, h_att, _h_feat, h_waves = _tts_backends.select_best_candidate_from_waves(
+                    backend=backend,
+                    target_text=part_txt,
+                    prompt_cache=studio_prompt_cache,
+                    base_seed=int(base_seed) + 20011 + idx * 1009,
+                    base_cfg=round(float(base_cfg) + 0.12, 3),
+                    max_attempts=3,
+                    batch_width=min(3, max(1, int(cand_batch_width))),
+                    base_settings=call_base_settings,
+                    eval_fn=_eval_half,
+                    precomputed_wave0=None,
+                )
+                half_att += h_att
+                half_waves += h_waves
+                h_arr = np.asarray(h_audio, dtype=np.float32).reshape(-1)
+                fade_n = min(int(round(0.015 * sample_rate)), h_arr.size // 4)
+                if fade_n > 1:
+                    ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(fade_n, dtype=np.float32) / float(fade_n)))
+                    if idx == 1:
+                        h_arr = h_arr.copy()
+                        h_arr[:fade_n] *= ramp
+                    else:
+                        h_arr = h_arr.copy()
+                        h_arr[-fade_n:] *= ramp[::-1]
+                half_audios.append(h_arr)
+            attempts_used += half_att
+            waves_used += half_waves
+            gap = np.zeros(int(round(0.120 * sample_rate)), dtype=np.float32)
+            spliced = np.concatenate([half_audios[0], gap, half_audios[1]])
+            sp_pen, sp_ac, sp_reasons = eval_fn(spliced)
+            sp_intra = float(sp_ac.get("intra_f0_span_st") or 0.0)
+            if sp_intra < cur_intra and (not _is_oob(sp_ac) or cur_oob):
+                best_penalty, best_audio, best_ac, best_reasons, best_feat_cpu = sp_pen, spliced, sp_ac, sp_reasons, None
+                rescued_used = True
+
+    return best_penalty, best_audio, best_ac, best_reasons, attempts_used, best_feat_cpu, waves_used, rescued_used
+
+
 def resolve_f0_guard_limits(ref_f0_med: float | None, runtime_profile: dict) -> dict[str, float | int]:
     """Compute speaker-anchored 6D F0 + intra-segment stability + spectral + speaking-rate continuity guard limits.
 
@@ -1144,6 +1292,26 @@ def synthesize_job_with_model(
                     precomputed_wave0=precomputed_waves[gi],
                 )
             )
+            rescue_triggered = False
+            if beat_f0_guard and cur_prompt_cache is not None:
+                best_penalty, best_audio, best_ac, best_reasons, attempts_used, best_feat_cpu, waves_used, rescue_triggered = (
+                    _run_hard_gate_rescue_wave(
+                        backend=backend,
+                        target_text=prompt,
+                        studio_prompt_cache=cur_prompt_cache,
+                        base_seed=int(beat.get("seed", seed)),
+                        base_cfg=base_cfg,
+                        cand_batch_width=cand_batch_width,
+                        call_base_settings=call_base_settings,
+                        eval_fn=_eval_cand_waveform,
+                        best_tuple=(best_penalty, best_audio, best_ac, best_reasons, attempts_used, best_feat_cpu, waves_used),
+                        beat_f0_limits={**beat_f0_limits, "anchor_med": anchor_med},
+                        sample_rate=sample_rate,
+                        spoken_units=spoken_units,
+                    )
+                )
+                if rescue_triggered:
+                    spk_rolling_caches.pop(trk_key, None)
 
             raw_dur_s = float(best_audio.size) / float(max(1, sample_rate))
             if rolling_beat_continuation and not beat_po_cont:

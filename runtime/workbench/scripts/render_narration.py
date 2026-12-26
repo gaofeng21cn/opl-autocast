@@ -488,6 +488,7 @@ def audit_episode_voice_consistency_v28(records, composite_plans, settings):
         intras = []
         tvecs = []
         oob_units = 0
+        offending_candidates = []
         lo_bound = float(limits["min_median_hz"]) - 5.0
         hi_bound = float(limits["max_median_hz"]) + 7.0
         for _uid, wav_p, txt_u in items:
@@ -503,12 +504,27 @@ def audit_episode_voice_consistency_v28(records, composite_plans, settings):
             fm = ac.get("f0_med")
             if fm is not None and int(ac.get("voiced_frames") or 0) >= 16:
                 f_val = float(fm)
+                intra_val = float(ac.get("intra_f0_span_st") or 0.0)
                 f0s.append(f_val)
-                intras.append(float(ac.get("intra_f0_span_st") or 0.0))
+                intras.append(intra_val)
                 if ac.get("timbre_vec"):
                     tvecs.append(ac["timbre_vec"])
-                if lcode in ("zh", "cmn") and spk == "default" and (f_val < lo_bound or f_val > hi_bound):
+                is_oob = bool(lcode in ("zh", "cmn") and spk == "default" and (f_val < lo_bound or f_val > hi_bound))
+                if is_oob:
                     oob_units += 1
+                if intra_val > 4.35 or is_oob:
+                    uid_s = str(_uid)
+                    sub_idx = int(uid_s.split(".s", 1)[1]) if ".s" in uid_s and uid_s.split(".s", 1)[1].isdigit() else None
+                    base_bid = uid_s.split(".s", 1)[0] if ".s" in uid_s else uid_s
+                    offending_candidates.append({
+                        "beat_id": base_bid,
+                        "unit_id": uid_s,
+                        "sub_idx": sub_idx,
+                        "intra_f0_span_st": round(intra_val, 3),
+                        "f0_med": round(f_val, 1),
+                        "is_oob": is_oob,
+                        "text_preview": str(txt_u or "")[:48],
+                    })
         if len(f0s) < 3:
             continue
         arr_f0 = np.asarray(f0s, dtype=np.float64)
@@ -522,7 +538,7 @@ def audit_episode_voice_consistency_v28(records, composite_plans, settings):
         trk_ok = (oob_units == 0) and (p10_90_st <= 3.45) and (max_adj_st <= 3.95) and (max_intra_st <= 4.35)
         if not trk_ok:
             all_passed = False
-        tracks_summary[f"{spk}:{lcode}"] = {
+        trk_entry = {
             "unit_count": len(f0s),
             "ref_f0_med": ref_f0_med,
             "f0_min": round(float(np.min(arr_f0)), 1),
@@ -536,6 +552,10 @@ def audit_episode_voice_consistency_v28(records, composite_plans, settings):
             "oob_units": oob_units,
             "passed": trk_ok,
         }
+        if not trk_ok and offending_candidates:
+            offending_candidates.sort(key=lambda x: (x["is_oob"], x["intra_f0_span_st"]), reverse=True)
+            trk_entry["offending_beats"] = offending_candidates[:5]
+        tracks_summary[f"{spk}:{lcode}"] = trk_entry
     return {
         "schema": "opl_voice_consistency_audit/v1",
         "voice_engine": "2.8.0",

@@ -202,6 +202,98 @@ class TestV28VoiceConsistency(unittest.TestCase):
             self.assertEqual(cpl.detect_mid_word_punctuation_splits(ok_txt), [])
             self.assertEqual(cpl.heal_zh_spoken_text(ok_txt), ok_txt)
 
+    def test_split_clause_for_intra_rescue_preserves_pinyin_tags(self) -> None:
+        txt = "普通旅客误车顶多骂两句铁路局，弗莱明却在冷风里掏出笔记本画了一整夜<草图|CAO3 TU2>：既然地球二十四小时自转三百六十度，为什么不切成二十四个标准时区？"
+        parts = vw._split_clause_for_intra_rescue(txt)
+        self.assertIsNotNone(parts)
+        left, right = parts  # type: ignore[misc]
+        self.assertEqual(f"{left}{right}", txt)
+        self.assertNotIn("<草图|", left.split(">")[-1])
+        self.assertIn("<草图|CAO3 TU2>", txt)
+        self.assertTrue(len(re.findall(r"[\u4e00-\u9fff]", left)) >= 6)
+        self.assertTrue(len(re.findall(r"[\u4e00-\u9fff]", right)) >= 6)
+        self.assertIsNone(vw._split_clause_for_intra_rescue("短句，无须切。"))
+
+    @unittest.skipIf(np is None, "numpy not installed in stdlib-only CI runner")
+    def test_audit_episode_voice_consistency_v28_reports_offending_beats(self) -> None:
+        import wave
+
+        sr = 24000
+        steady = _make_harmonic_voice(sr, [(119.0, 4.0)])
+        swinging = _make_harmonic_voice(sr, [(112.0, 2.2), (168.0, 2.2), (110.0, 2.2)])
+
+        def _write_wav(p: Path, arr) -> None:
+            pcm = np.clip(arr * 32767.0, -32768, 32767).astype(np.int16)
+            with wave.open(str(p), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+
+        with tempfile.TemporaryDirectory() as td:
+            p1, p2, p3 = Path(td) / "b01.wav", Path(td) / "b02.wav", Path(td) / "b03.wav"
+            _write_wav(p1, steady)
+            _write_wav(p2, swinging)
+            _write_wav(p3, steady)
+            records = [
+                {"id": "B01", "audio": str(p1), "text": "稳定开场语句测试。", "lang": "zh", "speaker": "default"},
+                {"id": "B02", "audio": str(p2), "text": "剧烈跳频的异常长句测试，用于定位。", "lang": "zh", "speaker": "default"},
+                {"id": "B03", "audio": str(p3), "text": "稳定收尾语句测试。", "lang": "zh", "speaker": "default"},
+            ]
+            aud = rn.audit_episode_voice_consistency_v28(records, {}, {"reference_f0_med_hz": 119.0, "runtime_profile": {}})
+            self.assertFalse(aud["passed"])
+            trk = aud["tracks"]["default:zh"]
+            self.assertGreater(trk["max_intra_span_st"], 4.35)
+            off = trk.get("offending_beats") or []
+            self.assertGreaterEqual(len(off), 1)
+            self.assertEqual(off[0]["beat_id"], "B02")
+
+    @unittest.skipIf(np is None, "numpy not installed in stdlib-only CI runner")
+    def test_hard_gate_rescue_wave_recovers_with_studio_anchor_and_orthogonal_seed(self) -> None:
+        sr = 24000
+        bad_wav = _make_harmonic_voice(sr, [(118.0, 2.3), (168.0, 2.3), (118.0, 2.3)])
+        good_wav = _make_harmonic_voice(sr, [(119.0, 4.2)])
+        limits = vw.resolve_f0_guard_limits(119.0, {})
+        bad_ac = vw.measure_waveform_acoustics(bad_wav, sr, spoken_units=22.0)
+        bad_pen, bad_reas = vw.score_f0_guard(bad_ac, 119.0, limits)
+        self.assertGreater(bad_ac["intra_f0_span_st"], 4.20)
+
+        seen_calls: list[dict] = []
+
+        class _FakeBackend:
+            backend_id = "nano_vllm"
+
+            def generate_candidates_batch(self, *, target_text, prompt_cache, candidate_seeds, candidate_cfgs, base_settings):
+                seen_calls.append({"text": target_text, "cache": prompt_cache, "seeds": list(candidate_seeds), "cfgs": list(candidate_cfgs)})
+                return [(good_wav, {"feat": "ok"}) for _ in candidate_seeds]
+
+        def _eval_fn(arr):
+            ac = vw.measure_waveform_acoustics(arr, sr, spoken_units=22.0)
+            p, r = vw.score_f0_guard(ac, 119.0, limits)
+            return p, ac, r
+
+        pen, _aud, ac, _reas, att, _feat, waves, rescued = vw._run_hard_gate_rescue_wave(
+            backend=_FakeBackend(),
+            target_text="普通长句测试，用于触发硬门禁救援波。",
+            studio_prompt_cache={"kind": "studio_anchor"},
+            base_seed=42,
+            base_cfg=2.0,
+            cand_batch_width=2,
+            call_base_settings={},
+            eval_fn=_eval_fn,
+            best_tuple=(bad_pen, bad_wav, bad_ac, bad_reas, 4, None, 2),
+            beat_f0_limits={**limits, "anchor_med": 119.0},
+            sample_rate=sr,
+            spoken_units=22.0,
+        )
+        self.assertTrue(rescued)
+        self.assertEqual(seen_calls[0]["cache"], {"kind": "studio_anchor"})
+        self.assertEqual(seen_calls[0]["seeds"][0], 42 + 10007)
+        self.assertLess(ac["intra_f0_span_st"], 1.0)
+        self.assertEqual(pen, 0.0)
+        self.assertGreater(att, 4)
+        self.assertGreater(waves, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
