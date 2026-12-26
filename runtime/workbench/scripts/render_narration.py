@@ -1096,12 +1096,22 @@ def synthesize(
                 with _fcr.auto_fleet_cuda_proxy_scope(root, settings) as _auto_router:
                     used_local_daemon = False
                     _local_daemon_err = ""
-                    if os.environ.get("OPL_DISABLE_LOCAL_VOXCPM_DAEMON", "0").strip() != "1":
+                    _daemon_disabled = os.environ.get("OPL_DISABLE_LOCAL_VOXCPM_DAEMON", "0").strip() == "1"
+                    _lport = int(os.environ.get("OPL_LOCAL_VOXCPM_PORT", "18940") or "18940")
+                    _explicit_proxy_active = (not _daemon_disabled) and (
+                        (_lport != 18940)
+                        or (os.environ.get("OPL_BILI_DUAL_CUDA_PROXY_ACTIVE") == "1")
+                        or (os.environ.get("OPL_FLEET_CUDA_PROXY_ACTIVE") == "1")
+                    )
+                    _no_subprocess_fallback = (
+                        os.environ.get("OPL_VOXCPM_NO_SUBPROCESS_FALLBACK", "0").strip().lower() in ("1", "true", "yes", "on")
+                        or _explicit_proxy_active
+                    )
+                    if not _daemon_disabled:
                         import http.client as _hclient
                         import shutil as _shutil
                         _lconn = None
                         try:
-                            _lport = int(os.environ.get("OPL_LOCAL_VOXCPM_PORT", "18940") or "18940")
                             _lconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=3.0)
                             _lconn.request("GET", "/healthz")
                             _lresp = _lconn.getresponse()
@@ -1171,9 +1181,15 @@ def synthesize(
                                     except Exception:
                                         _err_summary = _err_txt[:400]
                                     _local_daemon_err = f"http_{_sresp.status}:{_err_summary}"
-                        except Exception:
+                        except Exception as _daemon_exc:
                             if _auto_router is not None:
                                 raise
+                            if _no_subprocess_fallback:
+                                raise RuntimeError(
+                                    f"VoxCPM proxy/daemon synthesis failed (local subprocess fallback blocked; port={_lport}): "
+                                    f"{type(_daemon_exc).__name__}: {_daemon_exc}"
+                                ) from _daemon_exc
+                            _local_daemon_err = f"{type(_daemon_exc).__name__}: {_daemon_exc}"
                             used_local_daemon = False
                         finally:
                             if _lconn is not None:
@@ -1185,6 +1201,11 @@ def synthesize(
                         if _auto_router is not None:
                             raise RuntimeError(
                                 f"Fleet Dual-CUDA auto-router shard synthesis failed: {_local_daemon_err or 'unknown_daemon_error'}"
+                            )
+                        if _no_subprocess_fallback:
+                            raise RuntimeError(
+                                f"VoxCPM proxy/daemon synthesis failed (local subprocess fallback blocked; port={_lport}): "
+                                f"{_local_daemon_err or 'unknown_daemon_error'}"
                             )
                         with tempfile.TemporaryDirectory(prefix="mac-narration-") as tmp:
                             job = Path(tmp) / "job.json"

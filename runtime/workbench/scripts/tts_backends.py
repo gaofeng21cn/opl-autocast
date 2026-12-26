@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import gc
 import importlib.util
 import io
 import os
@@ -691,6 +692,25 @@ class MlxAudioTTSBackend:
         self._model = load_model(eff_model_root)
         self.model_root = eff_model_root
         self.device = "mps"
+        try:
+            import mlx.core as mx  # type: ignore
+
+            cache_limit_mb = int(os.environ.get("OPL_MLX_CACHE_LIMIT_MB", "2048") or "2048")
+            if cache_limit_mb > 0:
+                limit_bytes = cache_limit_mb * 1024 * 1024
+                if hasattr(mx, "set_cache_limit"):
+                    mx.set_cache_limit(limit_bytes)
+                elif hasattr(mx, "metal") and hasattr(mx.metal, "set_cache_limit"):
+                    mx.metal.set_cache_limit(limit_bytes)
+            mem_limit_mb_raw = os.environ.get("OPL_MLX_MEMORY_LIMIT_MB", "").strip()
+            if mem_limit_mb_raw and int(mem_limit_mb_raw) > 0:
+                mem_bytes = int(mem_limit_mb_raw) * 1024 * 1024
+                if hasattr(mx, "set_memory_limit"):
+                    mx.set_memory_limit(mem_bytes)
+                elif hasattr(mx, "metal") and hasattr(mx.metal, "set_memory_limit"):
+                    mx.metal.set_memory_limit(mem_bytes)
+        except Exception:
+            pass
         compile_env = os.environ.get("OPL_MLX_COMPILE", "0").strip().lower()
         use_compile = compile_env in ("1", "true", "yes", "on")
         if use_compile and hasattr(self._model, "compile_model"):
@@ -716,6 +736,16 @@ class MlxAudioTTSBackend:
                 except Exception:
                     pass
             self._tmp_anchor_files = []
+            try:
+                import mlx.core as mx  # type: ignore
+
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+                elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+                    mx.metal.clear_cache()
+            except Exception:
+                pass
+            gc.collect()
 
     def build_prompt_cache(
         self,
@@ -796,30 +826,34 @@ class MlxAudioTTSBackend:
             max_tokens = min(int(base_settings.get("max_len", 2000)), 2000)
 
             for s_val, cfg_val in zip(candidate_seeds, candidate_cfgs):
-                mx.random.seed(int(s_val))
-                gen = self._model.generate(
-                    text=target_text,
-                    ref_audio=ref_audio,
-                    prompt_audio=prompt_audio,
-                    prompt_text=prompt_text,
-                    cfg_value=float(cfg_val),
-                    inference_timesteps=steps,
-                    max_tokens=max_tokens,
-                )
-                chunks: list[Any] = []
-                if isinstance(gen, (list, tuple)):
-                    items = gen
-                else:
-                    items = list(gen)
-                for item in items:
-                    raw_aud = getattr(item, "audio", item)
-                    if raw_aud is None:
-                        continue
-                    chunks.append(raw_aud)
-                wav = _concat_float32_chunks(chunks)
-                out.append((wav, {"_wav_f32": wav, "_sr": self.sample_rate}))
-                if hasattr(mx, "clear_cache"):
-                    mx.clear_cache()
+                try:
+                    mx.random.seed(int(s_val))
+                    gen = self._model.generate(
+                        text=target_text,
+                        ref_audio=ref_audio,
+                        prompt_audio=prompt_audio,
+                        prompt_text=prompt_text,
+                        cfg_value=float(cfg_val),
+                        inference_timesteps=steps,
+                        max_tokens=max_tokens,
+                    )
+                    chunks: list[Any] = []
+                    if isinstance(gen, (list, tuple)):
+                        items = gen
+                    else:
+                        items = list(gen)
+                    for item in items:
+                        raw_aud = getattr(item, "audio", item)
+                        if raw_aud is None:
+                            continue
+                        chunks.append(raw_aud)
+                    wav = _concat_float32_chunks(chunks)
+                    out.append((wav, {"_wav_f32": wav, "_sr": self.sample_rate}))
+                finally:
+                    if hasattr(mx, "clear_cache"):
+                        mx.clear_cache()
+                    elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+                        mx.metal.clear_cache()
             return out
 
 
