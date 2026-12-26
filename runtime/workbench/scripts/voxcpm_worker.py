@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from collections import OrderedDict
 import concurrent.futures as _cf
+import contextlib
 import json
 import math
 import os
@@ -1636,6 +1637,27 @@ def _run_daemon_worker_loop(
             backend.close()
 
 
+@contextlib.contextmanager
+def _local_darwin_voxcpm_job_lock(lock_path: Path | None = None):
+    """Serialize standalone `--job` VoxCPM2 runs on macOS so unified memory cannot stack multiple 11-14 GiB models."""
+    if sys.platform != "darwin" or os.environ.get("OPL_LOCAL_VOXCPM_LOCK_DISABLED", "0").strip().lower() in ("1", "true", "yes", "on"):
+        yield
+        return
+    import fcntl
+
+    lp = lock_path or Path(os.environ.get("OPL_LOCAL_VOXCPM_LOCK_PATH") or "/tmp/opl_local_voxcpm_mps.lock")
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--job", type=Path)
@@ -1680,26 +1702,34 @@ def main() -> None:
     else:
         device = "mps" if sys.platform == "darwin" else "cpu"
 
-    backend, used_opt, load_s, _fb = _load_backend_for_job(
-        job["model_root"],
-        runtime_profile,
-        device,
-        len(job.get("beats") or []),
-        requested_backend=str(job.get("tts_backend") or args.backend),
-    )
-    try:
-        synthesize_job_with_model(
-            backend,
-            job,
-            device=device,
-            prompt_cache_lru=OrderedDict(),
-            emit_fn=lambda evt: print(json.dumps(evt, ensure_ascii=False), flush=True),
-            load_seconds=load_s,
-            optimized=used_opt,
+    req_backend = str(job.get("tts_backend") or args.backend)
+    lock_ctx = _local_darwin_voxcpm_job_lock() if req_backend != "openai_compat" else contextlib.nullcontext()
+    with lock_ctx:
+        backend, used_opt, load_s, _fb = _load_backend_for_job(
+            job["model_root"],
+            runtime_profile,
+            device,
+            len(job.get("beats") or []),
+            requested_backend=req_backend,
         )
-    finally:
-        if hasattr(backend, "close"):
-            backend.close()
+        try:
+            synthesize_job_with_model(
+                backend,
+                job,
+                device=device,
+                prompt_cache_lru=OrderedDict(),
+                emit_fn=lambda evt: print(json.dumps(evt, ensure_ascii=False), flush=True),
+                load_seconds=load_s,
+                optimized=used_opt,
+            )
+        finally:
+            if hasattr(backend, "close"):
+                backend.close()
+            if device == "mps" and torch is not None and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                try:
+                    torch.mps.empty_cache()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":
