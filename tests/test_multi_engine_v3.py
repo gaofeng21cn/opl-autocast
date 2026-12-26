@@ -939,6 +939,35 @@ class MultiEngineV3Tests(unittest.TestCase):
             ):
                 self.assertTrue(check_capability("playwright_webgl", wb))
 
+    def test_13_normalize_shot_clip_frame_count_pads_trims_and_fails_closed(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory(prefix="opl_norm_frames_") as td:
+            root = Path(td)
+            def _make_clip(name: str, n_frames: int) -> Path:
+                out_p = root / name
+                subprocess.run([
+                    "ffmpeg", "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=navy:s=320x180:r=24",
+                    "-frames:v", str(n_frames),
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    str(out_p),
+                ], check=True)
+                return out_p
+
+            short_p = _make_clip("short22.mp4", 22)
+            rhe._normalize_shot_clip_frame_count(short_p, expected_frames=24, width=320, height=180, fps=24)
+            f_short, _ = rhe.probe_video_frame_count_and_duration(short_p, 24)
+            self.assertEqual(f_short, 24)
+
+            long_p = _make_clip("long26.mp4", 26)
+            rhe._normalize_shot_clip_frame_count(long_p, expected_frames=24, width=320, height=180, fps=24)
+            f_long, _ = rhe.probe_video_frame_count_and_duration(long_p, 24)
+            self.assertEqual(f_long, 24)
+
+            tiny_p = _make_clip("tiny8.mp4", 8)
+            with self.assertRaisesRegex(RuntimeError, "severely short"):
+                rhe._normalize_shot_clip_frame_count(tiny_p, expected_frames=24, width=320, height=180, fps=24)
+
 
 if __name__ == "__main__":
     unittest.main()

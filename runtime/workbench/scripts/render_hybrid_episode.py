@@ -434,6 +434,40 @@ def _composite_shot_overlays(
     _run_checked_pgid(cmd, timeout_sec=300.0)
 
 
+def _normalize_shot_clip_frame_count(
+    clip_path: Path,
+    *,
+    expected_frames: int,
+    width: int,
+    height: int,
+    fps: int,
+) -> None:
+    """Guarantee a rendered shot clip contains exactly `expected_frames` before concat/xfade."""
+    actual_frames, _ = probe_video_frame_count_and_duration(clip_path, fps)
+    if actual_frames == expected_frames:
+        return
+    min_ok = max(1, int(expected_frames * 0.5))
+    if actual_frames <= 0 or actual_frames < min_ok:
+        raise RuntimeError(
+            f"Shot clip {clip_path.name} severely short ({actual_frames} < 50% of {expected_frames} frames)"
+        )
+    pad_sec = max(0.25, (max(0, expected_frames - actual_frames) + 4) / float(fps))
+    norm_out = clip_path.with_name(f".{clip_path.stem}.norm.{os.getpid()}.{uuid.uuid4().hex[:6]}.mp4")
+    try:
+        _run_checked_pgid([
+            "ffmpeg", "-v", "error", "-y",
+            "-i", str(clip_path),
+            "-vf", f"scale={width}:{height},fps={fps},tpad=stop_mode=clone:stop_duration={pad_sec:.3f},setsar=1",
+            "-frames:v", str(expected_frames),
+            "-an",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p",
+            str(norm_out),
+        ], timeout_sec=180.0)
+        os.replace(norm_out, clip_path)
+    finally:
+        norm_out.unlink(missing_ok=True)
+
+
 def _assemble_timeline_video(
     clip_paths: list[Path],
     transitions: list[dict[str, Any]],
@@ -536,14 +570,16 @@ def _mux_with_streaming_stage_chrome(
             ass_chain = f",ass={subtitles_ass.as_posix()}" if (subtitles_ass and subtitles_ass.is_file()) else ""
             ff_cmd.extend([
                 "-filter_complex",
-                f"[0:v]scale={width}:{height},fps={fps},setsar=1[bg];"
+                f"[0:v]scale={width}:{height},fps={fps},tpad=stop_mode=clone:stop_duration=0.25,setsar=1[bg];"
                 f"[bg][1:v]overlay=x=0:y=0:eof_action=pass:format=auto{ass_chain}[vout]",
                 "-map", "[vout]", "-map", "2:a:0",
             ])
         else:
             ff_cmd.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"])
+            vf_parts = [f"fps={fps}", "tpad=stop_mode=clone:stop_duration=0.25"]
             if subtitles_ass and subtitles_ass.is_file():
-                ff_cmd.extend(["-vf", f"ass={subtitles_ass.as_posix()}"])
+                vf_parts.append(f"ass={subtitles_ass.as_posix()}")
+            ff_cmd.extend(["-vf", ",".join(vf_parts)])
 
         ff_cmd.extend([
             "-frames:v", str(total_frames),
@@ -1114,6 +1150,13 @@ def render_hybrid_episode(
                 "effective_fps": rcp.get("effective_fps"),
                 "qa_inline": rcp.get("qa_inline"),
             })
+            _normalize_shot_clip_frame_count(
+                plan["seg_mp4"],
+                expected_frames=plan["render_frames"],
+                width=width,
+                height=plan["render_h"],
+                fps=fps,
+            )
             clip_paths.append(plan["seg_mp4"])
 
         # Step B: Timeline Concat or Frame-Compensated `xfade`
