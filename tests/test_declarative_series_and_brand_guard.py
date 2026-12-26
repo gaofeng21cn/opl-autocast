@@ -71,7 +71,7 @@ class TestDeclarativeSeriesAndBrandGuard(unittest.TestCase):
             self.assertEqual(rep["errors"], [], f"Unexpected guard errors: {rep['errors']}")
 
             model_txt = rn.voxcpm_text(beats[0]["tts_text"])
-            self.assertIn("doctor{yun2}Pro", model_txt)
+            self.assertIn("{D AA1 K T ER0} {yun2}Pro", model_txt)
 
             # True unannotated foreign ASCII outside brand terms must still be caught fail-closed
             bad_beats = [
@@ -137,7 +137,7 @@ class TestDeclarativeSeriesAndBrandGuard(unittest.TestCase):
                     },
                     {
                         "pattern": r"(?i)(?<![A-Za-z])Dr\.\s*云(?!\||\s*Pro(?![A-Za-z]))",
-                        "replacement": "刀客特<云|YUN2>",
+                        "replacement": "<Dr.|D AA1 K T ER0> <云|YUN2>",
                         "exclude_languages": ["yue", "cantonese", "zh-yue"],
                     },
                 ],
@@ -154,7 +154,7 @@ class TestDeclarativeSeriesAndBrandGuard(unittest.TestCase):
             ]
             ok_rep = ntg.validate_narration_beats(good_beats, normalize=False, language="zh")
             self.assertEqual(ok_rep["errors"], [])
-            self.assertIn("刀客特{yun2}", rn.voxcpm_text("我是Dr.云", lang="zh"))
+            self.assertEqual(rn.voxcpm_text("我是Dr.云，你好", lang="zh"), "我是 {D AA1 K T ER0} {yun2}，你好")
             self.assertIn("云医生", rn.voxcpm_text("我是Dr.云", lang="yue"))
 
             self.assertEqual(br.apply_tts_brand_pronunciations("我是Dr.云Pro", lang="zh"), "我是Dr.云Pro")

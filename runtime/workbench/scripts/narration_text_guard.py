@@ -72,10 +72,28 @@ ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun za zai zan zang zao z
 """.split())
 
 
+CMU_VOWELS = frozenset("AA AE AH AO AW AY EH ER EY IH IY OW OY UH UW".split())
+CMU_CONSONANTS = frozenset("B CH D DH F G HH JH K L M N NG P R S SH T TH V W Y Z ZH".split())
+
+
 def is_valid_voxcpm_pinyin_annotation(word: str, phones: list[str]) -> bool:
-    """Return True iff every token is a valid numbered Mandarin pinyin syllable for VoxCPM2."""
+    """Return True iff every token is valid numbered Mandarin pinyin (or `<Dr.|D AA1 K T ER0>` honorific ARPAbet)."""
     if not phones:
         return False
+    if re.fullmatch(r"(?i)dr\.?", word.strip()):
+        has_vowel = False
+        all_cmu = True
+        for raw_tok in phones:
+            u = raw_tok.strip().upper()
+            if u in CMU_CONSONANTS:
+                continue
+            if len(u) >= 3 and u[-1] in "012" and u[:-1] in CMU_VOWELS:
+                has_vowel = True
+                continue
+            all_cmu = False
+            break
+        if all_cmu and has_vowel:
+            return True
     for raw_tok in phones:
         tok = raw_tok.strip().replace("Ü", "ü").replace("V", "v")
         if not VOXCPM_PINYIN_RE.fullmatch(tok):

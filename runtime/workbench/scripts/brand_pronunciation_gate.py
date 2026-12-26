@@ -76,8 +76,21 @@ def match_brand_anchor_rule(
     model_text: str,
     lang: str | None,
     studio_root: Path | None,
+    *,
+    reference_path: str | Path | None = None,
+    current_prompt_text: str | None = None,
 ) -> dict[str, Any] | None:
-    """Return resolved brand-anchor rule if `model_text` matches and anchor WAV exists."""
+    """Return resolved brand-anchor rule if `model_text` matches.
+
+    Guards against cross-speaker and cross-style prompt hijacking:
+    - When `speaker_ref_regex` is set and `reference_path` does not match (e.g. a cross-IP
+      guest speaker mentioning `Dr.咩`), returns the verification rule with
+      `apply_anchor_override=False` so ASR + Tone-1 verification still runs without replacing
+      the speaker's voice reference.
+    - When the active style's `current_prompt_text` already contains the brand phoneme pattern
+      (e.g. style-specific `v3` standup/dialogue/storyteller anchors), sets
+      `apply_anchor_override=False` so each style keeps its own dedicated `v3` anchor WAV.
+    """
     if not model_text:
         return None
     for rule in get_brand_anchor_rules():
@@ -89,28 +102,43 @@ def match_brand_anchor_rule(
                 continue
         except re.error:
             continue
+        spk_pat = str(rule.get("speaker_ref_regex") or "").strip()
+        speaker_matches = True
+        if spk_pat and reference_path is not None and str(reference_path).strip():
+            try:
+                speaker_matches = bool(re.search(spk_pat, str(reference_path)))
+            except re.error:
+                speaker_matches = True
+        already_anchored = False
+        if current_prompt_text and str(current_prompt_text).strip():
+            try:
+                already_anchored = bool(re.search(pat, str(current_prompt_text)))
+            except re.error:
+                already_anchored = False
         wav_rel = str(rule.get("prompt_wav_rel") or "").strip()
-        if not wav_rel:
-            continue
         wav_path: Path | None = None
-        cand_direct = Path(wav_rel).expanduser()
-        if cand_direct.is_absolute() and cand_direct.is_file():
-            wav_path = cand_direct
-        elif studio_root is not None:
-            cand = studio_root / wav_rel
-            if cand.is_file():
-                wav_path = cand
-            elif studio_root.parent.name == "studios":
-                for sib in sorted(studio_root.parent.glob("*")):
-                    sc = sib / wav_rel
-                    if sc.is_file():
-                        wav_path = sc
-                        break
-        if wav_path is None:
+        if wav_rel:
+            cand_direct = Path(wav_rel).expanduser()
+            if cand_direct.is_absolute() and cand_direct.is_file():
+                wav_path = cand_direct
+            elif studio_root is not None:
+                cand = studio_root / wav_rel
+                if cand.is_file():
+                    wav_path = cand
+                elif studio_root.parent.name == "studios":
+                    for sib in sorted(studio_root.parent.glob("*")):
+                        sc = sib / wav_rel
+                        if sc.is_file():
+                            wav_path = sc
+                            break
+        want_override = bool(speaker_matches and not already_anchored)
+        if want_override and wav_path is None:
             continue
         resolved = dict(rule)
-        resolved["prompt_wav_path"] = str(wav_path)
-        resolved["prompt_wav_sha256"] = _file_sha256_cached(wav_path)
+        resolved["apply_anchor_override"] = bool(want_override and wav_path is not None)
+        if wav_path is not None:
+            resolved["prompt_wav_path"] = str(wav_path)
+            resolved["prompt_wav_sha256"] = _file_sha256_cached(wav_path)
         return resolved
     return None
 
@@ -298,11 +326,19 @@ def _get_whisper_model(model_name: str = "small") -> Any | None:
         return mod
 
 
-def _default_transcribe(wav_path: Path, model_name: str = "small") -> dict[str, Any] | None:
+def _default_transcribe(
+    wav_path: Path,
+    model_name: str = "small",
+    *,
+    initial_prompt: str | None = None,
+) -> dict[str, Any] | None:
     mod = _get_whisper_model(model_name)
     if mod is None:
         return None
-    return mod.transcribe(str(wav_path), language="zh", word_timestamps=True, fp16=False)
+    kw: dict[str, Any] = {"language": "zh", "word_timestamps": True, "fp16": False}
+    if initial_prompt:
+        kw["initial_prompt"] = initial_prompt
+    return mod.transcribe(str(wav_path), **kw)
 
 
 def _locate_brand_word_spans(
@@ -313,7 +349,7 @@ def _locate_brand_word_spans(
     brand_tok_re = re.compile(
         str(rule.get("brand_token_regex") or r"(?i)^(?:me+|mie|mia|咩|咪|米)[，,。!！?？]*$")
     )
-    doc_part_re = re.compile(r"(?i)^(?:dr\.?|doctor|doc\.?|d|oc|tor|ok|ter)$")
+    doc_part_re = re.compile(r"(?i)^(?:dr\.?|doctor|doc\.?|do|ctor|d|oc|tor|ok|ter)$")
 
     cleaned = [
         {
@@ -392,7 +428,12 @@ def evaluate_brand_take(
         return {"passed": False, "asr_ok": False, "score": -999.0, "reason": "missing_wav"}
 
     model_name = str(rule.get("whisper_model") or "small")
-    wr = transcribe_fn(wav_path) if transcribe_fn is not None else _default_transcribe(wav_path, model_name=model_name)
+    init_prompt = str(rule.get("whisper_initial_prompt") or "").strip() or None
+    wr = (
+        transcribe_fn(wav_path)
+        if transcribe_fn is not None
+        else _default_transcribe(wav_path, model_name=model_name, initial_prompt=init_prompt)
+    )
     if wr is None:
         return {
             "passed": True,
