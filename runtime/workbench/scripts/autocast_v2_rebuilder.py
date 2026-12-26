@@ -461,6 +461,17 @@ _GENERIC_STOPWORDS_ZH: set[str] = {
     "卡片", "对照", "机制", "医生", "医院", "专科", "门诊", "人体", "身体", "生活", "日常",
     "稳态", "修复", "达标", "前态", "缓解",
 }
+_NARRATIVE_QUARANTINE_STOPWORDS: set[str] = _GENERIC_STOPWORDS_ZH | _GENERIC_STOPWORDS_EN | {
+    "第一", "第二", "第三", "为什么", "为什", "什么", "不是", "可以", "一个", "两个",
+    "安全", "风险", "时间", "方法", "问题", "科学", "健康", "患者", "治疗", "检查",
+    "症状", "系统", "器官", "呼吸", "儿童", "老人", "关键", "原理", "故事", "评书",
+    "脱口", "口秀", "直接", "必须", "普通", "处理", "接触", "每天", "个月", "分钟",
+    "小时", "数字", "个人", "同一", "只有", "哪怕", "反而", "不用", "立刻", "突发",
+    "凶险", "绝不", "不会", "只会", "强行", "位置", "通道", "顺畅", "说话", "干净",
+    "流动", "生物", "水冲", "凉水", "水龙", "龙头", "也必", "秒再", "十秒", "两横",
+    "drmie", "storyteller", "standup", "body", "bug", "clinical", "detective",
+    "mystery", "papercut", "medical", "rig", "shared", "crossroad", "ward",
+}
 _DIET_FOOD_ASSET_RE = re.compile(
     r"(?i)(?:breakfast|meal|diet|food|fasting|rice|coffee|milk|tea|早餐|饭团|饮食|忌口|禁食|空腹|清饮|餐盘|包子|牛奶)"
 )
@@ -667,6 +678,8 @@ def curate_and_stage_episode_assets(
         ):
             (project_dir / rel_p).unlink(missing_ok=True)
             (project_dir / "qa/asset-reviews" / f"{aid}.json").unlink(missing_ok=True)
+            if not is_puppet and aid not in pruned_platters:
+                pruned_platters.append(aid)
             changed = True
             continue
         if not is_medical and not is_puppet:
@@ -864,6 +877,18 @@ def curate_and_stage_episode_assets(
         med_ep_tokens = ep_tokens | _tokenize_keywords(extra_clinical_kw)
         curated_rows, curated_by_slug, _med_pairs, pair_partners = get_med_curated_catalog()
         ep_hash_seed = str((nar_doc or {}).get("episode_id") or proj_meta.get("episode_id") or project_dir.name)
+        ep_title_raw = str((nar_doc or {}).get("title") or proj_meta.get("title") or "")
+        narrative_core_tokens = (
+            _tokenize_keywords(f"{ep_title_raw} {raw_sid} {ep_hash_seed}") - _NARRATIVE_QUARANTINE_STOPWORDS
+        )
+
+        def _narrative_asset_match(rec: dict[str, Any]) -> tuple[bool, int, int]:
+            s_match = sid_norm in (rec.get("series_norms") or set()) or rec.get("canonical_series_norm") == sid_norm
+            rec_spec_tokens = set(rec.get("search_tokens") or set()) - _NARRATIVE_QUARANTINE_STOPWORDS
+            slug_latin_tokens = set(re.findall(r"[a-z]{4,}", str(rec.get("slug") or "").lower())) - _NARRATIVE_QUARANTINE_STOPWORDS
+            core_ov = len(narrative_core_tokens & rec_spec_tokens)
+            latin_ov = len(narrative_core_tokens & slug_latin_tokens)
+            return s_match, core_ov, latin_ov
 
         def _stage_med_record(rec_or_id: dict[str, Any] | str, fallback_file: Path | None = None) -> None:
             nonlocal changed
@@ -909,36 +934,42 @@ def curate_and_stage_episode_assets(
             changed = True
 
         # Step A: Stage 1–2 top sub-topic-matched Clinical Articulated Rigs (`articulated_rig`)
-        if len(staged_rig_ids) < 2:
+        max_staged_rigs = 1 if is_narrative_quarantine else 2
+        if len(staged_rig_ids) < max_staged_rigs:
             scored_rigs: list[tuple[float, int, bool, dict[str, Any]]] = []
             for rec in curated_rows:
                 if rec.get("asset_kind") != "articulated_rig" or rec["slug"] in existing_ids:
                     continue
-                s_match = sid_norm in (rec.get("series_norms") or set()) or rec.get("canonical_series_norm") == sid_norm
-                s_bonus = 28.0 if s_match else 0.0
-                ov = len(med_ep_tokens & rec["search_tokens"])
-                if is_narrative_quarantine and not s_match and ov < 2:
-                    continue
+                if is_narrative_quarantine:
+                    s_match, core_ov, latin_ov = _narrative_asset_match(rec)
+                    if not s_match and not (core_ov >= 4 and latin_ov >= 1):
+                        continue
+                    s_bonus = 28.0 if s_match else 0.0
+                    ov = core_ov
+                else:
+                    s_match = sid_norm in (rec.get("series_norms") or set()) or rec.get("canonical_series_norm") == sid_norm
+                    s_bonus = 28.0 if s_match else 0.0
+                    ov = len(med_ep_tokens & rec["search_tokens"])
                 h_bias = (int(hashlib.md5((ep_hash_seed + ":rig:" + rec["slug"]).encode()).hexdigest()[:6], 16) % 1000) / 10000.0
                 scored_rigs.append((s_bonus + 3.8 * ov + h_bias, ov, s_match, rec))
             scored_rigs.sort(key=lambda x: x[0], reverse=True)
             for r_rank, (r_sc, r_ov, r_smatch, r_rec) in enumerate(scored_rigs):
-                if len(staged_rig_ids) >= 2:
+                if len(staged_rig_ids) >= max_staged_rigs:
                     break
                 if is_narrative_quarantine:
-                    if r_smatch or r_ov >= 2:
-                        _stage_med_record(r_rec)
+                    _stage_med_record(r_rec)
                 elif r_rank == 0 or r_sc >= 12.0:
                     _stage_med_record(r_rec)
 
-        # Step B: Complete any half-staged 1:1 morph pair partner
-        for pre_id in list(flat_prop_ids):
-            partner = pair_partners.get(pre_id)
-            if partner and partner not in existing_ids and partner in curated_by_slug and len(flat_prop_ids) < target_count + 1:
-                _stage_med_record(curated_by_slug[partner])
+        # Step B: Complete any half-staged 1:1 morph pair partner (skip in narrative quarantine to prevent bleed)
+        if not is_narrative_quarantine:
+            for pre_id in list(flat_prop_ids):
+                partner = pair_partners.get(pre_id)
+                if partner and partner not in existing_ids and partner in curated_by_slug and len(flat_prop_ids) < target_count + 1:
+                    _stage_med_record(curated_by_slug[partner])
 
         # Step C: Stage 1 sub-topic-matched 1:1 morph_pair + specialty atomic_cutouts (quarantining foreign composite_platters)
-        flat_target = max(6, target_count - min(1, len(staged_rig_ids)))
+        flat_target = 2 if is_narrative_quarantine else max(6, target_count - min(1, len(staged_rig_ids)))
         if len(flat_prop_ids) < flat_target:
             scored_curated: list[tuple[float, dict[str, Any]]] = []
             scored_pairs: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
@@ -947,10 +978,14 @@ def curate_and_stage_episode_assets(
                 aid = rec["slug"]
                 if aid in existing_ids or rec.get("asset_kind") == "articulated_rig":
                     continue
-                s_match = sid_norm in (rec.get("series_norms") or set()) or rec.get("canonical_series_norm") == sid_norm
-                overlap = len(med_ep_tokens & rec["search_tokens"])
-                if is_narrative_quarantine and not s_match and overlap < 2:
-                    continue
+                if is_narrative_quarantine:
+                    s_match, core_ov, latin_ov = _narrative_asset_match(rec)
+                    if not s_match and not (core_ov >= 3 and latin_ov >= 1):
+                        continue
+                    overlap = core_ov
+                else:
+                    s_match = sid_norm in (rec.get("series_norms") or set()) or rec.get("canonical_series_norm") == sid_norm
+                    overlap = len(med_ep_tokens & rec["search_tokens"])
                 if rec.get("asset_kind") == "composite_platter" and not s_match and overlap < 10:
                     continue
                 series_bonus = 24.0 if s_match else 0.0
@@ -964,18 +999,19 @@ def curate_and_stage_episode_assets(
                 h_bias = (int(hashlib.md5((ep_hash_seed + ":" + aid).encode()).hexdigest()[:6], 16) % 1000) / 10000.0
                 sc_val = series_bonus + 3.8 * overlap + pair_bonus + diet_penalty + h_bias
                 scored_curated.append((sc_val, rec))
-                partner = pair_partners.get(aid)
-                if partner and partner in curated_by_slug and partner not in existing_ids:
-                    pkey = tuple(sorted((aid, partner)))
-                    if pkey not in seen_pair_keys:
-                        seen_pair_keys.add(pkey)
-                        prec = curated_by_slug[partner]
-                        p_ov = len(med_ep_tokens & prec["search_tokens"])
-                        p_sm = sid_norm in (prec.get("series_norms") or set()) or prec.get("canonical_series_norm") == sid_norm
-                        scored_pairs.append((sc_val + (12.0 if p_sm else 0.0) + 2.8 * p_ov, rec, prec))
+                if not is_narrative_quarantine:
+                    partner = pair_partners.get(aid)
+                    if partner and partner in curated_by_slug and partner not in existing_ids:
+                        pkey = tuple(sorted((aid, partner)))
+                        if pkey not in seen_pair_keys:
+                            seen_pair_keys.add(pkey)
+                            prec = curated_by_slug[partner]
+                            p_ov = len(med_ep_tokens & prec["search_tokens"])
+                            p_sm = sid_norm in (prec.get("series_norms") or set()) or prec.get("canonical_series_norm") == sid_norm
+                            scored_pairs.append((sc_val + (12.0 if p_sm else 0.0) + 2.8 * p_ov, rec, prec))
 
             has_morph_pair_staged = any((a in existing_ids and pair_partners.get(a) in existing_ids) for a in existing_ids)
-            if not has_morph_pair_staged and scored_pairs:
+            if not is_narrative_quarantine and not has_morph_pair_staged and scored_pairs:
                 scored_pairs.sort(key=lambda x: x[0], reverse=True)
                 _psc, rec_a, rec_b = scored_pairs[0]
                 _stage_med_record(rec_a)
@@ -990,10 +1026,11 @@ def curate_and_stage_episode_assets(
                 if aid in existing_ids:
                     continue
                 _stage_med_record(rec)
-                partner = pair_partners.get(aid)
-                if not has_morph_pair_staged and partner and partner not in existing_ids and partner in curated_by_slug:
-                    _stage_med_record(curated_by_slug[partner])
-                    has_morph_pair_staged = True
+                if not is_narrative_quarantine:
+                    partner = pair_partners.get(aid)
+                    if not has_morph_pair_staged and partner and partner not in existing_ids and partner in curated_by_slug:
+                        _stage_med_record(curated_by_slug[partner])
+                        has_morph_pair_staged = True
 
         if not is_narrative_quarantine and len(flat_prop_ids) < flat_target:
             med_idx = get_med_assets_index()
@@ -1033,6 +1070,20 @@ def curate_and_stage_episode_assets(
         )
 
     valid_asset_ids = {str(a.get("asset_id") or a.get("id") or "") for a in assets_list}
+    assets_dir = project_dir / "assets"
+    if assets_dir.is_dir():
+        for orphan_f in list(assets_dir.iterdir()):
+            if not orphan_f.is_file() or orphan_f.suffix.lower() not in (".webp", ".png", ".jpg", ".jpeg"):
+                continue
+            stem = orphan_f.stem
+            if "fullbody" in stem or "puppet" in stem:
+                continue
+            if stem not in valid_asset_ids:
+                orphan_f.unlink(missing_ok=True)
+                (project_dir / "qa/asset-reviews" / f"{stem}.json").unlink(missing_ok=True)
+                if stem not in pruned_platters:
+                    pruned_platters.append(stem)
+                changed = True
     fallback_pair = [x for x in (flat_prop_ids + staged_rig_ids)[:2] if x in valid_asset_ids]
     if not manifest.get("shots"):
         score_p = project_dir / "score.json"
@@ -1217,10 +1268,12 @@ def extract_narrative_stage_copy(
 ) -> tuple[str, str, str]:
     """Return `(clean_heading, metric_value, metric_label)` stripping conversational filler tags."""
     h_raw = _strip_annotations_and_meta(shot_title or shot_text)
-    h_clean = _validate_complete_zh_phrase(h_raw, 4, 22, strip_lead_conj=False, for_tag=False)
+    h_raw = re.sub(r"^(?:也|却|但|可|又|而|并)(?!(?:且|许|惜|能|见|然|而))(?=.{4,})", "", h_raw).strip()
+    h_clean = _validate_complete_zh_phrase(h_raw, 4, 22, strip_lead_conj=True, for_tag=False)
     if not h_clean or _NARRATIVE_FILLER_TAG_RE.search(h_clean):
         for seg in _split_clauses_preserving_quotes(shot_text, "。！？；：，"):
-            cand = _validate_complete_zh_phrase(seg, 4, 18, strip_lead_conj=True, for_tag=False)
+            seg_c = re.sub(r"^(?:也|却|但|可|又|而|并)(?!(?:且|许|惜|能|见|然|而))(?=.{4,})", "", seg.strip()).strip()
+            cand = _validate_complete_zh_phrase(seg_c, 4, 18, strip_lead_conj=True, for_tag=False)
             if cand and not _NARRATIVE_FILLER_TAG_RE.search(cand):
                 h_clean = cand
                 break
@@ -1250,6 +1303,37 @@ def _narrative_backdrop_palette(theme: str) -> tuple[str, str, str]:
     return ('drawPapercutRadialBackdrop(c, "#231d22", "#47373c", 640, 300);', "#231d22", "#d9b066")
 
 
+def _infer_puppet_pair_mood_action(shot_txt: str, idx: int) -> tuple[str, str, str, str]:
+    """Infer context-aware `(mood0, act0, mood1, act1)` from the shot's narration text."""
+    if re.search(r"死亡|产褥热|跪求|恐怖|鬼门关|惨|凶险|震惊|竟然|居然|窒息|呛|堵|发烧|高热|求救|噩梦", shot_txt):
+        return (
+            "panicked" if idx % 2 == 0 else "shocked",
+            "recoil" if idx % 2 == 0 else "point",
+            "annoyed" if idx % 2 == 0 else "smug",
+            "argue" if idx % 2 == 0 else "talk",
+        )
+    if re.search(r"漏洞|离谱|奇葩|荒谬|反驳|拒绝|甩锅|不信|搞笑|吐槽|争吵|固执|权威", shot_txt):
+        return (
+            "annoyed",
+            "argue",
+            "smug" if idx % 2 == 0 else "shocked",
+            "point" if idx % 2 == 0 else "recoil",
+        )
+    if re.search(r"真相|发现|终于|原来|破解|下降|洗手|漂白粉|拯救|赢|安全|验证|成功|解决", shot_txt):
+        return (
+            "happy",
+            "hold_prop" if idx % 2 == 0 else "point",
+            "shocked" if idx % 2 == 0 else "neutral",
+            "talk",
+        )
+    return (
+        "neutral",
+        "talk" if idx % 2 == 0 else "point",
+        "neutral",
+        "point" if idx % 2 == 0 else "talk",
+    )
+
+
 def _build_narrative_episode_shots(
     *,
     shots: list[dict[str, Any]],
@@ -1270,6 +1354,7 @@ def _build_narrative_episode_shots(
 
     used_tags: set[str] = set()
     used_headings: set[str] = set()
+    ep_short_title = re.sub(r"[：:？?！!，,。]", "", ep_title)[:14]
     storyboard_shots: list[dict[str, Any]] = []
     ts_shot_entries: list[str] = []
     sounds: list[dict[str, Any]] = []
@@ -1304,6 +1389,7 @@ def _build_narrative_episode_shots(
         events_dict: dict[str, float] = dict(sh.get("events") or {})
         is_last = idx == n - 1
         prop_ref = prop_ids[idx % len(prop_ids)] if prop_ids else ""
+        stage_heading = heading
 
         # Assign role, host blocking, mechanism, camera & foley by format grammar
         if is_last and norm_refs and n >= 4:
@@ -1338,6 +1424,7 @@ def _build_narrative_episode_shots(
             if is_storyteller:
                 blocking = "storyteller_desk_closeup"
                 mech = "drawChapterScrollInterlude"
+                stage_heading = f"{act['chapter_label']} · {ep_short_title}"
                 cam_mode = "impact_shake"
                 cam_expr = 'cameraImpactShake({ x: 640, y: 302 }, { impactAt: 0.32, zoom: 1.06, amplitudePx: 10, duration: 0.28 })'
                 silent_read = "说书人近景拍下紫檀醒木触发金色声波圈，宣纸章回卷轴展开并落下朱红篆印。"
@@ -1371,6 +1458,7 @@ def _build_narrative_episode_shots(
             role = "chapter_interlude"
             blocking = "storyteller_desk"
             mech = "drawChapterScrollInterlude"
+            stage_heading = f"{act['chapter_label']} · {ep_short_title}"
             cam_mode = "impact_shake"
             cam_expr = 'cameraImpactShake({ x: 640, y: 302 }, { impactAt: 0.25, zoom: 1.05, amplitudePx: 8, duration: 0.26 })'
             silent_read = "章回篆印卷轴随翻页声展开，说书人轻摇折扇引出下一幕木偶故事。"
@@ -1386,6 +1474,52 @@ def _build_narrative_episode_shots(
                 f"dramaStyle: 'storyteller', fanSnapAt: 0.52, focusTarget: scroll.centerPt, "
                 f"moodOpen: 'focus', moodPeak: 'smirk', seed: {31 + idx * 7} }});"
             )
+        elif is_storyteller and n >= 8 and (idx % 5 == 4):
+            role = "storyteller_commentary"
+            use_closeup = ((idx // 5) % 2 == 0)
+            blocking = "storyteller_desk_closeup" if use_closeup else "storyteller_desk"
+            m0, a0, _m1, _a1 = _infer_puppet_pair_mood_action(shot_txt, idx)
+            if use_closeup:
+                mech = "drawComicFxBadge"
+                punch_t = round(min(1.9, span * 0.40), 2)
+                cam_mode = "punch_in"
+                cam_expr = f'cameraPunchIn({{ x: 326, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.26, shakePx: 4 }})'
+                slot_k = (idx // 5) % 4
+                use_gavel = (slot_k == 0)
+                ev_name = "gavel_strike" if use_gavel else "fan_snap"
+                events_dict[ev_name] = punch_t
+                sounds.append({"shot": sid, "event": ev_name, "kind": "gavel" if use_gavel else "fan_snap", "gain": 0.92})
+                score_changed = True
+                stamp_txt = metric_val[:6] if metric_val else ("蹊跷", "反转", "铁证", "妙啊")[slot_k]
+                mood_p = ("shock", "smirk", "sigh", "deadpan")[slot_k]
+                gest_p = ("gavel_strike", "fan_point", "shrug", "facepalm")[slot_k]
+                fx_k = ("shock_bolts", "sparkle_eureka", "sweat_drop", "exclamation")[slot_k]
+                prop_timing = f"gavelAt: {punch_t}" if use_gavel else f"fanSnapAt: {punch_t}"
+                silent_read = "说书人近景拍案点评并触发表情贴片与漫画印章，镜头急推落定核心悬念。"
+                body_ts = (
+                    f"drawComicFxBadge(c, {{ kind: 'stamp_seal', x: 848, y: 266, at: {punch_t}, stampText: {_ts_str(stamp_txt)} }});\n      "
+                    f"actStagePuppet(c, {{ blocking: 'storyteller_desk_closeup', rig: HOST_RIG, "
+                    f"dramaStyle: 'storyteller', punchAt: {punch_t}, {prop_timing}, "
+                    f"moodOpen: 'focus', moodPeak: 'warm', moodPunch: {_ts_str(mood_p)}, "
+                    f"gesturePunch: {_ts_str(gest_p)}, fxBadge: {_ts_str(fx_k)}, "
+                    f"focusTarget: {{ x: 760, y: 288 }}, seed: {31 + idx * 7} }});"
+                )
+            else:
+                mech = "drawStoryPuppetTheatreStage"
+                fan_t = round(min(1.6, span * 0.36), 2)
+                cam_mode = "tabletop_drift"
+                cam_expr = 'cameraTabletopDrift(640, 302, 1.04, 22)'
+                events_dict["fan_snap"] = fan_t
+                sounds.append({"shot": sid, "event": "fan_snap", "kind": "fan_snap", "gain": 0.82})
+                score_changed = True
+                silent_read = "说书人案前合扇点拨，右侧纸剧场内群演纸偶同步演绎当前悬念情绪。"
+                body_ts = (
+                    f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 738, cy: 306, "
+                    f"actors: [{json.dumps({**cast[0], 'mood': m0, 'action': a0, 'x': 738, 'y': 458, 'scale': 0.92}, ensure_ascii=False)}], dark: true }});\n      "
+                    f"actStagePuppet(c, {{ blocking: 'storyteller_desk', rig: HOST_RIG, "
+                    f"dramaStyle: 'storyteller', fanSnapAt: {fan_t}, moodOpen: 'focus', moodPeak: 'smirk', "
+                    f"focusTarget: {{ x: 738, y: 292 }}, seed: {31 + idx * 7} }});"
+                )
         elif (not is_storyteller) and (idx % 3 == 2):
             role = "standup_commentary"
             use_closeup = (idx // 3) % 2 == 0
@@ -1475,16 +1609,15 @@ def _build_narrative_episode_shots(
                 if idx % 2 == 0
                 else 'cameraTwoPointRack({ x: 470, y: 304 }, { x: 810, y: 304 }, { zoom: 1.10, switchRatio: 0.48 })'
             )
-            mood_cycle = ["shocked", "smug", "annoyed", "happy", "panicked"]
-            act_cycle = ["argue", "talk", "point", "work_lever", "recoil"]
+            m0, a0, m1, a1 = _infer_puppet_pair_mood_action(shot_txt, idx)
             a0 = {
                 **cast[0],
                 "id": f"{sid}_l",
                 "x": 470,
                 "y": 462,
                 "walkFromX": 350 if idx % 2 == 0 else 470,
-                "mood": mood_cycle[idx % len(mood_cycle)],
-                "action": act_cycle[idx % len(act_cycle)],
+                "mood": m0,
+                "action": a0,
                 "speaking": True,
                 "scale": 1.04,
             }
@@ -1495,8 +1628,8 @@ def _build_narrative_episode_shots(
                 "x": 810,
                 "y": 462,
                 "walkFromX": 930 if idx % 2 == 1 else 810,
-                "mood": mood_cycle[(idx + 2) % len(mood_cycle)],
-                "action": act_cycle[(idx + 1) % len(act_cycle)],
+                "mood": m1,
+                "action": a1,
                 "speaking": False,
                 "scale": 1.04,
             }
@@ -1546,7 +1679,7 @@ def _build_narrative_episode_shots(
     render(c) {{
       {backdrop_ts}
       registerShotLayoutFrame(c, {_ts_str(blocking)});
-      drawFittedStageHeading(c, {_ts_str(heading)}, {{ dark: true }});
+      drawFittedStageHeading(c, {_ts_str(stage_heading)}, {{ dark: true }});
       {body_ts}
     }},
   }}"""
@@ -2889,6 +3022,11 @@ def sync_v2_kit_into_project(project_dir: Path) -> None:
     master_tsconfig = KIT_MASTER_DIR.parents[1] / "tsconfig.json"
     if master_tsconfig.is_file():
         shutil.copy2(master_tsconfig, project_dir / "tsconfig.json")
+    master_sm = KIT_MASTER_DIR.parents[1] / "scripts/sound_materials.py"
+    if master_sm.is_file():
+        scripts_dst = project_dir / "scripts"
+        scripts_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(master_sm, scripts_dst / "sound_materials.py")
 
 
 def ensure_host_rig_present(project_dir: Path, is_medical: bool) -> str:
