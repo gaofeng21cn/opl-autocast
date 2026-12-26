@@ -1083,6 +1083,7 @@ def synthesize(
                 import fleet_cuda_router as _fcr
                 with _fcr.auto_fleet_cuda_proxy_scope(root, settings) as _auto_router:
                     used_local_daemon = False
+                    _local_daemon_err = ""
                     if os.environ.get("OPL_DISABLE_LOCAL_VOXCPM_DAEMON", "0").strip() != "1":
                         import http.client as _hclient
                         import shutil as _shutil
@@ -1095,6 +1096,8 @@ def synthesize(
                             _lh = json.loads(_lresp.read().decode("utf-8")) if _lresp.status == 200 else {}
                             _lconn.close()
                             _lconn = None
+                            if _lresp.status != 200 or not _lh.get("ok"):
+                                _local_daemon_err = f"healthz_failed(status={_lresp.status}, body={_lh})"
                             if _lh.get("ok"):
                                 _body = json.dumps({**settings, "beats": jobs}, ensure_ascii=False).encode("utf-8")
                                 _lconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=3600.0)
@@ -1143,6 +1146,19 @@ def synthesize(
                                                     pass
                                         if all(Path(b["output"]).is_file() for b in jobs):
                                             used_local_daemon = True
+                                        else:
+                                            _missing_keys = [Path(b["output"]).name for b in jobs if not Path(b["output"]).is_file()]
+                                            _local_daemon_err = f"missing_outputs({len(_missing_keys)}/{len(jobs)}):{_missing_keys[:3]}"
+                                    else:
+                                        _local_daemon_err = f"shard_not_ok:{_sdoc.get('error') or _sdoc.get('detail') or str(_sdoc)[:400]}"
+                                else:
+                                    _err_txt = _sraw[:800].decode("utf-8", errors="replace")
+                                    try:
+                                        _err_obj = json.loads(_err_txt)
+                                        _err_summary = str(_err_obj.get("error") or _err_obj.get("detail") or _err_txt)[:400]
+                                    except Exception:
+                                        _err_summary = _err_txt[:400]
+                                    _local_daemon_err = f"http_{_sresp.status}:{_err_summary}"
                         except Exception:
                             if _auto_router is not None:
                                 raise
@@ -1155,7 +1171,9 @@ def synthesize(
                                     pass
                     if not used_local_daemon:
                         if _auto_router is not None:
-                            raise RuntimeError("Fleet Dual-CUDA auto-router active but shard synthesis did not complete")
+                            raise RuntimeError(
+                                f"Fleet Dual-CUDA auto-router shard synthesis failed: {_local_daemon_err or 'unknown_daemon_error'}"
+                            )
                         with tempfile.TemporaryDirectory(prefix="mac-narration-") as tmp:
                             job = Path(tmp) / "job.json"
                             save(job, {**settings, "beats": jobs})

@@ -1417,6 +1417,10 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
         resp = slot.send_and_recv({"cmd": "synthesize", "req_id": req_id, "job": job}, timeout=3600.0)
         receipt = resp.get("receipt") or {"ok": False, "error": f"bad_worker_resp:{resp}"}
         if not receipt.get("ok"):
+            print(
+                f"[voxcpm-daemon] synthesize failed: {receipt.get('error')} | tb={str(receipt.get('traceback') or '')[-400:]}",
+                flush=True,
+            )
             raise HTTPException(status_code=500, detail=str(receipt.get("error") or "synthesis_failed"))
         receipt["worker_slot"] = slot.slot_id
         receipt["worker_pid"] = slot.pid

@@ -294,6 +294,164 @@ class TestV28VoiceConsistency(unittest.TestCase):
         self.assertGreater(att, 4)
         self.assertGreater(waves, 2)
 
+    @unittest.skipIf(np is None, "numpy not installed in stdlib-only CI runner")
+    def test_hard_gate_rescue_wave_stage2_eval_half_returns_3_tuple_and_splices(self) -> None:
+        sr = 24000
+        bad_wav = _make_harmonic_voice(sr, [(118.0, 2.3), (168.0, 2.3), (118.0, 2.3)])
+        good_wav = _make_harmonic_voice(sr, [(119.0, 2.4)])
+        limits = vw.resolve_f0_guard_limits(119.0, {})
+        bad_ac = vw.measure_waveform_acoustics(bad_wav, sr, spoken_units=24.0)
+        bad_pen, bad_reas = vw.score_f0_guard(bad_ac, 119.0, limits)
+        self.assertGreater(bad_ac["intra_f0_span_st"], 4.20)
+
+        seen_texts: list[str] = []
+
+        class _Stage2Backend:
+            backend_id = "nano_vllm"
+
+            def generate_candidates_batch(self, *, target_text, prompt_cache, candidate_seeds, candidate_cfgs, base_settings):
+                seen_texts.append(target_text)
+                # Stage 1 (full clause) still returns swinging audio so Stage 2 MUST run.
+                if target_text == "前半句长度足够触发拆分，后半句继续保持清晰连贯。":
+                    return [(bad_wav, {"feat": "bad"}) for _ in candidate_seeds]
+                return [(good_wav, {"feat": "ok"}) for _ in candidate_seeds]
+
+        def _eval_fn(arr):
+            ac = vw.measure_waveform_acoustics(arr, sr, spoken_units=24.0)
+            p, r = vw.score_f0_guard(ac, 119.0, limits)
+            return p, ac, r
+
+        _pen, spliced_aud, ac, _reas, att, _feat, waves, rescued = vw._run_hard_gate_rescue_wave(
+            backend=_Stage2Backend(),
+            target_text="前半句长度足够触发拆分，后半句继续保持清晰连贯。",
+            studio_prompt_cache={"kind": "studio_anchor"},
+            base_seed=7,
+            base_cfg=2.0,
+            cand_batch_width=2,
+            call_base_settings={},
+            eval_fn=_eval_fn,
+            best_tuple=(bad_pen, bad_wav, bad_ac, bad_reas, 4, None, 2),
+            beat_f0_limits={**limits, "anchor_med": 119.0},
+            sample_rate=sr,
+            spoken_units=24.0,
+        )
+        self.assertTrue(rescued)
+        self.assertGreaterEqual(len(seen_texts), 3)
+        self.assertIn("前半句长度足够触发拆分，", seen_texts)
+        self.assertIn("后半句继续保持清晰连贯。", seen_texts)
+        self.assertLess(ac["intra_f0_span_st"], 1.5)
+        self.assertGreater(spliced_aud.size, good_wav.size * 2)
+        self.assertGreater(att, 4)
+        self.assertGreater(waves, 2)
+
+    def test_fleet_cuda_router_fast_fails_deterministic_500_without_retries(self) -> None:
+        import http.client
+        import json
+        import tempfile
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from pathlib import Path
+        import sys as _sys
+
+        scripts_dir = str(Path(__file__).resolve().parents[1] / "runtime" / "workbench" / "scripts")
+        if scripts_dir not in _sys.path:
+            _sys.path.insert(0, scripts_dir)
+        import fleet_cuda_pool as fcp
+        import fleet_cuda_router as fcr
+
+        hits = 0
+        hits_lock = threading.Lock()
+
+        class _ErrHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                raw = json.dumps({"ok": True, "streams_max": 1}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                nonlocal hits
+                clen = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(clen)
+                with hits_lock:
+                    hits += 1
+                raw = json.dumps(
+                    {"detail": "ValueError('not enough values to unpack (expected 3, got 2)')"}
+                ).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _ErrHandler)
+        u_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        u_thread.start()
+        u_url = f"http://127.0.0.1:{upstream.server_address[1]}"
+        node_a = fcp.LeasedCudaNode(
+            node_id="ws-4090-test",
+            ssh_alias="127.0.0.1",
+            gpu_name="Mock 4090",
+            score=100,
+            lease_id="l_a",
+            generation=1,
+            nonce="n_a",
+            owner_task="unit-test",
+            ttl_seconds=60,
+            max_shards=1,
+            daemon_url=u_url,
+            daemon_formats=("json",),
+        )
+        node_b = fcp.LeasedCudaNode(
+            node_id="ws-3090-test",
+            ssh_alias="127.0.0.1",
+            gpu_name="Mock 3090",
+            score=90,
+            lease_id="l_b",
+            generation=1,
+            nonce="n_b",
+            owner_task="unit-test",
+            ttl_seconds=60,
+            max_shards=1,
+            daemon_url=u_url,
+            daemon_formats=("json",),
+        )
+        px_a = fcr.FleetCudaWholeEpisodeProxy(node_a)
+        px_b = fcr.FleetCudaWholeEpisodeProxy(node_b)
+        router = fcr.DualCudaRoundRobinRouter([px_a, px_b])
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                payload = json.dumps({
+                    "reference": str(Path(td) / "ref.wav"),
+                    "runtime_profile": {"inference_timesteps": 25},
+                    "beats": [{"key": "k1", "text": "测试", "output": str(Path(td) / "k1.wav")}],
+                }).encode("utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", router.port, timeout=10)
+                conn.request(
+                    "POST",
+                    "/synthesize-shard?format=json",
+                    body=payload,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
+                )
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8")
+                conn.close()
+                self.assertEqual(resp.status, 502)
+                self.assertIn("ValueError", body)
+                self.assertIn("expected 3, got 2", body)
+                self.assertEqual(hits, 1, f"Expected exactly 1 upstream call (no blind retry), got {hits}")
+        finally:
+            router.close()
+            px_a.close()
+            px_b.close()
+            upstream.shutdown()
+            upstream.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
