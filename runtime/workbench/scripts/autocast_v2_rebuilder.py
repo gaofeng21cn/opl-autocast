@@ -578,14 +578,17 @@ def curate_and_stage_episode_assets(
     episode_context_text: str,
     target_count: int = 7,
     nar_doc: dict[str, Any] | None = None,
+    format_mode: str = "standard",
 ) -> list[str]:
     """Zero-Forced-Reuse semantic asset curator.
 
     1. Blocks cross-era legacy `composite_platter` (`exact_source_episode_only`) bleed and prunes previously shoehorned platters.
     2. Prioritizes `articulated_rig` (staging `<id>.rig.json` into `src/rigs/`), `morph_pair` (staging both 1:1 states), and `atomic_cutout`.
-    3. Never pads missing slots with unrelated hash-tiebroken platters; writes `qa/asset_fitness_gap.json` with exact bespoke asset creation specs.
+    3. Under narrative modes (`solo_storyteller` / `cantonese_storyteller` / `solo_standup` / `solo_standup_social`), enforces strict `narrative_strict_quarantine`:
+       requires `overlap >= 2` (or exact series match) and NEVER backfills unrelated clinical cutouts.
     4. Returns flat single-frame `prop_ids` for 2.5D paper apparatuses while staging any `articulated_rig` specs cleanly under `src/rigs/`.
     """
+    is_narrative_quarantine = format_mode in (NARRATIVE_STORYTELLER_MODES | NARRATIVE_STANDUP_MODES)
     import check_animation_assets
 
     manifest_p = project_dir / "asset_manifest.json"
@@ -635,13 +638,20 @@ def curate_and_stage_episode_assets(
         return False
 
     prev_med_cat_ver = ""
+    prev_asset_policy = ""
     if is_medical and (project_dir / "qa/asset_fitness_gap.json").is_file():
         try:
-            prev_med_cat_ver = str(
-                json.loads((project_dir / "qa/asset_fitness_gap.json").read_text(encoding="utf-8")).get("catalog_version") or ""
-            )
+            _prev_gap = json.loads((project_dir / "qa/asset_fitness_gap.json").read_text(encoding="utf-8"))
+            prev_med_cat_ver = str(_prev_gap.get("catalog_version") or "")
+            prev_asset_policy = str(_prev_gap.get("asset_policy") or "")
         except Exception:
             prev_med_cat_ver = ""
+            prev_asset_policy = ""
+
+    force_med_purge = is_medical and (
+        prev_med_cat_ver != "med-autocast-assets/2.1"
+        or (is_narrative_quarantine and prev_asset_policy != "narrative_strict_quarantine")
+    )
 
     for a in raw_assets:
         aid = str(a.get("asset_id") or a.get("id") or "")
@@ -653,7 +663,7 @@ def curate_and_stage_episode_assets(
         if (
             _is_bad_prop_entry(a)
             or (is_medical and not is_puppet and _XHS_RESTRICTED_MEDICAL_PROP_RE.search(aid))
-            or (is_medical and not is_puppet and str(rel_p).startswith("assets/") and prev_med_cat_ver != "med-autocast-assets/2.1")
+            or (is_medical and not is_puppet and str(rel_p).startswith("assets/") and force_med_purge)
         ):
             (project_dir / rel_p).unlink(missing_ok=True)
             (project_dir / "qa/asset-reviews" / f"{aid}.json").unlink(missing_ok=True)
@@ -900,20 +910,25 @@ def curate_and_stage_episode_assets(
 
         # Step A: Stage 1–2 top sub-topic-matched Clinical Articulated Rigs (`articulated_rig`)
         if len(staged_rig_ids) < 2:
-            scored_rigs: list[tuple[float, dict[str, Any]]] = []
+            scored_rigs: list[tuple[float, int, bool, dict[str, Any]]] = []
             for rec in curated_rows:
                 if rec.get("asset_kind") != "articulated_rig" or rec["slug"] in existing_ids:
                     continue
                 s_match = sid_norm in (rec.get("series_norms") or set()) or rec.get("canonical_series_norm") == sid_norm
                 s_bonus = 28.0 if s_match else 0.0
                 ov = len(med_ep_tokens & rec["search_tokens"])
+                if is_narrative_quarantine and not s_match and ov < 2:
+                    continue
                 h_bias = (int(hashlib.md5((ep_hash_seed + ":rig:" + rec["slug"]).encode()).hexdigest()[:6], 16) % 1000) / 10000.0
-                scored_rigs.append((s_bonus + 3.8 * ov + h_bias, rec))
+                scored_rigs.append((s_bonus + 3.8 * ov + h_bias, ov, s_match, rec))
             scored_rigs.sort(key=lambda x: x[0], reverse=True)
-            for r_rank, (r_sc, r_rec) in enumerate(scored_rigs):
+            for r_rank, (r_sc, r_ov, r_smatch, r_rec) in enumerate(scored_rigs):
                 if len(staged_rig_ids) >= 2:
                     break
-                if r_rank == 0 or r_sc >= 12.0:
+                if is_narrative_quarantine:
+                    if r_smatch or r_ov >= 2:
+                        _stage_med_record(r_rec)
+                elif r_rank == 0 or r_sc >= 12.0:
                     _stage_med_record(r_rec)
 
         # Step B: Complete any half-staged 1:1 morph pair partner
@@ -934,6 +949,8 @@ def curate_and_stage_episode_assets(
                     continue
                 s_match = sid_norm in (rec.get("series_norms") or set()) or rec.get("canonical_series_norm") == sid_norm
                 overlap = len(med_ep_tokens & rec["search_tokens"])
+                if is_narrative_quarantine and not s_match and overlap < 2:
+                    continue
                 if rec.get("asset_kind") == "composite_platter" and not s_match and overlap < 10:
                     continue
                 series_bonus = 24.0 if s_match else 0.0
@@ -978,7 +995,7 @@ def curate_and_stage_episode_assets(
                     _stage_med_record(curated_by_slug[partner])
                     has_morph_pair_staged = True
 
-        if len(flat_prop_ids) < flat_target:
+        if not is_narrative_quarantine and len(flat_prop_ids) < flat_target:
             med_idx = get_med_assets_index()
             scored_med: list[tuple[float, str, Path]] = []
             for aid, src_file in med_idx.items():
@@ -1005,6 +1022,8 @@ def curate_and_stage_episode_assets(
             {
                 "schema": "med.autocast_assets.episode_fitness_receipt.v2",
                 "catalog_version": "med-autocast-assets/2.1",
+                "asset_policy": "narrative_strict_quarantine" if is_narrative_quarantine else "clinical_standard",
+                "format_mode": format_mode,
                 "series_id": raw_sid,
                 "series_norm": sid_norm,
                 "pruned_mismatched_platters": pruned_platters,
@@ -1047,6 +1066,495 @@ def curate_and_stage_episode_assets(
 
     check_animation_assets.check_assets(manifest_p)
     return flat_prop_ids
+
+
+# ---------------------------------------------------------------------------
+# 1b. Format-Aware Narrative Puppet & Storybook Mode Helpers
+# ---------------------------------------------------------------------------
+NARRATIVE_STORYTELLER_MODES = frozenset({"solo_storyteller", "cantonese_storyteller"})
+NARRATIVE_STANDUP_MODES = frozenset({"solo_standup", "solo_standup_social"})
+
+_NARRATIVE_FILLER_TAG_RE = re.compile(
+    r"(?:我是\s*Dr\.?\s*咩|醒木一拍|各位好|大家好|欢迎回到|啥也没吃|听着是不是|先问大家|"
+    r"更诡异的线索|先别急着|你是不是|怎么老百姓|有没有在安静|哭着哀求|让我生在|"
+    r"且听下回|咱们今天|今天咱们|话说回)"
+)
+_NARRATIVE_METRIC_RE = re.compile(
+    r"(?:\d{4}\s*年|十九世纪|二十世纪|十八世纪|\d+\s*%\s*(?:vs\.?\s*\d+\s*%)?|"
+    r"百分之[零一二三四五六七八九十百千万点两\d]+|[零一二三四五六七八九十百]+\s*倍|\d+\s*ppm|\d+\s*分钟|\d+\s*秒)"
+)
+
+
+def resolve_format_mode(nar_doc: dict[str, Any], proj_doc: dict[str, Any], series_slug: str) -> str:
+    raw = str(nar_doc.get("format_mode") or nar_doc.get("solo_track") or proj_doc.get("format_mode") or "").strip()
+    if raw:
+        return raw
+    low = series_slug.lower()
+    if "cantonese" in low and "storyteller" in low:
+        return "cantonese_storyteller"
+    if "storyteller" in low or "pingshu" in low:
+        return "solo_storyteller"
+    if "standup" in low or "talkshow" in low:
+        return "solo_standup"
+    return "standard"
+
+
+def _pick_narrative_backdrop_and_cast(text_blob: str, format_mode: str) -> tuple[str, list[dict[str, Any]]]:
+    low = text_blob.lower()
+    if format_mode == "cantonese_storyteller" or any(k in text_blob for k in ("茶楼", "阿公", "阿婆", "街坊", "粤语", "滚粥", "公园")):
+        return (
+            "teahouse_parlor",
+            [
+                {"id": "elder_a", "archetype": "cantonese_elder", "variant": "a", "facing": "right", "mood": "shocked", "action": "talk", "prop": "teacup", "label": "茶楼阿公"},
+                {"id": "elder_b", "archetype": "cantonese_elder", "variant": "b", "facing": "left", "mood": "neutral", "action": "hold_prop", "prop": "fan", "label": "街坊阿婆"},
+            ],
+        )
+    if any(k in text_blob for k in ("风雪", "马车", "街头", "铁门", "产妇")) and any(k in text_blob for k in ("维也纳", "产科", "医院")):
+        return (
+            "vienna_snow_street",
+            [
+                {"id": "patient_w", "archetype": "citizen_patient", "variant": "b", "facing": "right", "mood": "panicked", "action": "panic_wave", "prop": "none", "label": "临盆产妇"},
+                {"id": "doc_s", "archetype": "historical_doctor", "variant": "a", "facing": "left", "mood": "neutral", "action": "hold_prop", "prop": "clipboard", "label": "住院医生"},
+            ],
+        )
+    if any(k in text_blob for k in ("产房", "助产士", "洗手", "漂白粉", "石灰水", "解剖", "教授", "产科")):
+        return (
+            "hospital_twin_doors",
+            [
+                {"id": "midwife_a", "archetype": "midwife_nurse", "variant": "a", "facing": "right", "mood": "happy", "action": "hold_prop", "prop": "soap_basin", "label": "助产士"},
+                {"id": "auth_p", "archetype": "pompous_authority", "variant": "a", "facing": "left", "mood": "smug", "action": "argue", "prop": "bell", "label": "权威教授"},
+            ],
+        )
+    if any(k in text_blob for k in ("气管", "食道", "会厌", "眼球", "视网膜", "鼻窦", "喉头", "十字路口", "鱼鳔", "演化", "草台班子")):
+        return (
+            "anatomy_crossroad" if any(k in text_blob for k in ("气管", "食道", "会厌", "十字路口", "鼻窦")) else "evolution_blueprint",
+            [
+                {"id": "worker_a", "archetype": "organ_worker", "variant": "a", "facing": "right", "mood": "panicked", "action": "work_lever", "prop": "wrench", "label": "值班器官"},
+                {"id": "worker_b", "archetype": "organ_worker", "variant": "b", "facing": "left", "mood": "annoyed", "action": "argue", "prop": "signboard", "label": "演化施工"},
+            ],
+        )
+    if any(k in text_blob for k in ("富兰克林", "磁疗", "木桶", "巴黎", "贵妇", "盲测", "骗局", "头骨", "灌肠")):
+        return (
+            "victorian_salon",
+            [
+                {"id": "quack_a", "archetype": "pompous_authority", "variant": "a", "facing": "right", "mood": "smug", "action": "argue", "prop": "magnet_wand", "label": "伪科学大师"},
+                {"id": "skeptic_b", "archetype": "historical_doctor", "variant": "b", "facing": "left", "mood": "neutral", "action": "hold_prop", "prop": "loupe", "label": "盲测拆穿"},
+            ],
+        )
+    if any(k in low for k in ("培养", "细菌", "烧杯", "实验", "胃", "马歇尔", "沃伦", "显微镜", "实验室")):
+        return (
+            "laboratory_bench",
+            [
+                {"id": "researcher_a", "archetype": "historical_doctor", "variant": "a", "facing": "right", "mood": "shocked", "action": "hold_prop", "prop": "flask", "label": "青年医生"},
+                {"id": "peer_b", "archetype": "pompous_authority", "variant": "a", "facing": "left", "mood": "annoyed", "action": "argue", "prop": "clipboard", "label": "学界权威"},
+            ],
+        )
+    return (
+        "generic_theatre",
+        [
+            {"id": "narr_a", "archetype": "historical_doctor", "variant": "a", "facing": "right", "mood": "neutral", "action": "talk", "prop": "clipboard", "label": "当事人"},
+            {"id": "narr_b", "archetype": "citizen_patient", "variant": "a", "facing": "left", "mood": "shocked", "action": "point", "prop": "none", "label": "目击者"},
+        ],
+    )
+
+
+def plan_narrative_acts(
+    shots: list[dict[str, Any]],
+    cues: list[dict[str, Any]],
+    format_mode: str,
+    ep_title: str,
+) -> list[dict[str, Any]]:
+    """Partition a solo storyteller/stand-up episode into 2–5 coherent theatrical Acts."""
+    n = len(shots)
+    if n == 0:
+        return []
+    act_count = 2 if n <= 10 else (3 if n <= 18 else (4 if n <= 32 else 5))
+    act_count = min(act_count, max(1, n))
+    chunk = max(1, math.ceil(n / act_count))
+    acts: list[dict[str, Any]] = []
+    cn_nums = ["一", "二", "三", "四", "五"]
+
+    for a_idx in range(act_count):
+        s_start = a_idx * chunk
+        s_end = min(n, (a_idx + 1) * chunk)
+        if s_start >= s_end:
+            break
+        act_shots = shots[s_start:s_end]
+        t0 = float(act_shots[0]["start"])
+        t1 = float(act_shots[-1]["end"])
+        blob = " ".join([
+            ep_title if a_idx == 0 else "",
+            *[str(s.get("title") or "") for s in act_shots],
+            *[
+                str(q.get("text") or "")
+                for q in cues
+                if float(q["end"]) > t0 and float(q["start"]) < t1
+            ],
+        ])
+        theme, cast = _pick_narrative_backdrop_and_cast(blob, format_mode)
+        raw_title = str(act_shots[0].get("title") or ep_title).strip()
+        clean_title = re.sub(r"[，。！？；：、…\"'“”《》]", "", raw_title)[:14] or f"第{cn_nums[a_idx]}幕"
+        acts.append({
+            "act_id": f"ACT{a_idx + 1}",
+            "chapter_label": (
+                f"第{cn_nums[a_idx]}回"
+                if format_mode in NARRATIVE_STORYTELLER_MODES
+                else f"PART {a_idx + 1}"
+            ),
+            "title": clean_title,
+            "backdrop_theme": theme,
+            "shot_start_idx": s_start,
+            "shot_end_idx": s_end,
+            "cast": cast,
+        })
+    return acts
+
+
+def extract_narrative_stage_copy(
+    shot_title: str,
+    shot_text: str,
+    used_tags: set[str],
+) -> tuple[str, str, str]:
+    """Return `(clean_heading, metric_value, metric_label)` stripping conversational filler tags."""
+    h_raw = _strip_annotations_and_meta(shot_title or shot_text)
+    h_clean = _validate_complete_zh_phrase(h_raw, 4, 22, strip_lead_conj=False, for_tag=False)
+    if not h_clean or _NARRATIVE_FILLER_TAG_RE.search(h_clean):
+        for seg in _split_clauses_preserving_quotes(shot_text, "。！？；：，"):
+            cand = _validate_complete_zh_phrase(seg, 4, 18, strip_lead_conj=True, for_tag=False)
+            if cand and not _NARRATIVE_FILLER_TAG_RE.search(cand):
+                h_clean = cand
+                break
+    heading = h_clean or "剧场实证推演"
+
+    metric_val = ""
+    metric_lbl = ""
+    m_hit = _NARRATIVE_METRIC_RE.search(shot_text)
+    if m_hit:
+        cand_m = m_hit.group(0).strip()
+        if cand_m and cand_m not in used_tags and len(cand_m) <= 12:
+            metric_val = cand_m
+            metric_lbl = "关键数据" if ("%" in cand_m or "百分之" in cand_m or "倍" in cand_m) else "时间锚点"
+            used_tags.add(cand_m)
+    return heading, metric_val, metric_lbl
+
+
+def _narrative_backdrop_palette(theme: str) -> tuple[str, str, str]:
+    if theme in ("vienna_snow_street", "evolution_blueprint", "anatomy_crossroad"):
+        return ('drawPapercutRadialBackdrop(c, "#132235", "#294866", 640, 300);', "#132235", "#c3934d")
+    if theme in ("hospital_twin_doors", "laboratory_bench"):
+        return ('drawPapercutRadialBackdrop(c, "#18332f", "#2f5e56", 640, 300);', "#18332f", "#c8933e")
+    if theme == "victorian_salon":
+        return ('drawPapercutRadialBackdrop(c, "#29171a", "#5c2b2f", 640, 300);', "#29171a", "#d9b066")
+    if theme == "teahouse_parlor":
+        return ('drawPapercutRadialBackdrop(c, "#332217", "#61412a", 640, 300);', "#332217", "#e0b35e")
+    return ('drawPapercutRadialBackdrop(c, "#231d22", "#47373c", 640, 300);', "#231d22", "#d9b066")
+
+
+def _build_narrative_episode_shots(
+    *,
+    shots: list[dict[str, Any]],
+    cues: list[dict[str, Any]],
+    acts: list[dict[str, Any]],
+    format_mode: str,
+    ep_title: str,
+    prop_ids: list[str],
+    norm_refs: list[dict[str, Any]],
+    score_doc: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[str], bool]:
+    """Build fixed-geography Puppet Theatre + Storybook shots and real `score.json` foley cues."""
+    is_storyteller = format_mode in NARRATIVE_STORYTELLER_MODES
+    shot_to_act: dict[int, dict[str, Any]] = {}
+    for act in acts:
+        for i in range(act["shot_start_idx"], act["shot_end_idx"]):
+            shot_to_act[i] = act
+
+    used_tags: set[str] = set()
+    used_headings: set[str] = set()
+    storyboard_shots: list[dict[str, Any]] = []
+    ts_shot_entries: list[str] = []
+    sounds: list[dict[str, Any]] = []
+    score_changed = False
+    n = len(shots)
+
+    for idx, sh in enumerate(shots):
+        sid = str(sh["id"])
+        s0, s1 = float(sh["start"]), float(sh["end"])
+        span = max(2.0, s1 - s0)
+        act = shot_to_act.get(idx, acts[0])
+        is_act_start = idx == act["shot_start_idx"]
+        act_theme = act["backdrop_theme"]
+        backdrop_ts, _bg_hex, accent_hex = _narrative_backdrop_palette(act_theme)
+        cast = act["cast"]
+
+        shot_txt = " ".join(
+            str(q.get("text") or "")
+            for q in cues
+            if float(q["end"]) > s0 + 0.1 and float(q["start"]) < s1 - 0.1
+        )
+        raw_heading = str(sh.get("title") or ep_title)
+        heading, metric_val, metric_lbl = extract_narrative_stage_copy(raw_heading, shot_txt, used_tags)
+        if heading in used_headings:
+            heading = f"{act['chapter_label']} · {heading[:14]}"
+        used_headings.add(heading)
+        if sh.get("title") != heading or sh.get("recipe") != heading:
+            sh["title"] = heading
+            sh["recipe"] = heading
+            score_changed = True
+
+        events_dict: dict[str, float] = dict(sh.get("events") or {})
+        is_last = idx == n - 1
+        prop_ref = prop_ids[idx % len(prop_ids)] if prop_ids else ""
+
+        # Assign role, host blocking, mechanism, camera & foley by format grammar
+        if is_last and norm_refs and n >= 4:
+            role = "closing_dossier"
+            blocking = "storyteller_desk" if is_storyteller else "standup_mic_left"
+            mech = "drawEvidenceDossierCard"
+            cam_mode = "push_in"
+            cam_expr = 'cameraPushIn({ x: 668, y: 306 }, 1.07, { startAt: 0.16 })'
+            silent_read = "三层循证文献档案卡以阻尼落定桌面并逐条滑入编号文献，左上角压印核验火漆钢印。"
+            items_ts = json.dumps(
+                [
+                    {
+                        "idxLabel": str(r.get("idxLabel") or f"[{ri + 1}]"),
+                        "citation": str(r.get("citation") or ""),
+                        **({"detail": str(r["detail"])} if r.get("detail") else {}),
+                    }
+                    for ri, r in enumerate(norm_refs[:3])
+                ],
+                ensure_ascii=False,
+            )
+            accent_prop_ts = _ts_str(prop_ref) if prop_ref else '""'
+            body_ts = (
+                f"const focus = drawEvidenceDossierCard(c, {{ cx: 738, cy: 306, w: 710, h: 314, "
+                f"accentAsset: {accent_prop_ts}, items: {items_ts} }});\n"
+                f"      actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, "
+                f"dramaStyle: {_ts_str('storyteller' if is_storyteller else 'standup')}, "
+                f"focusTarget: focus.centerPt, secondaryTarget: focus.sealPt, "
+                f"moodOpen: 'warm', moodPeak: 'focus', moodSettle: 'warm', seed: {31 + idx * 7} }});"
+            )
+        elif idx == 0:
+            role = "opener"
+            if is_storyteller:
+                blocking = "storyteller_desk_closeup"
+                mech = "drawChapterScrollInterlude"
+                cam_mode = "impact_shake"
+                cam_expr = 'cameraImpactShake({ x: 640, y: 302 }, { impactAt: 0.32, zoom: 1.06, amplitudePx: 10, duration: 0.28 })'
+                silent_read = "说书人近景拍下紫檀醒木触发金色声波圈，宣纸章回卷轴展开并落下朱红篆印。"
+                events_dict["gavel_strike"] = 0.32
+                sounds.append({"shot": sid, "event": "gavel_strike", "kind": "gavel", "gain": 1.0})
+                score_changed = True
+                body_ts = (
+                    f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(act['chapter_label'])}, "
+                    f"title: {_ts_str(heading)}, sealText: '开讲', gavelAt: 0.32, accent: {_ts_str(accent_hex)}, dark: true }});\n"
+                    f"      actStagePuppet(c, {{ blocking: 'storyteller_desk_closeup', rig: HOST_RIG, "
+                    f"dramaStyle: 'storyteller', gavelAt: 0.32, focusTarget: scroll.centerPt, "
+                    f"moodOpen: 'focus', moodPeak: 'warm', seed: {31 + idx * 7} }});"
+                )
+            else:
+                blocking = "standup_spotlight_center"
+                mech = "standup_cold_open"
+                cam_mode = "punch_in"
+                punch_t = round(min(1.6, span * 0.38), 2)
+                cam_expr = f'cameraPunchIn({{ x: 640, y: 292 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.30, shakePx: 4 }})'
+                silent_read = "顶置聚光灯打亮单口话筒与主持偶，包袱落点急推特写并弹出吐槽情绪符号。"
+                events_dict["punch_hit"] = punch_t
+                sounds.append({"shot": sid, "event": "punch_hit", "kind": "rimshot", "gain": 0.9})
+                score_changed = True
+                body_ts = (
+                    f"actStagePuppet(c, {{ blocking: 'standup_spotlight_center', rig: HOST_RIG, "
+                    f"dramaStyle: 'standup', punchAt: {punch_t}, moodOpen: 'warm', moodPeak: 'smirk', "
+                    f"moodPunch: 'deadpan', gesturePunch: 'shrug', fxBadge: 'exclamation', "
+                    f"focusTarget: {{ x: 640, y: 280 }}, seed: {31 + idx * 7} }});"
+                )
+        elif is_storyteller and is_act_start and idx >= 2 and (n - idx) >= 2:
+            role = "chapter_interlude"
+            blocking = "storyteller_desk"
+            mech = "drawChapterScrollInterlude"
+            cam_mode = "impact_shake"
+            cam_expr = 'cameraImpactShake({ x: 640, y: 302 }, { impactAt: 0.25, zoom: 1.05, amplitudePx: 8, duration: 0.26 })'
+            silent_read = "章回篆印卷轴随翻页声展开，说书人轻摇折扇引出下一幕木偶故事。"
+            events_dict["chapter_flip"] = 0.25
+            sounds.append({"shot": sid, "event": "chapter_flip", "kind": "paper", "gain": 0.9})
+            events_dict["fan_snap"] = 0.52
+            sounds.append({"shot": sid, "event": "fan_snap", "kind": "fan_snap", "gain": 0.85})
+            score_changed = True
+            body_ts = (
+                f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(act['chapter_label'])}, "
+                f"title: {_ts_str(heading)}, sealText: '续讲', gavelAt: 0.25, accent: {_ts_str(accent_hex)}, dark: true }});\n"
+                f"      actStagePuppet(c, {{ blocking: 'storyteller_desk', rig: HOST_RIG, "
+                f"dramaStyle: 'storyteller', fanSnapAt: 0.52, focusTarget: scroll.centerPt, "
+                f"moodOpen: 'focus', moodPeak: 'smirk', seed: {31 + idx * 7} }});"
+            )
+        elif (not is_storyteller) and (idx % 3 == 2):
+            role = "standup_commentary"
+            use_closeup = (idx // 3) % 2 == 0
+            blocking = "standup_mic_closeup" if use_closeup else "standup_mic_left"
+            mech = "standup_reaction_cut"
+            punch_t = round(min(2.1, span * 0.42), 2)
+            cam_mode = "punch_in" if use_closeup else "tabletop_drift"
+            cam_expr = (
+                f'cameraPunchIn({{ x: 318, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.28, shakePx: 3 }})'
+                if use_closeup
+                else 'cameraTabletopDrift(640, 302, 1.04, 24)'
+            )
+            mood_p = ("deadpan", "shock", "smirk", "sigh")[(idx // 3) % 4]
+            gest_p = ("shrug", "facepalm", "mic_lean", "shrug")[(idx // 3) % 4]
+            fx_k = ("sweat_drop", "shock_bolts", "sparkle_eureka", "steam_puff")[(idx // 3) % 4]
+            silent_read = "聚光灯下主持偶扶麦吐槽，包袱时刻切换夸张表情并触发漫画符号与镜头急推。"
+            events_dict["punch_hit"] = punch_t
+            sounds.append({"shot": sid, "event": "punch_hit", "kind": "rimshot" if idx % 2 == 0 else "stamp_thud", "gain": 0.88})
+            score_changed = True
+            host_note_ts = (
+                f"drawComicFxBadge(c, {{ kind: 'stamp_seal', x: 840, y: 266, at: {punch_t}, stampText: {_ts_str(metric_val[:6] or '离谱')} }});\n      "
+                if use_closeup
+                else f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 738, cy: 306, actors: [{json.dumps({**cast[0], 'x': 738, 'y': 458, 'scale': 0.92}, ensure_ascii=False)}], dark: true }});\n      "
+            )
+            body_ts = (
+                f"{host_note_ts}"
+                f"actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, "
+                f"dramaStyle: 'standup', punchAt: {punch_t}, moodOpen: 'neutral', moodPeak: 'focus', "
+                f"moodPunch: {_ts_str(mood_p)}, gesturePunch: {_ts_str(gest_p)}, fxBadge: {_ts_str(fx_k)}, "
+                f"focusTarget: {{ x: 730, y: 292 }}, seed: {31 + idx * 7} }});"
+            )
+        elif idx % 4 == 3:
+            role = "comic_strip"
+            blocking = "offstage"
+            mech = "drawComicPanelStrip"
+            cam_mode = "comic_panel_sweep"
+            events_dict["panel_sweep"] = 0.35
+            sounds.append({"shot": sid, "event": "panel_sweep", "kind": "whoosh_flip", "gain": 0.85})
+            score_changed = True
+            c0 = cast[0]
+            c1 = cast[1] if len(cast) > 1 else cast[0]
+            p_titles = [
+                metric_val[:8] if metric_val else act["chapter_label"],
+                "反差反转",
+                "实证落定",
+            ]
+            panels_js = json.dumps(
+                [
+                    {
+                        "id": f"{sid}_p1",
+                        "actor": {**c0, "id": f"{sid}_a1", "x": 0, "y": 0, "action": "talk", "mood": "neutral"},
+                        "title": p_titles[0],
+                        "accent": "#2e5f5a",
+                        "revealAt": 0.05,
+                    },
+                    {
+                        "id": f"{sid}_p2",
+                        "actor": {**c1, "id": f"{sid}_a2", "x": 0, "y": 0, "action": "argue", "mood": "shocked"},
+                        "title": p_titles[1],
+                        "fxBadge": "exclamation",
+                        "accent": "#c43f31",
+                        "revealAt": round(min(1.4, span * 0.28), 2),
+                    },
+                    {
+                        "id": f"{sid}_p3",
+                        "actor": {**c0, "id": f"{sid}_a3", "x": 0, "y": 0, "action": "hold_prop", "mood": "happy"},
+                        "title": p_titles[2],
+                        "fxBadge": "sparkle_eureka",
+                        "accent": "#c8933e",
+                        "revealAt": round(min(2.8, span * 0.56), 2),
+                    },
+                ],
+                ensure_ascii=False,
+            )
+            cam_expr = 'cameraComicPanelSweep([{ x: 380, y: 302 }, { x: 640, y: 302 }, { x: 900, y: 302 }], { zoom: 1.14, startAt: 0.25 })'
+            silent_read = "三格剪纸连环画自左向右依次弹入并随镜头横移扫格，群演纸偶在分格内完成起承转合表演。"
+            body_ts = (
+                f"drawComicPanelStrip(c, {{ cx: 640, cy: 302, w: 1030, h: 318, panels: {panels_js}, dark: true }});"
+            )
+        else:
+            role = "puppet_scene"
+            blocking = "offstage"
+            mech = "drawStoryPuppetTheatreStage"
+            cam_mode = "push_in" if idx % 2 == 0 else "two_point_rack"
+            cam_expr = (
+                'cameraPushIn({ x: 640, y: 304 }, 1.10, { startAt: 0.2 })'
+                if idx % 2 == 0
+                else 'cameraTwoPointRack({ x: 470, y: 304 }, { x: 810, y: 304 }, { zoom: 1.10, switchRatio: 0.48 })'
+            )
+            mood_cycle = ["shocked", "smug", "annoyed", "happy", "panicked"]
+            act_cycle = ["argue", "talk", "point", "work_lever", "recoil"]
+            a0 = {
+                **cast[0],
+                "id": f"{sid}_l",
+                "x": 470,
+                "y": 462,
+                "walkFromX": 350 if idx % 2 == 0 else 470,
+                "mood": mood_cycle[idx % len(mood_cycle)],
+                "action": act_cycle[idx % len(act_cycle)],
+                "speaking": True,
+                "scale": 1.04,
+            }
+            a1_base = cast[1] if len(cast) > 1 else cast[0]
+            a1 = {
+                **a1_base,
+                "id": f"{sid}_r",
+                "x": 810,
+                "y": 462,
+                "walkFromX": 930 if idx % 2 == 1 else 810,
+                "mood": mood_cycle[(idx + 2) % len(mood_cycle)],
+                "action": act_cycle[(idx + 1) % len(act_cycle)],
+                "speaking": False,
+                "scale": 1.04,
+            }
+            fx_list = (
+                [{"kind": "question" if idx % 2 == 0 else "shock_bolts", "x": 640, "y": 212, "at": round(min(1.8, span * 0.35), 2)}]
+                if idx % 3 == 1
+                else []
+            )
+            metric_ts = (
+                f", evidenceMetric: {_ts_str(metric_val)}, metricLabel: {_ts_str(metric_lbl)}"
+                if metric_val
+                else ""
+            )
+            fx_ts = f", fxBadges: {json.dumps(fx_list, ensure_ascii=False)}" if fx_list else ""
+            prop_ts = f", propAssetId: {_ts_str(prop_ref)}" if prop_ref else ""
+            silent_read = "内拱纸剧场实景舞台上两名关节群演纸偶对视走位并持械演绎剧情冲突，关键时刻弹出情绪符号。"
+            body_ts = (
+                f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 640, cy: 304, "
+                f"actors: {json.dumps([a0, a1], ensure_ascii=False)}{prop_ts}{metric_ts}{fx_ts}, dark: true }});"
+            )
+
+        if events_dict != (sh.get("events") or {}):
+            sh["events"] = events_dict
+            score_changed = True
+
+        storyboard_shots.append({
+            "shot_id": sid,
+            "act_id": act["act_id"],
+            "narrative_role": role,
+            "start": round(s0, 3),
+            "end": round(s1, 3),
+            "heading": heading,
+            "visual_mechanism": mech,
+            "camera_mode": cam_mode,
+            "depth": "theatre",
+            "host_blocking": blocking,
+            "props": [prop_ref] if prop_ref else [],
+            "object_tags": [metric_val] if metric_val else [],
+            "silent_read": silent_read,
+        })
+
+        ts_shot_entries.append(
+            f"""  {{
+    id: {_ts_str(sid)},
+    depth: "theatre",
+    camera: {cam_expr},
+    render(c) {{
+      {backdrop_ts}
+      registerShotLayoutFrame(c, {_ts_str(blocking)});
+      drawFittedStageHeading(c, {_ts_str(heading)}, {{ dark: true }});
+      {body_ts}
+    }},
+  }}"""
+        )
+
+    score_doc["sounds"] = sounds
+    score_changed = True
+    return storyboard_shots, ts_shot_entries, score_changed
 
 
 # ---------------------------------------------------------------------------
@@ -2549,6 +3057,8 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
     ep_slug = str(proj_doc.get("episode_id") or pdir.parent.name if pdir.name == "v1" or pdir.name.startswith("papercut_") else pdir.name)
     series_slug = str(proj_doc.get("series_id") or (pdir.parents[1].name if pdir.name == "v1" or pdir.name.startswith("papercut_") else pdir.parent.name))
     ep_title = str(nar_doc.get("title") or proj_doc.get("title") or ep_slug.replace("_", " "))
+    format_mode = resolve_format_mode(nar_doc, proj_doc, series_slug)
+    is_narrative_mode = format_mode in (NARRATIVE_STORYTELLER_MODES | NARRATIVE_STANDUP_MODES)
 
     raw_refs = nar_doc.get("references") if isinstance(nar_doc.get("references"), list) else []
     norm_refs: list[dict[str, Any]] = []
@@ -2679,8 +3189,15 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
         *[str(b.get("title") or "") + " " + str(b.get("text") or "") for b in beats],
         *[str(q.get("text") or "") + " " + str(q.get("subtext") or "") for q in cues],
     ])
-    prop_ids = curate_and_stage_episode_assets(pdir, is_medical, full_ep_text, target_count=7, nar_doc=nar_doc)
-    if not prop_ids:
+    prop_ids = curate_and_stage_episode_assets(
+        pdir,
+        is_medical,
+        full_ep_text,
+        target_count=7,
+        nar_doc=nar_doc,
+        format_mode=format_mode,
+    )
+    if not prop_ids and not is_narrative_mode:
         raise RuntimeError(f"No non-puppet cutout props available for {pdir}")
     rig_ids = sorted(
         rf.name[:-len(".rig.json")]
@@ -2712,243 +3229,259 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
             beat_windows.append((float(b_aud.get("start", 0)), float(b_aud.get("end", 0)), str(b_meta.get("title") or "")))
 
     # 4. Choreograph Per-Shot Mechanisms, Camera, Blocking & Storyboard v2
-    mechanisms = select_shot_mechanisms(shots, cues, is_medical, f"{series_slug}:{ep_slug}")
-    max_non_closing_slot = (len(mechanisms) - 2) if (norm_refs and len(mechanisms) >= 5) else (len(mechanisms) - 1)
-    if rig_ids and len(mechanisms) >= 2:
-        for r_i in range(min(len(rig_ids), max(1, len(mechanisms) // 3))):
-            target_slot = min(max_non_closing_slot, 1 + r_i * 3)
-            mechanisms[target_slot] = f"drawArticulatedRig:{r_i}"
-    if staged_morph_pairs and len(mechanisms) >= 3:
-        climax_slot = max(2, len(mechanisms) - 2)
-        if not mechanisms[climax_slot].startswith("drawArticulatedRig:"):
-            mechanisms[climax_slot] = "drawKineticDialAndRevealStage:morph_0"
-        elif climax_slot - 1 >= 1 and not mechanisms[climax_slot - 1].startswith("drawArticulatedRig:"):
-            mechanisms[climax_slot - 1] = "drawKineticDialAndRevealStage:morph_0"
-    if len(prop_ids) >= 3 and len(mechanisms) >= 4:
-        for cand_slot in (2, 3, 5, max(1, len(mechanisms) - 3)):
-            if cand_slot <= max_non_closing_slot and not mechanisms[cand_slot].startswith(("drawArticulatedRig:", "drawKineticDialAndRevealStage:morph_")):
-                mechanisms[cand_slot] = "drawComposableAssembly"
-                break
-    if norm_refs and len(mechanisms) >= 4:
-        mechanisms[-1] = "drawEvidenceDossierCard"
-    nar_clauses = _build_narration_clause_index(nar_doc, is_pure_en)
-    used_headings: set[str] = set()
-    used_tags: set[str] = set()
-    prop_usage_counts: dict[str, int] = {}
-    storyboard_shots: list[dict[str, Any]] = []
-    ts_shot_entries: list[str] = []
-
-    for idx, (sh, mech) in enumerate(zip(shots, mechanisms)):
-        sid = str(sh["id"])
-        s0, s1 = float(sh["start"]), float(sh["end"])
-        mid_t = 0.5 * (s0 + s1)
-        b_title = ""
-        is_subshot = bool(re.search(r"[a-z]$", sid))
-        if not is_subshot:
-            for bw0, bw1, bt in beat_windows:
-                if bw0 - 0.4 <= mid_t <= bw1 + 0.4 and bt:
-                    b_title = bt
-                    break
-            if not b_title and sh.get("beat_id"):
-                b_title = beats_by_id.get(str(sh.get("beat_id")), "")
-
-        shot_context_text = " ".join([
-            b_title,
-            str(sh.get("title") or ""),
-            *[
-                str(q.get("text") or "") + " " + str(q.get("subtext") or "")
-                for q in cues
-                if float(q["end"]) > s0 + 0.12 and float(q["start"]) < s1 - 0.12
-            ],
-        ])
-        shot_props = select_shot_props(prop_ids, shot_context_text, is_medical, prop_usage_counts, count=3)
-
-        active_rig_idx: int | None = None
-        active_morph_pair: tuple[str, str] | None = None
-        active_composable = False
-        active_dossier = False
-        base_mech = mech
-        if mech.startswith("drawArticulatedRig:"):
-            active_rig_idx = int(mech.split(":", 1)[1]) % len(rig_ids)
-            base_mech = "drawArticulatedRig"
-            prop_a = rig_ids[active_rig_idx]
-            prop_b = shot_props[0]
-        elif mech.startswith("drawKineticDialAndRevealStage:morph_"):
-            m_idx = int(mech.split("_", 1)[1]) % len(staged_morph_pairs)
-            active_morph_pair = staged_morph_pairs[m_idx]
-            base_mech = "drawKineticDialAndRevealStage"
-            prop_a, prop_b = active_morph_pair
-        elif mech == "drawComposableAssembly":
-            active_composable = True
-            base_mech = "drawComposableAssembly"
-            prop_a, prop_b = shot_props[0], shot_props[1]
-        elif mech == "drawEvidenceDossierCard":
-            active_dossier = True
-            base_mech = "drawEvidenceDossierCard"
-            prop_a, prop_b = shot_props[0], shot_props[1]
-        else:
-            prop_a, prop_b = shot_props[0], shot_props[1]
-
-        heading, tag_a, tag_b = extract_shot_phrases(
-            sh,
-            cues,
-            nar_clauses,
-            b_title,
-            ep_title,
-            ep_slug,
-            prop_a,
-            prop_b,
-            is_pure_en,
-            is_medical,
-            used_headings,
-            used_tags,
+    narrative_acts: list[dict[str, Any]] = []
+    if is_narrative_mode:
+        narrative_acts = plan_narrative_acts(shots, cues, format_mode, ep_title)
+        storyboard_shots, ts_shot_entries, nar_sc_changed = _build_narrative_episode_shots(
+            shots=shots,
+            cues=cues,
+            acts=narrative_acts,
+            format_mode=format_mode,
+            ep_title=ep_title,
+            prop_ids=prop_ids,
+            norm_refs=norm_refs,
+            score_doc=score_doc,
         )
-        ep_div_seed = int(hashlib.md5(f"{ep_slug}:{ep_title}".encode("utf-8")).hexdigest()[:6], 16)
-        cam_mode, cam_expr = CAMERA_CYCLE[(idx + ep_div_seed) % len(CAMERA_CYCLE)]
-        blocking = BLOCKING_CYCLE[(idx + ep_div_seed) % len(BLOCKING_CYCLE)]
-        if len(shots) <= 5:
-            short_blockings = ["left_walk_in", "offstage", "right_walk_in", "desk_left", "center_left_inspect"]
-            blocking = short_blockings[(idx + ep_div_seed) % len(short_blockings)]
-        if active_dossier:
-            prior_offstage = sum(1 for s_prev in storyboard_shots if s_prev.get("host_blocking") == "offstage")
-            min_offstage = max(1, int(math.floor(len(shots) * 0.20)))
-            prev_blocking = str(storyboard_shots[-1].get("host_blocking") or "") if storyboard_shots else ""
-            if prior_offstage < min_offstage:
-                blocking = "offstage"
-            else:
-                blocking = "right_stand" if prev_blocking == "left_stand" else "left_stand"
-            theme_name = "warm_desk"
-            cam_mode, cam_expr = ("push_in", 'cameraPushIn({ x: 668, y: 306 }, 1.07, { startAt: 0.16 })')
-        else:
-            theme_name, _ = BACKDROP_THEMES[(idx + ep_div_seed) % len(BACKDROP_THEMES)]
-        backdrop_ts, is_dark = _render_backdrop_ts(theme_name, is_medical)
-        is_offstage = blocking == "offstage"
-
-        if sh.get("title") != heading or sh.get("recipe") != heading:
-            sh["title"] = heading
-            sh["recipe"] = heading
+        if nar_sc_changed:
             score_changed = True
+    else:
+        mechanisms = select_shot_mechanisms(shots, cues, is_medical, f"{series_slug}:{ep_slug}")
+        max_non_closing_slot = (len(mechanisms) - 2) if (norm_refs and len(mechanisms) >= 5) else (len(mechanisms) - 1)
+        if rig_ids and len(mechanisms) >= 2:
+            for r_i in range(min(len(rig_ids), max(1, len(mechanisms) // 3))):
+                target_slot = min(max_non_closing_slot, 1 + r_i * 3)
+                mechanisms[target_slot] = f"drawArticulatedRig:{r_i}"
+        if staged_morph_pairs and len(mechanisms) >= 3:
+            climax_slot = max(2, len(mechanisms) - 2)
+            if not mechanisms[climax_slot].startswith("drawArticulatedRig:"):
+                mechanisms[climax_slot] = "drawKineticDialAndRevealStage:morph_0"
+            elif climax_slot - 1 >= 1 and not mechanisms[climax_slot - 1].startswith("drawArticulatedRig:"):
+                mechanisms[climax_slot - 1] = "drawKineticDialAndRevealStage:morph_0"
+        if len(prop_ids) >= 3 and len(mechanisms) >= 4:
+            for cand_slot in (2, 3, 5, max(1, len(mechanisms) - 3)):
+                if cand_slot <= max_non_closing_slot and not mechanisms[cand_slot].startswith(("drawArticulatedRig:", "drawKineticDialAndRevealStage:morph_")):
+                    mechanisms[cand_slot] = "drawComposableAssembly"
+                    break
+        if norm_refs and len(mechanisms) >= 4:
+            mechanisms[-1] = "drawEvidenceDossierCard"
+        nar_clauses = _build_narration_clause_index(nar_doc, is_pure_en)
+        used_headings: set[str] = set()
+        used_tags: set[str] = set()
+        prop_usage_counts: dict[str, int] = {}
+        storyboard_shots = []
+        ts_shot_entries = []
 
-        if active_rig_idx is not None:
-            host_on_right = blocking in ("right_walk_in", "right_stand", "desk_right")
-            wide_left_host = blocking in ("center_left_inspect", "desk_left")
-            rcx = 640 if is_offstage else (528 if host_on_right else (756 if wide_left_host else 730))
-            rig_tag_a_ts = (
-                f"      drawAnchoredObjectTag(c, {_ts_str(tag_a)}, {{ x: {rcx}, y: 382 }}, {{ x: {rcx - 140}, y: 488 }}, {{ accent: '#1f6356', at: 0.32 }});\n"
-                if tag_a
-                else ""
+        for idx, (sh, mech) in enumerate(zip(shots, mechanisms)):
+            sid = str(sh["id"])
+            s0, s1 = float(sh["start"]), float(sh["end"])
+            mid_t = 0.5 * (s0 + s1)
+            b_title = ""
+            is_subshot = bool(re.search(r"[a-z]$", sid))
+            if not is_subshot:
+                for bw0, bw1, bt in beat_windows:
+                    if bw0 - 0.4 <= mid_t <= bw1 + 0.4 and bt:
+                        b_title = bt
+                        break
+                if not b_title and sh.get("beat_id"):
+                    b_title = beats_by_id.get(str(sh.get("beat_id")), "")
+
+            shot_context_text = " ".join([
+                b_title,
+                str(sh.get("title") or ""),
+                *[
+                    str(q.get("text") or "") + " " + str(q.get("subtext") or "")
+                    for q in cues
+                    if float(q["end"]) > s0 + 0.12 and float(q["start"]) < s1 - 0.12
+                ],
+            ])
+            shot_props = select_shot_props(prop_ids, shot_context_text, is_medical, prop_usage_counts, count=3)
+
+            active_rig_idx: int | None = None
+            active_morph_pair: tuple[str, str] | None = None
+            active_composable = False
+            active_dossier = False
+            base_mech = mech
+            if mech.startswith("drawArticulatedRig:"):
+                active_rig_idx = int(mech.split(":", 1)[1]) % len(rig_ids)
+                base_mech = "drawArticulatedRig"
+                prop_a = rig_ids[active_rig_idx]
+                prop_b = shot_props[0]
+            elif mech.startswith("drawKineticDialAndRevealStage:morph_"):
+                m_idx = int(mech.split("_", 1)[1]) % len(staged_morph_pairs)
+                active_morph_pair = staged_morph_pairs[m_idx]
+                base_mech = "drawKineticDialAndRevealStage"
+                prop_a, prop_b = active_morph_pair
+            elif mech == "drawComposableAssembly":
+                active_composable = True
+                base_mech = "drawComposableAssembly"
+                prop_a, prop_b = shot_props[0], shot_props[1]
+            elif mech == "drawEvidenceDossierCard":
+                active_dossier = True
+                base_mech = "drawEvidenceDossierCard"
+                prop_a, prop_b = shot_props[0], shot_props[1]
+            else:
+                prop_a, prop_b = shot_props[0], shot_props[1]
+
+            heading, tag_a, tag_b = extract_shot_phrases(
+                sh,
+                cues,
+                nar_clauses,
+                b_title,
+                ep_title,
+                ep_slug,
+                prop_a,
+                prop_b,
+                is_pure_en,
+                is_medical,
+                used_headings,
+                used_tags,
             )
-            rig_tag_b_ts = (
-                f"      drawAnchoredObjectTag(c, {_ts_str(tag_b)}, {{ x: {rcx + 68}, y: 356 }}, {{ x: {rcx + 152}, y: 488 }}, {{ accent: '#c3934d', at: 0.92 }});\n"
-                if tag_b
-                else ""
+            ep_div_seed = int(hashlib.md5(f"{ep_slug}:{ep_title}".encode("utf-8")).hexdigest()[:6], 16)
+            cam_mode, cam_expr = CAMERA_CYCLE[(idx + ep_div_seed) % len(CAMERA_CYCLE)]
+            blocking = BLOCKING_CYCLE[(idx + ep_div_seed) % len(BLOCKING_CYCLE)]
+            if len(shots) <= 5:
+                short_blockings = ["left_walk_in", "offstage", "right_walk_in", "desk_left", "center_left_inspect"]
+                blocking = short_blockings[(idx + ep_div_seed) % len(short_blockings)]
+            if active_dossier:
+                prior_offstage = sum(1 for s_prev in storyboard_shots if s_prev.get("host_blocking") == "offstage")
+                min_offstage = max(1, int(math.floor(len(shots) * 0.20)))
+                prev_blocking = str(storyboard_shots[-1].get("host_blocking") or "") if storyboard_shots else ""
+                if prior_offstage < min_offstage:
+                    blocking = "offstage"
+                else:
+                    blocking = "right_stand" if prev_blocking == "left_stand" else "left_stand"
+                theme_name = "warm_desk"
+                cam_mode, cam_expr = ("push_in", 'cameraPushIn({ x: 668, y: 306 }, 1.07, { startAt: 0.16 })')
+            else:
+                theme_name, _ = BACKDROP_THEMES[(idx + ep_div_seed) % len(BACKDROP_THEMES)]
+            backdrop_ts, is_dark = _render_backdrop_ts(theme_name, is_medical)
+            is_offstage = blocking == "offstage"
+
+            if sh.get("title") != heading or sh.get("recipe") != heading:
+                sh["title"] = heading
+                sh["recipe"] = heading
+                score_changed = True
+
+            if active_rig_idx is not None:
+                host_on_right = blocking in ("right_walk_in", "right_stand", "desk_right")
+                wide_left_host = blocking in ("center_left_inspect", "desk_left")
+                rcx = 640 if is_offstage else (528 if host_on_right else (756 if wide_left_host else 730))
+                rig_tag_a_ts = (
+                    f"      drawAnchoredObjectTag(c, {_ts_str(tag_a)}, {{ x: {rcx}, y: 382 }}, {{ x: {rcx - 140}, y: 488 }}, {{ accent: '#1f6356', at: 0.32 }});\n"
+                    if tag_a
+                    else ""
+                )
+                rig_tag_b_ts = (
+                    f"      drawAnchoredObjectTag(c, {_ts_str(tag_b)}, {{ x: {rcx + 68}, y: 356 }}, {{ x: {rcx + 152}, y: 488 }}, {{ accent: '#c3934d', at: 0.92 }});\n"
+                    if tag_b
+                    else ""
+                )
+                mech_ts = (
+                    f"const rigOut = drawArticulatedRig(c, ARTICULATED_RIG_{active_rig_idx}, {{ x: {rcx}, y: 306, width: 336 }});\n"
+                    f"{rig_tag_a_ts}{rig_tag_b_ts}"
+                    f"      const focalA = rigOut.centerPt; const focalB = {{ x: {rcx + 96}, y: 312 }};"
+                )
+            elif active_morph_pair is not None:
+                host_on_right = blocking in ("right_walk_in", "right_stand", "desk_right")
+                wide_left_host = blocking in ("center_left_inspect", "desk_left")
+                mcx = 640 if is_offstage else (528 if host_on_right else (756 if wide_left_host else 730))
+                mech_ts = (
+                    f"const focus = drawKineticDialAndRevealStage(c, {{ cx: {mcx}, cy: 308, "
+                    f"assetA: {_ts_str(active_morph_pair[0])}, assetB: {_ts_str(active_morph_pair[1])}, "
+                    f"revealAt: 0.72, dark: {'true' if is_dark else 'false'}, "
+                    f"tagA: {_ts_str(tag_a)}, tagB: {_ts_str(tag_b)} }});\n"
+                    f"      const focalA = focus.centerPt; const focalB = {{ x: {mcx + 120}, y: 312 }};"
+                )
+            elif active_composable:
+                host_on_right = blocking in ("right_walk_in", "right_stand", "desk_right")
+                wide_left_host = blocking in ("center_left_inspect", "desk_left")
+                acx = 640 if is_offstage else (528 if host_on_right else (756 if wide_left_host else 730))
+                ca0, ca1, ca2 = shot_props[0], shot_props[1], shot_props[2]
+                comp_tag_a_ts = (
+                    f"      drawAnchoredObjectTag(c, {_ts_str(tag_a)}, slots['left_wing'] ?? {{ x: {acx - 140}, y: 368 }}, {{ x: {acx - 156}, y: 488 }}, {{ accent: '#aa453b', at: 0.34 }});\n"
+                    if tag_a
+                    else ""
+                )
+                comp_tag_b_ts = (
+                    f"      drawAnchoredObjectTag(c, {_ts_str(tag_b)}, slots['right_wing'] ?? {{ x: {acx + 144}, y: 368 }}, {{ x: {acx + 158}, y: 488 }}, {{ accent: '#1f6356', at: 0.86 }});\n"
+                    if tag_b
+                    else ""
+                )
+                mech_ts = (
+                    f"const slots = drawComposableAssembly(c, {{ cx: {acx}, cy: 304, items: [\n"
+                    f"        {{ slotId: 'left_wing', assetId: {_ts_str(ca0)}, offsetX: -146, offsetY: 16, width: 208, zIndex: 1, enterAt: 0.02, motion: {{ kind: 'oscillate', speed: 0.42, amplitude: 0.04 }} }},\n"
+                    f"        {{ slotId: 'center_hero', assetId: {_ts_str(ca1)}, offsetX: 6, offsetY: -22, width: 244, zIndex: 3, enterAt: 0.20, motion: {{ kind: 'oscillate', speed: 0.36, amplitude: 0.03, phase: 0.8 }} }},\n"
+                    f"        {{ slotId: 'right_wing', assetId: {_ts_str(ca2)}, offsetX: 152, offsetY: 18, width: 202, zIndex: 2, enterAt: 0.38, motion: {{ kind: 'oscillate', speed: 0.45, amplitude: 0.045, phase: 1.5 }} }},\n"
+                    f"      ] }});\n"
+                    f"{comp_tag_a_ts}{comp_tag_b_ts}"
+                    f"      const focalA = slots['center_hero'] ?? {{ x: {acx}, y: 296 }}; const focalB = slots['right_wing'] ?? {{ x: {acx + 152}, y: 320 }};"
+                )
+            elif active_dossier:
+                host_on_right = blocking in ("right_walk_in", "right_stand", "desk_right")
+                dcx = 640 if is_offstage else (544 if host_on_right else 736)
+                dw = 760 if is_offstage else 716
+                dossier_items = [
+                    {
+                        "idxLabel": str(r.get("idxLabel") or f"[{i + 1}]"),
+                        "citation": str(r.get("citation") or ""),
+                        **({"detail": str(r["detail"])} if r.get("detail") else {}),
+                    }
+                    for i, r in enumerate(norm_refs[:3])
+                ]
+                items_ts = json.dumps(dossier_items, ensure_ascii=False)
+                mech_ts = (
+                    f"const focus = drawEvidenceDossierCard(c, {{ cx: {dcx}, cy: 306, w: {dw}, h: 314, "
+                    f"accentAsset: {_ts_str(prop_a)}, items: {items_ts} }});\n"
+                    f"      const focalA = focus.centerPt; const focalB = focus.sealPt;"
+                )
+            else:
+                mech_ts = _render_mechanism_ts(
+                    mech=base_mech,
+                    assets=prop_ids,
+                    shot_idx=idx,
+                    tag_a=tag_a,
+                    tag_b=tag_b,
+                    dark_bg=is_dark,
+                    blocking=blocking,
+                    shot_assets=shot_props,
+                )
+
+            sb_mech_name = (
+                f"freeform_canvas:{base_mech}" if base_mech.startswith("drawBespoke") else base_mech
             )
-            mech_ts = (
-                f"const rigOut = drawArticulatedRig(c, ARTICULATED_RIG_{active_rig_idx}, {{ x: {rcx}, y: 306, width: 336 }});\n"
-                f"{rig_tag_a_ts}{rig_tag_b_ts}"
-                f"      const focalA = rigOut.centerPt; const focalB = {{ x: {rcx + 96}, y: 312 }};"
-            )
-        elif active_morph_pair is not None:
-            host_on_right = blocking in ("right_walk_in", "right_stand", "desk_right")
-            wide_left_host = blocking in ("center_left_inspect", "desk_left")
-            mcx = 640 if is_offstage else (528 if host_on_right else (756 if wide_left_host else 730))
-            mech_ts = (
-                f"const focus = drawKineticDialAndRevealStage(c, {{ cx: {mcx}, cy: 308, "
-                f"assetA: {_ts_str(active_morph_pair[0])}, assetB: {_ts_str(active_morph_pair[1])}, "
-                f"revealAt: 0.72, dark: {'true' if is_dark else 'false'}, "
-                f"tagA: {_ts_str(tag_a)}, tagB: {_ts_str(tag_b)} }});\n"
-                f"      const focalA = focus.centerPt; const focalB = {{ x: {mcx + 120}, y: 312 }};"
-            )
-        elif active_composable:
-            host_on_right = blocking in ("right_walk_in", "right_stand", "desk_right")
-            wide_left_host = blocking in ("center_left_inspect", "desk_left")
-            acx = 640 if is_offstage else (528 if host_on_right else (756 if wide_left_host else 730))
-            ca0, ca1, ca2 = shot_props[0], shot_props[1], shot_props[2]
-            comp_tag_a_ts = (
-                f"      drawAnchoredObjectTag(c, {_ts_str(tag_a)}, slots['left_wing'] ?? {{ x: {acx - 140}, y: 368 }}, {{ x: {acx - 156}, y: 488 }}, {{ accent: '#aa453b', at: 0.34 }});\n"
-                if tag_a
-                else ""
-            )
-            comp_tag_b_ts = (
-                f"      drawAnchoredObjectTag(c, {_ts_str(tag_b)}, slots['right_wing'] ?? {{ x: {acx + 144}, y: 368 }}, {{ x: {acx + 158}, y: 488 }}, {{ accent: '#1f6356', at: 0.86 }});\n"
-                if tag_b
-                else ""
-            )
-            mech_ts = (
-                f"const slots = drawComposableAssembly(c, {{ cx: {acx}, cy: 304, items: [\n"
-                f"        {{ slotId: 'left_wing', assetId: {_ts_str(ca0)}, offsetX: -146, offsetY: 16, width: 208, zIndex: 1, enterAt: 0.02, motion: {{ kind: 'oscillate', speed: 0.42, amplitude: 0.04 }} }},\n"
-                f"        {{ slotId: 'center_hero', assetId: {_ts_str(ca1)}, offsetX: 6, offsetY: -22, width: 244, zIndex: 3, enterAt: 0.20, motion: {{ kind: 'oscillate', speed: 0.36, amplitude: 0.03, phase: 0.8 }} }},\n"
-                f"        {{ slotId: 'right_wing', assetId: {_ts_str(ca2)}, offsetX: 152, offsetY: 18, width: 202, zIndex: 2, enterAt: 0.38, motion: {{ kind: 'oscillate', speed: 0.45, amplitude: 0.045, phase: 1.5 }} }},\n"
-                f"      ] }});\n"
-                f"{comp_tag_a_ts}{comp_tag_b_ts}"
-                f"      const focalA = slots['center_hero'] ?? {{ x: {acx}, y: 296 }}; const focalB = slots['right_wing'] ?? {{ x: {acx + 152}, y: 320 }};"
-            )
-        elif active_dossier:
-            host_on_right = blocking in ("right_walk_in", "right_stand", "desk_right")
-            dcx = 640 if is_offstage else (544 if host_on_right else 736)
-            dw = 760 if is_offstage else 716
-            dossier_items = [
-                {
-                    "idxLabel": str(r.get("idxLabel") or f"[{i + 1}]"),
-                    "citation": str(r.get("citation") or ""),
-                    **({"detail": str(r["detail"])} if r.get("detail") else {}),
-                }
-                for i, r in enumerate(norm_refs[:3])
-            ]
-            items_ts = json.dumps(dossier_items, ensure_ascii=False)
-            mech_ts = (
-                f"const focus = drawEvidenceDossierCard(c, {{ cx: {dcx}, cy: 306, w: {dw}, h: 314, "
-                f"accentAsset: {_ts_str(prop_a)}, items: {items_ts} }});\n"
-                f"      const focalA = focus.centerPt; const focalB = focus.sealPt;"
-            )
-        else:
-            mech_ts = _render_mechanism_ts(
-                mech=base_mech,
-                assets=prop_ids,
-                shot_idx=idx,
-                tag_a=tag_a,
-                tag_b=tag_b,
-                dark_bg=is_dark,
-                blocking=blocking,
-                shot_assets=shot_props,
+            storyboard_shots.append({
+                "shot_id": sid,
+                "start": round(s0, 3),
+                "end": round(s1, 3),
+                "heading": heading,
+                "visual_mechanism": sb_mech_name,
+                "camera_mode": cam_mode,
+                "depth": "theatre",
+                "host_blocking": blocking,
+                "props": [prop_a, prop_b],
+                "object_tags": [t for t in (tag_a, tag_b) if t],
+                "silent_read": SILENT_READ_TEMPLATES.get(base_mech, "立体剪纸道具与舞台机关随时间轴完成确定性物理展开与因果状态转换。"),
+            })
+
+            puppet_line = (
+                ""
+                if is_offstage
+                else f"      actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, focusTarget: focalA, secondaryTarget: focalB, seed: {31 + idx * 7} }});\n"
             )
 
-        sb_mech_name = (
-            f"freeform_canvas:{base_mech}" if base_mech.startswith("drawBespoke") else base_mech
-        )
-        storyboard_shots.append({
-            "shot_id": sid,
-            "start": round(s0, 3),
-            "end": round(s1, 3),
-            "heading": heading,
-            "visual_mechanism": sb_mech_name,
-            "camera_mode": cam_mode,
-            "depth": "theatre",
-            "host_blocking": blocking,
-            "props": [prop_a, prop_b],
-            "object_tags": [t for t in (tag_a, tag_b) if t],
-            "silent_read": SILENT_READ_TEMPLATES.get(base_mech, "立体剪纸道具与舞台机关随时间轴完成确定性物理展开与因果状态转换。"),
-        })
-
-        puppet_line = (
-            ""
-            if is_offstage
-            else f"      actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, focusTarget: focalA, secondaryTarget: focalB, seed: {31 + idx * 7} }});\n"
-        )
-
-        ts_shot_entries.append(
-            f"""  {{
-    id: {_ts_str(sid)},
-    depth: "theatre",
-    camera: {cam_expr},
-    render(c) {{
-      {backdrop_ts}
-      registerShotLayoutFrame(c, {_ts_str(blocking)});
-      drawFittedStageHeading(c, {_ts_str(heading)}, {{ dark: {'true' if is_dark else 'false'} }});
-      {mech_ts}
-{puppet_line}    }},
-  }}"""
-        )
+            ts_shot_entries.append(
+                f"""  {{
+        id: {_ts_str(sid)},
+        depth: "theatre",
+        camera: {cam_expr},
+        render(c) {{
+          {backdrop_ts}
+          registerShotLayoutFrame(c, {_ts_str(blocking)});
+          drawFittedStageHeading(c, {_ts_str(heading)}, {{ dark: {'true' if is_dark else 'false'} }});
+          {mech_ts}
+    {puppet_line}    }},
+      }}"""
+            )
 
     def _scrub_legacy_gore_terms(s: str, *, visual_surface: bool = False) -> str:
         out = (
@@ -3036,6 +3569,30 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
         "articulated_rigs": rig_ids,
         "morph_pairs": [list(mp) for mp in staged_morph_pairs],
         "asset_fitness_gap_ref": "qa/asset_fitness_gap.json",
+        **(
+            {
+                "format_mode": format_mode,
+                "director_profile": (
+                    "narrative_storyteller"
+                    if format_mode in NARRATIVE_STORYTELLER_MODES
+                    else "narrative_standup"
+                ),
+                "asset_policy": "narrative_strict_quarantine",
+                "acts": [
+                    {
+                        "act_id": a["act_id"],
+                        "chapter_label": a["chapter_label"],
+                        "title": a["title"],
+                        "backdrop_theme": a["backdrop_theme"],
+                        "shot_start_idx": a["shot_start_idx"],
+                        "shot_end_idx": a["shot_end_idx"],
+                    }
+                    for a in narrative_acts
+                ],
+            }
+            if is_narrative_mode
+            else {}
+        ),
         "shots": storyboard_shots,
     }
     atomic_write_json(pdir / "preproduction/storyboard.json", storyboard_doc)
@@ -3065,6 +3622,9 @@ import {{
   cameraPanFollow,
   cameraTwoPointRack,
   cameraTabletopDrift,
+  cameraPunchIn,
+  cameraImpactShake,
+  cameraComicPanelSweep,
 }} from "./kit/cameraDirector";
 import type {{ ArticulatedRigSpec }} from "./kit/articulatedRig";
 import {{ drawArticulatedRig, drawComposableAssembly }} from "./kit/articulatedRig";
@@ -3082,6 +3642,10 @@ import {{
   drawCausalDominoWorkbench,
   drawDetectiveEvidenceBoard,
   drawKineticDialAndRevealStage,
+  drawComicFxBadge,
+  drawChapterScrollInterlude,
+  drawComicPanelStrip,
+  drawStoryPuppetTheatreStage,
 }} from "./kit/theatreDirector";
 import {{
   drawBespokeCelestialSupernovaAstrolabe,

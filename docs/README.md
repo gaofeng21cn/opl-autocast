@@ -7,3 +7,4 @@
 - [工作台与内容矩阵适配](workspace-adapter.md)
 - [当前能力与验证范围](status.md)
 - [多引擎动画平台架构与演进 SSOT (v3.0)](MULTI_ENGINE_ANIMATION_ARCHITECTURE_SSOT.md)
+- [叙事木偶与连环画立体剪纸剧场引擎 SSOT](NARRATIVE_PUPPET_STORYBOOK_ENGINE_SSOT.md)

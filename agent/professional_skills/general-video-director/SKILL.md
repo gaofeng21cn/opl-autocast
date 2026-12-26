@@ -37,3 +37,13 @@ description: Design theatrical 2.5D papercut storyboards (`autocast_storyboard/v
 
 - 制作总则：[production-policy.md](../../policies/production-policy.md)
 - 剪纸技法与 API 手册：[02_立体剪纸剧场代码动画技法.md](../../../runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md)
+
+## 4. 叙事木偶与连环画长视频规范（`solo_storyteller` / `cantonese_storyteller` / `solo_standup`）
+
+对于评书、粤语讲古、单口脱口秀等单人长视频体裁，遵守以下固定空间地理与演出契约（详见 [NARRATIVE_PUPPET_STORYBOOK_ENGINE_SSOT.md](../../../docs/NARRATIVE_PUPPET_STORYBOOK_ENGINE_SSOT.md)）：
+
+- **固定主持空间锚点，严禁左右瞬移**：
+  - 评书/讲古锁定 `storyteller_desk` 与 `storyteller_desk_closeup`（开场拍醒木、章回转场与点评，占比 ~20–25%）；其余 `>= 40%` 镜头切入 `offstage` 全屏连环画与木偶戏台。
+  - 脱口秀锁定 `standup_mic_left`、`standup_mic_closeup` 与 `standup_spotlight_center`（吐槽与包袱镜占比 ~35–45%）；其余 `>= 35%` 镜头切入 `offstage` 字面化隐喻小品与 3 格漫画。
+- **宏观大幕连贯与群演短剧**：按 3–5 幕规划连续底景，允许相邻镜头连续使用 `drawStoryPuppetTheatreStage` 或 `drawComicPanelStrip`，用 `storyPuppets.ts` 群演偶与 `cameraPunchIn`/`cameraImpactShake`/`cameraComicPanelSweep` 制造幕内微变化与包袱重音。
+- **严格资产隔离与干净锚点**：启用 `asset_policy: "narrative_strict_quarantine"`，禁止用零重合临床医疗图硬凑画面；禁止把“我是Dr.咩 / 醒木一拍 / 啥也没吃”等口语寒暄碎片贴成画面短签。

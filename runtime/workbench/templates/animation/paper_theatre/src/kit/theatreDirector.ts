@@ -12,9 +12,15 @@ import {
 import {
   drawPuppetRig,
   type PuppetBeat,
+  type PuppetGesture,
   type PuppetMood,
   type PuppetRigSpec,
 } from "./puppetRig";
+import {
+  actStoryPuppetVignette,
+  drawStoryPuppet,
+  type StoryPuppetActorSpec,
+} from "./storyPuppets";
 import {
   drawAdaptiveRevealOrCompare,
   drawCrossBadge,
@@ -30,6 +36,37 @@ import {
   splitBalancedCardLines,
 } from "./papercutStage";
 
+export type ComicFxKind =
+  | "exclamation"
+  | "question"
+  | "shock_bolts"
+  | "sweat_drop"
+  | "steam_puff"
+  | "sparkle_eureka"
+  | "stamp_seal";
+
+export type StoryBackdropTheme =
+  | "vienna_snow_street"
+  | "hospital_twin_doors"
+  | "anatomy_crossroad"
+  | "laboratory_bench"
+  | "victorian_salon"
+  | "teahouse_parlor"
+  | "evolution_blueprint"
+  | "generic_theatre";
+
+export type ComicPanelSpec = {
+  id: string;
+  assetId?: string;
+  actor?: StoryPuppetActorSpec;
+  title?: string;
+  stampText?: string;
+  fxBadge?: ComicFxKind;
+  accent?: string;
+  bgColor?: string;
+  revealAt?: number;
+};
+
 export type HostBlockingMode =
   | "offstage"
   | "left_walk_in"
@@ -40,7 +77,10 @@ export type HostBlockingMode =
   | "desk_left"
   | "desk_right"
   | "storyteller_desk"
+  | "storyteller_desk_closeup"
   | "standup_mic_left"
+  | "standup_mic_closeup"
+  | "standup_spotlight_center"
   | "duet_walk_in"
   | "duet_stand"
   | "duet_desk";
@@ -50,6 +90,12 @@ export type StagePuppetOptions = {
   rig: PuppetRigSpec;
   speakerId?: string;
   gavelAt?: number;
+  fanSnapAt?: number;
+  dramaStyle?: "standard" | "storyteller" | "standup";
+  punchAt?: number;
+  moodPunch?: PuppetMood;
+  gesturePunch?: PuppetGesture;
+  fxBadge?: ComicFxKind;
   focusTarget?: Point;
   secondaryTarget?: Point;
   moodOpen?: PuppetMood;
@@ -250,12 +296,30 @@ export function registerShotLayoutFrame(c: ShotContext, blocking: HostBlockingMo
       ww = 204;
       wh = 300;
       break;
+    case "standup_mic_closeup":
+      wx = 280;
+      wy = 330;
+      ww = 260;
+      wh = 320;
+      break;
+    case "standup_spotlight_center":
+      wx = 640;
+      wy = 328;
+      ww = 260;
+      wh = 324;
+      break;
     case "desk_left":
     case "storyteller_desk":
       wx = 212;
       wy = 342;
       ww = 232;
       wh = 294;
+      break;
+    case "storyteller_desk_closeup":
+      wx = 300;
+      wy = 348;
+      ww = 286;
+      wh = 310;
       break;
     case "center_left_inspect":
       wx = 252;
@@ -539,23 +603,74 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     {
       at: 0.0,
       mood: opts.moodOpen ?? (opts.warnMode ? "focus" : "warm"),
-      gesture: opts.warnMode ? "remind" : "open_palm",
+      gesture:
+        opts.dramaStyle === "standup"
+          ? "mic_lean"
+          : opts.warnMode
+            ? "remind"
+            : "open_palm",
       farGesture: "open_assist",
       lookAt: focalA,
       stanceShift: 2,
       event: "puppet_enter_engage",
     },
+    ...(opts.gavelAt !== undefined &&
+    (opts.blocking === "storyteller_desk" || opts.blocking === "storyteller_desk_closeup")
+      ? [
+          {
+            at: Math.max(0.08, opts.gavelAt - 0.08),
+            mood: "focus" as PuppetMood,
+            gesture: "gavel_strike" as PuppetGesture,
+            farGesture: "counter_balance" as const,
+            lookAt: focalA,
+            stanceShift: 4,
+            event: "puppet_gavel_strike",
+          },
+        ]
+      : []),
+    ...(opts.fanSnapAt !== undefined &&
+    (opts.blocking === "storyteller_desk" || opts.blocking === "storyteller_desk_closeup")
+      ? [
+          {
+            at: Math.max(0.18, opts.fanSnapAt),
+            mood: opts.moodPeak ?? "smirk",
+            gesture: "fan_point" as PuppetGesture,
+            farGesture: "open_assist" as const,
+            lookAt: focalA,
+            pointAt: focalA,
+            stanceShift: 4,
+            blinkOnShift: true,
+            event: "puppet_fan_point",
+          },
+        ]
+      : []),
     {
       at: Math.min(1.35, span * 0.25),
       mood: opts.moodPeak ?? "focus",
-      gesture: "point_card",
-      farGesture: "counter_balance",
+      gesture: opts.dramaStyle === "standup" ? "shrug" : "point_card",
+      farGesture: opts.dramaStyle === "standup" ? "open_assist" : "counter_balance",
       lookAt: focalA,
-      pointAt: focalA,
+      ...(opts.dramaStyle === "standup" ? {} : { pointAt: focalA }),
       stanceShift: 5,
       blinkOnShift: true,
       event: "puppet_ik_point_primary",
     },
+    ...(opts.punchAt !== undefined
+      ? [
+          {
+            at: Math.max(0.12, opts.punchAt),
+            mood: opts.moodPunch ?? (opts.dramaStyle === "standup" ? "deadpan" : "shock"),
+            gesture:
+              opts.gesturePunch ??
+              (opts.dramaStyle === "standup" ? "shrug" : "fan_point"),
+            farGesture: "open_assist" as const,
+            lookAt: focalA,
+            stanceShift: 6,
+            blinkOnShift: true,
+            event: "puppet_punch_reaction",
+          },
+        ]
+      : []),
     {
       at: Math.min(3.6, span * 0.56),
       mood: opts.warnMode ? "focus" : "neutral",
@@ -589,18 +704,22 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
   if (
     opts.blocking === "desk_left" ||
     opts.blocking === "desk_right" ||
-    opts.blocking === "storyteller_desk"
+    opts.blocking === "storyteller_desk" ||
+    opts.blocking === "storyteller_desk_closeup"
   ) {
     const isRight = opts.blocking === "desk_right";
-    const isStoryteller = opts.blocking === "storyteller_desk";
-    const px = isRight ? 1066 : isStoryteller ? 214 : 210;
-    const podiumY = 426;
+    const isStoryCloseup = opts.blocking === "storyteller_desk_closeup";
+    const isStoryteller = opts.blocking === "storyteller_desk" || isStoryCloseup;
+    const px = isRight ? 1066 : isStoryCloseup ? 302 : isStoryteller ? 214 : 210;
+    const podiumY = isStoryCloseup ? 446 : 426;
+    const puppetW = isStoryCloseup ? 248 : 178;
+    const puppetBaseY = isStoryCloseup ? podiumY + 148 : podiumY + 106;
     drawPuppetRig(c.stage, localT, {
       rig: opts.rig,
       beats,
       x: px,
-      y: podiumY + 106,
-      width: 178,
+      y: puppetBaseY,
+      width: puppetW,
       spanOrBeat: c.beat,
       cues: c.score?.cues,
       speakerId: opts.speakerId,
@@ -615,50 +734,88 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     const g = c.stage.g;
     const prev = c.stage.tracking;
     c.stage.tracking = false;
-    const podiumW = isStoryteller ? 224 : 206;
+    const podiumW = isStoryCloseup ? 286 : isStoryteller ? 224 : 206;
     g.save();
     g.shadowColor = "rgba(28,18,10,0.28)";
     g.shadowBlur = 8;
     g.shadowOffsetY = 3;
-    roundRectPath(g, px - podiumW / 2, podiumY, podiumW, 15, 4);
+    roundRectPath(g, px - podiumW / 2, podiumY, podiumW, 16, 4);
     g.fillStyle = isStoryteller ? "#9b5b36" : "#c08e5c";
     g.fill();
     g.fillStyle = isStoryteller ? "#5f341d" : "#7a5334";
-    g.fillRect(px - podiumW / 2 + 12, podiumY + 15, podiumW - 24, 30);
+    g.fillRect(px - podiumW / 2 + 12, podiumY + 16, podiumW - 24, 34);
     g.strokeStyle = "#f7e7c8";
     g.lineWidth = 1.8;
-    roundRectPath(g, px - podiumW / 2, podiumY, podiumW, 15, 4);
+    roundRectPath(g, px - podiumW / 2, podiumY, podiumW, 16, 4);
     g.stroke();
 
     if (isStoryteller) {
-      // Folded bamboo-and-paper storyteller fan resting on left corner of lectern
+      // Folding bamboo-and-paper storyteller fan (`折扇`) opening gently on `fanSnapAt`
+      const fanOpenU =
+        opts.fanSnapAt !== undefined
+          ? clamp((localT - opts.fanSnapAt) / 0.24, 0, 1)
+          : 0;
       g.save();
-      g.translate(px - 54, podiumY - 3);
-      g.rotate(-0.08);
-      roundRectPath(g, -30, -5, 60, 8, 3);
-      g.fillStyle = "#efe0be";
-      g.fill();
-      g.strokeStyle = "#704a2b";
-      g.lineWidth = 1.3;
-      g.stroke();
+      g.translate(px - (isStoryCloseup ? 74 : 54), podiumY - 3);
+      if (fanOpenU > 0.05) {
+        const spanAng = 0.14 + fanOpenU * 0.92;
+        g.fillStyle = "#f4e6c7";
+        g.strokeStyle = "#704a2b";
+        g.lineWidth = 1.5;
+        g.beginPath();
+        g.moveTo(0, 2);
+        g.arc(0, 2, 42, -Math.PI * 0.5 - spanAng * 0.5, -Math.PI * 0.5 + spanAng * 0.5);
+        g.closePath();
+        g.fill();
+        g.stroke();
+      } else {
+        g.rotate(-0.08);
+        roundRectPath(g, -30, -5, 60, 8, 3);
+        g.fillStyle = "#efe0be";
+        g.fill();
+        g.strokeStyle = "#704a2b";
+        g.lineWidth = 1.3;
+        g.stroke();
+      }
       g.restore();
+
+      // Warm porcelain teacup on storyteller closeup desk corner
+      if (isStoryCloseup) {
+        const tx = px + 96;
+        const ty = podiumY - 12;
+        g.save();
+        roundRectPath(g, tx - 14, ty - 6, 28, 18, 6);
+        g.fillStyle = "#f6efe1";
+        g.fill();
+        g.strokeStyle = "#8a6845";
+        g.lineWidth = 1.5;
+        g.stroke();
+        const steamShift = Math.sin(localT * 2.8) * 3;
+        g.strokeStyle = "rgba(255, 248, 232, 0.55)";
+        g.lineWidth = 2;
+        g.beginPath();
+        g.moveTo(tx - 3, ty - 10);
+        g.quadraticCurveTo(tx + steamShift, ty - 22, tx - 2, ty - 34);
+        g.stroke();
+        g.restore();
+      }
 
       // Rosewood Storyteller Gavel (`醒木`) with crisp strike impulse & concentric acoustic ripple
       const gavelAt = opts.gavelAt ?? 0.35;
       const gDt = localT - gavelAt;
       let gavelLift = 0;
       if (gDt >= -0.22 && gDt < 0) {
-        gavelLift = Math.sin(((gDt + 0.22) / 0.22) * Math.PI * 0.5) * 16;
+        gavelLift = Math.sin(((gDt + 0.22) / 0.22) * Math.PI * 0.5) * 18;
       } else if (gDt >= 0 && gDt < 0.16) {
-        gavelLift = (1 - gDt / 0.16) * -1.5;
+        gavelLift = (1 - gDt / 0.16) * -1.8;
       }
-      const gx = px + 56;
+      const gx = px + (isStoryCloseup ? 52 : 56);
       const gy = podiumY - 8 - gavelLift;
       g.save();
       g.shadowColor = "rgba(24,12,6,0.32)";
       g.shadowBlur = 4 + gavelLift * 0.25;
       g.shadowOffsetY = 2 + gavelLift * 0.2;
-      roundRectPath(g, gx - 22, gy - 7, 44, 14, 3);
+      roundRectPath(g, gx - 24, gy - 7, 48, 14, 3);
       g.fillStyle = "#5c2018";
       g.fill();
       g.strokeStyle = "#f3d39c";
@@ -666,23 +823,36 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
       g.stroke();
       g.restore();
 
-      if (gDt >= 0 && gDt <= 0.72) {
-        const ripU = clamp(gDt / 0.72, 0, 1);
+      if (gDt >= 0 && gDt <= 0.78) {
+        const ripU = clamp(gDt / 0.78, 0, 1);
         g.save();
-        g.strokeStyle = `rgba(235, 194, 112, ${(1 - ripU) * 0.72})`;
-        g.lineWidth = 2.2 * (1 - ripU * 0.5);
+        g.strokeStyle = `rgba(235, 194, 112, ${(1 - ripU) * 0.78})`;
+        g.lineWidth = 2.4 * (1 - ripU * 0.5);
         g.beginPath();
-        g.arc(gx, podiumY - 8, 18 + ripU * 44, Math.PI * 1.08, Math.PI * 1.92);
+        g.arc(gx, podiumY - 8, 20 + ripU * 52, Math.PI * 1.08, Math.PI * 1.92);
         g.stroke();
         g.restore();
       }
     }
     g.restore();
     c.stage.tracking = prev;
+
+    if (opts.fxBadge) {
+      drawComicFxBadge(c, {
+        kind: opts.fxBadge,
+        x: px + (isRight ? -82 : 82),
+        y: isStoryCloseup ? 204 : 232,
+        at: opts.punchAt ?? opts.gavelAt ?? 0.45,
+        scale: isStoryCloseup ? 1.1 : 0.9,
+      });
+    }
     return;
   }
 
-  const floorY = 466;
+  const floorY =
+    opts.blocking === "standup_mic_closeup" || opts.blocking === "standup_spotlight_center"
+      ? 508
+      : 466;
   let targetX = 198;
   let walkFromX: number | undefined;
   let facing: "left" | "right" = "right";
@@ -702,6 +872,16 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
       targetX = 186;
       facing = "right";
       break;
+    case "standup_mic_closeup":
+      targetX = 280;
+      facing = "right";
+      rigW = 236;
+      break;
+    case "standup_spotlight_center":
+      targetX = 640;
+      facing = "right";
+      rigW = 224;
+      break;
     case "right_walk_in":
       targetX = 1082;
       walkFromX = 1196;
@@ -719,11 +899,44 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
       break;
   }
 
+  const isStandupMode =
+    opts.blocking === "standup_mic_left" ||
+    opts.blocking === "standup_mic_closeup" ||
+    opts.blocking === "standup_spotlight_center";
+
+  // Warm overhead theatrical spotlight cone for stand-up mic framing
+  if (isStandupMode) {
+    const gSpot = c.stage.g;
+    const prevSpot = c.stage.tracking;
+    c.stage.tracking = false;
+    gSpot.save();
+    const coneHalfW = opts.blocking === "standup_spotlight_center" ? 210 : 148;
+    const coneGrad = gSpot.createLinearGradient(targetX, 30, targetX, floorY + 12);
+    coneGrad.addColorStop(0, "rgba(255, 226, 152, 0.28)");
+    coneGrad.addColorStop(0.65, "rgba(255, 214, 130, 0.12)");
+    coneGrad.addColorStop(1, "rgba(255, 214, 130, 0.0)");
+    gSpot.fillStyle = coneGrad;
+    gSpot.beginPath();
+    gSpot.moveTo(targetX - 38, 0);
+    gSpot.lineTo(targetX + 38, 0);
+    gSpot.lineTo(targetX + coneHalfW, floorY + 14);
+    gSpot.lineTo(targetX - coneHalfW, floorY + 14);
+    gSpot.closePath();
+    gSpot.fill();
+    // Pool ring on stage floor
+    gSpot.fillStyle = "rgba(255, 230, 168, 0.18)";
+    gSpot.beginPath();
+    gSpot.ellipse(targetX, floorY + 2, coneHalfW * 0.72, 20, 0, 0, Math.PI * 2);
+    gSpot.fill();
+    gSpot.restore();
+    c.stage.tracking = prevSpot;
+  }
+
   const walkU = walkFromX !== undefined ? clamp(localT / 1.05, 0, 1) : 1;
   const shadowX = walkFromX !== undefined ? mix(walkFromX, targetX, 0.5 - 0.5 * Math.cos(walkU * Math.PI)) : targetX;
   contactShadow(c.stage, shadowX + (facing === "right" ? 4 : -4), floorY, rigW * 0.37, 9, 0.35);
 
-  drawPuppetRig(c.stage, localT, {
+  const rigSolved = drawPuppetRig(c.stage, localT, {
     rig: opts.rig,
     beats,
     x: targetX,
@@ -741,13 +954,19 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     context: c,
   });
 
-  if (opts.blocking === "standup_mic_left") {
+  if (isStandupMode) {
     const g = c.stage.g;
     const prev = c.stage.tracking;
     c.stage.tracking = false;
-    const mx = targetX + 74;
+    const mx =
+      targetX +
+      (opts.blocking === "standup_mic_closeup"
+        ? 98
+        : opts.blocking === "standup_spotlight_center"
+          ? 84
+          : 74);
     const myFoot = floorY + 2;
-    const myTop = 334;
+    const myTop = opts.blocking === "standup_mic_closeup" ? 306 : opts.blocking === "standup_spotlight_center" ? 318 : 334;
     contactShadow(c.stage, mx, myFoot, 22, 5, 0.38);
     g.save();
     roundRectPath(g, mx - 20, myFoot - 7, 40, 8, 4);
@@ -772,8 +991,27 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     g.strokeStyle = "#fff5dd";
     g.lineWidth = 1.6;
     g.stroke();
+
+    if (rigSolved.isSpeaking) {
+      const waveU = (localT * 2.2) % 1;
+      g.strokeStyle = `rgba(255, 232, 165, ${(1 - waveU) * 0.65})`;
+      g.lineWidth = 2.0;
+      g.beginPath();
+      g.arc(0, -2, 16 + waveU * 22, -Math.PI * 0.45, Math.PI * 0.45);
+      g.stroke();
+    }
     g.restore();
     c.stage.tracking = prev;
+  }
+
+  if (opts.fxBadge) {
+    drawComicFxBadge(c, {
+      kind: opts.fxBadge,
+      x: targetX + (facing === "right" ? 76 : -76),
+      y: floorY - rigW * 1.15,
+      at: opts.punchAt ?? 0.42,
+      scale: rigW > 200 ? 1.1 : 0.9,
+    });
   }
 }
 
@@ -2183,4 +2421,678 @@ export function drawKineticDialAndRevealStage(
   }
 
   return { centerPt: { x: cx, y: cy } };
+}
+
+/**
+ * Crisp cut-paper comic reaction badge (`exclamation`, `question`, `shock_bolts`,
+ * `sweat_drop`, `steam_puff`, `sparkle_eureka`, `stamp_seal`) popping in with damped spring pop.
+ */
+export function drawComicFxBadge(
+  c: ShotContext,
+  opts: {
+    kind: ComicFxKind;
+    x: number;
+    y: number;
+    at?: number;
+    scale?: number;
+    accent?: string;
+    stampText?: string;
+  },
+): void {
+  const at = opts.at ?? 0.35;
+  if (c.t < at) return;
+  const dt = c.t - at;
+  const pop = springEase(clamp(dt / 0.28, 0, 1), SPRING.card);
+  const sc = (opts.scale ?? 1.0) * (0.35 + 0.65 * pop);
+  const accent =
+    opts.accent ??
+    (opts.kind === "exclamation" || opts.kind === "shock_bolts" || opts.kind === "stamp_seal"
+      ? "#c43f31"
+      : opts.kind === "sweat_drop"
+        ? "#4a8cb5"
+        : "#c8933e");
+
+  const g = c.stage.g;
+  const prev = c.stage.tracking;
+  c.stage.tracking = false;
+  try {
+    g.save();
+    g.translate(opts.x, opts.y);
+    g.scale(sc, sc);
+    g.shadowColor = "rgba(22, 12, 8, 0.28)";
+    g.shadowBlur = 5;
+    g.shadowOffsetY = 2;
+
+    if (opts.kind === "exclamation") {
+      roundRectPath(g, -22, -26, 44, 52, 10);
+      g.fillStyle = "#faf1de";
+      g.fill();
+      g.strokeStyle = accent;
+      g.lineWidth = 3;
+      g.stroke();
+      g.fillStyle = accent;
+      roundRectPath(g, -6, -18, 12, 24, 5);
+      g.fill();
+      g.beginPath();
+      g.arc(0, 15, 6, 0, Math.PI * 2);
+      g.fill();
+    } else if (opts.kind === "question") {
+      g.fillStyle = "#faf1de";
+      g.strokeStyle = accent;
+      g.lineWidth = 3;
+      g.beginPath();
+      g.arc(0, 0, 24, 0, Math.PI * 2);
+      g.fill();
+      g.stroke();
+      if (!c.clean) {
+        c.stage.text("?", 0, 2, 30, accent, { weight: 800 });
+      }
+    } else if (opts.kind === "shock_bolts") {
+      for (let i = 0; i < 3; i++) {
+        const ang = -1.2 + i * 0.65;
+        g.save();
+        g.rotate(ang);
+        g.fillStyle = "#fff4db";
+        g.strokeStyle = accent;
+        g.lineWidth = 2.2;
+        g.beginPath();
+        g.moveTo(0, -10);
+        g.lineTo(-7, -34);
+        g.lineTo(0, -28);
+        g.lineTo(7, -38);
+        g.closePath();
+        g.fill();
+        g.stroke();
+        g.restore();
+      }
+    } else if (opts.kind === "sweat_drop") {
+      const bob = Math.sin(dt * 4.5) * 2.5;
+      g.translate(0, bob);
+      g.fillStyle = "#f7f3ea";
+      g.beginPath();
+      g.moveTo(0, -22);
+      g.quadraticCurveTo(16, 4, 0, 20);
+      g.quadraticCurveTo(-16, 4, 0, -22);
+      g.closePath();
+      g.fill();
+      g.fillStyle = accent;
+      g.beginPath();
+      g.moveTo(0, -16);
+      g.quadraticCurveTo(11, 4, 0, 15);
+      g.quadraticCurveTo(-11, 4, 0, -16);
+      g.closePath();
+      g.fill();
+    } else if (opts.kind === "steam_puff") {
+      const drift = Math.sin(dt * 5.2) * 3;
+      g.fillStyle = "#f7efe0";
+      g.strokeStyle = "#b85543";
+      g.lineWidth = 2.4;
+      g.beginPath();
+      g.arc(-10, drift, 12, 0, Math.PI * 2);
+      g.arc(6, -6 - drift * 0.5, 14, 0, Math.PI * 2);
+      g.arc(16, 4, 10, 0, Math.PI * 2);
+      g.fill();
+      g.stroke();
+    } else if (opts.kind === "sparkle_eureka") {
+      const pulse = 1 + Math.sin(dt * 6.0) * 0.08;
+      g.scale(pulse, pulse);
+      g.fillStyle = "#f5d375";
+      g.strokeStyle = "#9c6d1b";
+      g.lineWidth = 2;
+      g.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const ang = (i / 8) * Math.PI * 2;
+        const r = i % 2 === 0 ? 24 : 9;
+        if (i === 0) g.moveTo(Math.cos(ang) * r, Math.sin(ang) * r);
+        else g.lineTo(Math.cos(ang) * r, Math.sin(ang) * r);
+      }
+      g.closePath();
+      g.fill();
+      g.stroke();
+    } else if (opts.kind === "stamp_seal") {
+      const label = (opts.stampText ?? "反转").trim().slice(0, 6);
+      const sw = Math.max(76, label.length * 22 + 26);
+      g.rotate(-0.14);
+      roundRectPath(g, -sw * 0.5, -24, sw, 48, 6);
+      g.fillStyle = "rgba(196, 63, 49, 0.92)";
+      g.fill();
+      g.strokeStyle = "#fff1dc";
+      g.lineWidth = 2.6;
+      g.stroke();
+      roundRectPath(g, -sw * 0.5 + 5, -19, sw - 10, 38, 4);
+      g.strokeStyle = "rgba(255, 241, 220, 0.65)";
+      g.lineWidth = 1.4;
+      g.stroke();
+      if (!c.clean && label) {
+        c.stage.text(label, 0, 2, 22, "#fff7e8", { weight: 800 });
+      }
+    }
+    g.restore();
+  } finally {
+    c.stage.tracking = prev;
+  }
+}
+
+/**
+ * Illustrated storybook / pingshu chapter scroll interlude card with rosewood seal & gavel ripple.
+ * All text suppresses cleanly under `c.clean === true`.
+ */
+export function drawChapterScrollInterlude(
+  c: ShotContext,
+  opts: {
+    chapterLabel: string;
+    title: string;
+    subtitle?: string;
+    sealText?: string;
+    gavelAt?: number;
+    accent?: string;
+    dark?: boolean;
+  },
+): { centerPt: Point; sealPt: Point } {
+  const cx = 640;
+  const cy = 296;
+  const w = 780;
+  const h = 290;
+  const accent = opts.accent ?? "#9b2f24";
+  const gavelAt = opts.gavelAt ?? 0.32;
+  const unfoldU = smooth01(c, 0.04, 0.65);
+  const sealU = springEase(clamp((c.t - gavelAt) / 0.3, 0, 1), SPRING.card);
+  const sealPt: Point = { x: cx + w * 0.34, y: cy + h * 0.24 };
+
+  const g = c.stage.g;
+  const prev = c.stage.tracking;
+  c.stage.tracking = false;
+  try {
+    const curW = Math.max(120, w * (0.28 + 0.72 * unfoldU));
+    g.save();
+    g.shadowColor = "rgba(18, 10, 6, 0.34)";
+    g.shadowBlur = 16;
+    g.shadowOffsetY = 8;
+
+    // Cream hand-cut scroll sheet
+    roundRectPath(g, cx - curW * 0.5, cy - h * 0.5, curW, h, 8);
+    g.fillStyle = "#f4e8cd";
+    g.fill();
+    g.strokeStyle = "#8a5a32";
+    g.lineWidth = 3;
+    g.stroke();
+
+    // Inner double ink frame
+    roundRectPath(g, cx - curW * 0.5 + 16, cy - h * 0.5 + 16, Math.max(40, curW - 32), h - 32, 4);
+    g.strokeStyle = "rgba(122, 74, 38, 0.55)";
+    g.lineWidth = 1.6;
+    g.stroke();
+
+    // Left & right carved wooden scroll rollers
+    for (const sx of [cx - curW * 0.5 - 12, cx + curW * 0.5 - 12]) {
+      roundRectPath(g, sx, cy - h * 0.5 - 14, 24, h + 28, 10);
+      g.fillStyle = "#5c341d";
+      g.fill();
+      g.strokeStyle = "#d9b066";
+      g.lineWidth = 1.8;
+      g.stroke();
+    }
+    g.restore();
+
+    if (!c.clean && unfoldU > 0.45) {
+      const alpha = clamp((unfoldU - 0.45) / 0.4, 0, 1);
+      g.save();
+      g.globalAlpha *= alpha;
+      // Chapter ribbon label
+      const chapW = Math.max(150, opts.chapterLabel.length * 20 + 44);
+      roundRectPath(g, cx - chapW * 0.5, cy - 102, chapW, 38, 19);
+      g.fillStyle = accent;
+      g.fill();
+      c.stage.text(opts.chapterLabel.slice(0, 16), cx, cy - 82, 18, "#fff4dd", { weight: 800 });
+
+      // Main chapter title (auto-fitted so long titles never clip)
+      const fittedSize = fitCanvasFontSize(g, opts.title, w - 120, 42, 24, 800);
+      c.stage.text(opts.title, cx, cy - 6, fittedSize, "#2a1f16", { weight: 820 });
+
+      if (opts.subtitle) {
+        const subSize = fitCanvasFontSize(g, opts.subtitle, w - 140, 20, 14, 600);
+        c.stage.text(opts.subtitle, cx, cy + 56, subSize, "#5e4633", { weight: 650 });
+      }
+      g.restore();
+    }
+
+    // Rosewood seal stamp (`篆印`) + acoustic gavel ring
+    if (c.t >= gavelAt) {
+      const gDt = c.t - gavelAt;
+      if (gDt <= 0.72) {
+        const ru = clamp(gDt / 0.72, 0, 1);
+        g.save();
+        g.strokeStyle = `rgba(196, 63, 49, ${(1 - ru) * 0.58})`;
+        g.lineWidth = 3 * (1 - ru * 0.5);
+        g.beginPath();
+        g.arc(sealPt.x, sealPt.y, 26 + ru * 64, 0, Math.PI * 2);
+        g.stroke();
+        g.restore();
+      }
+      g.save();
+      g.translate(sealPt.x, sealPt.y);
+      g.scale(0.6 + 0.4 * sealU, 0.6 + 0.4 * sealU);
+      g.rotate(-0.08);
+      roundRectPath(g, -34, -34, 68, 68, 6);
+      g.fillStyle = accent;
+      g.fill();
+      g.strokeStyle = "#f9ebd0";
+      g.lineWidth = 2.6;
+      g.stroke();
+      if (!c.clean) {
+        c.stage.text((opts.sealText ?? "开讲").slice(0, 4), 0, 2, 22, "#fff5df", { weight: 800 });
+      }
+      g.restore();
+    }
+  } finally {
+    c.stage.tracking = prev;
+  }
+
+  return { centerPt: { x: cx, y: cy }, sealPt };
+}
+
+/**
+ * 2- or 3-panel illustrated comic strip board (`连环画分格递进板`).
+ * Panels unfold sequentially left-to-right and host either staged cutout assets or procedural StoryPuppets.
+ */
+export function drawComicPanelStrip(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    cy?: number;
+    w?: number;
+    h?: number;
+    panels: readonly ComicPanelSpec[];
+    dark?: boolean;
+  },
+): { firstPt: Point; lastPt: Point; panelPts: Point[] } {
+  const panels = opts.panels.slice(0, 3);
+  const count = Math.max(1, panels.length);
+  const cx = opts.cx ?? 640;
+  const cy = opts.cy ?? 302;
+  const totalW = opts.w ?? (count === 3 ? 1040 : 860);
+  const panelH = opts.h ?? 316;
+  const gap = 24;
+  const pw = (totalW - gap * (count - 1)) / count;
+  const startX = cx - totalW * 0.5;
+  const panelPts: Point[] = [];
+
+  const g = c.stage.g;
+  const prev = c.stage.tracking;
+  c.stage.tracking = false;
+
+  try {
+    panels.forEach((panel, idx) => {
+      const px = startX + idx * (pw + gap);
+      const py = cy - panelH * 0.5;
+      const pCenter: Point = { x: px + pw * 0.5, y: py + panelH * 0.5 };
+      panelPts.push(pCenter);
+
+      const revealAt = panel.revealAt ?? idx * 0.85;
+      const u = clamp((c.t - revealAt) / 0.42, 0, 1);
+      if (u <= 0.01) return;
+      const ease = springEase(u, SPRING.card);
+
+      g.save();
+      g.translate(pCenter.x, pCenter.y + (1 - ease) * 32);
+      g.scale(0.88 + 0.12 * ease, 0.88 + 0.12 * ease);
+      g.globalAlpha *= clamp(u * 1.4, 0, 1);
+
+      // Hand-cut thick cream comic frame
+      g.shadowColor = "rgba(18, 12, 8, 0.30)";
+      g.shadowBlur = 12;
+      g.shadowOffsetY = 6;
+      roundRectPath(g, -pw * 0.5, -panelH * 0.5, pw, panelH, 10);
+      g.fillStyle = "#f9f1de";
+      g.fill();
+      g.strokeStyle = panel.accent ?? "#3a2c22";
+      g.lineWidth = 3.2;
+      g.stroke();
+
+      // Inner tinted backdrop well
+      roundRectPath(g, -pw * 0.5 + 12, -panelH * 0.5 + 12, pw - 24, panelH - 58, 6);
+      g.fillStyle = panel.bgColor ?? (opts.dark ? "#203647" : "#e7dec7");
+      g.fill();
+      g.restore();
+
+      // Clip interior & draw asset or procedural StoryPuppet actor
+      g.save();
+      roundRectPath(g, px + 14, py + 14, pw - 28, panelH - 60, 5);
+      g.clip();
+      const im = panel.assetId ? c.stage.images[panel.assetId] : undefined;
+      if (im) {
+        const iw = im.naturalWidth || 220;
+        const ih = im.naturalHeight || 220;
+        const sc = Math.min((pw - 44) / iw, (panelH - 78) / ih);
+        const dw = iw * sc;
+        const dh = ih * sc;
+        g.drawImage(im, pCenter.x - dw * 0.5, py + 24 + (panelH - 82 - dh) * 0.5, dw, dh);
+      } else if (panel.actor) {
+        c.stage.tracking = false;
+        drawStoryPuppet(c, {
+          ...panel.actor,
+          x: pCenter.x,
+          y: py + panelH - 62,
+          scale: Math.min(0.92, panel.actor.scale ?? 0.86),
+          label: undefined,
+        });
+      } else {
+        // Tactile geometric storybook motif fallback
+        g.fillStyle = panel.accent ?? "#c3934d";
+        g.globalAlpha *= 0.28;
+        g.beginPath();
+        g.arc(pCenter.x, py + panelH * 0.4, Math.min(pw, panelH) * 0.22, 0, Math.PI * 2);
+        g.fill();
+      }
+      g.restore();
+
+      if (panel.fxBadge) {
+        drawComicFxBadge(c, {
+          kind: panel.fxBadge,
+          x: px + pw - 42,
+          y: py + 44,
+          at: revealAt + 0.25,
+          scale: 0.72,
+          accent: panel.accent,
+        });
+      }
+
+      if (!c.clean) {
+        // Numbered comic index badge in top-left corner
+        g.save();
+        roundRectPath(g, px + 16, py + 16, 30, 26, 6);
+        g.fillStyle = panel.accent ?? "#9b2f24";
+        g.fill();
+        c.stage.text(String(idx + 1), px + 31, py + 30.5, 15, "#fff5df", { weight: 800 });
+        g.restore();
+
+        const caption = (panel.title ?? panel.stampText ?? "").trim().slice(0, 10);
+        if (caption) {
+          c.stage.text(caption, pCenter.x, py + panelH - 24, 18, "#2a1f16", { weight: 760 });
+        }
+      }
+    });
+  } finally {
+    c.stage.tracking = prev;
+  }
+
+  return {
+    firstPt: panelPts[0] ?? { x: cx, y: cy },
+    lastPt: panelPts[panelPts.length - 1] ?? { x: cx, y: cy },
+    panelPts,
+  };
+}
+
+function drawStoryBackdropScenery(
+  g: CanvasRenderingContext2D,
+  theme: StoryBackdropTheme,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  t: number,
+): void {
+  const floorY = y + h - 42;
+  g.save();
+  roundRectPath(g, x, y, w, h, 14);
+  g.clip();
+
+  // Sky / wall base layer
+  const wallColor: Record<StoryBackdropTheme, [string, string]> = {
+    vienna_snow_street: ["#1d3247", "#365675"],
+    hospital_twin_doors: ["#293d45", "#4c666e"],
+    anatomy_crossroad: ["#243342", "#3a566b"],
+    laboratory_bench: ["#2c3a32", "#476054"],
+    victorian_salon: ["#3c2226", "#64343a"],
+    teahouse_parlor: ["#4a3222", "#755033"],
+    evolution_blueprint: ["#153048", "#224e73"],
+    generic_theatre: ["#282329", "#473b40"],
+  };
+  const [cTop, cBot] = wallColor[theme];
+  const grad = g.createLinearGradient(0, y, 0, floorY);
+  grad.addColorStop(0, cTop);
+  grad.addColorStop(1, cBot);
+  g.fillStyle = grad;
+  g.fillRect(x, y, w, h);
+
+  if (theme === "vienna_snow_street") {
+    // Cut-paper European roof silhouettes + glowing arched iron gate + animated snow
+    g.fillStyle = "#142231";
+    g.fillRect(x, floorY - 125, 190, 125);
+    g.fillRect(x + w - 210, floorY - 140, 210, 140);
+    g.fillStyle = "#d9c9a8";
+    g.fillRect(x + 48, floorY - 90, 26, 38);
+    g.fillRect(x + 96, floorY - 90, 26, 38);
+    g.fillRect(x + w - 150, floorY - 96, 30, 42);
+    // Warm streetlamp glow
+    const lx = x + w * 0.5;
+    g.fillStyle = "rgba(255, 224, 142, 0.22)";
+    g.beginPath();
+    g.arc(lx, y + 115, 76, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#1c2229";
+    g.fillRect(lx - 3, y + 118, 6, floorY - (y + 118));
+    // Gentle deterministic snowfall
+    g.fillStyle = "rgba(255, 250, 240, 0.72)";
+    for (let i = 0; i < 24; i++) {
+      const fx = x + ((i * 97 + t * (16 + (i % 5) * 6)) % w);
+      const fy = y + ((i * 53 + t * (28 + (i % 4) * 8)) % (h - 28));
+      g.beginPath();
+      g.arc(fx, fy, 2 + (i % 3) * 0.9, 0, Math.PI * 2);
+      g.fill();
+    }
+  } else if (theme === "hospital_twin_doors") {
+    // Twin symmetrical ward arches (Left Ward I crimson tint vs Right Ward II sage tint)
+    for (const [dx, tint] of [
+      [x + w * 0.28, "#8c3b32"],
+      [x + w * 0.72, "#2f6b5f"],
+    ] as const) {
+      g.fillStyle = tint;
+      g.strokeStyle = "#f2e5cb";
+      g.lineWidth = 4;
+      g.beginPath();
+      g.arc(dx, floorY - 120, 74, Math.PI, 0);
+      g.lineTo(dx + 74, floorY);
+      g.lineTo(dx - 74, floorY);
+      g.closePath();
+      g.fill();
+      g.stroke();
+    }
+  } else if (theme === "anatomy_crossroad" || theme === "evolution_blueprint") {
+    // Architectural blueprint grid + glowing crossed pipes motif
+    g.strokeStyle = "rgba(235, 224, 196, 0.14)";
+    g.lineWidth = 1.2;
+    for (let gx = x; gx < x + w; gx += 44) {
+      g.beginPath();
+      g.moveTo(gx, y);
+      g.lineTo(gx, floorY);
+      g.stroke();
+    }
+    for (let gy = y; gy < floorY; gy += 44) {
+      g.beginPath();
+      g.moveTo(x, gy);
+      g.lineTo(x + w, gy);
+      g.stroke();
+    }
+    if (theme === "anatomy_crossroad") {
+      // Crossed air & food hazard conduits with dashed warning center
+      g.strokeStyle = "rgba(224, 152, 78, 0.45)";
+      g.lineWidth = 34;
+      g.beginPath();
+      g.moveTo(x + 90, y + 65);
+      g.lineTo(x + w - 90, floorY - 55);
+      g.stroke();
+      g.strokeStyle = "rgba(104, 186, 206, 0.45)";
+      g.beginPath();
+      g.moveTo(x + w - 90, y + 65);
+      g.lineTo(x + 90, floorY - 55);
+      g.stroke();
+    }
+  } else if (theme === "teahouse_parlor") {
+    // Lingnan window lattice + warm hanging lanterns swaying softly
+    g.strokeStyle = "rgba(236, 198, 130, 0.25)";
+    g.lineWidth = 2;
+    g.strokeRect(x + 60, y + 40, w - 120, 145);
+    const sway = Math.sin(t * 1.9) * 0.06;
+    for (const lx of [x + 120, x + w - 120]) {
+      g.save();
+      g.translate(lx, y);
+      g.rotate(sway);
+      g.strokeStyle = "#d9b066";
+      g.lineWidth = 2;
+      g.beginPath();
+      g.moveTo(0, 0);
+      g.lineTo(0, 42);
+      g.stroke();
+      g.fillStyle = "#c44536";
+      g.beginPath();
+      g.ellipse(0, 62, 22, 26, 0, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#e6b86a";
+      g.fillRect(-10, 36, 20, 6);
+      g.fillRect(-10, 86, 20, 6);
+      g.restore();
+    }
+  } else if (theme === "laboratory_bench") {
+    // Shelved glass silhouette + brass gauge wheel
+    g.fillStyle = "#1f2b25";
+    g.fillRect(x + 40, floorY - 120, w - 80, 10);
+    g.fillStyle = "rgba(182, 224, 212, 0.34)";
+    for (let i = 0; i < 4; i++) {
+      roundRectPath(g, x + 90 + i * 165, floorY - 165, 32, 45, 8);
+      g.fill();
+    }
+  } else {
+    // Classic theatre pleated drape arcs
+    g.fillStyle = "rgba(217, 176, 102, 0.09)";
+    for (let cx = x + 60; cx < x + w; cx += 110) {
+      g.beginPath();
+      g.arc(cx, y, 70, 0, Math.PI);
+      g.fill();
+    }
+  }
+
+  // Ground wooden stage plank floor
+  g.fillStyle = "#7a5032";
+  g.fillRect(x, floorY, w, h - (floorY - y));
+  g.fillStyle = "#b58352";
+  g.fillRect(x, floorY, w, 6);
+  g.restore();
+}
+
+/**
+ * Inner-arch 2.5D papercut theatre box stage combining layered scenery, parallax atmosphere,
+ * articulated procedural `StoryPuppet` actors, optional cutout prop, and clean metric placard.
+ */
+export function drawStoryPuppetTheatreStage(
+  c: ShotContext,
+  opts: {
+    backdropTheme: StoryBackdropTheme;
+    cx?: number;
+    cy?: number;
+    actors: readonly StoryPuppetActorSpec[];
+    propAssetId?: string;
+    evidenceMetric?: string;
+    metricLabel?: string;
+    fxBadges?: readonly {
+      kind: ComicFxKind;
+      x: number;
+      y: number;
+      at?: number;
+      stampText?: string;
+    }[];
+    dark?: boolean;
+  },
+): { leftPt: Point; centerPt: Point; rightPt: Point; actorHeadPts: Record<string, Point> } {
+  const cx = opts.cx ?? 640;
+  const cy = opts.cy ?? 304;
+  const boxW = 940;
+  const boxH = 382;
+  const bx = cx - boxW * 0.5;
+  const by = Math.max(92, cy - boxH * 0.5);
+  const floorY = by + boxH - 42;
+
+  const g = c.stage.g;
+  const prev = c.stage.tracking;
+  c.stage.tracking = false;
+  try {
+    // Outer thick cardstock proscenium arch shadow
+    g.save();
+    g.shadowColor = "rgba(16, 10, 6, 0.36)";
+    g.shadowBlur = 18;
+    g.shadowOffsetY = 8;
+    roundRectPath(g, bx - 10, by - 10, boxW + 20, boxH + 20, 18);
+    g.fillStyle = "#3f2419";
+    g.fill();
+    g.strokeStyle = "#e0bc78";
+    g.lineWidth = 3;
+    g.stroke();
+    g.restore();
+
+    drawStoryBackdropScenery(g, opts.backdropTheme, bx, by, boxW, boxH, c.t);
+
+    if (opts.propAssetId && c.stage.images[opts.propAssetId]) {
+      placePhysicalCutout(c, opts.propAssetId, cx, by + 168, 220, 190, { at: 0.12 });
+    }
+  } finally {
+    c.stage.tracking = prev;
+  }
+
+  // Coordinate live articulated StoryPuppets on the inner stage planks
+  const remappedActors = opts.actors.map((act) => ({
+    ...act,
+    y: Math.min(floorY + 2, act.y || floorY + 2),
+  }));
+  const vig = actStoryPuppetVignette(c, {
+    cx,
+    floorY: floorY + 2,
+    actors: remappedActors,
+  });
+
+  if (opts.fxBadges) {
+    for (const fx of opts.fxBadges) {
+      drawComicFxBadge(c, {
+        kind: fx.kind,
+        x: fx.x,
+        y: fx.y,
+        at: fx.at,
+        stampText: fx.stampText,
+        scale: 0.88,
+      });
+    }
+  }
+
+  // Optional clean factual metric placard (hidden on `?clean=1`)
+  if (!c.clean && opts.evidenceMetric) {
+    const metricTxt = opts.evidenceMetric.trim().slice(0, 14);
+    const labelTxt = (opts.metricLabel ?? "").trim().slice(0, 10);
+    const prevM = c.stage.tracking;
+    c.stage.tracking = false;
+    try {
+      const mw = Math.max(146, metricTxt.length * 16 + 44);
+      const mx = bx + boxW - mw - 22;
+      const my = by + 20;
+      g.save();
+      g.shadowColor = "rgba(18, 10, 6, 0.28)";
+      g.shadowBlur = 8;
+      g.shadowOffsetY = 3;
+      roundRectPath(g, mx, my, mw, labelTxt ? 68 : 48, 8);
+      g.fillStyle = "#faf1de";
+      g.fill();
+      g.strokeStyle = "#9b2f24";
+      g.lineWidth = 2.6;
+      g.stroke();
+      g.restore();
+      if (labelTxt) {
+        c.stage.text(labelTxt, mx + mw * 0.5, my + 20, 13, "#6b4d34", { weight: 700 });
+        c.stage.text(metricTxt, mx + mw * 0.5, my + 46, 22, "#9b2f24", { weight: 820 });
+      } else {
+        c.stage.text(metricTxt, mx + mw * 0.5, my + 26, 22, "#9b2f24", { weight: 820 });
+      }
+    } finally {
+      c.stage.tracking = prevM;
+    }
+  }
+
+  return vig;
 }

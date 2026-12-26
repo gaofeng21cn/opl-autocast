@@ -29,7 +29,14 @@ export type PuppetJointSpec = {
   restRot?: number;
 };
 
-export type PuppetMood = "neutral" | "focus" | "warm";
+export type PuppetMood =
+  | "neutral"
+  | "focus"
+  | "warm"
+  | "shock"
+  | "deadpan"
+  | "smirk"
+  | "sigh";
 
 export type PuppetGesture =
   | "rest"
@@ -37,7 +44,12 @@ export type PuppetGesture =
   | "open_palm"
   | "point_card"
   | "remind"
-  | "empathy";
+  | "empathy"
+  | "gavel_strike"
+  | "fan_point"
+  | "shrug"
+  | "facepalm"
+  | "mic_lean";
 
 export type PuppetFarGesture =
   | "auto"
@@ -85,6 +97,10 @@ export type PuppetRigSpec = {
     blink: string;
     focus?: string;
     warm?: string;
+    shock?: string;
+    deadpan?: string;
+    smirk?: string;
+    sigh?: string;
   };
   mouthVisemes?: {
     closed: string;
@@ -138,6 +154,7 @@ export type PuppetSolvedPose = {
   isListening: boolean;
   viseme?: PuppetMouthViseme;
   drawOverlayViseme: boolean;
+  expressionOverlayMood?: PuppetMood;
   lowerBodyX: number;
   lowerBodyY: number;
   lowerBodyRot: number;
@@ -240,6 +257,61 @@ const GESTURE_PRESETS: Record<PuppetGesture, GestureTargets> = {
     armFarForearmRot: -0.05,
     nearVariant: "empathy",
   },
+  gavel_strike: {
+    torsoRot: 0.055,
+    torsoDx: 3.5,
+    torsoDy: 4.5,
+    headRot: 0.04,
+    armNearUpperRot: 0.62,
+    armNearForearmRot: 0.22,
+    armFarUpperRot: -0.18,
+    armFarForearmRot: 0.08,
+    nearVariant: "remind",
+  },
+  fan_point: {
+    torsoRot: -0.04,
+    torsoDx: -4.0,
+    torsoDy: -1.6,
+    headRot: -0.035,
+    armNearUpperRot: 0.52,
+    armNearForearmRot: -0.14,
+    armFarUpperRot: 0.10,
+    armFarForearmRot: 0.06,
+    nearVariant: "point_card",
+  },
+  shrug: {
+    torsoRot: -0.012,
+    torsoDx: 0,
+    torsoDy: -3.2,
+    headRot: 0.075,
+    armNearUpperRot: 0.44,
+    armNearForearmRot: -0.48,
+    armFarUpperRot: 0.34,
+    armFarForearmRot: -0.22,
+    nearVariant: "open_palm",
+  },
+  facepalm: {
+    torsoRot: 0.045,
+    torsoDx: 2.0,
+    torsoDy: 3.8,
+    headRot: 0.14,
+    armNearUpperRot: 0.86,
+    armNearForearmRot: -0.96,
+    armFarUpperRot: -0.22,
+    armFarForearmRot: 0.08,
+    nearVariant: "empathy",
+  },
+  mic_lean: {
+    torsoRot: 0.068,
+    torsoDx: 4.5,
+    torsoDy: 2.2,
+    headRot: -0.04,
+    armNearUpperRot: 0.36,
+    armNearForearmRot: -0.26,
+    armFarUpperRot: -0.12,
+    armFarForearmRot: 0.04,
+    nearVariant: "remind",
+  },
 };
 
 const FAR_GESTURE_ROT: Record<Exclude<PuppetFarGesture, "auto">, number> = {
@@ -272,7 +344,36 @@ function tailEnvelope(t: number, span: number, tailMargin?: number, fadeWindow =
   return 1;
 }
 
+const DRAMATIC_OVERLAY_MOODS: readonly PuppetMood[] = ["shock", "deadpan", "smirk", "sigh"];
+
+function hasDedicatedMoodPart(rig: PuppetRigSpec, mood: PuppetMood): boolean {
+  if (mood === "shock") return Boolean(rig.expressions.shock && rig.parts[rig.expressions.shock]);
+  if (mood === "deadpan") return Boolean(rig.expressions.deadpan && rig.parts[rig.expressions.deadpan]);
+  if (mood === "smirk") return Boolean(rig.expressions.smirk && rig.parts[rig.expressions.smirk]);
+  if (mood === "sigh") return Boolean(rig.expressions.sigh && rig.parts[rig.expressions.sigh]);
+  return true;
+}
+
 function resolveMoodPart(rig: PuppetRigSpec, mood: PuppetMood): string {
+  if (mood === "shock") {
+    if (rig.expressions.shock && rig.parts[rig.expressions.shock]) return rig.expressions.shock;
+    if (rig.expressions.focus && rig.parts[rig.expressions.focus]) return rig.expressions.focus;
+    return rig.expressions.neutral;
+  }
+  if (mood === "deadpan") {
+    if (rig.expressions.deadpan && rig.parts[rig.expressions.deadpan]) return rig.expressions.deadpan;
+    return rig.expressions.neutral;
+  }
+  if (mood === "smirk") {
+    if (rig.expressions.smirk && rig.parts[rig.expressions.smirk]) return rig.expressions.smirk;
+    if (rig.expressions.warm && rig.parts[rig.expressions.warm]) return rig.expressions.warm;
+    return rig.expressions.neutral;
+  }
+  if (mood === "sigh") {
+    if (rig.expressions.sigh && rig.parts[rig.expressions.sigh]) return rig.expressions.sigh;
+    if (rig.expressions.focus && rig.parts[rig.expressions.focus]) return rig.expressions.focus;
+    return rig.expressions.neutral;
+  }
   if (mood === "focus" && rig.expressions.focus && rig.parts[rig.expressions.focus]) {
     return rig.expressions.focus;
   }
@@ -553,8 +654,12 @@ export function solvePuppetPose(
     }
   }
   const mood: PuppetMood = uHead >= 0.35 ? (active.mood ?? "neutral") : (prev.mood ?? "neutral");
-  const isBlinking = env > 0.35 && (shiftBlink || (mood !== "warm" && cad.blink01 > 0.55));
+  const isBlinking = env > 0.35 && (shiftBlink || (mood !== "warm" && mood !== "shock" && mood !== "deadpan" && cad.blink01 > 0.55));
   const moodPart = resolveMoodPart(rig, mood);
+  const expressionOverlayMood =
+    DRAMATIC_OVERLAY_MOODS.includes(mood) && !hasDedicatedMoodPart(rig, mood)
+      ? mood
+      : undefined;
   let headPart = isBlinking ? rig.expressions.blink : moodPart;
   const supportsOverlayMouth = Boolean(
     rig.mouthOverlay ||
@@ -601,6 +706,7 @@ export function solvePuppetPose(
     isListening,
     viseme,
     drawOverlayViseme,
+    ...(expressionOverlayMood ? { expressionOverlayMood } : {}),
     lowerBodyX,
     lowerBodyY,
     lowerBodyRot,
@@ -727,6 +833,133 @@ function drawLayeredPaperViseme(
   g.ellipse(1.2, 1.1 + ry * 0.68, rx * 0.78, ry * 0.64, 0, 0, Math.PI * 2);
   g.fill();
   g.restore();
+  g.restore();
+}
+
+/**
+ * Deterministic cut-paper comedic/dramatic mood overlay (brows + comic sweat/accent lines)
+ * used ONLY when a puppet rig lacks a dedicated PNG atlas frame for `shock`, `deadpan`,
+ * `smirk`, or `sigh`.
+ */
+function drawMoodExpressionOverlay(
+  stage: Stage,
+  rig: PuppetRigSpec,
+  headPartRect: PuppetPartRect | undefined,
+  mood: PuppetMood,
+  headScale: number,
+) {
+  if (!headPartRect || !DRAMATIC_OVERLAY_MOODS.includes(mood)) return;
+  const spec = resolveMouthOverlay(rig, headPartRect);
+  const eyeY = spec.anchorY - headPartRect.h * 0.145;
+  const browY = eyeY - headPartRect.h * 0.068;
+  const eyeSpan = headPartRect.w * 0.115;
+  const browW = headPartRect.w * 0.088;
+  const ink = "#3a251a";
+  const g = stage.g;
+
+  g.save();
+  if (headScale !== 1) g.scale(headScale, headScale);
+  g.translate(spec.anchorX, 0);
+  g.shadowColor = "transparent";
+  g.lineCap = "round";
+  g.lineJoin = "round";
+
+  if (mood === "shock") {
+    // Raised startled papercut eyebrows + crisp vermilion shock rays beside brow
+    g.strokeStyle = ink;
+    g.lineWidth = Math.max(4.5, headPartRect.w * 0.017);
+    g.beginPath();
+    g.moveTo(-eyeSpan - browW * 0.55, browY - 12);
+    g.quadraticCurveTo(-eyeSpan, browY - 29, -eyeSpan + browW * 0.52, browY - 14);
+    g.stroke();
+    g.beginPath();
+    g.moveTo(eyeSpan - browW * 0.52, browY - 14);
+    g.quadraticCurveTo(eyeSpan, browY - 29, eyeSpan + browW * 0.55, browY - 12);
+    g.stroke();
+
+    // Cream backing halo ticks for unmistakable cut-paper contrast at small framing
+    const haloX = eyeSpan + browW * 0.95;
+    const haloY = browY - 28;
+    for (let i = 0; i < 3; i++) {
+      const ang = -0.75 + i * 0.42;
+      g.strokeStyle = "#f7ebd1";
+      g.lineWidth = 7.5;
+      g.beginPath();
+      g.moveTo(haloX + Math.cos(ang) * 10, haloY + Math.sin(ang) * 10);
+      g.lineTo(haloX + Math.cos(ang) * 28, haloY + Math.sin(ang) * 28);
+      g.stroke();
+      g.strokeStyle = "#c94635";
+      g.lineWidth = 3.8;
+      g.beginPath();
+      g.moveTo(haloX + Math.cos(ang) * 10, haloY + Math.sin(ang) * 10);
+      g.lineTo(haloX + Math.cos(ang) * 26, haloY + Math.sin(ang) * 26);
+      g.stroke();
+    }
+  } else if (mood === "deadpan") {
+    // Heavy flat deadpan half-lid cardstock bars + level brows (classic dry stand-up eye roll)
+    g.fillStyle = spec.skinColor;
+    g.beginPath();
+    g.rect(-eyeSpan - browW * 0.65, eyeY - 13, browW * 1.3, 13);
+    g.rect(eyeSpan - browW * 0.65, eyeY - 13, browW * 1.3, 13);
+    g.fill();
+
+    g.strokeStyle = ink;
+    g.lineWidth = Math.max(4.5, headPartRect.w * 0.017);
+    g.beginPath();
+    g.moveTo(-eyeSpan - browW * 0.58, eyeY);
+    g.lineTo(-eyeSpan + browW * 0.58, eyeY);
+    g.moveTo(eyeSpan - browW * 0.58, eyeY);
+    g.lineTo(eyeSpan + browW * 0.58, eyeY);
+    g.stroke();
+
+    g.lineWidth = Math.max(4.2, headPartRect.w * 0.015);
+    g.beginPath();
+    g.moveTo(-eyeSpan - browW * 0.55, browY + 3);
+    g.lineTo(-eyeSpan + browW * 0.55, browY + 2);
+    g.moveTo(eyeSpan - browW * 0.55, browY + 2);
+    g.lineTo(eyeSpan + browW * 0.55, browY + 3);
+    g.stroke();
+  } else if (mood === "smirk") {
+    // Asymmetric cocked eyebrow + subtle knowing lip tilt
+    g.strokeStyle = ink;
+    g.lineWidth = Math.max(4.2, headPartRect.w * 0.016);
+    g.beginPath();
+    g.moveTo(-eyeSpan - browW * 0.55, browY + 4);
+    g.lineTo(-eyeSpan + browW * 0.5, browY + 2);
+    g.stroke();
+    g.beginPath();
+    g.moveTo(eyeSpan - browW * 0.5, browY - 4);
+    g.quadraticCurveTo(eyeSpan, browY - 22, eyeSpan + browW * 0.56, browY - 8);
+    g.stroke();
+  } else if (mood === "sigh") {
+    // Sloped exasperated brows + crisp pale-blue cut-paper sweat drop on temple
+    g.strokeStyle = ink;
+    g.lineWidth = Math.max(4.2, headPartRect.w * 0.016);
+    g.beginPath();
+    g.moveTo(-eyeSpan - browW * 0.55, browY + 5);
+    g.lineTo(-eyeSpan + browW * 0.52, browY - 6);
+    g.moveTo(eyeSpan - browW * 0.52, browY - 6);
+    g.lineTo(eyeSpan + browW * 0.55, browY + 5);
+    g.stroke();
+
+    const sx = eyeSpan + browW * 0.85;
+    const sy = browY - 6;
+    g.fillStyle = "#f7f3ea";
+    g.beginPath();
+    g.moveTo(sx, sy - 16);
+    g.quadraticCurveTo(sx + 13, sy + 4, sx, sy + 16);
+    g.quadraticCurveTo(sx - 13, sy + 4, sx, sy - 16);
+    g.closePath();
+    g.fill();
+    g.fillStyle = "#6ca8c7";
+    g.beginPath();
+    g.moveTo(sx, sy - 12);
+    g.quadraticCurveTo(sx + 9, sy + 4, sx, sy + 12);
+    g.quadraticCurveTo(sx - 9, sy + 4, sx, sy - 12);
+    g.closePath();
+    g.fill();
+  }
+
   g.restore();
 }
 
@@ -880,6 +1113,15 @@ export function drawPuppetRig(
     g.translate(j.head.x - j.torso.x, j.head.y - j.torso.y);
     g.rotate((j.head.restRot ?? 0) + solved.headRot);
     drawPart(stage, im, chosenHeadRect, j.head.scale ?? 1);
+    if (solved.expressionOverlayMood && !solved.isBlinking) {
+      drawMoodExpressionOverlay(
+        stage,
+        opts.rig,
+        chosenHeadRect,
+        solved.expressionOverlayMood,
+        j.head.scale ?? 1,
+      );
+    }
     if (solved.drawOverlayViseme && solved.viseme) {
       drawLayeredPaperViseme(stage, opts.rig, chosenHeadRect, solved.viseme, j.head.scale ?? 1);
     }
