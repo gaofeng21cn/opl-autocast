@@ -1147,6 +1147,7 @@ def synthesize_job_with_model(
             "beat_lang": beat_lang,
             "beat_rt": beat_rt,
             "beat_prompt_text": beat_prompt_text,
+            "cur_prompt_cache": cur_prompt_cache,
             "cur_ref_only_cache": cur_ref_only_cache,
             "cur_ref_f0_med": cur_ref_f0_med,
             "trk_key": trk_key,
@@ -1292,13 +1293,14 @@ def synthesize_job_with_model(
                     precomputed_wave0=precomputed_waves[gi],
                 )
             )
+            studio_prompt_cache = ctx.get("cur_prompt_cache")
             rescue_triggered = False
-            if beat_f0_guard and cur_prompt_cache is not None:
+            if beat_f0_guard and studio_prompt_cache is not None:
                 best_penalty, best_audio, best_ac, best_reasons, attempts_used, best_feat_cpu, waves_used, rescue_triggered = (
                     _run_hard_gate_rescue_wave(
                         backend=backend,
                         target_text=prompt,
-                        studio_prompt_cache=cur_prompt_cache,
+                        studio_prompt_cache=studio_prompt_cache,
                         base_seed=int(beat.get("seed", seed)),
                         base_cfg=base_cfg,
                         cand_batch_width=cand_batch_width,
