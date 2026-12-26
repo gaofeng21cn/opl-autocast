@@ -149,6 +149,36 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
         ch = brp.platform_text(ep, "channels")
         self.assertIn(brp.DISCLAIMER, ch)
 
+    def test_prepare_diecut_sticker_padded_shadow_has_no_hard_edge_or_opaque_black(self) -> None:
+        if cec.Image is None:
+            self.skipTest("Pillow not available")
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "square.png"
+            cec.Image.new("RGBA", (220, 220), (190, 120, 60, 255)).save(src)
+            st = cec.prepare_diecut_sticker(src, 260)
+            a = st.getchannel("A")
+            w, h = st.size
+            # Outer edges must be completely transparent so rotation never reveals a clipped rectangle.
+            border_max = max(
+                max(a.getpixel((x, 0)) for x in range(w)),
+                max(a.getpixel((x, h - 1)) for x in range(w)),
+                max(a.getpixel((0, y)) for y in range(h)),
+                max(a.getpixel((w - 1, y)) for y in range(h)),
+            )
+            self.assertEqual(border_max, 0)
+
+            pad = 52
+            nw = w - pad * 2
+            nh = h - pad * 2
+            mid_y = pad + nh // 2
+            # Shadow tail outside the right edge of the sticker (and past the white rim) must stay soft & <= 150 alpha.
+            shadow_start_x = pad + nw + 10
+            shadow_vals = [a.getpixel((x, mid_y)) for x in range(shadow_start_x, w)]
+            self.assertGreater(max(shadow_vals), 0)
+            self.assertLessEqual(max(shadow_vals), 150)
+            max_step = max(abs(shadow_vals[i + 1] - shadow_vals[i]) for i in range(len(shadow_vals) - 1))
+            self.assertLessEqual(max_step, 30)
+
 
 if __name__ == "__main__":
     unittest.main()

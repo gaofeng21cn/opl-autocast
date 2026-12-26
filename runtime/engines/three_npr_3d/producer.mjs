@@ -12,6 +12,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { resolveSandboxedScriptPath, resolveThemeTokens } from '../shared/theme_tokens.mjs';
+import { buildChromiumLaunchOptions } from './browser_launch.mjs';
 
 const ENGINE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SDK_PATH = path.join(ENGINE_DIR, 'sdk.mjs');
@@ -198,16 +199,7 @@ async function ensureWarmPoolDaemon(socketPath) {
 async function runViaOneshotChromium(port, drainAllFramesPromise) {
   let browser;
   try {
-    browser = await chromium.launch({
-      headless: true,
-      args: [
-        '--use-gl=angle',
-        '--use-angle=metal',
-        '--enable-webgl',
-        '--ignore-gpu-blocklist',
-        '--disable-dev-shm-usage',
-      ],
-    });
+    browser = await chromium.launch(buildChromiumLaunchOptions());
     const page = await browser.newPage({ viewport: { width: W, height: H } });
     page.on('pageerror', (e) => console.error('THREE_PAGE_ERR:', e.message));
     page.on('console', (m) => {
