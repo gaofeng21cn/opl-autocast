@@ -109,6 +109,101 @@ def _node_pkg_exists(workbench_dir: Path, pkg: str) -> bool:
     return False
 
 
+def _has_playwright_chromium_binary(workbench_dir: Path) -> bool:
+    for env_key in ("OPL_THREE_CHROME_BIN", "CHROME_PATH"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw and Path(raw).is_file():
+            return True
+
+    bj_candidates = [
+        workbench_dir / "node_modules/playwright-core/browsers.json",
+        workbench_dir.parent / "engines/node_modules/playwright-core/browsers.json",
+        workbench_dir / "node_modules/playwright/node_modules/playwright-core/browsers.json",
+    ]
+    bj_path = next((p for p in bj_candidates if p.is_file()), None)
+    if bj_path is None:
+        return False
+    try:
+        parsed = json.loads(bj_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+
+    dir_prefix = ""
+    rev = ""
+    fallback_rev = ""
+    for entry in parsed.get("browsers") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        e_rev = str(entry.get("revision") or "").strip()
+        if not e_rev:
+            continue
+        if name == "chromium-headless-shell":
+            dir_prefix, rev = "chromium_headless_shell", e_rev
+            break
+        if name == "chromium" and not fallback_rev:
+            fallback_rev = e_rev
+    if not rev:
+        if not fallback_rev:
+            return False
+        dir_prefix, rev = "chromium", fallback_rev
+
+    pw_env = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if pw_env:
+        cache_root = bj_path.parent / ".local-browsers" if pw_env == "0" else Path(pw_env)
+    elif sys.platform == "darwin":
+        home = os.environ.get("HOME", "").strip()
+        if not home:
+            return False
+        cache_root = Path(home) / "Library/Caches/ms-playwright"
+    elif sys.platform.startswith("linux"):
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        if xdg:
+            cache_root = Path(xdg) / "ms-playwright"
+        else:
+            home = os.environ.get("HOME", "").strip()
+            if not home:
+                return False
+            cache_root = Path(home) / ".cache/ms-playwright"
+    elif os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if not local_app:
+            return False
+        cache_root = Path(local_app) / "ms-playwright"
+    else:
+        home = os.environ.get("HOME", "").strip()
+        if not home:
+            return False
+        cache_root = Path(home) / ".cache/ms-playwright"
+
+    rev_dir = cache_root / f"{dir_prefix}-{rev}"
+    if not rev_dir.is_dir():
+        return False
+
+    exe_names = (
+        {"chrome-headless-shell", "headless_shell", "chrome-headless-shell.exe", "headless_shell.exe"}
+        if dir_prefix == "chromium_headless_shell"
+        else {"chrome", "chrome.exe", "Google Chrome for Testing", "Chromium"}
+    )
+
+    def _scan(cur: Path, depth: int) -> bool:
+        if depth > 3:
+            return False
+        try:
+            items = list(cur.iterdir())
+        except OSError:
+            return False
+        for item in items:
+            if item.is_file():
+                if item.name in exe_names and (os.name == "nt" or os.access(item, os.X_OK)):
+                    return True
+            elif item.is_dir() and depth < 3 and _scan(item, depth + 1):
+                return True
+        return False
+
+    return _scan(rev_dir, 0)
+
+
 def check_capability(cap: str, workbench_dir: Path, probe_manim: bool = False) -> bool:
     if cap == "node":
         return shutil.which("node") is not None
@@ -127,7 +222,11 @@ def check_capability(cap: str, workbench_dir: Path, probe_manim: bool = False) -
     if cap == "ws":
         return _node_pkg_exists(workbench_dir, "ws")
     if cap == "playwright_webgl":
-        return _node_pkg_exists(workbench_dir, "playwright") and _node_pkg_exists(workbench_dir, "three")
+        return (
+            _node_pkg_exists(workbench_dir, "playwright")
+            and _node_pkg_exists(workbench_dir, "three")
+            and _has_playwright_chromium_binary(workbench_dir)
+        )
     if cap == "python_manim":
         py = resolve_manim_python()
         if not py:
