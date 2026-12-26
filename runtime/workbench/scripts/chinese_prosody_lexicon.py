@@ -1819,6 +1819,70 @@ def _split_single_unpunctuated_cue(
     return [clause]
 
 
+def _unwrap_full_sentence_outer_parens(text: str) -> str:
+    """Strip outer full-line wrapping parentheses (`（...）` or `(...)`) without touching internal short parens."""
+    s = (text or "").strip()
+    if len(s) < 3:
+        return s
+    for o_ch, c_ch in (("（", "）"), ("(", ")")):
+        if s[0] == o_ch and s[-1] == c_ch:
+            depth = 0
+            closed_early = False
+            for idx, ch in enumerate(s):
+                if ch == o_ch:
+                    depth += 1
+                elif ch == c_ch:
+                    depth -= 1
+                    if depth == 0 and idx < len(s) - 1:
+                        closed_early = True
+                        break
+            if not closed_early and depth == 0:
+                inner = s[1:-1].strip()
+                if inner:
+                    return inner
+    return s
+
+
+def _split_embedded_overlong_parens(line: str, max_units: float) -> list[str] | None:
+    """Split a top-level parenthetical block out of `line` when its content exceeds `max_units` or holds clause punctuation."""
+    n = len(line)
+    if n < 6 or display_char_units(line) <= max_units:
+        return None
+    pairs = {"（": "）", "(": ")"}
+    closers = set(pairs.values())
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch in pairs:
+            o_ch = ch
+            c_ch = pairs[ch]
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if line[j] == o_ch:
+                    depth += 1
+                elif line[j] == c_ch:
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                block = line[i:j]
+                inner = line[i + 1 : j - 1].strip()
+                has_clause_punct = any(p in inner for p in "，。！？；：")
+                if inner and (display_char_units(inner) > max_units or has_clause_punct):
+                    before = line[:i].strip(" ，；：、")
+                    after = line[j:].strip(" ，；：、。！？")
+                    parts = [p for p in (before, block.strip(), after) if p]
+                    if len(parts) >= 2 and all(not _has_unbalanced_pairs(p) for p in parts):
+                        return parts
+                i = j
+                continue
+        elif ch in closers:
+            i += 1
+            continue
+        i += 1
+    return None
+
+
 def split_zh_cues_word_safe(
     line: str,
     protected_terms: list[str] | None = None,
@@ -1836,6 +1900,18 @@ def split_zh_cues_word_safe(
         return []
     if display_char_units(line) <= max_units and "——" not in line:
         return [line]
+
+    unwrapped_paren = _unwrap_full_sentence_outer_parens(line)
+    if unwrapped_paren != line:
+        return split_zh_cues_word_safe(unwrapped_paren, protected_terms, max_units=max_units)
+
+    paren_parts = _split_embedded_overlong_parens(line, max_units)
+    if paren_parts and len(paren_parts) >= 2:
+        out_paren: list[str] = []
+        for pp in paren_parts:
+            out_paren.extend(split_zh_cues_word_safe(pp, protected_terms, max_units=max_units))
+        if out_paren:
+            return out_paren
 
     hard_parts = [p.strip(" ，；：") for p in re.split(r"[。！？；：]+|——+", line) if p.strip(" ，；：")]
     if len(hard_parts) >= 2 and all(not _has_unbalanced_pairs(p) for p in hard_parts):
