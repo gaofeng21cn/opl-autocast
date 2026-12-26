@@ -65,6 +65,59 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
             }
             self.assertTrue(cec.has_verified_locked_cover(bdoc_v4))
 
+    def test_priority_sibling_dedup_under_cross_series_noise(self) -> None:
+        if cec.Image is None:
+            self.skipTest("Pillow not available")
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            noise_covers: list[Path] = []
+            for idx in range(12):
+                dst = out_dir / f"noise_{idx:02d}.jpg"
+                cec.compose_episode_cover(
+                    series_id=f"noise_s{idx:02d}",
+                    episode_id=f"01_noise_{idx}",
+                    series_title=f"杂项系列{idx}",
+                    ep_num=1,
+                    xhs_title=f"跨系列背景噪声标题{idx}",
+                    full_title=f"跨系列背景噪声标题{idx}",
+                    out_jpg=dst,
+                    domain_pack="general_science",
+                )
+                noise_covers.append(dst)
+
+            same_series: list[Path] = []
+            titles = [
+                "标准轨距如何锁死千年城市",
+                "私铁百货怎样造出东京郊区",
+                "四十毫米座椅间距的人体账",
+                "卧铺列车里的移动外交密室",
+                "新干线闭塞信号零亡命事故",
+                "伦敦地铁拓扑图的认知革命",
+            ]
+            for i, title in enumerate(titles, start=1):
+                dst = out_dir / f"rail_{i:02d}.jpg"
+                res = cec.compose_episode_cover(
+                    series_id="rail_transit_and_city_building_anthropology_s01",
+                    episode_id=f"0{i}_rail",
+                    series_title="铁轨与城市人类学",
+                    ep_num=i,
+                    xhs_title=title,
+                    full_title=title,
+                    out_jpg=dst,
+                    domain_pack="general_science",
+                    priority_avoid_cover_paths=same_series,
+                    avoid_cover_paths=noise_covers,
+                    min_dhash_dist=16,
+                    max_cos_sim=0.90,
+                )
+                if same_series:
+                    vd = res["visual_dedup"]
+                    self.assertTrue(vd["priority_ok"], f"ep{i} priority dedup failed: {vd}")
+                    self.assertEqual(vd["priority_peer_count"], len(same_series))
+                    self.assertGreaterEqual(vd["priority_min_dhash_dist"], 16)
+                    self.assertLess(vd["priority_max_cos_sim"], 0.90)
+                same_series.append(dst)
+
     def test_broken_commas_and_single_disclaimer_idempotency(self) -> None:
         raw = "这是中老年腰椎，管狭窄症和脊髓型，颈椎病的初，发症状，扶着，购物车走会轻松。拖久了，神经死掉。"
         healed = cpl.heal_tts_broken_commas(raw)
