@@ -715,6 +715,15 @@ def compile_effective_digest(
             val = ep_raw.get(fld)
         if isinstance(val, str) and val.strip():
             meta_parts.append(val)
+    raw_tags = episode_spec.get("xhs_tags")
+    if not raw_tags and "xhs_tags" in ep_raw:
+        raw_tags = ep_raw.get("xhs_tags")
+    if isinstance(raw_tags, (list, tuple)):
+        tags_txt = " ".join(str(t).strip() for t in raw_tags if str(t).strip())
+        if tags_txt:
+            meta_parts.append(tags_txt)
+    elif isinstance(raw_tags, str) and raw_tags.strip():
+        meta_parts.append(raw_tags.strip())
     meta_surface = "\n".join(meta_parts)
     sub_surface = "\n".join(p for p in (full_subtitle, full_spoken) if p.strip())
     _, active_policy_sha, active_policy_rev, active_pack_doc = _discover_active_rule195_pack(resolved_pack)
