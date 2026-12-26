@@ -10,6 +10,7 @@ automatically routes through Fleet Dual-CUDA without degrading to local Mac 10-s
 """
 from __future__ import annotations
 
+import concurrent.futures as _cf
 from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -378,10 +379,17 @@ class FleetCudaWholeEpisodeProxy:
                                 dst_w.parent.mkdir(parents=True, exist_ok=True)
                                 dst_w.write_bytes(mbytes)
 
-                    for stem, fbytes in flac_items:
-                        dst_w = key_to_local_out[stem]
+                    def _decode_flac_one(item: tuple[str, bytes]) -> None:
+                        stem_k, fbytes_v = item
+                        dst_w = key_to_local_out[stem_k]
                         dst_w.parent.mkdir(parents=True, exist_ok=True)
-                        _audio_codec.flac_bytes_to_wav_file(fbytes, dst_w)
+                        _audio_codec.flac_bytes_to_wav_file(fbytes_v, dst_w)
+
+                    if len(flac_items) > 1:
+                        with _cf.ThreadPoolExecutor(max_workers=min(8, len(flac_items))) as _dec_pool:
+                            list(_dec_pool.map(_decode_flac_one, flac_items))
+                    elif flac_items:
+                        _decode_flac_one(flac_items[0])
 
                     missing = [
                         k for k, p_out in key_to_local_out.items() if not p_out.is_file() or p_out.stat().st_size < 512

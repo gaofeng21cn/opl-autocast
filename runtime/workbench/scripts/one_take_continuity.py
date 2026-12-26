@@ -18,12 +18,14 @@ multi-speaker animated productions:
 """
 from __future__ import annotations
 
+import concurrent.futures as _cf
 import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -368,7 +370,7 @@ def equalize_beat_articulation_pace(
     assembled = _crossfade_concat(rebuilt_parts, xfade_samples)
     assembled = np.clip(assembled, -0.995, 0.995)
     output.parent.mkdir(parents=True, exist_ok=True)
-    tmp_p = output.with_name(f".{output.stem}.pace.{os.getpid()}.wav")
+    tmp_p = output.with_name(f".{output.stem}.pace.{os.getpid()}.{threading.get_ident()}.wav")
     _write_wav_pcm16(tmp_p, assembled, sr)
     os.replace(tmp_p, output)
     after = measure_beat_articulation(assembled, sr, text)
@@ -578,13 +580,10 @@ def equalize_episode_takes(
     import voice_noise_guard as _vng
 
     work_dir.mkdir(parents=True, exist_ok=True)
-    raw_measurements: list[dict[str, Any]] = []
-    cps_by_spk: dict[str, list[float]] = {}
-    effective_src_paths: list[Path] = []
-    vocative_coalesce_receipts: dict[str, dict[str, Any]] = {}
-    denoised_beat_count = 0
+    par_workers = min(8, max(1, len(beat_specs)))
 
-    for idx, b in enumerate(beat_specs):
+    def _pass0_one(item: tuple[int, dict[str, Any]]) -> tuple[int, Path, dict[str, Any], dict[str, Any] | None, bool]:
+        idx, b = item
         src_p = Path(b["wav_path"])
         w, sr = _read_wav_f64(src_p)
         if w.ndim > 1:
@@ -594,16 +593,35 @@ def equalize_episode_takes(
         if noise_info.get("is_noisy_take"):
             w = _vng.denoise_voice_waveform(w, sr, floor_gain_db=-26.0, oversub=1.60, hpf_hz=52.0)
             was_denoised = True
-            denoised_beat_count += 1
         w, voc_info = coalesce_vocative_honorific_pause(w, sr, str(b.get("text") or ""))
+        voc_meta_local: dict[str, Any] | None = None
         if was_denoised or voc_info.get("coalesced"):
             coal_p = work_dir / f"otc_{idx:03d}_preclean.wav"
             _write_wav_pcm16(coal_p, np.clip(w, -0.995, 0.995), sr)
             src_p = coal_p
             if voc_info.get("coalesced"):
-                vocative_coalesce_receipts[str(b.get("id") or idx)] = voc_info
-        effective_src_paths.append(src_p)
+                voc_meta_local = voc_info
         m = measure_beat_articulation(w, sr, str(b.get("text") or ""))
+        return idx, src_p, m, voc_meta_local, was_denoised
+
+    if par_workers > 1:
+        with _cf.ThreadPoolExecutor(max_workers=par_workers) as pool:
+            pass0_rows = sorted(pool.map(_pass0_one, enumerate(beat_specs)), key=lambda r: r[0])
+    else:
+        pass0_rows = [_pass0_one(pair) for pair in enumerate(beat_specs)]
+
+    raw_measurements: list[dict[str, Any]] = []
+    cps_by_spk: dict[str, list[float]] = {}
+    effective_src_paths: list[Path] = []
+    vocative_coalesce_receipts: dict[str, dict[str, Any]] = {}
+    denoised_beat_count = 0
+    for idx, src_p, m, voc_meta_local, was_denoised in pass0_rows:
+        b = beat_specs[idx]
+        if was_denoised:
+            denoised_beat_count += 1
+        if voc_meta_local is not None:
+            vocative_coalesce_receipts[str(b.get("id") or idx)] = voc_meta_local
+        effective_src_paths.append(src_p)
         raw_measurements.append(m)
         if not b.get("skip_pace"):
             cps_by_spk.setdefault(str(b.get("speaker") or "default"), []).append(float(m["voiced_cps"]))
@@ -629,10 +647,9 @@ def equalize_episode_takes(
             if ov and ov > 0:
                 resolved_targets[spk] = float(ov)
 
-    # Pass 1: Pause-preserving articulation pace equalization
-    paced_paths: list[Path] = []
-    pace_receipts: list[dict[str, Any]] = []
-    for idx, b in enumerate(beat_specs):
+    # Pass 1: Pause-preserving articulation pace equalization (parallel per beat)
+    def _pass1_one(item: tuple[int, dict[str, Any]]) -> tuple[int, Path, dict[str, Any]]:
+        idx, b = item
         spk = str(b.get("speaker") or "default")
         p_out = work_dir / f"otc_{idx:03d}_paced.wav"
         src_for_pace = effective_src_paths[idx]
@@ -649,29 +666,31 @@ def equalize_episode_takes(
             }
             if voc_meta:
                 rec_item["vocative_coalesced"] = voc_meta
-            pace_receipts.append(rec_item)
-        else:
-            rep = equalize_beat_articulation_pace(
-                src_for_pace,
-                p_out,
-                text=str(b.get("text") or ""),
-                target_voiced_cps=resolved_targets[spk],
-                min_ratio=(pace_clamp[0] if pace_clamp else (0.85 if dual_speaker_harmonize else 0.89)),
-                max_ratio=(pace_clamp[1] if pace_clamp else (1.16 if dual_speaker_harmonize else 1.11)),
-            )
-            rec_item = {"id": b["id"], "speaker": spk, **rep}
-            if voc_meta:
-                rec_item["vocative_coalesced"] = voc_meta
-            pace_receipts.append(rec_item)
-        paced_paths.append(p_out)
+            return idx, p_out, rec_item
+        rep = equalize_beat_articulation_pace(
+            src_for_pace,
+            p_out,
+            text=str(b.get("text") or ""),
+            target_voiced_cps=resolved_targets[spk],
+            min_ratio=(pace_clamp[0] if pace_clamp else (0.85 if dual_speaker_harmonize else 0.89)),
+            max_ratio=(pace_clamp[1] if pace_clamp else (1.16 if dual_speaker_harmonize else 1.11)),
+        )
+        rec_item = {"id": b["id"], "speaker": spk, **rep}
+        if voc_meta:
+            rec_item["vocative_coalesced"] = voc_meta
+        return idx, p_out, rec_item
 
-    # Pass 2: Intra-speaker & Dual-speaker Damped Partial-LTAS Harmonization + High-Pass 80 Hz cleanup
-    ltas_by_idx: list[tuple[np.ndarray, np.ndarray, np.ndarray, int]] = []
-    spk_ltas_stack: dict[str, list[np.ndarray]] = {}
-    ref_freqs: np.ndarray | None = None
-    ref_sr = 24000
+    if par_workers > 1:
+        with _cf.ThreadPoolExecutor(max_workers=par_workers) as pool:
+            pass1_rows = sorted(pool.map(_pass1_one, enumerate(beat_specs)), key=lambda r: r[0])
+    else:
+        pass1_rows = [_pass1_one(pair) for pair in enumerate(beat_specs)]
+    paced_paths: list[Path] = [r[1] for r in pass1_rows]
+    pace_receipts: list[dict[str, Any]] = [r[2] for r in pass1_rows]
 
-    for idx, (b, p_wav) in enumerate(zip(beat_specs, paced_paths)):
+    # Pass 2a: Parallel HPF + LTAS extraction
+    def _pass2a_one(item: tuple[int, dict[str, Any], Path]) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, int]:
+        idx, _b, p_wav = item
         w, sr = _read_wav_f64(p_wav)
         if w.ndim > 1:
             w = w.mean(axis=1)
@@ -680,10 +699,22 @@ def equalize_episode_takes(
             sos_hp = butter(2, 80.0, btype="highpass", fs=sr, output="sos")
             w = sosfiltfilt(sos_hp, w)
         freqs, ltas_db = compute_voiced_ltas_db(w, sr, n_fft=2048)
+        return idx, w, freqs, ltas_db, sr
+
+    p2a_inputs = [(i, b, p) for i, (b, p) in enumerate(zip(beat_specs, paced_paths))]
+    if par_workers > 1:
+        with _cf.ThreadPoolExecutor(max_workers=par_workers) as pool:
+            pass2a_rows = sorted(pool.map(_pass2a_one, p2a_inputs), key=lambda r: r[0])
+    else:
+        pass2a_rows = [_pass2a_one(item) for item in p2a_inputs]
+
+    ltas_by_idx: list[tuple[np.ndarray, np.ndarray, np.ndarray, int]] = []
+    spk_ltas_stack: dict[str, list[np.ndarray]] = {}
+    ref_freqs: np.ndarray | None = None
+    for idx, w, freqs, ltas_db, sr in pass2a_rows:
         ref_freqs = freqs
-        ref_sr = sr
         ltas_by_idx.append((w, freqs, ltas_db, sr))
-        spk_ltas_stack.setdefault(str(b.get("speaker") or "default"), []).append(ltas_db)
+        spk_ltas_stack.setdefault(str(beat_specs[idx].get("speaker") or "default"), []).append(ltas_db)
 
     spk_median_ltas: dict[str, np.ndarray] = {
         spk: np.median(np.vstack(rows), axis=0)
@@ -700,13 +731,10 @@ def equalize_episode_takes(
         ]
         shared_room_ltas_1oct = np.mean(np.vstack(smoothed_spks), axis=0)
 
-    final_paths: list[Path] = []
-    after_cps_by_spk: dict[str, list[float]] = {}
-    after_centroids_by_spk: dict[str, list[float]] = {}
-
-    for idx, (b, (w, freqs, beat_ltas_db, sr)) in enumerate(zip(beat_specs, ltas_by_idx)):
+    # Pass 2b: Parallel FIR filtering, leveling & final spectral centroid measurement
+    def _pass2b_one(item: tuple[int, dict[str, Any], tuple[np.ndarray, np.ndarray, np.ndarray, int]]) -> tuple[int, Path, str, float | None, float]:
+        idx, b, (w, freqs, beat_ltas_db, sr) = item
         spk = str(b.get("speaker") or "default")
-        # 2a. Intra-speaker beat-to-beat mic/brightness lock (half-octave smoothed, +-2.6 dB)
         spk_med = spk_median_ltas.get(spk, beat_ltas_db)
         fir_intra = design_damped_ltas_fir(
             freqs,
@@ -719,8 +747,6 @@ def equalize_episode_takes(
             numtaps=257,
         )
         w_eq = apply_fir_filter(w, fir_intra)
-
-        # 2b. Dual-speaker cross-mic room harmonization (1-octave smoothed, formant-core protected, +-3.6 dB)
         if shared_room_ltas_1oct is not None:
             spk_1oct = fractional_octave_smooth_db(freqs, spk_med, octave_fraction=1.0)
             fir_room = design_damped_ltas_fir(
@@ -734,26 +760,37 @@ def equalize_episode_takes(
                 numtaps=257,
             )
             w_eq = apply_fir_filter(w_eq, fir_room)
-
         w_eq = np.clip(w_eq, -0.99, 0.99)
         eq_tmp = work_dir / f"otc_{idx:03d}_eq.wav"
         lv_out = work_dir / f"otc_{idx:03d}_final.wav"
         _write_wav_pcm16(eq_tmp, w_eq, sr)
         lv_info = audio_baseline.level_beat(eq_tmp, lv_out, target_lufs=-16.0)
         use_p = lv_out if lv_info.get("leveled") else eq_tmp
-        final_paths.append(use_p)
-
-        # Measure post-EQ spectral centroid & final articulation CPS
         w_fin, sr_fin = _read_wav_f64(use_p)
         if w_fin.ndim > 1:
             w_fin = w_fin.mean(axis=1)
         m_fin = measure_beat_articulation(w_fin, sr_fin, str(b.get("text") or ""))
-        if not b.get("skip_pace"):
-            after_cps_by_spk.setdefault(spk, []).append(float(m_fin["voiced_cps"]))
+        cps_val = None if b.get("skip_pace") else float(m_fin["voiced_cps"])
         spec_mag = np.abs(np.fft.rfft(w_fin))
         f_grid = np.fft.rfftfreq(w_fin.size, 1.0 / float(sr_fin))
-        cent = float(np.sum(f_grid * spec_mag) / max(1e-9, float(np.sum(spec_mag))))
-        after_centroids_by_spk.setdefault(spk, []).append(round(cent, 1))
+        cent = round(float(np.sum(f_grid * spec_mag) / max(1e-9, float(np.sum(spec_mag)))), 1)
+        return idx, use_p, spk, cps_val, cent
+
+    p2b_inputs = [(i, b, ltas_by_idx[i]) for i, b in enumerate(beat_specs)]
+    if par_workers > 1:
+        with _cf.ThreadPoolExecutor(max_workers=par_workers) as pool:
+            pass2b_rows = sorted(pool.map(_pass2b_one, p2b_inputs), key=lambda r: r[0])
+    else:
+        pass2b_rows = [_pass2b_one(item) for item in p2b_inputs]
+
+    final_paths: list[Path] = []
+    after_cps_by_spk: dict[str, list[float]] = {}
+    after_centroids_by_spk: dict[str, list[float]] = {}
+    for _idx, use_p, spk, cps_val, cent in pass2b_rows:
+        final_paths.append(use_p)
+        if cps_val is not None:
+            after_cps_by_spk.setdefault(spk, []).append(cps_val)
+        after_centroids_by_spk.setdefault(spk, []).append(cent)
 
     spk_summary: dict[str, Any] = {}
     for spk in set(list(cps_by_spk.keys()) + list(after_cps_by_spk.keys())):
@@ -877,7 +914,7 @@ def apply_shared_stage_acoustics(
         mixed = mixed * (ceiling / peak)
 
     output_wav.parent.mkdir(parents=True, exist_ok=True)
-    tmp_p = output_wav.with_name(f".{output_wav.stem}.stage.{os.getpid()}.wav")
+    tmp_p = output_wav.with_name(f".{output_wav.stem}.stage.{os.getpid()}.{threading.get_ident()}.wav")
     _write_wav_pcm16(tmp_p, mixed, sr)
     os.replace(tmp_p, output_wav)
     return {
