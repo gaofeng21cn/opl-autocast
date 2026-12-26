@@ -150,10 +150,28 @@ def _build_dr_honorific_tts_patterns() -> tuple[re.Pattern[str], ...]:
     return tuple(pats)
 
 
-def apply_tts_brand_pronunciations(text: str) -> str:
+def _rule_matches_lang(row: dict[str, Any], lang: str | None) -> bool:
+    norm_l = str(lang or "zh").strip().lower()
+    prim_l = norm_l.split("-")[0] if norm_l else "zh"
+    langs = row.get("languages")
+    if isinstance(langs, list) and langs:
+        allowed = {str(x).strip().lower() for x in langs if str(x).strip()}
+        if norm_l not in allowed and prim_l not in allowed:
+            return False
+    excl = row.get("exclude_languages")
+    if isinstance(excl, list) and excl:
+        blocked = {str(x).strip().lower() for x in excl if str(x).strip()}
+        if norm_l in blocked or prim_l in blocked:
+            return False
+    return True
+
+
+def apply_tts_brand_pronunciations(text: str, *, lang: str | None = None) -> str:
     out = text
     for row in get_brand_rules().get("tts_pronunciations") or []:
         if isinstance(row, dict) and row.get("pattern") and "replacement" in row:
+            if not _rule_matches_lang(row, lang):
+                continue
             try:
                 out = re.sub(str(row["pattern"]), str(row["replacement"]), out)
             except re.error:

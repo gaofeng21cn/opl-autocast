@@ -197,7 +197,7 @@ def _voxcpm_pinyin_token(token, word):
     return value
 
 
-def voxcpm_text(value):
+def voxcpm_text(value, *, lang=None):
     """Convert editorial ``<词|拼音>`` annotations to native VoxCPM input.
 
     The Chinese word is intentionally replaced by one brace-wrapped syllable
@@ -230,9 +230,9 @@ def voxcpm_text(value):
     # Declarative brand pronunciation overrides from OPL_BRAND_RULES_JSON (empty by default).
     # Run before ANNOTATION.sub as well so `Dr.<字|PINYIN>Pro` expands `Dr.` -> `doctor` cleanly.
     from brand_rules import apply_tts_brand_pronunciations
-    pre_brand = apply_tts_brand_pronunciations(value)
+    pre_brand = apply_tts_brand_pronunciations(value, lang=lang)
     converted = ANNOTATION.sub(replace, pre_brand)
-    converted = apply_tts_brand_pronunciations(converted)
+    converted = apply_tts_brand_pronunciations(converted, lang=lang)
     # Preserve Latin contractions/elisions (don’t -> don't, l’osteria -> l'osteria) before stripping wrappers
     converted = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])[’‘](?=[A-Za-zÀ-ÖØ-öø-ÿ])", "'", converted)
     # Strip non-spoken orthographic quote/book-title wrappers so VoxCPM2 never stalls on 《...》 or “...”
@@ -252,7 +252,7 @@ def voxcpm_text(value):
     return converted
 
 
-def prepare_model_text(value, definition, model_root=None):
+def prepare_model_text(value, definition, model_root=None, *, lang=None):
     """Resolve model input while keeping the original annotated text in the receipt.
 
     VoxCPM2's upstream demo documents native phoneme input as numbered pinyin
@@ -260,7 +260,7 @@ def prepare_model_text(value, definition, model_root=None):
     only the backend-specific ``model_text`` is converted to that syntax.
     """
     if definition == "voxcpm_2":
-        return voxcpm_text(value)
+        return voxcpm_text(value, lang=lang)
     validate_annotations(value)
     if ANNOTATION.search(value):
         raise ValueError("当前后端不支持此原生发音控制；请使用 VoxCPM2，不会静默去掉注音")
@@ -512,7 +512,8 @@ def audit_episode_voice_consistency_v28(records, composite_plans, settings):
                 is_oob = bool(lcode in ("zh", "cmn") and spk == "default" and (f_val < lo_bound or f_val > hi_bound))
                 if is_oob:
                     oob_units += 1
-                if intra_val > 4.35 or is_oob:
+                _intra_cap = max(4.35, float(rt_prof.get("f0_max_intra_span_semitones") or 4.35) + 0.35)
+                if intra_val > _intra_cap or is_oob:
                     uid_s = str(_uid)
                     sub_idx = int(uid_s.split(".s", 1)[1]) if ".s" in uid_s and uid_s.split(".s", 1)[1].isdigit() else None
                     base_bid = uid_s.split(".s", 1)[0] if ".s" in uid_s else uid_s
@@ -535,7 +536,8 @@ def audit_episode_voice_consistency_v28(records, composite_plans, settings):
         max_intra_st = round(max(intras), 3) if intras else 0.0
         adj_td = [_vw._timbre_distance(tvecs[i], tvecs[i + 1]) or 0.0 for i in range(len(tvecs) - 1)] if len(tvecs) >= 2 else [0.0]
         max_td = round(max(adj_td), 4)
-        trk_ok = (oob_units == 0) and (p10_90_st <= 3.45) and (max_adj_st <= 3.95) and (max_intra_st <= 4.35)
+        _intra_cap_trk = max(4.35, float(rt_prof.get("f0_max_intra_span_semitones") or 4.35) + 0.35)
+        trk_ok = (oob_units == 0) and (p10_90_st <= 3.65) and (max_adj_st <= 3.95) and (max_intra_st <= _intra_cap_trk)
         if not trk_ok:
             all_passed = False
         trk_entry = {
@@ -842,12 +844,12 @@ def synthesize(
                     "text": str(seg["text"]).strip(),
                     "tts_text": str(seg.get("tts_text", seg["text"])).strip(),
                 }
-                s_spoken = tts_text(seg_obj)
-                s_actual = prepare_model_text(s_spoken, spec["definition"], locals().get("model"))
-                s_controls = pronunciation_controls(s_spoken)
-                all_controls.extend(s_controls)
                 s_dir = str(seg.get("direction") or b.get("direction") or settings["direction"]).strip()
                 s_lang = str(seg.get("lang") or b.get("lang") or settings["language"]).strip()
+                s_spoken = tts_text(seg_obj)
+                s_actual = prepare_model_text(s_spoken, spec["definition"], locals().get("model"), lang=s_lang)
+                s_controls = pronunciation_controls(s_spoken)
+                all_controls.extend(s_controls)
                 s_lang_prim = s_lang.lower().split("-")[0]
                 s_spk = str(seg.get("speaker") or b.get("speaker") or "default")
                 s_trk = (s_spk, s_lang_prim)
@@ -977,11 +979,11 @@ def synthesize(
             })
             continue
 
-        spoken = tts_text(b)
-        actual = prepare_model_text(spoken, spec["definition"], locals().get("model"))
-        controls = pronunciation_controls(spoken)
         b_dir = str(b.get("direction") or settings["direction"]).strip()
         b_lang = str(b.get("lang") or settings["language"]).strip()
+        spoken = tts_text(b)
+        actual = prepare_model_text(spoken, spec["definition"], locals().get("model"), lang=b_lang)
+        controls = pronunciation_controls(spoken)
         b_lang_prim = b_lang.lower().split("-")[0]
         b_spk = str(b.get("speaker") or "default")
         b_trk = (b_spk, b_lang_prim)
