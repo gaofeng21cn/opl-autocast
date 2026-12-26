@@ -1,4 +1,4 @@
-"""Unit tests for v5 6-layout visual cover dedup, opening diversity & release-package copy hygiene."""
+"""Unit tests for v6 museum-editorial 6-layout visual cover dedup, fail-closed guards & zero-overflow typography."""
 from __future__ import annotations
 
 import sys
@@ -15,12 +15,30 @@ import chinese_prosody_lexicon as cpl  # noqa: E402
 import compose_episode_cover as cec  # noqa: E402
 
 
+def _make_sample_cutouts(root: Path) -> list[Path]:
+    """Create two distinct transparent RGBA sticker fixtures simulating real papercut assets."""
+    p1 = root / "sticker_hero.png"
+    im1 = cec.Image.new("RGBA", (320, 320), (0, 0, 0, 0))
+    d1 = cec.ImageDraw.Draw(im1)
+    d1.ellipse((44, 44, 276, 276), fill=(196, 134, 62, 255), outline=(60, 34, 18, 255), width=8)
+    d1.rectangle((112, 92, 208, 228), fill=(48, 108, 98, 255))
+    im1.save(p1)
+
+    p2 = root / "sticker_sub.png"
+    im2 = cec.Image.new("RGBA", (260, 260), (0, 0, 0, 0))
+    d2 = cec.ImageDraw.Draw(im2)
+    d2.polygon([(130, 24), (236, 226), (24, 226)], fill=(156, 56, 48, 255), outline=(244, 232, 208, 255), width=6)
+    im2.save(p2)
+    return [p1, p2]
+
+
 class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
     def test_six_layout_cover_dedup_meets_dhash_and_cosine_thresholds(self) -> None:
         if cec.Image is None:
             self.skipTest("Pillow not available")
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td)
+            cutouts = _make_sample_cutouts(out_dir)
             created: list[Path] = []
             titles = [
                 "椎间盘膨出突出脱出四级",
@@ -41,12 +59,15 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
                     full_title=title,
                     out_jpg=dst,
                     domain_pack="medical_science",
+                    cutout_paths=cutouts,
                     avoid_cover_paths=created,
                     min_dhash_dist=16,
                     max_cos_sim=0.90,
                 )
                 self.assertEqual(res["cover_edition"], cec.COVER_EDITION)
                 self.assertEqual(res["cover_dimensions"], [1440, 1080])
+                self.assertTrue(res["layout_qa"]["ok"], res["layout_qa"])
+                self.assertEqual(res["cutout_count"], 2)
                 if created:
                     self.assertTrue(
                         res["visual_dedup"]["ok"],
@@ -56,7 +77,7 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
                     self.assertLess(res["visual_dedup"]["max_cos_sim"], 0.90)
                 created.append(dst)
 
-            # Backward-compatible locked-cover check accepts v4 and v5
+            # Backward-compatible locked-cover check accepts v4 and v6, and rejects poisoned v5.
             bdoc_v4 = {
                 "cover_edition": cec.LEGACY_COVER_EDITION_V4,
                 "cover_poster_sha256": "a" * 64,
@@ -65,11 +86,92 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
             }
             self.assertTrue(cec.has_verified_locked_cover(bdoc_v4))
 
+            bdoc_v5_poisoned = {
+                "cover_edition": cec.DEPRECATED_COVER_EDITION_V5,
+                "cover_poster_sha256": "b" * 64,
+                "cover_dimensions": [1440, 1080],
+                "files": {"封面.jpg": {"sha256": "b" * 64}},
+            }
+            self.assertFalse(cec.has_verified_locked_cover(bdoc_v5_poisoned))
+
+    def test_fail_closed_guards_reject_missing_cutouts_slug_and_ep_mismatch(self) -> None:
+        if cec.Image is None:
+            self.skipTest("Pillow not available")
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            cutouts = _make_sample_cutouts(out_dir)
+            with self.assertRaisesRegex(ValueError, "cover_missing_cutouts"):
+                cec.compose_episode_cover(
+                    series_id="epic_battlefield_forensics_s01",
+                    episode_id="03_nibelungenlied",
+                    series_title="史诗的法医现场",
+                    ep_num=3,
+                    xhs_title="史诗破案03：尼伯龙根屠龙与灭国真相",
+                    out_jpg=out_dir / "missing.jpg",
+                    domain_pack="general_science",
+                    cutout_paths=[],
+                )
+            with self.assertRaisesRegex(ValueError, "cover_raw_series_slug_rejected"):
+                cec.compose_episode_cover(
+                    series_id="epic_battlefield_forensics_s01",
+                    episode_id="03_nibelungenlied",
+                    series_title="epic_battlefield_forensics_s01",
+                    ep_num=3,
+                    xhs_title="史诗破案03：尼伯龙根屠龙与灭国真相",
+                    out_jpg=out_dir / "slug.jpg",
+                    domain_pack="general_science",
+                    cutout_paths=cutouts,
+                )
+            with self.assertRaisesRegex(ValueError, "cover_ep_num_mismatch"):
+                cec.compose_episode_cover(
+                    series_id="epic_battlefield_forensics_s01",
+                    episode_id="03_nibelungenlied",
+                    series_title="史诗的法医现场",
+                    ep_num=4,
+                    xhs_title="史诗破案03：尼伯龙根屠龙与灭国真相",
+                    out_jpg=out_dir / "mismatch.jpg",
+                    domain_pack="general_science",
+                    cutout_paths=cutouts,
+                )
+
+    def test_all_six_layouts_handle_long_titles_without_overflow_or_unclosed_quotes(self) -> None:
+        if cec.Image is None:
+            self.skipTest("Pillow not available")
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            cutouts = _make_sample_cutouts(out_dir)
+            long_title = "《尼伯龙根之歌》屠龙宝藏背后的灭国真案：匈人王阿提拉与勃艮第王国覆灭史"
+            long_sub = "为什么在五星酒店早餐厅穿浴袍会引发邻桌微妙不适：戈夫曼“前后台戏剧理论”拆解"
+            for lm in range(6):
+                res = cec.compose_episode_cover(
+                    series_id="epic_battlefield_forensics_s01",
+                    episode_id="03_nibelungenlied_dragon_hoard",
+                    series_title="史诗的法医现场：野猪牙头盔与英雄传说",
+                    ep_num=3,
+                    xhs_title=long_title,
+                    full_title=long_title,
+                    subtitle_text=long_sub,
+                    out_jpg=out_dir / f"long_lm{lm}.jpg",
+                    domain_pack="general_science",
+                    account_signature="旅行中的人类学家 · 立体剪纸博物志",
+                    cutout_paths=cutouts,
+                    layout_override=lm,
+                    palette_override=lm % len(cec.EDITORIAL_PALETTES),
+                )
+                self.assertTrue(res["layout_qa"]["ok"], f"lm={lm} failed: {res['layout_qa']}")
+                self.assertEqual(res["layout_qa"]["issues"], [])
+                self.assertTrue(res["subtitle"], f"lm={lm} dropped subtitle unexpectedly")
+                joined_sub = "".join(res["subtitle"])
+                self.assertEqual(joined_sub.count("“"), joined_sub.count("”"), joined_sub)
+                for ln in res["headline"]:
+                    self.assertFalse(ln.endswith(("：", ":", "，", ",")), ln)
+
     def test_priority_sibling_dedup_under_cross_series_noise(self) -> None:
         if cec.Image is None:
             self.skipTest("Pillow not available")
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td)
+            cutouts = _make_sample_cutouts(out_dir)
             noise_covers: list[Path] = []
             for idx in range(12):
                 dst = out_dir / f"noise_{idx:02d}.jpg"
@@ -82,6 +184,7 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
                     full_title=f"跨系列背景噪声标题{idx}",
                     out_jpg=dst,
                     domain_pack="general_science",
+                    cutout_paths=cutouts,
                 )
                 noise_covers.append(dst)
 
@@ -105,6 +208,7 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
                     full_title=title,
                     out_jpg=dst,
                     domain_pack="general_science",
+                    cutout_paths=cutouts,
                     priority_avoid_cover_paths=same_series,
                     avoid_cover_paths=noise_covers,
                     min_dhash_dist=16,
@@ -158,7 +262,6 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
             st = cec.prepare_diecut_sticker(src, 260)
             a = st.getchannel("A")
             w, h = st.size
-            # Outer edges must be completely transparent so rotation never reveals a clipped rectangle.
             border_max = max(
                 max(a.getpixel((x, 0)) for x in range(w)),
                 max(a.getpixel((x, h - 1)) for x in range(w)),
@@ -171,7 +274,6 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
             nw = w - pad * 2
             nh = h - pad * 2
             mid_y = pad + nh // 2
-            # Shadow tail outside the right edge of the sticker (and past the white rim) must stay soft & <= 150 alpha.
             shadow_start_x = pad + nw + 10
             shadow_vals = [a.getpixel((x, mid_y)) for x in range(shadow_start_x, w)]
             self.assertGreater(max(shadow_vals), 0)

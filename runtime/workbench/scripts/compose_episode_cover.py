@@ -3,7 +3,9 @@
 """DomainPack-parameterized 2.5D papercut 1440x1080 (4:3) episode cover composer & bundle verification primitives.
 
 Implements AutoCast Submodule 6 (`Independent Cover & Bundle`) with zero hardcoded IPs, paths, or private personas:
-- `compose_episode_cover(...)`: Native `1440x1080` (`4:3`, `2026-12-22-editorial-v4-4x3`) editorial & clinical poster composer.
+- `compose_episode_cover(...)`: Native `1440x1080` (`4:3`, `2026-12-26-editorial-v6-museum-4x3`) museum-editorial &
+  clinical-evidence poster composer with 6 framed orthogonal compositions, fail-closed cutout/slug/episode-number
+  guards, lossless pixel-measured typography, and post-render bounding-box / quote-balance QA assertions.
 - `stamp_locked_cover_into_bundle_doc(...)`: Cryptographically binds `cover_poster_sha256 === files["封面.jpg"]["sha256"]`.
 - `has_verified_locked_cover(...)`, `read_image_dimensions_fast(...)`, `validate_srt_timing_aligned(...)`, `validate_score_doc_aligned(...)`.
 """
@@ -39,7 +41,10 @@ except ModuleNotFoundError:
     ImageFont = None  # type: ignore[assignment]
 
 LEGACY_COVER_EDITION_V4 = "2026-12-22-editorial-v4-4x3"
-COVER_EDITION = "2026-12-25-editorial-v5-diverse-4x3"
+# Poisoned v5 (`2026-12-25-editorial-v5-diverse-4x3`) is intentionally excluded from
+# SUPPORTED_COVER_EDITIONS so no degraded/bypassed v5 cover can be reused by locked-cover gates.
+DEPRECATED_COVER_EDITION_V5 = "2026-12-25-editorial-v5-diverse-4x3"
+COVER_EDITION = "2026-12-26-editorial-v6-museum-4x3"
 SUPPORTED_COVER_EDITIONS: frozenset[str] = frozenset({LEGACY_COVER_EDITION_V4, COVER_EDITION})
 COVER_WIDTH = 1440
 COVER_HEIGHT = 1080
@@ -92,8 +97,10 @@ _CJK_FONT_CACHE: dict[tuple[int, bool, str], Any] = {}
 
 NO_SPLIT_WORDS = (
     "为什么", "为何", "如何", "怎么", "背后", "真名", "底牌", "密码", "破案记", "图书馆",
-    "超音速", "人类学", "中世纪", "博物馆", "地中海", "青铜器", "印欧语", "黑匣子",
+    "超音速", "人类学", "中世纪", "博物馆", "地中海", "青铜器", "印欧语", "古印欧语", "黑匣子",
     "罗塞塔", "美杜莎", "奥林匹斯", "格陵兰", "马王堆", "三星堆", "山海经", "农业软食", "智齿阻生",
+    "尼伯龙根", "罗兰之歌", "格萨尔", "勃艮第", "摩诃婆罗多", "镀金痰盂", "前后台", "戈夫曼",
+    "菜市场", "活化石", "脱口秀", "说书场", "红毯上", "金痰盂", "魔鬼的", "餐桌上",
     "BI-RADS", "TI-RADS", "幽门螺杆菌", "胃食管反流", "多囊卵巢", "腰椎间盘", "骨质疏松",
     "甘油三酯", "肿瘤标志物", "特应性皮炎", "玫瑰痤疮", "强直性脊柱炎", "红斑狼疮", "类风湿",
     "静脉曲张", "电子喉镜", "鼻内镜", "带状疱疹", "糖尿病", "高血压", "高血脂", "胆固醇",
@@ -101,6 +108,7 @@ NO_SPLIT_WORDS = (
     "脂肪肝", "转氨酶", "胆红素", "胆结石", "胰腺炎", "结直肠", "围绝经", "更年期",
     "颈椎病", "前列腺", "肾结石", "慢性肾病", "蛋白尿", "高尿酸", "白内障", "青光眼",
     "干眼症", "耳石症", "偏头痛", "鼻窦炎", "牙周炎", "种植牙", "胰岛素", "血常规",
+    "螺内酯", "醛固酮", "肾上腺", "糖耐量", "甲减", "双相", "小剂量",
 )
 BREAK_BEFORE_TOKENS = (
     "为什么", "为何", "如何", "怎么", "竟是", "竟然", "居然", "背后", "却是",
@@ -109,6 +117,21 @@ BREAK_BEFORE_TOKENS = (
 BREAK_AFTER_CHARS = set("的与和及或：:，、？?！!")
 OPENING_PUNCT = set("“‘《（【([「『")
 CLOSING_PUNCT = set("”’》）】)]」』，。、：:；;！!？?")
+BRACKET_PAIRS: tuple[tuple[str, str], ...] = (
+    ("“", "”"),
+    ("‘", "’"),
+    ("《", "》"),
+    ("（", "）"),
+    ("【", "】"),
+    ("「", "」"),
+    ("『", "』"),
+    ("(", ")"),
+    ("[", "]"),
+)
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_SNAKE_SLUG_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)+$", re.IGNORECASE)
+_EP_PREFIX_RE = re.compile(r"^(\d{1,2})_")
+_TRAILING_DANGLING_PUNCT = "，、：:；;,·- "
 _SRT_TS_GUARD_RE = re.compile(
     r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
 )
@@ -284,39 +307,13 @@ def load_cjk_font(size: int, *, serif: bool = False, weight: str = "medium") -> 
     return f
 
 
-def _load_font(size: int, serif: bool = False) -> Any:
-    return load_cjk_font(size, serif=serif, weight="bold" if serif else "medium")
+def _load_font(size: int, serif: bool = False, weight: str | None = None) -> Any:
+    return load_cjk_font(size, serif=serif, weight=weight or ("bold" if serif else "medium"))
 
 
-def wrap_subtitle_lossless(draw: Any, sub_raw: str, font: Any, max_w: int) -> list[str]:
-    """Wrap cover subtitle cleanly across lines without ever truncating or dropping characters."""
-    text = re.sub(r"\s+", " ", (sub_raw or "").strip())
-    if not text:
-        return []
-    bbox = draw.textbbox((0, 0), text, font=font)
-    if (bbox[2] - bbox[0]) <= max_w:
-        return [text]
-    lines = [ln.strip() for ln in split_chinese_two_lines_smart(text) if ln.strip()]
-    conserved = "".join(lines[:2]).replace(" ", "") == text.replace(" ", "")
-    if lines and conserved and all((draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0]) <= max_w for ln in lines[:2]):
-        return lines[:2]
-    out: list[str] = []
-    cur = ""
-    for ch in text:
-        cand = cur + ch
-        bw = draw.textbbox((0, 0), cand, font=font)
-        if cur and (bw[2] - bw[0]) > max_w:
-            if ch in CLOSING_PUNCT:
-                out.append(cur + ch)
-                cur = ""
-            else:
-                out.append(cur.rstrip())
-                cur = ch.lstrip()
-        else:
-            cur = cand
-    if cur.strip():
-        out.append(cur.strip())
-    return out
+def _text_size(draw: Any, text: str, font: Any) -> tuple[int, int, tuple[int, int, int, int]]:
+    bb = draw.textbbox((0, 0), text, font=font)
+    return int(bb[2] - bb[0]), int(bb[3] - bb[1]), (int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3]))
 
 
 def _hex_rgba(h: str, alpha: int = 255) -> tuple[int, int, int, int]:
@@ -326,6 +323,38 @@ def _hex_rgba(h: str, alpha: int = 255) -> tuple[int, int, int, int]:
 
 def _display_units(s: str) -> float:
     return sum(0.54 if ch.isascii() else 1.0 for ch in s)
+
+
+def _normalize_cjk_spacing(s: str) -> str:
+    txt = re.sub(r"\s+", " ", str(s or "").strip())
+    txt = re.sub(r"([\u4e00-\u9fff])\s+([《“「『（])", r"\1\2", txt)
+    txt = re.sub(r"([》”」』）])\s+([\u4e00-\u9fff])", r"\1\2", txt)
+    txt = re.sub(r"\s*([：:，、；;！？!?])\s*", r"\1", txt)
+    return txt.strip()
+
+
+def _unbalanced_brackets(text: str) -> list[tuple[str, str]]:
+    unclosed: list[tuple[str, str]] = []
+    for op, cl in BRACKET_PAIRS:
+        if text.count(op) > text.count(cl):
+            unclosed.append((op, cl))
+    return unclosed
+
+
+def _close_unbalanced_brackets(text: str) -> str:
+    out = text
+    # Close in reverse order of last appearance to preserve nesting.
+    stack: list[str] = []
+    open_to_close = dict(BRACKET_PAIRS)
+    close_set = {cl for _op, cl in BRACKET_PAIRS}
+    for ch in out:
+        if ch in open_to_close:
+            stack.append(open_to_close[ch])
+        elif ch in close_set and stack and stack[-1] == ch:
+            stack.pop()
+    while stack:
+        out += stack.pop()
+    return out
 
 
 def clean_series_short(series_name: str) -> str:
@@ -348,7 +377,7 @@ def _violates_word_or_quote_boundary(text: str, cut_pos: int) -> bool:
         return True
     if text[cut_pos - 1] in OPENING_PUNCT or text[cut_pos] in CLOSING_PUNCT:
         return True
-    for m in re.finditer(r"[“《「『][^”》」』]{1,7}[”》」』]", text):
+    for m in re.finditer(r"[“《「『][^”》」』]{1,8}[”》」』]", text):
         if m.start() < cut_pos < m.end():
             return True
     for w in NO_SPLIT_WORDS:
@@ -362,49 +391,263 @@ def _violates_word_or_quote_boundary(text: str, cut_pos: int) -> bool:
             start = idx + 1
     if (
         text[cut_pos - 1].isascii()
-        and (text[cut_pos - 1].isalnum() or text[cut_pos - 1] == "-")
+        and (text[cut_pos - 1].isalnum() or text[cut_pos - 1] in "-./")
         and text[cut_pos].isascii()
-        and (text[cut_pos].isalnum() or text[cut_pos] == "-")
+        and (text[cut_pos].isalnum() or text[cut_pos] in "-./")
     ):
         return True
     return False
 
 
 def split_chinese_two_lines_smart(hook: str) -> list[str]:
-    if len(hook) <= 8:
-        return [hook]
-    trimmed = hook[:20]
-    n = len(trimmed)
+    """Split a Chinese headline across two balanced lines without ever dropping characters."""
+    text = _normalize_cjk_spacing(hook)
+    if not text:
+        return []
+    if len(text) <= 8:
+        return [text]
+    n = len(text)
     mid = n / 2.0
     best_punc = None
-    for idx, ch in enumerate(trimmed):
-        if ch in "，、？?！!：:｜| " and 3 <= idx <= n - 4:
+    min_side = max(3, int(n * 0.22))
+    for idx, ch in enumerate(text):
+        if ch in "，、？?！!：:｜| " and min_side <= idx <= n - min_side - 1:
             if best_punc is None or abs(idx - mid) < abs(best_punc - mid):
                 best_punc = idx
     if best_punc is not None:
-        keep_p = trimmed[best_punc] in "？?！!"
-        l1 = trimmed[: best_punc + (1 if keep_p else 0)].strip("，、：:｜| ")
-        l2 = trimmed[best_punc + 1 :].strip("，、：:｜| ")
+        keep_p = text[best_punc] in "？?！!"
+        l1 = text[: best_punc + (1 if keep_p else 0)].strip("，、：:｜| ")
+        l2 = text[best_punc + 1 :].strip("，、：:｜| ")
         if l1 and l2:
             return [l1, l2]
 
-    best_cut = int(round(mid))
+    best_cut = max(1, min(n - 1, int(round(mid))))
     best_score = -1e9
-    for cut in range(3, n - 2):
-        if cut > 11 or (n - cut) > 11:
-            continue
+    lo = max(2, int(n * 0.28))
+    hi = min(n - 2, int(n * 0.74) + 1)
+    if lo >= hi:
+        lo, hi = 1, n
+    for cut in range(lo, hi):
         score = -abs(cut - mid) * 1.8
-        if _violates_word_or_quote_boundary(trimmed, cut):
+        if _violates_word_or_quote_boundary(text, cut):
             score -= 30.0
         for tok in BREAK_BEFORE_TOKENS:
-            if trimmed[cut:].startswith(tok):
+            if text[cut:].startswith(tok):
                 score += 9.0
-        if trimmed[cut - 1] in BREAK_AFTER_CHARS:
+        if text[cut - 1] in BREAK_AFTER_CHARS:
             score += 6.5
         if score > best_score:
             best_score = score
             best_cut = cut
-    return [trimmed[:best_cut].strip(), trimmed[best_cut:].strip()]
+    l1 = text[:best_cut].strip()
+    l2 = text[best_cut:].strip()
+    return [p for p in (l1, l2) if p]
+
+
+def _wrap_text_lines_balanced(
+    draw: Any,
+    text: str,
+    font: Any,
+    max_w: int,
+    *,
+    max_lines: int = 2,
+    prefer_single: bool = False,
+) -> tuple[list[str], bool]:
+    """Losslessly wrap text into 1..max_lines respecting word/quote boundaries and exact pixel width."""
+    clean = _normalize_cjk_spacing(text)
+    if not clean:
+        return [], True
+    w0, _h0, _b0 = _text_size(draw, clean, font)
+    if prefer_single and w0 <= max_w:
+        return [clean], True
+    if max_lines == 1:
+        return [clean], w0 <= max_w
+    if w0 <= max_w and len(clean) <= 10:
+        return [clean], True
+
+    # Try balanced 2-line split first (preserves visual hierarchy on 2-line cover titles).
+    two = split_chinese_two_lines_smart(clean)
+    if len(two) == 2 and all(_text_size(draw, ln, font)[0] <= max_w for ln in two):
+        return two, True
+    if w0 <= max_w:
+        return [clean], True
+
+    # Greedy boundary-aware wrapping up to `max_lines`.
+    lines: list[str] = []
+    remaining = clean
+    while remaining:
+        rw, _rh, _rb = _text_size(draw, remaining, font)
+        if rw <= max_w:
+            lines.append(remaining)
+            break
+        if len(lines) + 1 >= max_lines:
+            lines.append(remaining)
+            return lines, False
+        # Find widest fitting prefix.
+        hi = 0
+        for idx in range(1, len(remaining) + 1):
+            if _text_size(draw, remaining[:idx], font)[0] <= max_w:
+                hi = idx
+            else:
+                break
+        if hi <= 1:
+            return [remaining], False
+        # Prefer clean boundary near `hi`.
+        best_cut = hi
+        best_score = -1e9
+        min_cut = max(2, int(hi * 0.52))
+        for cut in range(hi, min_cut - 1, -1):
+            score = -(hi - cut) * 1.15
+            if _violates_word_or_quote_boundary(remaining, cut):
+                score -= 28.0
+            if remaining[cut - 1] in "，、：:；;！？!? ":
+                score += 10.0
+            elif remaining[cut - 1] in BREAK_AFTER_CHARS:
+                score += 4.5
+            for tok in BREAK_BEFORE_TOKENS:
+                if remaining[cut:].startswith(tok):
+                    score += 7.0
+            if score > best_score:
+                best_score = score
+                best_cut = cut
+        chunk = remaining[:best_cut].rstrip()
+        rest = remaining[best_cut:].lstrip()
+        if not chunk:
+            chunk = remaining[:hi]
+            rest = remaining[hi:]
+        lines.append(chunk)
+        remaining = rest
+    ok = len(lines) <= max_lines and all(_text_size(draw, ln, font)[0] <= max_w for ln in lines)
+    return lines, ok
+
+
+def wrap_subtitle_lossless(draw: Any, sub_raw: str, font: Any, max_w: int) -> list[str]:
+    """Wrap cover subtitle cleanly across lines without ever truncating or dropping characters."""
+    text = _normalize_cjk_spacing(sub_raw)
+    if not text:
+        return []
+    if _text_size(draw, text, font)[0] <= max_w:
+        return [text]
+    lines = [ln.strip() for ln in split_chinese_two_lines_smart(text) if ln.strip()]
+    conserved = "".join(lines[:2]).replace(" ", "") == text.replace(" ", "")
+    if lines and conserved and all(_text_size(draw, ln, font)[0] <= max_w for ln in lines[:2]):
+        return lines[:2]
+    out: list[str] = []
+    cur = ""
+    for ch in text:
+        cand = cur + ch
+        if cur and _text_size(draw, cand, font)[0] > max_w:
+            if ch in CLOSING_PUNCT:
+                out.append(cur + ch)
+                cur = ""
+            else:
+                out.append(cur.rstrip())
+                cur = ch.lstrip()
+        else:
+            cur = cand
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def _graceful_clause_ellipsis(draw: Any, text: str, font: Any, max_w: int, max_lines: int) -> list[str]:
+    """Last-resort clause-boundary condensing with balanced closing brackets + ellipsis (never mid-word/unclosed)."""
+    clean = _normalize_cjk_spacing(text)
+    if not clean:
+        return []
+    # Prefer cutting at natural clause separators from longest to shortest.
+    clause_breaks = [m.start() for m in re.finditer(r"[：:；;，,、。！？!?]", clean) if m.start() >= 4]
+    candidates: list[str] = []
+    for pos in reversed(clause_breaks):
+        prefix = clean[:pos].rstrip(_TRAILING_DANGLING_PUNCT)
+        if not prefix:
+            continue
+        cond = _close_unbalanced_brackets(prefix) + "…"
+        candidates.append(cond)
+    # Word-boundary fallback if no punctuation separator fits.
+    if not candidates:
+        for pos in range(len(clean) - 1, 3, -1):
+            if not _violates_word_or_quote_boundary(clean, pos):
+                prefix = clean[:pos].rstrip(_TRAILING_DANGLING_PUNCT)
+                if prefix:
+                    candidates.append(_close_unbalanced_brackets(prefix) + "…")
+    for cand in candidates:
+        lines, ok = _wrap_text_lines_balanced(
+            draw,
+            cand,
+            font,
+            max_w,
+            max_lines=max_lines,
+            prefer_single=(max_lines == 1),
+        )
+        if ok and lines:
+            return lines
+    # Absolute safety trim with guaranteed balanced quotes and fitting width.
+    for pos in range(len(clean) - 1, 2, -1):
+        cand = _close_unbalanced_brackets(clean[:pos].rstrip(_TRAILING_DANGLING_PUNCT)) + "…"
+        if _text_size(draw, cand, font)[0] <= max_w:
+            return [cand]
+    return ["…"]
+
+
+def _prepare_headline_and_subtitle(
+    *,
+    xhs_title: str,
+    full_title: str,
+    subtitle_text: str,
+    episode_id: str,
+) -> tuple[str, str]:
+    """Resolve non-truncated headline & complementary subtitle without dangling colons or duplicates."""
+    raw_xhs = _normalize_cjk_spacing(re.sub(r"^\d{1,2}[_\-\s·：:]+", "", str(xhs_title or "")))
+    raw_full = _normalize_cjk_spacing(re.sub(r"^\d{1,2}[_\-\s·：:]+", "", str(full_title or "")))
+    raw_sub = _normalize_cjk_spacing(str(subtitle_text or ""))
+
+    hook = (raw_xhs or raw_full or episode_id or "核心拆解").strip("。.,，；;：:！! ")
+    if not hook:
+        hook = "核心拆解"
+
+    sub = raw_sub
+    if not sub and raw_full and raw_full != hook:
+        sub = raw_full
+
+    # If the headline itself is long and contains a colon separator, split cleanly into main + subtitle
+    # instead of slicing mid-phrase (preserves short series prefixes like `差旅脱口秀04：五星酒店曾摆金痰盂`).
+    m_colon = re.search(r"[：:]", hook)
+    if m_colon is not None and len(hook) > 18:
+        left = hook[: m_colon.start()].strip(_TRAILING_DANGLING_PUNCT)
+        right = hook[m_colon.end() :].strip(_TRAILING_DANGLING_PUNCT)
+        if left and right and len(left) >= 6:
+            hook = left
+            if not sub or sub == raw_xhs or sub == raw_full:
+                sub = right
+
+    # Strip trailing dangling punctuation (never strip closing brackets/quotes/question/exclamation marks).
+    hook = hook.rstrip("，、：:；;,·- ").strip()
+    if not hook:
+        hook = "核心拆解"
+
+    # Deduplicate subtitle if identical to headline or repeating the exact headline prefix.
+    sub_norm = sub.rstrip("，、：:；;,·- 。").strip()
+    if not sub_norm or sub_norm == hook:
+        if raw_full and raw_full != hook:
+            sub_norm = raw_full.rstrip("，、：:；;,·- 。").strip()
+        else:
+            sub_norm = ""
+    if sub_norm.startswith(hook):
+        tail = sub_norm[len(hook) :].lstrip("，、：:；;,·- ｜|").strip()
+        sub_norm = tail if len(tail) >= 4 else ""
+    elif "：" in sub_norm and sub_norm.split("：", 1)[0].strip() in hook:
+        tail = sub_norm.split("：", 1)[1].strip()
+        if len(tail) >= 4:
+            sub_norm = tail
+    if sub_norm == hook:
+        sub_norm = ""
+    # Drop unbalanced quotes only if somehow corrupted upstream by closing cleanly.
+    if _unbalanced_brackets(hook):
+        hook = _close_unbalanced_brackets(hook)
+    if sub_norm and _unbalanced_brackets(sub_norm):
+        sub_norm = _close_unbalanced_brackets(sub_norm)
+    return hook, sub_norm
 
 
 def prepare_diecut_sticker(img_path: Path, max_box: int) -> Any:
@@ -534,6 +777,142 @@ def audit_cover_visual_uniqueness(
     }
 
 
+def _draw_archival_grid(
+    draw: Any,
+    box: tuple[int, int, int, int],
+    line_rgba: tuple[int, int, int, int],
+    *,
+    step: int = 48,
+) -> None:
+    x0, y0, x1, y1 = box
+    for x in range(x0 + step, x1, step):
+        draw.line([(x, y0 + 2), (x, y1 - 2)], fill=line_rgba, width=1)
+    for y in range(y0 + step, y1, step):
+        draw.line([(x0 + 2, y), (x1 - 2, y)], fill=line_rgba, width=1)
+
+
+def _draw_corner_brackets(
+    draw: Any,
+    box: tuple[int, int, int, int],
+    color_rgba: tuple[int, int, int, int],
+    *,
+    arm: int = 26,
+    width: int = 3,
+) -> None:
+    x0, y0, x1, y1 = box
+    for cx, cy, dx, dy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
+        draw.line([(cx, cy), (cx + dx * arm, cy)], fill=color_rgba, width=width)
+        draw.line([(cx, cy), (cx, cy + dy * arm)], fill=color_rgba, width=width)
+
+
+def _box_intersects(a: tuple[int, int, int, int], b: tuple[int, int, int, int], pad: int = 0) -> bool:
+    return not (
+        a[2] + pad <= b[0]
+        or b[2] + pad <= a[0]
+        or a[3] + pad <= b[1]
+        or b[3] + pad <= a[1]
+    )
+
+
+def _fit_sticker_to_zone(st: Any, zone_w: int, zone_h: int) -> Any:
+    """Scale diecut sticker down if its full canvas exceeds the display zone bounds."""
+    if st.width <= zone_w and st.height <= zone_h:
+        return st
+    ratio = min(zone_w / max(st.width, 1), zone_h / max(st.height, 1))
+    nw = max(1, int(st.width * ratio))
+    nh = max(1, int(st.height * ratio))
+    return st.resize((nw, nh), Image.Resampling.LANCZOS)
+
+
+def _visible_sticker_bbox_on_canvas(st: Any, x: int, y: int) -> tuple[int, int, int, int]:
+    """Compute alpha-tight bbox on the full cover canvas (excluding transparent 52px shadow padding)."""
+    ab = st.getchannel("A").point(lambda a: 255 if a > 24 else 0).getbbox()
+    if not ab:
+        return (x, y, x + st.width, y + st.height)
+    return (x + ab[0], y + ab[1], x + ab[2], y + ab[3])
+
+
+def _verify_layout_bounds(
+    *,
+    text_safe_zone: tuple[int, int, int, int],
+    pill_box: tuple[int, int, int, int],
+    head_boxes: list[tuple[int, int, int, int]],
+    sub_boxes: list[tuple[int, int, int, int]],
+    sig_box: tuple[int, int, int, int],
+    sticker_boxes: list[tuple[int, int, int, int]],
+    divider_coord: tuple[str, int] | None,
+    rendered_lines: list[str],
+    is_horizontal: bool,
+) -> dict[str, Any]:
+    issues: list[str] = []
+    sx0, sy0, sx1, sy1 = text_safe_zone
+
+    named_boxes: list[tuple[str, tuple[int, int, int, int]]] = [
+        ("pill", pill_box),
+        *[("head", b) for b in head_boxes],
+        *[("sub", b) for b in sub_boxes],
+        ("sig", sig_box),
+    ]
+    for name, b in named_boxes:
+        if b[0] < sx0 - 2 or b[1] < sy0 - 2 or b[2] > sx1 + 2 or b[3] > sy1 + 2:
+            issues.append(f"{name}_out_of_safe_zone:{b}_vs_{text_safe_zone}")
+        if divider_coord is not None:
+            axis, pos = divider_coord
+            if axis == "x":
+                # Keep at least 14px clearance from vertical divider.
+                if (b[2] <= pos + 14 and b[2] > pos - 14) or (b[0] >= pos - 14 and b[0] < pos + 14) or (b[0] < pos < b[2]):
+                    issues.append(f"{name}_too_close_to_vdivider:{b}_x={pos}")
+            elif axis == "y":
+                if (b[3] <= pos + 14 and b[3] > pos - 14) or (b[1] >= pos - 14 and b[1] < pos + 14) or (b[1] < pos < b[3]):
+                    issues.append(f"{name}_too_close_to_hdivider:{b}_y={pos}")
+
+    # Pairwise text overlap checks (pill vs head, head vs sub, sub vs sig, pill vs sig).
+    if _box_intersects(pill_box, sig_box, pad=12 if is_horizontal else 6):
+        issues.append(f"pill_overlaps_sig:{pill_box}_vs_{sig_box}")
+    for hb in head_boxes:
+        if _box_intersects(pill_box, hb, pad=4):
+            issues.append(f"pill_overlaps_head:{pill_box}_vs_{hb}")
+        if _box_intersects(hb, sig_box, pad=6):
+            issues.append(f"head_overlaps_sig:{hb}_vs_{sig_box}")
+    for sb in sub_boxes:
+        if _box_intersects(sb, sig_box, pad=6):
+            issues.append(f"sub_overlaps_sig:{sb}_vs_{sig_box}")
+        for hb in head_boxes:
+            if _box_intersects(hb, sb, pad=2):
+                issues.append(f"head_overlaps_sub:{hb}_vs_{sb}")
+
+    # Text must never collide with sticker visible opaque regions.
+    for st_b in sticker_boxes:
+        for name, tb in named_boxes:
+            if _box_intersects(tb, st_b, pad=4):
+                issues.append(f"{name}_overlaps_sticker:{tb}_vs_{st_b}")
+
+    # Quote balance and dangling punctuation check across rendered text.
+    for ln in rendered_lines:
+        clean_ln = ln.strip()
+        if not clean_ln:
+            continue
+        if clean_ln.endswith(("：", ":", "，", ",")):
+            issues.append(f"dangling_punct:{clean_ln}")
+    joined_head = "".join(rendered_lines[1 : 1 + len(head_boxes)])
+    joined_sub = "".join(rendered_lines[1 + len(head_boxes) : 1 + len(head_boxes) + len(sub_boxes)])
+    if _unbalanced_brackets(joined_head):
+        issues.append(f"unbalanced_head_brackets:{joined_head}")
+    if _unbalanced_brackets(joined_sub):
+        issues.append(f"unbalanced_sub_brackets:{joined_sub}")
+
+    return {
+        "ok": len(issues) == 0,
+        "issues": issues,
+        "text_safe_zone": list(text_safe_zone),
+        "pill_box": list(pill_box),
+        "head_boxes": [list(b) for b in head_boxes],
+        "sub_boxes": [list(b) for b in sub_boxes],
+        "sig_box": list(sig_box),
+        "sticker_boxes": [list(b) for b in sticker_boxes],
+    }
+
+
 def _render_cover_canvas(
     *,
     layout_mode: int,
@@ -545,7 +924,7 @@ def _render_cover_canvas(
     sub_clean: str,
     valid_cutouts: list[Path],
     sticker_cache: dict[tuple[str, int], Any] | None = None,
-) -> tuple[Any, list[str], list[str], str]:
+) -> tuple[Any, list[str], list[str], str, dict[str, Any]]:
     W, H = COVER_WIDTH, COVER_HEIGHT
     bg_hex, card_hex, acc_hex, fg_hex, sub_hex, pill_bg_hex, pill_fg_hex, is_dark = palette
     lm = layout_mode % 6
@@ -561,162 +940,330 @@ def _render_cover_canvas(
             sticker_cache[key] = st
         return st
 
-    # Six structurally orthogonal compositions to prevent template-hash clustering
-    use_corner_brackets = lm in (0, 1)
-    pill_y = 196
-    sig_xy = (112, H - 132)
-    head_max_lines = 2
-    ill_scale = 486
-    sec_scale = 268
-    is_horizontal_split = lm in (3, 5)
+    # Contrasting museum showcase deck colors for framed exhibit plates (lm=2,3,4,5).
+    showcase_bg_hex = "#F5EFE3" if is_dark else "#1C2F39"
+    showcase_grid_rgba = (118, 98, 72, 26) if is_dark else (232, 210, 165, 24)
+    showcase_halo_rgba = _hex_rgba(acc_hex, 54 if is_dark else 42)
+    showcase_ring_rgba = _hex_rgba(acc_hex, 152)
+
+    is_horizontal = lm in (3, 5)
+    divider_coord: tuple[str, int] | None = None
 
     if lm == 0:
-        draw.rounded_rectangle((52, 52, W - 52, H - 52), radius=34, fill=_hex_rgba(card_hex, 152), outline=_hex_rgba(acc_hex, 100), width=2)
-        draw.ellipse((800, 212, 1344, 756), fill=_hex_rgba(bg_hex, 218), outline=_hex_rgba(acc_hex, 150), width=3)
-        draw.ellipse((830, 242, 1314, 726), outline=_hex_rgba(acc_hex, 70), width=2)
-        text_x, max_text_w, hero_cx, hero_cy = 112, 640, 1072, 496
-        ill_min_x, ill_max_x = 790, W - 64
-        sig_xy = (112, H - 132)
+        # 0: Classic Framed Museum Medallion (right circular ring + left editorial column)
+        draw.rounded_rectangle((48, 48, W - 48, H - 48), radius=34, fill=_hex_rgba(card_hex, 168), outline=_hex_rgba(acc_hex, 128), width=2)
+        draw.rounded_rectangle((62, 62, W - 62, H - 62), radius=26, outline=_hex_rgba(acc_hex, 54), width=1)
+        _draw_corner_brackets(draw, (82, 82, W - 82, H - 82), _hex_rgba(acc_hex, 172))
+        draw.ellipse((812, 218, 1344, 750), fill=_hex_rgba(bg_hex, 224), outline=_hex_rgba(acc_hex, 165), width=3)
+        draw.ellipse((840, 246, 1316, 722), outline=_hex_rgba(acc_hex, 82), width=2)
+        text_safe_zone = (100, 96, 760, H - 96)
+        text_x, max_text_w = 112, 632
+        pill_y = 186
+        sig_xy = (112, H - 134)
+        ill_box = (786, 98, W - 76, H - 98)
+        hero_cx, hero_cy = 1078, 492
+        ill_scale, sec_scale = 452, 240
+        divider_coord = ("x", 780)
+        head_serif = True
     elif lm == 1:
-        draw.rounded_rectangle((52, 52, W - 52, H - 52), radius=34, fill=_hex_rgba(card_hex, 156), outline=_hex_rgba(acc_hex, 100), width=2)
-        draw.rounded_rectangle((92, 148, 612, 932), radius=240, fill=_hex_rgba(bg_hex, 226), outline=_hex_rgba(acc_hex, 158), width=3)
-        text_x, max_text_w, hero_cx, hero_cy = 672, 656, 352, 540
-        ill_min_x, ill_max_x = 76, 628
-        sig_xy = (672, H - 132)
+        # 1: Arched Alcove Showcase (left tall museum arch + right editorial column)
+        draw.rounded_rectangle((48, 48, W - 48, H - 48), radius=34, fill=_hex_rgba(card_hex, 172), outline=_hex_rgba(acc_hex, 128), width=2)
+        draw.rounded_rectangle((62, 62, W - 62, H - 62), radius=26, outline=_hex_rgba(acc_hex, 54), width=1)
+        _draw_corner_brackets(draw, (82, 82, W - 82, H - 82), _hex_rgba(acc_hex, 172))
+        draw.rounded_rectangle((96, 128, 608, 952), radius=248, fill=_hex_rgba(bg_hex, 232), outline=_hex_rgba(acc_hex, 165), width=3)
+        draw.rounded_rectangle((114, 146, 590, 934), radius=232, outline=_hex_rgba(acc_hex, 76), width=1)
+        text_safe_zone = (654, 96, W - 98, H - 96)
+        text_x, max_text_w = 672, 652
+        pill_y = 186
+        sig_xy = (672, H - 134)
+        ill_box = (82, 108, 626, H - 108)
+        hero_cx, hero_cy = 352, 540
+        ill_scale, sec_scale = 446, 238
+        divider_coord = ("x", 640)
+        head_serif = False
     elif lm == 2:
-        # Full-bleed 50/50 vertical dual-tone split (no outer rounded border, no corner L-brackets)
-        draw.rectangle((0, 0, 740, H), fill=_hex_rgba(pill_bg_hex if not is_dark else card_hex, 255))
-        draw.rectangle((740, 0, W, H), fill=_hex_rgba(bg_hex if not is_dark else "#F4EFE4", 255))
-        draw.rectangle((734, 0, 746, H), fill=_hex_rgba(acc_hex, 255))
-        text_x, max_text_w, hero_cx, hero_cy = 84, 592, 1090, 540
-        ill_min_x, ill_max_x = 770, W - 40
-        pill_y = 164
-        sig_xy = (84, H - 110)
-        if not is_dark:
-            fg_hex, sub_hex, pill_bg_hex, pill_fg_hex, is_dark = "#FFFDF8", "#E6D9CE", "#FFF6E6", "#1C2A2B", True
+        # 2: Right Framed Archival Grid Cabinet (v4 high-craft grid plate, high-contrast split)
+        draw.rounded_rectangle((48, 48, W - 48, H - 48), radius=32, fill=_hex_rgba(bg_hex, 255), outline=_hex_rgba(acc_hex, 148), width=2)
+        _draw_corner_brackets(draw, (80, 80, W - 80, H - 80), _hex_rgba(acc_hex, 178))
+        cab = (792, 76, W - 76, H - 76)
+        draw.rounded_rectangle(cab, radius=24, fill=_hex_rgba(showcase_bg_hex, 255), outline=_hex_rgba(acc_hex, 196), width=3)
+        _draw_archival_grid(draw, cab, showcase_grid_rgba, step=48)
+        draw.rounded_rectangle((cab[0] + 14, cab[1] + 14, cab[2] - 14, cab[3] - 14), radius=18, outline=showcase_ring_rgba, width=1)
+        draw.ellipse((cab[0] + 64, 240, cab[2] - 64, 816), fill=showcase_halo_rgba, outline=_hex_rgba(acc_hex, 112), width=2)
+        text_safe_zone = (98, 96, 762, H - 96)
+        text_x, max_text_w = 110, 636
+        pill_y = 186
+        sig_xy = (110, H - 134)
+        ill_box = (cab[0] + 14, cab[1] + 16, cab[2] - 14, cab[3] - 16)
+        hero_cx, hero_cy = (cab[0] + cab[2]) // 2, H // 2
+        ill_scale, sec_scale = 446, 236
+        divider_coord = ("x", cab[0])
+        head_serif = True
     elif lm == 3:
-        # Top headline header band + bottom large centered hero illustration on contrasting deck
-        draw.rectangle((0, 0, W, 446), fill=_hex_rgba(bg_hex, 255))
-        draw.rectangle((0, 446, W, H), fill=_hex_rgba("#F5EFE2" if is_dark else "#1C2D36", 255))
-        draw.rectangle((0, 440, W, 454), fill=_hex_rgba(acc_hex, 255))
-        text_x, max_text_w, hero_cx, hero_cy = 104, W - 208, W // 2, 748
-        ill_min_x, ill_max_x = 180, W - 180
-        pill_y = 68
-        ill_scale = 450
-        sec_scale = 250
-        sig_xy = (W - 430, 82)
+        # 3: Upper Curated Plaque + Lower Panoramic Museum Plinth (framed double-rule)
+        draw.rounded_rectangle((44, 44, W - 44, H - 44), radius=28, fill=_hex_rgba(bg_hex, 255), outline=_hex_rgba(acc_hex, 150), width=2)
+        draw.rectangle((46, 464, W - 46, H - 46), fill=_hex_rgba(showcase_bg_hex, 255))
+        draw.rectangle((46, 456, W - 46, 468), fill=_hex_rgba(acc_hex, 240))
+        draw.line([(68, 444), (W - 68, 444)], fill=_hex_rgba(acc_hex, 112), width=1)
+        _draw_archival_grid(draw, (48, 470, W - 48, H - 48), showcase_grid_rgba, step=52)
+        draw.rounded_rectangle((44, 44, W - 44, H - 44), radius=28, outline=_hex_rgba(acc_hex, 165), width=3)
+        draw.rounded_rectangle((62, 486, W - 62, H - 62), radius=20, outline=showcase_ring_rgba, width=1)
+        draw.ellipse((W // 2 - 360, 500, W // 2 + 360, H - 76), fill=showcase_halo_rgba, outline=_hex_rgba(acc_hex, 108), width=2)
+        _draw_corner_brackets(draw, (74, 72, W - 74, 424), _hex_rgba(acc_hex, 148), arm=20, width=2)
+        text_safe_zone = (88, 66, W - 88, 440)
+        text_x, max_text_w = 104, W - 208
+        pill_y = 88
+        sig_xy = (W - 104, 96)
+        ill_box = (92, 492, W - 92, H - 68)
+        hero_cx, hero_cy = W // 2, 742
+        ill_scale, sec_scale = 392, 232
+        divider_coord = ("y", 456)
+        head_serif = True
     elif lm == 4:
-        # Editorial magazine card: bold left vertical stripe + asymmetric right-bleed hero
-        draw.rectangle((0, 0, W, H), fill=_hex_rgba(card_hex, 255))
-        draw.rectangle((0, 0, 44, H), fill=_hex_rgba(acc_hex, 255))
-        draw.polygon([(830, 0), (W, 0), (W, H), (690, H)], fill=_hex_rgba(pill_bg_hex if not is_dark else bg_hex, 255))
-        draw.line([(830, 0), (690, H)], fill=_hex_rgba(acc_hex, 210), width=6)
-        text_x, max_text_w, hero_cx, hero_cy = 98, 598, 1082, 540
-        ill_min_x, ill_max_x = 740, W - 28
-        pill_y = 148
-        sig_xy = (98, H - 104)
+        # 4: Left Framed Archival Grid Cabinet + Right典藏 Editorial Column (zero slanted polygon)
+        draw.rounded_rectangle((48, 48, W - 48, H - 48), radius=32, fill=_hex_rgba(card_hex, 255), outline=_hex_rgba(acc_hex, 148), width=2)
+        cab = (76, 76, 636, H - 76)
+        draw.rounded_rectangle(cab, radius=24, fill=_hex_rgba(showcase_bg_hex, 255), outline=_hex_rgba(acc_hex, 198), width=3)
+        _draw_archival_grid(draw, cab, showcase_grid_rgba, step=48)
+        draw.rounded_rectangle((cab[0] + 14, cab[1] + 14, cab[2] - 14, cab[3] - 14), radius=18, outline=showcase_ring_rgba, width=1)
+        draw.ellipse((cab[0] + 46, 260, cab[2] - 46, 796), fill=showcase_halo_rgba, outline=_hex_rgba(acc_hex, 118), width=2)
+        draw.rectangle((650, 76, 658, H - 76), fill=_hex_rgba(acc_hex, 224))
+        _draw_corner_brackets(draw, (80, 80, W - 80, H - 80), _hex_rgba(acc_hex, 172))
+        text_safe_zone = (684, 96, W - 96, H - 96)
+        text_x, max_text_w = 702, W - 814
+        pill_y = 186
+        sig_xy = (702, H - 134)
+        ill_box = (cab[0] + 14, cab[1] + 16, cab[2] - 14, cab[3] - 16)
+        hero_cx, hero_cy = (cab[0] + cab[2]) // 2, H // 2
+        ill_scale, sec_scale = 432, 226
+        divider_coord = ("x", 658)
+        head_serif = False
     else:
-        # Top full-width visual showcase + bottom high-contrast title footer bar
-        draw.rectangle((0, 0, W, 628), fill=_hex_rgba("#F6F0E4" if is_dark else "#1A2E38", 255))
-        draw.rectangle((0, 628, W, H), fill=_hex_rgba(bg_hex, 255))
-        draw.rectangle((0, 622, W, 636), fill=_hex_rgba(acc_hex, 255))
-        text_x, max_text_w, hero_cx, hero_cy = 104, W - 208, W // 2, 326
-        ill_min_x, ill_max_x = 200, W - 200
+        # 5: Upper Panoramic Exhibit Vitrine + Lower Curated Plaque (framed double-rule)
+        draw.rounded_rectangle((44, 44, W - 44, H - 44), radius=28, fill=_hex_rgba(bg_hex, 255), outline=_hex_rgba(acc_hex, 150), width=2)
+        draw.rectangle((46, 46, W - 46, 608), fill=_hex_rgba(showcase_bg_hex, 255))
+        _draw_archival_grid(draw, (48, 48, W - 48, 604), showcase_grid_rgba, step=52)
+        draw.rectangle((46, 604, W - 46, 616), fill=_hex_rgba(acc_hex, 240))
+        draw.line([(68, 628), (W - 68, 628)], fill=_hex_rgba(acc_hex, 112), width=1)
+        draw.rounded_rectangle((44, 44, W - 44, H - 44), radius=28, outline=_hex_rgba(acc_hex, 165), width=3)
+        draw.rounded_rectangle((62, 62, W - 62, 586), radius=20, outline=showcase_ring_rgba, width=1)
+        draw.ellipse((W // 2 - 360, 82, W // 2 + 360, 566), fill=showcase_halo_rgba, outline=_hex_rgba(acc_hex, 108), width=2)
+        _draw_corner_brackets(draw, (74, 646, W - 74, H - 72), _hex_rgba(acc_hex, 148), arm=20, width=2)
+        text_safe_zone = (88, 636, W - 88, H - 64)
+        text_x, max_text_w = 104, W - 208
         pill_y = 668
-        ill_scale = 440
-        sec_scale = 250
-        sig_xy = (W - 430, H - 82)
+        sig_xy = (W - 104, H - 114)
+        ill_box = (92, 68, W - 92, 580)
+        hero_cx, hero_cy = W // 2, 326
+        ill_scale, sec_scale = 388, 228
+        divider_coord = ("y", 616)
+        head_serif = False
 
-    if use_corner_brackets:
-        for cx, cy, dx, dy in ((82, 82, 1, 1), (W - 82, 82, -1, 1), (82, H - 82, 1, -1), (W - 82, H - 82, -1, -1)):
-            draw.line([(cx, cy), (cx + dx * 28, cy)], fill=_hex_rgba(acc_hex, 155), width=3)
-            draw.line([(cx, cy), (cx, cy + dy * 28)], fill=_hex_rgba(acc_hex, 155), width=3)
-
+    # Place diecut stickers strictly inside `ill_box` (zero overlap with text zone or outer frame).
+    ix0, iy0, ix1, iy1 = ill_box
+    zone_w = max(80, ix1 - ix0)
+    zone_h = max(80, iy1 - iy0)
+    sticker_boxes: list[tuple[int, int, int, int]] = []
     if valid_cutouts:
         if len(valid_cutouts) >= 2:
-            sec = _get_sticker(valid_cutouts[1], sec_scale).rotate(8 if lm % 2 == 0 else -8, expand=True, resample=Image.Resampling.BICUBIC)
-            if is_horizontal_split:
-                sx = max(ill_min_x, min(ill_max_x - sec.width, hero_cx + 250 - sec.width // 2))
-                sy = max(48 if lm == 5 else 470, min(H - sec.height - 32, hero_cy - 36 - sec.height // 2))
+            sec_raw = _get_sticker(valid_cutouts[1], sec_scale).rotate(
+                8 if lm % 2 == 0 else -8,
+                expand=True,
+                resample=Image.Resampling.BICUBIC,
+            )
+            sec = _fit_sticker_to_zone(sec_raw, min(zone_w, int(sec_scale * 1.45)), min(zone_h, int(sec_scale * 1.45)))
+            if is_horizontal:
+                sx = max(ix0, min(ix1 - sec.width, hero_cx + 265 - sec.width // 2))
+                sy = max(iy0, min(iy1 - sec.height, hero_cy - 18 - sec.height // 2))
             else:
-                sx = max(ill_min_x, min(ill_max_x - sec.width, hero_cx + (126 if lm != 1 else -122) - sec.width // 2))
-                sy = max(72, hero_cy - 176 - sec.height // 2)
+                off_x = -126 if lm in (1, 4) else 128
+                sx = max(ix0, min(ix1 - sec.width, hero_cx + off_x - sec.width // 2))
+                sy = max(iy0, min(iy1 - sec.height, hero_cy - 140 - sec.height // 2))
             base.alpha_composite(sec, (sx, sy))
-        main_st = _get_sticker(valid_cutouts[0], ill_scale)
-        mx = max(ill_min_x, min(ill_max_x - main_st.width, hero_cx - main_st.width // 2))
-        if lm == 3:
-            my = max(468, min(H - main_st.height - 30, hero_cy - main_st.height // 2))
-        elif lm == 5:
-            my = max(36, min(604 - main_st.height, hero_cy - main_st.height // 2))
+            sticker_boxes.append(_visible_sticker_bbox_on_canvas(sec, sx, sy))
+        main_raw = _get_sticker(valid_cutouts[0], ill_scale)
+        main_st = _fit_sticker_to_zone(main_raw, zone_w, zone_h)
+        if is_horizontal and len(valid_cutouts) >= 2:
+            mx = max(ix0, min(ix1 - main_st.width, hero_cx - 86 - main_st.width // 2))
         else:
-            my = max(72, min(H - main_st.height - 72, hero_cy - main_st.height // 2 + 8))
+            mx = max(ix0, min(ix1 - main_st.width, hero_cx - main_st.width // 2))
+        my = max(iy0, min(iy1 - main_st.height, hero_cy - main_st.height // 2))
         base.alpha_composite(main_st, (mx, my))
-    else:
-        if lm == 2:
-            draw.polygon([(hero_cx, hero_cy - 180), (hero_cx + 170, hero_cy + 140), (hero_cx - 170, hero_cy + 140)], fill=_hex_rgba(acc_hex, 210), outline=_hex_rgba(fg_hex, 180), width=4)
-        elif lm == 3:
-            draw.rounded_rectangle((hero_cx - 260, hero_cy - 140, hero_cx + 260, hero_cy + 140), radius=36, fill=_hex_rgba(acc_hex, 224))
-            draw.ellipse((hero_cx - 110, hero_cy - 110, hero_cx + 110, hero_cy + 110), fill=_hex_rgba(bg_hex, 240))
-        elif lm == 4:
-            draw.rectangle((hero_cx - 140, hero_cy - 180, hero_cx + 140, hero_cy + 180), fill=_hex_rgba(acc_hex, 220), outline=_hex_rgba(card_hex, 220), width=6)
-        elif lm == 5:
-            draw.ellipse((hero_cx - 190, hero_cy - 190, hero_cx + 190, hero_cy + 190), fill=_hex_rgba(pill_bg_hex, 232))
-            draw.rounded_rectangle((hero_cx - 280, hero_cy - 60, hero_cx + 280, hero_cy + 60), radius=24, fill=_hex_rgba(acc_hex, 228))
-        else:
-            draw.ellipse((hero_cx - 170, hero_cy - 170, hero_cx + 170, hero_cy + 170), fill=_hex_rgba(acc_hex, 44), outline=_hex_rgba(acc_hex, 196), width=4)
-            draw.rounded_rectangle((hero_cx - 112, hero_cy - 132, hero_cx + 112, hero_cy + 132), radius=24, fill=_hex_rgba(pill_bg_hex, 232), outline=(250, 244, 232, 245), width=5)
+        sticker_boxes.append(_visible_sticker_bbox_on_canvas(main_st, mx, my))
 
     draw = ImageDraw.Draw(base, "RGBA")
-    pill_text = f"{s_short} · {ep_badge}"
-    f_pill = _load_font(28 if is_horizontal_split else 30, serif=False)
-    pb = draw.textbbox((0, 0), pill_text, font=f_pill)
-    pw, ph = pb[2] - pb[0] + 44, pb[3] - pb[1] + 20
-    draw.rounded_rectangle((text_x, pill_y, text_x + pw, pill_y + ph), radius=14, fill=_hex_rgba(pill_bg_hex, 255))
-    draw.text((text_x + 22, pill_y + 10 - pb[1]), pill_text, font=f_pill, fill=_hex_rgba(pill_fg_hex, 255))
+    sx0, sy0, sx1, sy1 = text_safe_zone
 
-    h_lines = [hook_raw] if is_horizontal_split and len(hook_raw) <= 18 else split_chinese_two_lines_smart(hook_raw)
-    if len(h_lines) > head_max_lines:
-        h_lines = h_lines[:head_max_lines]
+    # 1. Measure & render signature first so horizontal layouts can reserve pill width cleanly.
+    f_sig_sz = 24 if is_horizontal else 26
+    f_sig = _load_font(f_sig_sz, serif=False, weight="medium")
+    sig_w, sig_h, sig_bb = _text_size(draw, sig, f_sig)
+    while f_sig_sz > 18 and sig_w > (max_text_w if not is_horizontal else 520):
+        f_sig_sz -= 2
+        f_sig = _load_font(f_sig_sz, serif=False, weight="medium")
+        sig_w, sig_h, sig_bb = _text_size(draw, sig, f_sig)
+    sig_fill = _hex_rgba(acc_hex if is_dark else sub_hex, 234)
+    if is_horizontal:
+        sig_x = sig_xy[0] - sig_w
+        sig_y = sig_xy[1]
+    else:
+        sig_x = sig_xy[0]
+        sig_y = sig_xy[1]
+    draw.text((sig_x - sig_bb[0], sig_y - sig_bb[1]), sig, font=f_sig, fill=sig_fill)
+    sig_box = (sig_x, sig_y, sig_x + sig_w, sig_y + sig_h)
 
-    h_font_size = 70 if is_horizontal_split else 78
-    f_head = _load_font(h_font_size, serif=lm in (0, 2, 4))
-    while h_font_size > 42:
-        f_head = _load_font(h_font_size, serif=lm in (0, 2, 4))
-        widest = max((draw.textbbox((0, 0), ln, font=f_head)[2] - draw.textbbox((0, 0), ln, font=f_head)[0]) for ln in h_lines)
-        if widest <= max_text_w:
+    # 2. Render top pill with guaranteed non-collision against signature & safe zone.
+    pill_max_w = (sig_x - 36 - text_x) if (is_horizontal and lm == 3) else max_text_w
+    pill_s_short = s_short
+    pill_text = f"{pill_s_short} · {ep_badge}"
+    pill_sz = 28 if is_horizontal else 29
+    f_pill = _load_font(pill_sz, serif=False, weight="bold")
+    pw_txt, ph_txt, pb = _text_size(draw, pill_text, f_pill)
+    pad_x, pad_y = 22, 10
+    while (pw_txt + pad_x * 2) > pill_max_w and pill_sz > 20:
+        pill_sz -= 2
+        f_pill = _load_font(pill_sz, serif=False, weight="bold")
+        pw_txt, ph_txt, pb = _text_size(draw, pill_text, f_pill)
+    if (pw_txt + pad_x * 2) > pill_max_w:
+        while pill_s_short and (pw_txt + pad_x * 2) > pill_max_w:
+            pill_s_short = pill_s_short[:-1].rstrip("与、及和的 ")
+            pill_text = f"{pill_s_short}… · {ep_badge}" if pill_s_short else ep_badge
+            pw_txt, ph_txt, pb = _text_size(draw, pill_text, f_pill)
+    pw, ph = pw_txt + pad_x * 2, ph_txt + pad_y * 2
+    pill_box = (text_x, pill_y, text_x + pw, pill_y + ph)
+    draw.rounded_rectangle(pill_box, radius=14, fill=_hex_rgba(pill_bg_hex, 255))
+    draw.text((text_x + pad_x - pb[0], pill_y + pad_y - pb[1]), pill_text, font=f_pill, fill=_hex_rgba(pill_fg_hex, 255))
+
+    # 3. Compute exact vertical budget between pill and bottom boundary (signature or plaque edge).
+    head_start_y = pill_y + ph + (26 if is_horizontal else 38)
+    bottom_limit_y = (sy1 - 14) if lm == 3 else (sig_y - 26)
+    avail_h = max(140, bottom_limit_y - head_start_y)
+
+    # 4. Fit headline + accent bar + subtitle inside `(max_text_w, avail_h)` with zero overflow/truncation.
+    has_sub = bool(sub_clean and sub_clean != hook_raw)
+    max_head_lines = 2 if is_horizontal else (3 if len(hook_raw) > 22 else 2)
+    max_sub_lines = 1 if is_horizontal else 2
+
+    best_layout: tuple[Any, list[str], int, Any, list[str], int] | None = None
+    head_start_sz = 64 if is_horizontal else 74
+    sub_start_sz = 28 if is_horizontal else 31
+
+    for h_sz in range(head_start_sz, 31, -3):
+        f_head = _load_font(h_sz, serif=head_serif, weight="bold")
+        h_lines, h_ok = _wrap_text_lines_balanced(
+            draw,
+            hook_raw,
+            f_head,
+            max_text_w,
+            max_lines=max_head_lines,
+            prefer_single=(is_horizontal and len(hook_raw) <= 20),
+        )
+        if not h_ok:
+            continue
+        h_step = int(h_sz * (1.26 if is_horizontal else 1.32))
+        h_total = len(h_lines) * h_step
+        accent_gap = (22 if is_horizontal else 48) if has_sub else 0
+        if not has_sub:
+            if h_total <= avail_h:
+                best_layout = (f_head, h_lines, h_sz, None, [], 0)
+                break
+            continue
+        for s_sz in range(sub_start_sz, 21, -2):
+            f_sub = _load_font(s_sz, serif=False, weight="medium")
+            s_lines, s_ok = _wrap_text_lines_balanced(
+                draw,
+                sub_clean,
+                f_sub,
+                max_text_w,
+                max_lines=max_sub_lines,
+                prefer_single=is_horizontal,
+            )
+            if not s_ok:
+                continue
+            s_step = int(s_sz * 1.44)
+            s_total = len(s_lines) * s_step
+            if h_total + accent_gap + s_total <= avail_h:
+                best_layout = (f_head, h_lines, h_sz, f_sub, s_lines, s_sz)
+                break
+        if best_layout is not None:
             break
-        h_font_size -= 3
 
-    cur_y = pill_y + ph + (28 if is_horizontal_split else 44)
+    # If subtitle alone was extraordinarily long, shrink subtitle via natural clause condensing while keeping full headline.
+    if best_layout is None:
+        for h_sz in range(54 if is_horizontal else 60, 29, -3):
+            f_head = _load_font(h_sz, serif=head_serif, weight="bold")
+            h_lines, h_ok = _wrap_text_lines_balanced(
+                draw,
+                hook_raw,
+                f_head,
+                max_text_w,
+                max_lines=max_head_lines if not is_horizontal else 2,
+                prefer_single=(is_horizontal and len(hook_raw) <= 20),
+            )
+            if not h_ok:
+                continue
+            h_step = int(h_sz * (1.24 if is_horizontal else 1.30))
+            h_total = len(h_lines) * h_step
+            accent_gap = 20 if is_horizontal else 44
+            s_sz = 23 if is_horizontal else 25
+            f_sub = _load_font(s_sz, serif=False, weight="medium")
+            s_lines = _graceful_clause_ellipsis(draw, sub_clean, f_sub, max_text_w, max_sub_lines) if has_sub else []
+            s_step = int(s_sz * 1.42)
+            s_total = len(s_lines) * s_step
+            if h_total + (accent_gap if s_lines else 0) + s_total <= avail_h:
+                best_layout = (f_head, h_lines, h_sz, f_sub if s_lines else None, s_lines, s_sz if s_lines else 0)
+                break
+
+    if best_layout is None:
+        raise ValueError(f"cover_text_cannot_fit_zone:lm={lm}:hook={hook_raw!r}:sub={sub_clean!r}")
+
+    f_head, h_lines, h_sz, f_sub, sub_lines, s_sz = best_layout
+    cur_y = head_start_y
+    h_step = int(h_sz * (1.26 if is_horizontal else 1.32))
+    head_boxes: list[tuple[int, int, int, int]] = []
     for ln in h_lines:
+        lw, lh, lb = _text_size(draw, ln, f_head)
         if is_dark:
-            draw.text((text_x + 2, cur_y + 3), ln, font=f_head, fill=(0, 0, 0, 130))
-        draw.text((text_x, cur_y), ln, font=f_head, fill=_hex_rgba(fg_hex, 255))
-        cur_y += int(h_font_size * (1.24 if is_horizontal_split else 1.34))
+            draw.text((text_x - lb[0] + 2, cur_y - lb[1] + 3), ln, font=f_head, fill=(0, 0, 0, 128))
+        draw.text((text_x - lb[0], cur_y - lb[1]), ln, font=f_head, fill=_hex_rgba(fg_hex, 255))
+        head_boxes.append((text_x, cur_y, text_x + lw, cur_y + lh))
+        cur_y += h_step
 
-    if not is_horizontal_split:
-        cur_y += 20
+    if sub_lines:
+        if not is_horizontal:
+            cur_y += 14
+            draw.rounded_rectangle((text_x, cur_y, text_x + 116, cur_y + 6), radius=3, fill=_hex_rgba(acc_hex, 238))
+            cur_y += 28
+        else:
+            cur_y += 14
+    elif not is_horizontal:
+        cur_y += 18
         draw.rounded_rectangle((text_x, cur_y, text_x + 116, cur_y + 6), radius=3, fill=_hex_rgba(acc_hex, 238))
-        cur_y += 32
 
-    if sub_clean and sub_clean != hook_raw:
-        f_sub = _load_font(29 if is_horizontal_split else 33, serif=False)
-        sub_lines = [sub_clean[:34]] if is_horizontal_split else split_chinese_two_lines_smart(sub_clean[:24])
-        for sln in sub_lines[: (1 if is_horizontal_split else 2)]:
-            draw.text((text_x, cur_y + (8 if is_horizontal_split else 0)), sln, font=f_sub, fill=_hex_rgba(sub_hex, 246))
-            cur_y += 44 if is_horizontal_split else 48
-    else:
-        sub_lines = []
+    sub_boxes: list[tuple[int, int, int, int]] = []
+    if sub_lines and f_sub is not None:
+        s_step = int(s_sz * 1.44)
+        for sln in sub_lines:
+            sw, sh, sb = _text_size(draw, sln, f_sub)
+            draw.text((text_x - sb[0], cur_y - sb[1]), sln, font=f_sub, fill=_hex_rgba(sub_hex, 248))
+            sub_boxes.append((text_x, cur_y, text_x + sw, cur_y + sh))
+            cur_y += s_step
 
-    f_sig = _load_font(24 if is_horizontal_split else 26, serif=False)
-    sig_fill = _hex_rgba(acc_hex if is_dark else sub_hex, 224)
-    if is_horizontal_split:
-        sb = draw.textbbox((0, 0), sig, font=f_sig)
-        draw.text((W - 104 - (sb[2] - sb[0]), sig_xy[1]), sig, font=f_sig, fill=sig_fill)
-    else:
-        draw.text(sig_xy, sig, font=f_sig, fill=sig_fill)
+    layout_qa = _verify_layout_bounds(
+        text_safe_zone=text_safe_zone,
+        pill_box=pill_box,
+        head_boxes=head_boxes,
+        sub_boxes=sub_boxes,
+        sig_box=sig_box,
+        sticker_boxes=sticker_boxes,
+        divider_coord=divider_coord,
+        rendered_lines=[pill_text, *h_lines, *sub_lines],
+        is_horizontal=is_horizontal,
+    )
+    if not layout_qa["ok"]:
+        raise ValueError(f"cover_layout_qa_failed:lm={lm}:{layout_qa['issues']}")
 
-    return base, h_lines, sub_lines, pill_text
+    return base, h_lines, sub_lines, pill_text, layout_qa
 
 
 def compose_episode_cover(
@@ -738,8 +1285,11 @@ def compose_episode_cover(
     palette_override: int | None = None,
     min_dhash_dist: int = 16,
     max_cos_sim: float = 0.90,
+    allow_missing_cutouts: bool = False,
+    allow_slug_series_title: bool = False,
+    allow_ep_num_mismatch: bool = False,
 ) -> dict[str, Any]:
-    """Render native `1440x1080` (`4:3`) 2.5D papercut cover poster with 6 orthogonal layouts & perceptual dedup."""
+    """Render native `1440x1080` (`4:3`) museum-editorial 2.5D papercut cover with fail-closed guards."""
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow is required for compose_episode_cover")
 
@@ -759,12 +1309,32 @@ def compose_episode_cover(
         if is_en
         else str(cover_theme.get("default_signature") or "OPL AutoCast · 立体剪纸剧场")
     )
-    s_short = clean_series_short(series_title or series_id)
-    ep_badge = f"EN 第 {ep_num:02d} 集" if is_en else f"第 {ep_num:02d} 集"
-    hook_raw = (xhs_title or full_title or episode_id or "核心拆解").strip()
-    hook_raw = re.sub(r"^\d{1,2}[_\-\s·：:]+", "", hook_raw).strip("。.,，；;！!")
-    sub_clean = (subtitle_text or full_title or "").strip()
+    raw_series_title = str(series_title or series_id).strip()
+    s_short = clean_series_short(raw_series_title)
+    has_cjk_context = bool(_CJK_CHAR_RE.search(f"{xhs_title} {full_title} {subtitle_text} {sig}"))
+    if not allow_slug_series_title and has_cjk_context and (
+        _SNAKE_SLUG_RE.fullmatch(s_short) or (s_short == series_id and "_" in s_short)
+    ):
+        raise ValueError(f"cover_raw_series_slug_rejected:{s_short}")
+
+    if not allow_ep_num_mismatch and episode_id:
+        m_ep = _EP_PREFIX_RE.match(episode_id.strip())
+        if m_ep is not None:
+            parsed_ep = int(m_ep.group(1))
+            if parsed_ep >= 1 and int(ep_num) != parsed_ep:
+                raise ValueError(f"cover_ep_num_mismatch:episode_id={episode_id}:ep_num={ep_num}:expected={parsed_ep}")
+
     valid_cutouts = [Path(p) for p in (cutout_paths or []) if Path(p).is_file()]
+    if not valid_cutouts and not allow_missing_cutouts:
+        raise ValueError(f"cover_missing_cutouts:series={series_id}:episode={episode_id}")
+
+    ep_badge = f"EN 第 {ep_num:02d} 集" if is_en else f"第 {ep_num:02d} 集"
+    hook_raw, sub_clean = _prepare_headline_and_subtitle(
+        xhs_title=xhs_title,
+        full_title=full_title,
+        subtitle_text=subtitle_text,
+        episode_id=episode_id,
+    )
 
     out_resolved: Path | None = None
     try:
@@ -800,7 +1370,6 @@ def compose_episode_cover(
     if layout_override is not None and palette_override is not None:
         candidates.append((base_layout, base_pal_idx))
     elif peer_hashes:
-        # Explore all 6 orthogonal layouts x full palette bank (60 combos), alternating dark/light contrasts first
         seen_pairs: set[tuple[int, int]] = set()
         for round_i in range(len(palette_bank)):
             for l_off in range(6):
@@ -813,9 +1382,9 @@ def compose_episode_cover(
         candidates.append((base_layout, base_pal_idx))
 
     sticker_cache: dict[tuple[str, int], Any] = {}
-    best_tuple: tuple[tuple[int, ...], Any, list[str], list[str], str, int, int, int, float, str, int, float, bool] | None = None
+    best_tuple: tuple[tuple[int, ...], Any, list[str], list[str], str, int, int, int, float, str, int, float, bool, dict[str, Any]] | None = None
     for lm, pi in candidates:
-        base, h_lines, sub_lines, pill_text = _render_cover_canvas(
+        base, h_lines, sub_lines, pill_text, layout_qa = _render_cover_canvas(
             layout_mode=lm,
             palette=palette_bank[pi],
             sig=sig,
@@ -827,7 +1396,7 @@ def compose_episode_cover(
             sticker_cache=sticker_cache,
         )
         if not peer_hashes:
-            best_tuple = ((1, 1, 1, 1, 64, 0, 64, 0), base, h_lines, sub_lines, pill_text, lm, pi, 64, 0.0, "", 64, 0.0, True)
+            best_tuple = ((1, 1, 1, 1, 64, 0, 64, 0), base, h_lines, sub_lines, pill_text, lm, pi, 64, 0.0, "", 64, 0.0, True, layout_qa)
             break
         dh = compute_cover_dhash(base)
         vec = compute_cover_rgb_vec(base)
@@ -882,12 +1451,13 @@ def compose_episode_cover(
                 pri_min_d,
                 pri_max_c,
                 bool(pri_passed),
+                layout_qa,
             )
         if all_passed:
             break
 
     assert best_tuple is not None
-    _score, base, h_lines, sub_lines, pill_text, layout_mode, pal_idx, min_d, max_c, closest, pri_min_d, pri_max_c, pri_ok = best_tuple
+    _score, base, h_lines, sub_lines, pill_text, layout_mode, pal_idx, min_d, max_c, closest, pri_min_d, pri_max_c, pri_ok, layout_qa = best_tuple
     W, H = COVER_WIDTH, COVER_HEIGHT
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -912,6 +1482,7 @@ def compose_episode_cover(
             raise
 
     sha = hashlib.sha256(jpg_bytes).hexdigest()
+    cutout_ids = [p.parent.parent.name if p.name.startswith("payload.") and p.parent.name == "files" else p.stem for p in valid_cutouts[:2]]
     return {
         "domain_pack_id": pack.get("id"),
         "cover_edition": COVER_EDITION,
@@ -921,6 +1492,9 @@ def compose_episode_cover(
         "pill_text": pill_text,
         "headline": h_lines,
         "subtitle": sub_lines,
+        "cutout_count": len(valid_cutouts),
+        "cutout_ids": cutout_ids,
+        "layout_qa": layout_qa,
         "cover_sha256": sha,
         "size_bytes": len(jpg_bytes),
         "visual_dedup": {
@@ -961,11 +1535,22 @@ def stamp_locked_cover_into_bundle_doc(
     bdoc["cover_poster_sha256"] = actual_sha
     bdoc["cover_dimensions"] = [COVER_WIDTH, COVER_HEIGHT]
     bdoc["cover_updated_at"] = now_s
+    if isinstance(cover_res, dict):
+        if "layout_mode" in cover_res:
+            bdoc["cover_layout_recipe"] = f"v6_museum_lm{cover_res['layout_mode']}"
+        if "palette_index" in cover_res:
+            bdoc["cover_palette_id"] = int(cover_res["palette_index"])
+        if isinstance(cover_res.get("layout_qa"), dict):
+            bdoc["cover_layout_qa"] = {
+                "ok": bool(cover_res["layout_qa"].get("ok")),
+                "cutout_count": int(cover_res.get("cutout_count") or 0),
+                "cutout_ids": list(cover_res.get("cutout_ids") or []),
+            }
     return bdoc
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Compose 1440x1080 (4:3) 2.5D papercut episode cover poster")
+    ap = argparse.ArgumentParser(description="Compose 1440x1080 (4:3) museum-editorial 2.5D papercut episode cover poster")
     ap.add_argument("--spec", type=Path, help="JSON episode spec file")
     ap.add_argument("--series-id", default="demo_series_s01")
     ap.add_argument("--episode-id", default="01_demo")
@@ -977,6 +1562,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--domain-pack", default="")
     ap.add_argument("--signature", default="")
     ap.add_argument("--cutout", action="append", default=[])
+    ap.add_argument("--allow-missing-cutouts", action="store_true")
     ap.add_argument("--output", type=Path, required=True)
     args = ap.parse_args(argv)
 
@@ -996,6 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
         domain_pack=args.domain_pack or spec_doc.get("domain_pack") or None,
         account_signature=args.signature or spec_doc.get("account_signature") or None,
         cutout_paths=args.cutout or spec_doc.get("cutout_paths") or [],
+        allow_missing_cutouts=bool(args.allow_missing_cutouts),
     )
     print(json.dumps({"ok": True, **res}, ensure_ascii=False, indent=2))
     return 0
