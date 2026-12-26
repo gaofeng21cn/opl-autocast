@@ -468,5 +468,100 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
                 self.assertGreater(float(abs(wf).max()), 0.025)
 
 
+    def test_clean_short_phrase_and_scroll_subtitle_dedup(self) -> None:
+        p1 = autocast_v2_rebuilder._extract_clean_short_phrase("开会咽口水呛到涕泪横流，差点交代遗言", 12, "第一幕")
+        self.assertLessEqual(len(p1), 12)
+        self.assertNotIn("涕", p1[-1])
+        self.assertNotIn(p1[-1], autocast_v2_rebuilder._DANGLING_TAIL_CHARS)
+
+        p2 = autocast_v2_rebuilder._extract_clean_short_phrase("风雪夜维也纳街头产妇跪求救命", 16, "第一回")
+        self.assertEqual(p2, "风雪夜维也纳街头产妇跪求救命")
+
+        sub_dedup = autocast_v2_rebuilder._pick_complete_scroll_subtitle(
+            "维也纳医院惊天悬案，产妇死亡率飙升",
+            "维也纳医院惊天悬案",
+            exclude_text="维也纳医院惊天悬案",
+        )
+        self.assertNotEqual(sub_dedup, "维也纳医院惊天悬案")
+
+        sub_fb = autocast_v2_rebuilder._pick_complete_scroll_subtitle("", "风雪夜维也纳街头产妇跪求救命", exclude_text="风雪夜维也纳街头产妇跪求救命")
+        self.assertEqual(sub_fb, "")
+
+    def test_brand_pronunciation_gate_split_and_dual_eval(self) -> None:
+        import math
+        import tempfile
+        import wave
+        import struct
+        import brand_pronunciation_gate as bpg
+
+        rules = [{
+            "match_regex": r"(?i)\bDoctor[\s、，]*\{mie1\}",
+            "split_brand_regex": r"(?i)^Dr\.?\s*咩",
+            "languages": ["zh", "cmn"],
+            "expected_asr_regex": r"(?i)(?:dr\.?|doctor|doc\.?)\s*[-·]?\s*(?:me+|mie|mia|咩|咪|米)",
+            "brand_token_regex": r"(?i)^(?:me+|mie|mia|咩|咪|米)[，,。!！?？]*$",
+            "max_doctor_dur_sec": 0.45,
+            "min_delta_st": 0.0,
+            "min_slope_st": -1.2,
+        }]
+
+        # Short greeting prefix (<4 chars) stays intact
+        self.assertIsNone(bpg.split_clause_before_brand("各位好，我是Dr.咩，今天聊聊人体", "各位好，我是Dr.咩，今天聊聊人体", rules=rules))
+        # Mid-sentence colon/comma prefix (>=4 chars) splits cleanly right before brand
+        sp = bpg.split_clause_before_brand(
+            "门诊里经常有老烟民纳闷：Dr.咩，我明明是嗓子哑了",
+            "门诊里经常有老烟民纳闷：Dr.咩，我明明是嗓子哑了",
+            rules=rules,
+        )
+        self.assertEqual(sp, [("门诊里经常有老烟民纳闷：", "门诊里经常有老烟民纳闷："), ("Dr.咩，我明明是嗓子哑了", "Dr.咩，我明明是嗓子哑了")])
+
+        def _write_tone_wav(p: Path, syl_hz: float, base_hz: float = 200.0, sr: int = 16000) -> None:
+            # 0.0-0.6s base_hz, 0.6-0.9s syl_hz, 0.9-1.6s base_hz
+            samples = []
+            for i in range(int(sr * 1.6)):
+                t = i / sr
+                hz = syl_hz if (0.60 <= t <= 0.90) else base_hz
+                samples.append(int(12000 * math.sin(2.0 * math.pi * hz * t)))
+            with wave.open(str(p), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+
+        with tempfile.TemporaryDirectory() as td:
+            good_wav = Path(td) / "good.wav"
+            sunk_wav = Path(td) / "sunk.wav"
+            _write_tone_wav(good_wav, 240.0, 200.0)
+            _write_tone_wav(sunk_wav, 155.0, 200.0)
+
+            good_asr = {
+                "text": "我是Dr. Me，今天来聊聊。",
+                "segments": [{"words": [
+                    {"word": "我是", "start": 0.0, "end": 0.25},
+                    {"word": "Dr.", "start": 0.26, "end": 0.54},
+                    {"word": "Me", "start": 0.62, "end": 0.88},
+                    {"word": "今天", "start": 1.0, "end": 1.4},
+                ]}],
+            }
+            bad_asr = {
+                "text": "我是Docum，今天来聊聊。",
+                "segments": [{"words": [
+                    {"word": "我是", "start": 0.0, "end": 0.25},
+                    {"word": "Docum", "start": 0.26, "end": 0.85},
+                ]}],
+            }
+            res_ok = bpg.evaluate_brand_take(good_wav, rules[0], transcribe_fn=lambda _: good_asr)
+            self.assertTrue(res_ok["passed"], res_ok)
+            self.assertGreater(res_ok["delta_st"], 2.0)
+
+            res_sunk = bpg.evaluate_brand_take(sunk_wav, rules[0], transcribe_fn=lambda _: good_asr)
+            self.assertFalse(res_sunk["passed"], res_sunk)
+            self.assertIn("tone1_sunken", res_sunk["reason"])
+
+            res_asr = bpg.evaluate_brand_take(good_wav, rules[0], transcribe_fn=lambda _: bad_asr)
+            self.assertFalse(res_asr["passed"], res_asr)
+            self.assertFalse(res_asr["asr_ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

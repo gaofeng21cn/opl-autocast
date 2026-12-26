@@ -1100,7 +1100,12 @@ def synthesize_job_with_model(
 
         used_dynamic_anchor = False
         used_rolling_continuation = False
-        if rolling_beat_continuation and not beat_po_cont and trk_key in spk_rolling_caches:
+        if (
+            rolling_beat_continuation
+            and not beat_po_cont
+            and not beat_obj.get("prompt_wav_path")
+            and trk_key in spk_rolling_caches
+        ):
             # Dual-anchor rolling continuation: permanently anchor speaker identity on original
             # studio `cur_ref_only_cache` while conditioning prosody tail on the previous sentence.
             active_prompt_cache = spk_rolling_caches[trk_key]
