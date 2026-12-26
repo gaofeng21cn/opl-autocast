@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Unified OPL AutoCast Fleet Dual-CUDA Router (`voice_engine 2.8.1`).
+
+Promotes full-precision Dual-CUDA (`ws-4090` + `ws-3090`, >=25 steps, 48 kHz AudioVAE)
+whole-episode VoxCPM2 synthesis from Bilibili-only ops scripts into `opl-autocast` core
+so every caller of `render_narration.synthesize()` (including declarative `.season.json`
+`matrix_reconciler`, `v3_studio_production_hook.py`, `bilibili_studio.py`, and CLI runs)
+automatically routes through Fleet Dual-CUDA without degrading to local Mac 10-step MPS.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import tarfile
+import threading
+import time
+import urllib.parse
+import uuid
+from typing import Any, Iterator
+
+import _opl_audio_codec as _audio_codec
+import fleet_cuda_pool as _fcp
+
+
+def dashboard_node_id(raw_node_id: str) -> str:
+    low = str(raw_node_id or "").strip().lower()
+    if "workstation" in low or "4090" in low:
+        return "ws-4090"
+    if "nuc" in low or "3090" in low:
+        return "ws-3090"
+    if "mbp-i9" in low or "pub-03" in low:
+        return "pub-03"
+    if "m4max" in low:
+        return "ws-m4max"
+    if "mini" in low or "m5" in low or low == "local" or low.startswith("local-"):
+        return "ws-m5"
+    return low or "ws-m5"
+
+
+def map_remote_anchor_path(local_ref_str: str | None, remote_root: str | None = None) -> str | None:
+    if not local_ref_str:
+        return None
+    r_root = str(remote_root or _fcp.REMOTE_VOXCPM_ROOT).rstrip("/")
+    p = Path(str(local_ref_str))
+    name = p.name
+    if name == "voice_anchor_en_v1.wav" and "med-science-video" in str(local_ref_str) and p.parent.name:
+        return f"{r_root}/{p.parent.name}_{name}"
+    return f"{r_root}/{name}"
+
+
+def discover_studio_cuda_anchors(
+    studio_root: Path,
+    settings: dict[str, Any] | None = None,
+    *,
+    remote_root: str | None = None,
+) -> dict[str, Path]:
+    """Collect active episode anchors and studio author `.wav` anchors generically (zero persona hardcoding)."""
+    r_root = str(remote_root or _fcp.REMOTE_VOXCPM_ROOT).rstrip("/")
+    anchors: dict[str, Path] = {}
+
+    if isinstance(settings, dict):
+        for k in ("reference", "prompt_wav_path"):
+            raw_v = str(settings.get(k) or "").strip()
+            if raw_v:
+                lp = Path(raw_v).expanduser()
+                if lp.is_file():
+                    rp = map_remote_anchor_path(str(lp), r_root)
+                    if rp:
+                        anchors[rp] = lp.resolve()
+
+    author_roots: list[Path] = []
+    if (studio_root / "assets/authors").is_dir():
+        author_roots.append(studio_root / "assets/authors")
+    if studio_root.parent.name == "studios":
+        for sib in sorted(studio_root.parent.glob("*/assets/authors")):
+            if sib.is_dir() and sib not in author_roots:
+                author_roots.append(sib)
+    app_sup = Path.home() / "Library/Application Support/OPL/opl/assets"
+    if app_sup.is_dir():
+        for ext_a in sorted(app_sup.glob("*/authors")):
+            if ext_a.is_dir() and ext_a not in author_roots:
+                author_roots.append(ext_a)
+
+    for a_root in author_roots:
+        for wav_p in sorted(a_root.glob("*/*.wav")):
+            if not wav_p.is_file():
+                continue
+            r_key = map_remote_anchor_path(str(wav_p), r_root)
+            if r_key and r_key not in anchors:
+                anchors[r_key] = wav_p.resolve()
+
+    return anchors
+
+
+def _probe_daemon_streams_max(daemon_url: str, *, is_local_daemon: bool, fallback_shards: int = 1) -> int:
+    if is_local_daemon:
+        return 1
+    parsed = urllib.parse.urlparse(str(daemon_url or "").rstrip("/"))
+    if parsed.hostname:
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 18940, timeout=1.2)
+        try:
+            conn.request("GET", "/healthz")
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status == 200 and raw:
+                doc = json.loads(raw.decode("utf-8"))
+                s_max = doc.get("streams_max")
+                if s_max is None:
+                    s_max = doc.get("workers_max")
+                if s_max is not None and int(s_max) >= 1:
+                    return int(s_max)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return max(1, int(fallback_shards or 1))
+
+
+def build_cuda_daemon_shard_payload(
+    req_doc: dict[str, Any],
+    *,
+    is_local_daemon: bool,
+    run_tag: str,
+    min_cuda_timesteps: int = 25,
+) -> tuple[dict[str, Any], dict[str, Path], list[dict[str, Any]]]:
+    """Translate local episode beat paths and enforce >=25 timesteps on remote CUDA daemons."""
+    beats = list(req_doc.get("beats") or [])
+    if not beats:
+        raise ValueError("empty_beats_in_shard")
+    key_to_local_out: dict[str, Path] = {}
+    patched_beats: list[dict[str, Any]] = []
+    run_dir = f"/var/tmp/opl_voxcpm_runs/{run_tag}" if is_local_daemon else f"{_fcp.REMOTE_VOXCPM_ROOT}/runs/{run_tag}"
+
+    for b in beats:
+        k = str(b["key"])
+        key_to_local_out[k] = Path(str(b["output"]))
+        b_copy = dict(b)
+        b_copy["output"] = f"{run_dir}/{k}.wav"
+        if not is_local_daemon:
+            if b_copy.get("reference"):
+                b_copy["reference"] = map_remote_anchor_path(str(b_copy["reference"]))
+            if b_copy.get("prompt_wav_path"):
+                b_copy["prompt_wav_path"] = map_remote_anchor_path(str(b_copy["prompt_wav_path"]))
+            if isinstance(b_copy.get("runtime_profile"), dict):
+                brp = dict(b_copy["runtime_profile"])
+                brp["inference_timesteps"] = max(min_cuda_timesteps, int(brp.get("inference_timesteps") or 10))
+                b_copy["runtime_profile"] = brp
+        patched_beats.append(b_copy)
+
+    if is_local_daemon:
+        remote_payload: dict[str, Any] = {
+            **req_doc,
+            "required_sub_engines": {"voice_engine": "2.8.0"},
+            "beats": patched_beats,
+        }
+    else:
+        rt_prof = dict(req_doc.get("runtime_profile") or {})
+        rt_prof["inference_timesteps"] = max(min_cuda_timesteps, int(rt_prof.get("inference_timesteps") or 10))
+        remote_payload = {
+            **req_doc,
+            "device": "cuda",
+            "runtime_root": _fcp.REMOTE_VOXCPM_ROOT,
+            "model_root": _fcp.REMOTE_MODEL_ROOT,
+            "reference": map_remote_anchor_path(str(req_doc["reference"])),
+            "runtime_profile": rt_prof,
+            "required_sub_engines": {"voice_engine": "2.8.0"},
+            "beats": patched_beats,
+        }
+        if req_doc.get("prompt_wav_path"):
+            remote_payload["prompt_wav_path"] = map_remote_anchor_path(str(req_doc["prompt_wav_path"]))
+    return remote_payload, key_to_local_out, patched_beats
+
+
+class FleetCudaWholeEpisodeProxy:
+    """Localhost `/synthesize-shard` proxy forwarding whole-episode batches to a leased Fleet CUDA daemon."""
+
+    def __init__(self, cuda_node: _fcp.LeasedCudaNode, *, min_cuda_timesteps: int = 25) -> None:
+        self.node = cuda_node
+        self.short_id = dashboard_node_id(cuda_node.node_id)
+        d_url_init = str(cuda_node.daemon_url or "").rstrip("/")
+        parsed_init = urllib.parse.urlparse(d_url_init)
+        host_init = (parsed_init.hostname or "127.0.0.1").lower()
+        node_id_low = str(cuda_node.node_id or "").strip().lower()
+        self.is_local_daemon = (
+            host_init in ("127.0.0.1", "localhost", "::1")
+            and (node_id_low in ("local", "local-mps", "ws-m5") or "mini" in node_id_low or "m5" in node_id_low)
+        )
+        self.min_cuda_timesteps = max(10, int(min_cuda_timesteps))
+        self.hw_streams = _probe_daemon_streams_max(
+            d_url_init,
+            is_local_daemon=self.is_local_daemon,
+            fallback_shards=int(getattr(cuda_node, "max_shards", 0) or 1),
+        )
+        self.latest_receipt: dict[str, Any] = {}
+        self._lock = threading.Lock()
+        self._hw_sem = threading.BoundedSemaphore(self.hw_streams)
+        outer = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/healthz"):
+                    raw = json.dumps(
+                        {"ok": True, "node_id": outer.short_id, "gpu_name": outer.node.gpu_name}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_error(404)
+
+            def do_POST(self) -> None:
+                if not self.path.startswith("/synthesize-shard"):
+                    self.send_error(404)
+                    return
+                clen = int(self.headers.get("Content-Length") or "0")
+                body_bytes = self.rfile.read(clen)
+                try:
+                    req_doc = json.loads(body_bytes.decode("utf-8"))
+                    run_tag = f"ac281_{uuid.uuid4().hex[:8]}"
+                    remote_payload, key_to_local_out, patched_beats = build_cuda_daemon_shard_payload(
+                        req_doc,
+                        is_local_daemon=outer.is_local_daemon,
+                        run_tag=run_tag,
+                        min_cuda_timesteps=outer.min_cuda_timesteps,
+                    )
+                    d_url = str(outer.node.daemon_url or "").rstrip("/")
+                    parsed = urllib.parse.urlparse(d_url)
+                    req_fmt = "tar-flac" if "tar-flac" in (outer.node.daemon_formats or ()) else "tar"
+                    out_raw = json.dumps(remote_payload, ensure_ascii=False).encode("utf-8")
+
+                    with outer._hw_sem:
+                        t0 = time.perf_counter()
+                        status_code = 0
+                        tar_raw = b""
+                        rec_hdr = ""
+                        last_err = ""
+                        for att in range(1, 4):
+                            conn = http.client.HTTPConnection(
+                                parsed.hostname or "127.0.0.1", parsed.port or 18940, timeout=1800
+                            )
+                            try:
+                                conn.request(
+                                    "POST",
+                                    f"/synthesize-shard?format={req_fmt}",
+                                    body=out_raw,
+                                    headers={
+                                        "Content-Type": "application/json",
+                                        "Content-Length": str(len(out_raw)),
+                                        "Connection": "close",
+                                    },
+                                )
+                                resp = conn.getresponse()
+                                tar_raw = resp.read()
+                                rec_hdr = resp.getheader("x-opl-voxcpm-receipt") or ""
+                                status_code = resp.status
+                                if status_code == 200 and tar_raw:
+                                    break
+                                last_err = f"http_{status_code}:{tar_raw[:180].decode('utf-8', errors='replace')}"
+                            except Exception as net_exc:
+                                last_err = repr(net_exc)
+                            finally:
+                                conn.close()
+                            if att < 3:
+                                time.sleep(1.5 * att)
+                        hw_elapsed_s = round(time.perf_counter() - t0, 2)
+
+                    if status_code != 200 or not tar_raw:
+                        raise RuntimeError(f"fleet_cuda_daemon_failed({outer.short_id}):{last_err}")
+
+                    flac_items: list[tuple[str, bytes]] = []
+                    with tarfile.open(fileobj=io.BytesIO(tar_raw), mode="r:") as tf:
+                        for member in tf.getmembers():
+                            if not member.isfile() or "/" in member.name or ".." in member.name:
+                                continue
+                            stem = Path(member.name).stem
+                            if stem not in key_to_local_out:
+                                continue
+                            fh = tf.extractfile(member)
+                            if fh is None:
+                                continue
+                            mbytes = fh.read()
+                            if member.name.lower().endswith(".flac"):
+                                flac_items.append((stem, mbytes))
+                            else:
+                                dst_w = key_to_local_out[stem]
+                                dst_w.parent.mkdir(parents=True, exist_ok=True)
+                                dst_w.write_bytes(mbytes)
+
+                    for stem, fbytes in flac_items:
+                        dst_w = key_to_local_out[stem]
+                        dst_w.parent.mkdir(parents=True, exist_ok=True)
+                        _audio_codec.flac_bytes_to_wav_file(fbytes, dst_w)
+
+                    missing = [
+                        k for k, p_out in key_to_local_out.items() if not p_out.is_file() or p_out.stat().st_size < 512
+                    ]
+                    if missing:
+                        raise RuntimeError(f"missing_synthesized_wavs:{missing[:3]}")
+
+                    rec_info: dict[str, Any] = {}
+                    if rec_hdr:
+                        try:
+                            rec_info = json.loads(urllib.parse.unquote(rec_hdr))
+                        except Exception:
+                            rec_info = {}
+                    eff_steps = int(
+                        (remote_payload.get("runtime_profile") or {}).get("inference_timesteps")
+                        or outer.min_cuda_timesteps
+                    )
+                    rec_summary = {
+                        "node_id": outer.short_id,
+                        "gpu_name": outer.node.gpu_name,
+                        "device": "mps" if outer.is_local_daemon else "cuda",
+                        "inference_timesteps": eff_steps,
+                        "units": len(patched_beats),
+                        "seconds": hw_elapsed_s,
+                        "rtf": rec_info.get("rtf"),
+                        "wire_bytes": len(tar_raw),
+                        "tts_backend": rec_info.get("tts_backend"),
+                    }
+                    with outer._lock:
+                        outer.latest_receipt = rec_summary
+                    ok_bytes = json.dumps({"ok": True, "cuda_receipt": rec_summary}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(ok_bytes)))
+                    self.end_headers()
+                    self.wfile.write(ok_bytes)
+                except Exception as exc:
+                    err_bytes = json.dumps({"ok": False, "error": repr(exc)}).encode("utf-8")
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_bytes)))
+                    self.end_headers()
+                    self.wfile.write(err_bytes)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, daemon=True, name=f"autocast-cuda-{self.short_id}"
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        try:
+            self._server.shutdown()
+            self._server.server_close()
+        except Exception:
+            pass
+
+
+class DualCudaRoundRobinRouter:
+    """Round-robin localhost `/synthesize-shard` router across leased Dual-CUDA proxies."""
+
+    def __init__(self, proxies: list[FleetCudaWholeEpisodeProxy]) -> None:
+        if not proxies:
+            raise ValueError("No FleetCudaWholeEpisodeProxy backends supplied")
+        self.proxies = list(proxies)
+        self._idx = 0
+        self._lock = threading.Lock()
+        self.last_receipt: dict[str, Any] = {}
+        outer = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/healthz"):
+                    raw = json.dumps(
+                        {"ok": True, "backends": [px.short_id for px in outer.proxies]}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_error(404)
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(clen)
+                with outer._lock:
+                    start_i = outer._idx
+                    outer._idx = (outer._idx + 1) % len(outer.proxies)
+                last_status = 502
+                last_raw = b'{"ok":false,"error":"all_cuda_backends_failed"}'
+                for off in range(len(outer.proxies)):
+                    px = outer.proxies[(start_i + off) % len(outer.proxies)]
+                    conn = http.client.HTTPConnection("127.0.0.1", px.port, timeout=1800)
+                    try:
+                        conn.request(
+                            "POST",
+                            self.path,
+                            body=body,
+                            headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+                        )
+                        resp = conn.getresponse()
+                        last_raw = resp.read()
+                        last_status = resp.status
+                        if last_status == 200:
+                            try:
+                                rdoc = json.loads(last_raw.decode("utf-8"))
+                                if isinstance(rdoc.get("cuda_receipt"), dict):
+                                    with outer._lock:
+                                        outer.last_receipt = dict(rdoc["cuda_receipt"])
+                            except Exception:
+                                pass
+                            break
+                    except Exception as exc:
+                        last_raw = json.dumps({"ok": False, "error": repr(exc)}).encode("utf-8")
+                        last_status = 502
+                    finally:
+                        conn.close()
+                self.send_response(last_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(last_raw)))
+                self.end_headers()
+                self.wfile.write(last_raw)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, daemon=True, name="autocast-dual-cuda-rr"
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        try:
+            self._server.shutdown()
+            self._server.server_close()
+        except Exception:
+            pass
+
+
+def should_auto_route_fleet_cuda(settings: dict[str, Any]) -> bool:
+    """Return True only for real VoxCPM2 synthesis calls without an already-active outer CUDA proxy."""
+    if str(settings.get("definition") or "") != "voxcpm_2":
+        return False
+    if os.environ.get("OPL_AUTO_FLEET_CUDA", "1").strip() == "0":
+        return False
+    if os.environ.get("OPL_DISABLE_LOCAL_VOXCPM_DAEMON", "0").strip() == "1":
+        return False
+    if (
+        os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("OPL_FORCE_AUTO_FLEET_CUDA_IN_TESTS", "0").strip() != "1"
+    ):
+        return False
+    if (
+        os.environ.get("OPL_BILI_DUAL_CUDA_PROXY_ACTIVE") == "1"
+        or os.environ.get("OPL_FLEET_CUDA_PROXY_ACTIVE") == "1"
+    ):
+        return False
+    cur_port = int(os.environ.get("OPL_LOCAL_VOXCPM_PORT", "18940") or "18940")
+    if cur_port != 18940:
+        # An outer worker (`v3_campaign_revoice_worker` / `bilibili_studio`) already attached a proxy.
+        return False
+    model_root = Path(str(settings.get("model_root") or ""))
+    model_sf = model_root / "model.safetensors"
+    try:
+        if not model_sf.is_file() or model_sf.stat().st_size < 10 * 1024 * 1024:
+            return False
+    except OSError:
+        return False
+    return True
+
+
+@contextmanager
+def auto_fleet_cuda_proxy_scope(
+    studio_root: Path,
+    settings: dict[str, Any],
+) -> Iterator[DualCudaRoundRobinRouter | None]:
+    """Automatically lease Fleet Dual-CUDA (`ws-4090` / `ws-3090`, >=25 steps) for real studio VoxCPM2 jobs."""
+    if not should_auto_route_fleet_cuda(settings):
+        yield None
+        return
+
+    keys = (
+        "OPL_VOXCPM_ENABLE_MPS_SPILLOVER",
+        "OPL_LOCAL_VOXCPM_PORT",
+        "OPL_FLEET_CUDA_PROXY_ACTIVE",
+    )
+    saved = {k: os.environ.get(k) for k in keys}
+    allow_mps_fallback = os.environ.get("OPL_AUTO_FLEET_ALLOW_MPS_FALLBACK", "0").strip() == "1"
+    os.environ["OPL_VOXCPM_ENABLE_MPS_SPILLOVER"] = "1" if allow_mps_fallback else "0"
+    min_steps = max(10, int(os.environ.get("OPL_CUDA_MIN_TIMESTEPS", "25") or "25"))
+    worker_py = Path(__file__).with_name("voxcpm_worker.py")
+    anchors = discover_studio_cuda_anchors(studio_root, settings)
+
+    cuda_pool: _fcp.FleetCudaLeasePool | None = None
+    proxies: list[FleetCudaWholeEpisodeProxy] = []
+    router: DualCudaRoundRobinRouter | None = None
+    try:
+        cuda_pool = _fcp.acquire_cuda_pool(
+            owner_prefix="autocast-v281-cuda",
+            local_worker_py=worker_py,
+            local_anchor_wavs=anchors,
+            required_sub_engines={"voice_engine": "2.8.0"},
+            max_nodes=2,
+            ttl_seconds=1800,
+            allow_wake=True,
+            wait_if_busy=True,
+        )
+        cuda_pool.__enter__()
+        for cnode in list(cuda_pool.nodes):
+            if not allow_mps_fallback and dashboard_node_id(cnode.node_id) == "ws-m5":
+                continue
+            if not cnode.daemon_url:
+                continue
+            proxies.append(FleetCudaWholeEpisodeProxy(cnode, min_cuda_timesteps=min_steps))
+        if not proxies:
+            raise RuntimeError("Fleet Dual-CUDA auto-routing acquired 0 daemon-backed CUDA nodes")
+        router = DualCudaRoundRobinRouter(proxies)
+        os.environ["OPL_LOCAL_VOXCPM_PORT"] = str(router.port)
+        os.environ["OPL_FLEET_CUDA_PROXY_ACTIVE"] = "1"
+        yield router
+    finally:
+        if router is not None:
+            router.close()
+        for px in proxies:
+            px.close()
+        if cuda_pool is not None:
+            cuda_pool.__exit__(None, None, None)
+        for k, prev in saved.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev

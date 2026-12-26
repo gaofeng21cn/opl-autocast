@@ -700,11 +700,17 @@ def _render_cover_canvas(
         cur_y += 32
 
     if sub_clean and sub_clean != hook_raw:
-        f_sub = _load_font(29 if is_horizontal_split else 33, serif=False)
-        sub_lines = [sub_clean[:34]] if is_horizontal_split else split_chinese_two_lines_smart(sub_clean[:24])
-        for sln in sub_lines[: (1 if is_horizontal_split else 2)]:
+        sub_sz = 29 if is_horizontal_split else 33
+        f_sub = _load_font(sub_sz, serif=False)
+        sub_lines = wrap_subtitle_lossless(draw, sub_clean, f_sub, max_text_w)
+        max_sub_lines = 2 if is_horizontal_split else 3
+        while len(sub_lines) > max_sub_lines and sub_sz > 22:
+            sub_sz = max(22, sub_sz - 3)
+            f_sub = _load_font(sub_sz, serif=False)
+            sub_lines = wrap_subtitle_lossless(draw, sub_clean, f_sub, max_text_w)
+        for sln in sub_lines[:max_sub_lines]:
             draw.text((text_x, cur_y + (8 if is_horizontal_split else 0)), sln, font=f_sub, fill=_hex_rgba(sub_hex, 246))
-            cur_y += 44 if is_horizontal_split else 48
+            cur_y += 40 if is_horizontal_split else 44
     else:
         sub_lines = []
 
@@ -717,6 +723,35 @@ def _render_cover_canvas(
         draw.text(sig_xy, sig, font=f_sig, fill=sig_fill)
 
     return base, h_lines, sub_lines, pill_text
+
+
+FORBIDDEN_COVER_CRAFT_JARGON_RE = re.compile(
+    r"(?:2\.5\s*[dD]|立体剪纸(?:评书|脱口秀|茶楼讲古|科普|健康)?(?:剧场)?|剪纸(?:评书|科普)?剧场|手工剪纸|纸偶剧场|paper_theatre|papercut_theatre|重制版|净音重制)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_viewer_cover_text(raw_text: str) -> str:
+    """Strip internal AutoCast production/craft jargon and orphan leading punctuation from viewer-facing cover text."""
+    s = str(raw_text or "").strip()
+    if not s:
+        return ""
+    s = FORBIDDEN_COVER_CRAFT_JARGON_RE.sub("", s)
+    s = re.sub(r"\s*[·｜|—\-:：]+\s*[·｜|—\-:：]+", " · ", s)
+    s = re.sub(r"^[。.,，、·｜|—\-:：;；!！?？\s]+", "", s)
+    s = re.sub(r"[·｜|—\-:：\s]+$", "", s)
+    return re.sub(r"\s{2,}", " ", s).strip()
+
+
+def audit_cover_craft_jargon(*texts: str) -> list[str]:
+    """Return any internal craft jargon hits remaining in viewer-facing cover text fields."""
+    hits: list[str] = []
+    for t in texts:
+        for m in FORBIDDEN_COVER_CRAFT_JARGON_RE.finditer(str(t or "")):
+            tok = m.group(0)
+            if tok not in hits:
+                hits.append(tok)
+    return hits
 
 
 def compose_episode_cover(
@@ -739,7 +774,7 @@ def compose_episode_cover(
     min_dhash_dist: int = 16,
     max_cos_sim: float = 0.90,
 ) -> dict[str, Any]:
-    """Render native `1440x1080` (`4:3`) 2.5D papercut cover poster with 6 orthogonal layouts & perceptual dedup."""
+    """Render native `1440x1080` (`4:3`) editorial cover poster with 6 orthogonal layouts, lossless wrapping & zero craft-jargon gate."""
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow is required for compose_episode_cover")
 
@@ -754,16 +789,20 @@ def compose_episode_cover(
     base_pal_idx = palette_override % len(palette_bank) if palette_override is not None else (s_hash + ep_num * 3) % len(palette_bank)
     base_layout = layout_override % 6 if layout_override is not None else (s_hash + ep_num) % 6
 
-    sig = account_signature or (
+    raw_sig = account_signature or (
         str(cover_theme.get("bilingual_signature") or cover_theme.get("default_signature") or "OPL AutoCast")
         if is_en
-        else str(cover_theme.get("default_signature") or "OPL AutoCast · 立体剪纸剧场")
+        else str(cover_theme.get("default_signature") or "通识人文博物志")
     )
-    s_short = clean_series_short(series_title or series_id)
+    sig = sanitize_viewer_cover_text(raw_sig) or ("Clinical & Humanities Archive" if is_en else "人文科普档案")
+    s_short = clean_series_short(sanitize_viewer_cover_text(series_title) or series_id) or "精选特集"
     ep_badge = f"EN 第 {ep_num:02d} 集" if is_en else f"第 {ep_num:02d} 集"
-    hook_raw = (xhs_title or full_title or episode_id or "核心拆解").strip()
+    hook_raw = sanitize_viewer_cover_text(xhs_title or full_title or episode_id or "核心拆解") or "核心拆解"
     hook_raw = re.sub(r"^\d{1,2}[_\-\s·：:]+", "", hook_raw).strip("。.,，；;！!")
-    sub_clean = (subtitle_text or full_title or "").strip()
+    sub_clean = sanitize_viewer_cover_text(subtitle_text or full_title or "")
+    jargon_hits = audit_cover_craft_jargon(sig, s_short, hook_raw, sub_clean)
+    if jargon_hits:
+        raise ValueError(f"Viewer cover zero-craft-jargon gate failed ({series_id}/{episode_id}): {jargon_hits}")
     valid_cutouts = [Path(p) for p in (cutout_paths or []) if Path(p).is_file()]
 
     out_resolved: Path | None = None
@@ -969,7 +1008,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--spec", type=Path, help="JSON episode spec file")
     ap.add_argument("--series-id", default="demo_series_s01")
     ap.add_argument("--episode-id", default="01_demo")
-    ap.add_argument("--series-title", default="通识立体剪纸剧场")
+    ap.add_argument("--series-title", default="通识人文博物志")
     ap.add_argument("--ep-num", type=int, default=1)
     ap.add_argument("--xhs-title", default="")
     ap.add_argument("--full-title", default="")
