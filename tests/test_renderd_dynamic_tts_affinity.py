@@ -482,6 +482,27 @@ class TestRenderdDynamicTtsAffinity(unittest.TestCase):
             self.assertIn(used, {"apple-vt-hub", "apple-vt-mobile"})
             self.assertEqual(observed_slots[used], 1)
 
+    def test_run_fleet_json_catches_timeout_expired_and_oserror(self) -> None:
+        import subprocess
+        import fleet_cuda_pool as fcp
+
+        with mock.patch.object(fcp, "_opl_fleet_bin", return_value="/usr/bin/true"):
+            with mock.patch.object(
+                fcp.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["opl-fleet"], timeout=12),
+            ):
+                rc, payload, err = fcp._run_fleet_json(["lease", "acquire", "node-a"], timeout=12)
+            self.assertEqual(rc, -1)
+            self.assertEqual(payload, {})
+            self.assertIn("TimeoutExpired", err)
+
+            with mock.patch.object(fcp.subprocess, "run", side_effect=OSError("boom")):
+                rc2, payload2, err2 = fcp._run_fleet_json(["lease", "show", "node-a"], timeout=5)
+            self.assertEqual(rc2, -1)
+            self.assertEqual(payload2, {})
+            self.assertIn("OSError", err2)
+
 
 if __name__ == "__main__":
     unittest.main()
