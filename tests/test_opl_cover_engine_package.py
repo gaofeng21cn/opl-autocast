@@ -73,6 +73,35 @@ class OplCoverEnginePackageTests(unittest.TestCase):
             self.assertNotIn("uterus_ovary_papercut_v1", res["asset_ids"])
             self.assertGreater(res["semantic_fit_0_1"], 0.0)
 
+    def test_ontology_dental_goiter_sleep_and_quackery_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_tooth = _make_cutout(td_p / "tooth.png", (235, 228, 210, 255), variant=0)
+            p_plaque = _make_cutout(td_p / "plaque.png", (180, 52, 48, 255), variant=1)
+            p_thyroid = _make_cutout(td_p / "thyroid.png", (180, 120, 80, 255), variant=0)
+            p_humid = _make_cutout(td_p / "humid.png", (90, 150, 190, 255), variant=1)
+            p_pill = _make_cutout(td_p / "pill.png", (210, 160, 70, 255), variant=0)
+            p_tea = _make_cutout(td_p / "tea.png", (110, 82, 56, 255), variant=1)
+            p_fraud = _make_cutout(td_p / "fraud.png", (62, 134, 96, 255), variant=0)
+            records = [
+                {"asset_id": "tooth_healthy_papercut_v1", "path": p_tooth, "hay": "tooth enamel healthy dental 牙釉质 牙龈", "is_generic_template": False},
+                {"asset_id": "artery_plaque_papercut_v1", "path": p_plaque, "hay": "artery plaque lipid 血管 斑块", "is_generic_template": False},
+                {"asset_id": "thyroid_nodule_papercut_v1", "path": p_thyroid, "hay": "thyroid nodule neck 甲状腺 结节", "is_generic_template": False},
+                {"asset_id": "household_humidifier_papercut_v1", "path": p_humid, "hay": "humidifier droplet airway 加湿器 气道", "is_generic_template": False},
+                {"asset_id": "blister_pack_pill_papercut_v1", "path": p_pill, "hay": "blister pack pill 药板 药片", "is_generic_template": False},
+                {"asset_id": "drmie_hero_cantonese_teahouse_v1", "path": p_tea, "hay": "cantonese teahouse 粤语 茶楼 点心", "is_generic_template": False},
+                {"asset_id": "nmpa_fraud_gadget_shield_papercut_v1", "path": p_fraud, "hay": "nmpa fraud gadget shield 伪科学 磁疗 验真", "is_generic_template": False},
+            ]
+            r_dental = oce.select_cutouts_from_records(records, series_id="clinical_s01", episode_id="06_fluoride_dose", xhs_title="满城黄斑牙竟一颗不蛀")
+            self.assertEqual(r_dental["asset_ids"][0], "tooth_healthy_papercut_v1")
+            r_goiter = oce.select_cutouts_from_records(records, series_id="clinical_s01", episode_id="04_alpine_goiter_iodized_salt", xhs_title="深山大脖子村破案始末")
+            self.assertEqual(r_goiter["asset_ids"][0], "thyroid_nodule_papercut_v1")
+            r_sleep = oce.select_cutouts_from_records(records, series_id="cantonese_elder_care_s02", episode_id="05_sleeping_med_night_fall", xhs_title="【粤语科普】乱食助眠药半夜起身点解易跌倒")
+            self.assertEqual(r_sleep["asset_ids"][0], "blister_pack_pill_papercut_v1")
+            self.assertNotIn("drmie_hero_cantonese_teahouse_v1", r_sleep["asset_ids"])
+            r_quack = oce.select_cutouts_from_records(records, series_id="quackery_s01", episode_id="01_blind_test_mesmer", xhs_title="富兰克林盲测拆穿磁疗")
+            self.assertEqual(r_quack["asset_ids"][0], "nmpa_fraud_gadget_shield_papercut_v1")
+
     def test_compose_cover_16x9_modes_safe_zone_and_audit_batch(self) -> None:
         if cec.Image is None:
             self.skipTest("Pillow unavailable")
