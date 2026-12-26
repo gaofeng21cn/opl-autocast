@@ -886,6 +886,59 @@ class MultiEngineV3Tests(unittest.TestCase):
                 with rcc._FLEET_ALIGN_LOCK:
                     rcc._FLEET_ALIGN_CACHE = (0.0, {})
 
+    def test_12_playwright_webgl_probe_checks_chromium_binary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opl_pw_py_") as td:
+            root = Path(td)
+            wb = root / "workbench"
+            pw_core = wb / "node_modules" / "playwright-core"
+            pw_core.mkdir(parents=True)
+            (wb / "node_modules" / "playwright").mkdir(parents=True)
+            (wb / "node_modules" / "three").mkdir(parents=True)
+            (pw_core / "browsers.json").write_text(
+                json.dumps({"browsers": [
+                    {"name": "chromium", "revision": "1243"},
+                    {"name": "chromium-headless-shell", "revision": "1243"},
+                ]}),
+                encoding="utf-8",
+            )
+            cache = root / "cache"
+            cache.mkdir()
+            clean_env = {"PLAYWRIGHT_BROWSERS_PATH": str(cache)}
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                os.environ.pop("OPL_THREE_CHROME_BIN", None)
+                os.environ.pop("CHROME_PATH", None)
+                self.assertFalse(check_capability("playwright_webgl", wb))
+
+                old_exe = cache / "chromium_headless_shell-1217" / "chrome-headless-shell-linux64" / "chrome-headless-shell"
+                old_exe.parent.mkdir(parents=True)
+                old_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+                old_exe.chmod(0o755)
+                self.assertFalse(check_capability("playwright_webgl", wb))
+
+                full_exe = cache / "chromium-1243" / "chrome-linux64" / "chrome"
+                full_exe.parent.mkdir(parents=True)
+                full_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+                full_exe.chmod(0o755)
+                self.assertFalse(check_capability("playwright_webgl", wb))
+
+                ok_exe = cache / "chromium_headless_shell-1243" / "chrome-headless-shell-linux64" / "chrome-headless-shell"
+                ok_exe.parent.mkdir(parents=True)
+                ok_exe.write_text("noexec", encoding="utf-8")
+                ok_exe.chmod(0o644)
+                if os.name != "nt":
+                    self.assertFalse(check_capability("playwright_webgl", wb))
+                ok_exe.chmod(0o755)
+                self.assertTrue(check_capability("playwright_webgl", wb))
+
+            custom_bin = root / "custom-chrome"
+            custom_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {"PLAYWRIGHT_BROWSERS_PATH": str(cache / "missing"), "OPL_THREE_CHROME_BIN": str(custom_bin)},
+                clear=False,
+            ):
+                self.assertTrue(check_capability("playwright_webgl", wb))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -223,6 +223,196 @@ fn node_pkg_exists(workbench_dir: &Path, pkg: &str) -> bool {
     false
 }
 
+fn find_playwright_browsers_json(workbench_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![
+        workbench_dir.join("node_modules/playwright-core/browsers.json"),
+        workbench_dir.join("node_modules/playwright/node_modules/playwright-core/browsers.json"),
+    ];
+    if let Some(parent) = workbench_dir.parent() {
+        candidates.insert(1, parent.join("engines/node_modules/playwright-core/browsers.json"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn parse_chromium_revision(browsers_json: &serde_json::Value) -> Option<(&'static str, String)> {
+    let arr = browsers_json.get("browsers")?.as_array()?;
+    let mut fallback_chromium: Option<String> = None;
+    for entry in arr {
+        let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let rev = entry.get("revision").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if rev.is_empty() {
+            continue;
+        }
+        if name == "chromium-headless-shell" {
+            return Some(("chromium_headless_shell", rev.to_string()));
+        }
+        if name == "chromium" && fallback_chromium.is_none() {
+            fallback_chromium = Some(rev.to_string());
+        }
+    }
+    fallback_chromium.map(|rev| ("chromium", rev))
+}
+
+fn resolve_playwright_cache_root(
+    browsers_json_parent: &Path,
+    pw_browsers_path: Option<&str>,
+    home: Option<&str>,
+    xdg_cache_home: Option<&str>,
+    local_app_data: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = pw_browsers_path {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if trimmed == "0" {
+                return Some(browsers_json_parent.join(".local-browsers"));
+            }
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (xdg_cache_home, local_app_data);
+        home.filter(|s| !s.trim().is_empty())
+            .map(|h| PathBuf::from(h).join("Library/Caches/ms-playwright"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = local_app_data;
+        if let Some(xdg) = xdg_cache_home.filter(|s| !s.trim().is_empty()) {
+            return Some(PathBuf::from(xdg).join("ms-playwright"));
+        }
+        home.filter(|s| !s.trim().is_empty())
+            .map(|h| PathBuf::from(h).join(".cache/ms-playwright"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (home, xdg_cache_home);
+        local_app_data
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| PathBuf::from(d).join("ms-playwright"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (xdg_cache_home, local_app_data);
+        home.filter(|s| !s.trim().is_empty())
+            .map(|h| PathBuf::from(h).join(".cache/ms-playwright"))
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_executable_in_dir(dir: &Path, names: &[&str], depth: usize) -> bool {
+    if depth > 3 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                if names.contains(&fname) && is_executable_file(&p) {
+                    return true;
+                }
+            }
+        } else if p.is_dir() && depth < 3 && find_executable_in_dir(&p, names, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_playwright_chromium_binary_with_env(
+    workbench_dir: &Path,
+    chrome_override: Option<&str>,
+    chrome_path: Option<&str>,
+    pw_browsers_path: Option<&str>,
+    home: Option<&str>,
+    xdg_cache_home: Option<&str>,
+    local_app_data: Option<&str>,
+) -> bool {
+    for raw in [chrome_override, chrome_path].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return true;
+        }
+    }
+    let Some(browsers_json_path) = find_playwright_browsers_json(workbench_dir) else {
+        return false;
+    };
+    let Ok(raw_json) = std::fs::read_to_string(&browsers_json_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_json) else {
+        return false;
+    };
+    let Some((dir_prefix, rev)) = parse_chromium_revision(&parsed) else {
+        return false;
+    };
+    let Some(bj_parent) = browsers_json_path.parent() else {
+        return false;
+    };
+    let Some(cache_root) = resolve_playwright_cache_root(
+        bj_parent,
+        pw_browsers_path,
+        home,
+        xdg_cache_home,
+        local_app_data,
+    ) else {
+        return false;
+    };
+    let rev_dir = cache_root.join(format!("{dir_prefix}-{rev}"));
+    if !rev_dir.is_dir() {
+        return false;
+    }
+    let exe_names: &[&str] = if dir_prefix == "chromium_headless_shell" {
+        &[
+            "chrome-headless-shell",
+            "headless_shell",
+            "chrome-headless-shell.exe",
+            "headless_shell.exe",
+        ]
+    } else {
+        &["chrome", "chrome.exe", "Google Chrome for Testing", "Chromium"]
+    };
+    find_executable_in_dir(&rev_dir, exe_names, 0)
+}
+
+pub fn has_playwright_chromium_binary(workbench_dir: &Path) -> bool {
+    let chrome_override = std::env::var("OPL_THREE_CHROME_BIN").ok();
+    let chrome_path = std::env::var("CHROME_PATH").ok();
+    let pw_browsers_path = std::env::var("PLAYWRIGHT_BROWSERS_PATH").ok();
+    let home = std::env::var("HOME").ok();
+    let xdg_cache_home = std::env::var("XDG_CACHE_HOME").ok();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    has_playwright_chromium_binary_with_env(
+        workbench_dir,
+        chrome_override.as_deref(),
+        chrome_path.as_deref(),
+        pw_browsers_path.as_deref(),
+        home.as_deref(),
+        xdg_cache_home.as_deref(),
+        local_app_data.as_deref(),
+    )
+}
+
 fn check_capability(cap: &str, workbench_dir: &Path, node_bin: &str) -> bool {
     match cap {
         "node" => Path::new(node_bin).is_file() || which_bin(node_bin).is_some(),
@@ -233,7 +423,11 @@ fn check_capability(cap: &str, workbench_dir: &Path, node_bin: &str) -> bool {
         "d3" => node_pkg_exists(workbench_dir, "d3-shape") && node_pkg_exists(workbench_dir, "d3-scale"),
         "three" => node_pkg_exists(workbench_dir, "three"),
         "ws" => node_pkg_exists(workbench_dir, "ws"),
-        "playwright_webgl" => node_pkg_exists(workbench_dir, "playwright") && node_pkg_exists(workbench_dir, "three"),
+        "playwright_webgl" => {
+            node_pkg_exists(workbench_dir, "playwright")
+                && node_pkg_exists(workbench_dir, "three")
+                && has_playwright_chromium_binary(workbench_dir)
+        }
         "python_manim" => resolve_manim_python()
             .map(|py| {
                 Command::new(py)
@@ -461,5 +655,156 @@ impl EngineRegistry {
             out.push(replaced);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use uuid::Uuid;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("{prefix}_{}", Uuid::new_v4()));
+            fs::create_dir_all(&p).expect("create temp dir");
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup_wb(root: &Path) -> PathBuf {
+        let wb = root.join("workbench");
+        let pw_core = wb.join("node_modules/playwright-core");
+        fs::create_dir_all(&pw_core).unwrap();
+        fs::create_dir_all(wb.join("node_modules/playwright")).unwrap();
+        fs::create_dir_all(wb.join("node_modules/three")).unwrap();
+        fs::write(
+            pw_core.join("browsers.json"),
+            r#"{"browsers":[{"name":"chromium","revision":"1243"},{"name":"chromium-headless-shell","revision":"1243"}]}"#,
+        )
+        .unwrap();
+        wb
+    }
+
+    #[test]
+    fn playwright_probe_false_when_cache_empty() {
+        let tmp = TempDirGuard::new("opl_pw_empty");
+        let wb = setup_wb(&tmp.0);
+        let cache = tmp.0.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        assert!(!has_playwright_chromium_binary_with_env(
+            &wb,
+            None,
+            None,
+            Some(cache.to_str().unwrap()),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn playwright_probe_false_on_stale_or_missing_headless_shell_rev() {
+        let tmp = TempDirGuard::new("opl_pw_mismatch");
+        let wb = setup_wb(&tmp.0);
+        let cache = tmp.0.join("cache");
+        let old_dir = cache.join("chromium_headless_shell-1217/chrome-headless-shell-linux64");
+        let full_dir = cache.join("chromium-1243/chrome-linux64");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&full_dir).unwrap();
+        let old_bin = old_dir.join("chrome-headless-shell");
+        let full_bin = full_dir.join("chrome");
+        fs::write(&old_bin, b"#!/bin/sh\n").unwrap();
+        fs::write(&full_bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&old_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&full_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(!has_playwright_chromium_binary_with_env(
+            &wb,
+            None,
+            None,
+            Some(cache.to_str().unwrap()),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn playwright_probe_true_when_matching_headless_shell_executable_exists() {
+        let tmp = TempDirGuard::new("opl_pw_ok");
+        let wb = setup_wb(&tmp.0);
+        let cache = tmp.0.join("cache");
+        let exe_dir = cache.join("chromium_headless_shell-1243/chrome-headless-shell-linux64");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let bin = exe_dir.join("chrome-headless-shell");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(has_playwright_chromium_binary_with_env(
+            &wb,
+            None,
+            None,
+            Some(cache.to_str().unwrap()),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn playwright_probe_false_when_binary_not_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDirGuard::new("opl_pw_noexec");
+        let wb = setup_wb(&tmp.0);
+        let cache = tmp.0.join("cache");
+        let exe_dir = cache.join("chromium_headless_shell-1243/chrome-headless-shell-linux64");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let bin = exe_dir.join("chrome-headless-shell");
+        fs::write(&bin, b"not-exec").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!has_playwright_chromium_binary_with_env(
+            &wb,
+            None,
+            None,
+            Some(cache.to_str().unwrap()),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn playwright_probe_true_with_explicit_chrome_override() {
+        let tmp = TempDirGuard::new("opl_pw_override");
+        let wb = setup_wb(&tmp.0);
+        let empty_cache = tmp.0.join("empty_cache");
+        fs::create_dir_all(&empty_cache).unwrap();
+        let custom_bin = tmp.0.join("custom-chrome");
+        fs::write(&custom_bin, b"#!/bin/sh\n").unwrap();
+        assert!(has_playwright_chromium_binary_with_env(
+            &wb,
+            Some(custom_bin.to_str().unwrap()),
+            None,
+            Some(empty_cache.to_str().unwrap()),
+            None,
+            None,
+            None,
+        ));
     }
 }

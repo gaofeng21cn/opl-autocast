@@ -531,7 +531,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "ready": ac_ok && !draining,
         "draining": draining,
         "service": "opl-renderd",
-        "version": "0.7.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "binary_sha256": state.binary_sha256,
         "workbench_manifest_sha256": wb_sha,
         "paper_theatre_sha256": pt_sha,
@@ -1124,7 +1124,7 @@ async fn main() {
         "{}",
         serde_json::json!({
             "event": "opl_renderd_started",
-            "version": "0.7.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "listen": listen,
             "binarySha256": binary_sha256,
             "gpuName": gpu_name,
