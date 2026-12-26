@@ -719,6 +719,7 @@ def compose_episode_cover(
     account_signature: str | None = None,
     cutout_paths: list[Path | str] | None = None,
     avoid_cover_paths: list[Path | str] | None = None,
+    priority_avoid_cover_paths: list[Path | str] | None = None,
     layout_override: int | None = None,
     palette_override: int | None = None,
     min_dhash_dist: int = 16,
@@ -751,28 +752,46 @@ def compose_episode_cover(
     sub_clean = (subtitle_text or full_title or "").strip()
     valid_cutouts = [Path(p) for p in (cutout_paths or []) if Path(p).is_file()]
 
-    peer_hashes: list[tuple[str, int, list[float]]] = []
-    if avoid_cover_paths:
-        for pp_raw in avoid_cover_paths:
+    out_resolved: Path | None = None
+    try:
+        if out_p.exists():
+            out_resolved = out_p.resolve()
+    except OSError:
+        out_resolved = None
+
+    def _load_peer_hashes(paths: list[Path | str] | None, seen_paths: set[Path]) -> list[tuple[str, int, list[float]]]:
+        loaded: list[tuple[str, int, list[float]]] = []
+        if not paths:
+            return loaded
+        for pp_raw in paths:
             pp = Path(pp_raw)
             try:
-                if not pp.is_file() or (out_p.exists() and pp.resolve() == out_p.resolve()):
+                if not pp.is_file():
                     continue
-                peer_hashes.append((str(pp), compute_cover_dhash(pp), compute_cover_rgb_vec(pp)))
+                pp_res = pp.resolve()
+                if (out_resolved is not None and pp_res == out_resolved) or pp_res in seen_paths:
+                    continue
+                seen_paths.add(pp_res)
+                loaded.append((str(pp), compute_cover_dhash(pp), compute_cover_rgb_vec(pp)))
             except OSError:
                 continue
+        return loaded
+
+    seen_peer_paths: set[Path] = set()
+    priority_hashes = _load_peer_hashes(priority_avoid_cover_paths, seen_peer_paths)
+    secondary_hashes = _load_peer_hashes(avoid_cover_paths, seen_peer_paths)
+    peer_hashes = priority_hashes + secondary_hashes
 
     candidates: list[tuple[int, int]] = []
     if layout_override is not None and palette_override is not None:
         candidates.append((base_layout, base_pal_idx))
     elif peer_hashes:
-        # Cycle through all 6 orthogonal layouts first, then rotate contrasting palettes (up to 24 tries)
+        # Explore all 6 orthogonal layouts x full palette bank (60 combos), alternating dark/light contrasts first
         seen_pairs: set[tuple[int, int]] = set()
-        for round_i in range(4):
+        for round_i in range(len(palette_bank)):
             for l_off in range(6):
                 lm = (base_layout + l_off) % 6
-                # Jump palette index by 3 (alternates dark/light in both palette banks)
-                pi = (base_pal_idx + l_off * 3 + round_i * 1) % len(palette_bank)
+                pi = (base_pal_idx + l_off * 3 + round_i) % len(palette_bank)
                 if (lm, pi) not in seen_pairs:
                     seen_pairs.add((lm, pi))
                     candidates.append((lm, pi))
@@ -780,7 +799,7 @@ def compose_episode_cover(
         candidates.append((base_layout, base_pal_idx))
 
     sticker_cache: dict[tuple[str, int], Any] = {}
-    best_tuple: tuple[tuple[int, int, float], Any, list[str], list[str], str, int, int, int, float, str] | None = None
+    best_tuple: tuple[tuple[int, ...], Any, list[str], list[str], str, int, int, int, float, str, int, float, bool] | None = None
     for lm, pi in candidates:
         base, h_lines, sub_lines, pill_text = _render_cover_canvas(
             layout_mode=lm,
@@ -794,30 +813,67 @@ def compose_episode_cover(
             sticker_cache=sticker_cache,
         )
         if not peer_hashes:
-            best_tuple = ((1, 64, 0.0), base, h_lines, sub_lines, pill_text, lm, pi, 64, 0.0, "")
+            best_tuple = ((1, 1, 1, 1, 64, 0, 64, 0), base, h_lines, sub_lines, pill_text, lm, pi, 64, 0.0, "", 64, 0.0, True)
             break
         dh = compute_cover_dhash(base)
         vec = compute_cover_rgb_vec(base)
-        min_d = 64
-        max_c = 0.0
-        closest = ""
-        for p_str, p_dh, p_vec in peer_hashes:
-            d = dhash_hamming(dh, p_dh)
-            c = cosine_similarity(vec, p_vec)
-            if d < min_d:
-                min_d = d
-                closest = p_str
-            if c > max_c:
-                max_c = c
-        passed = 1 if (min_d >= min_dhash_dist and max_c < max_cos_sim) else 0
-        score = (passed, min_d, -max_c)
+
+        def _measure_group(group: list[tuple[str, int, list[float]]]) -> tuple[int, float, str]:
+            g_min_d = 64
+            g_max_c = 0.0
+            g_closest = ""
+            for p_str, p_dh, p_vec in group:
+                d = dhash_hamming(dh, p_dh)
+                c = cosine_similarity(vec, p_vec)
+                if d < g_min_d:
+                    g_min_d = d
+                    g_closest = p_str
+                if c > g_max_c:
+                    g_max_c = c
+            return g_min_d, g_max_c, g_closest
+
+        if priority_hashes:
+            pri_min_d, pri_max_c, _pri_closest = _measure_group(priority_hashes)
+            pri_cos_ok = 1 if pri_max_c < max_cos_sim else 0
+            pri_dh_ok = 1 if pri_min_d >= min_dhash_dist else 0
+            pri_passed = 1 if (pri_dh_ok and pri_cos_ok) else 0
+        else:
+            pri_min_d, pri_max_c = 64, 0.0
+            pri_cos_ok, pri_dh_ok, pri_passed = 1, 1, 1
+
+        all_min_d, all_max_c, closest = _measure_group(peer_hashes)
+        all_passed = 1 if (all_min_d >= min_dhash_dist and all_max_c < max_cos_sim) else 0
+        score = (
+            all_passed,
+            pri_passed,
+            pri_cos_ok,
+            pri_dh_ok,
+            pri_min_d,
+            -pri_max_c,
+            all_min_d,
+            -all_max_c,
+        )
         if best_tuple is None or score > best_tuple[0]:
-            best_tuple = (score, base, h_lines, sub_lines, pill_text, lm, pi, min_d, max_c, closest)
-        if passed:
+            best_tuple = (
+                score,
+                base,
+                h_lines,
+                sub_lines,
+                pill_text,
+                lm,
+                pi,
+                all_min_d,
+                all_max_c,
+                closest,
+                pri_min_d,
+                pri_max_c,
+                bool(pri_passed),
+            )
+        if all_passed:
             break
 
     assert best_tuple is not None
-    _score, base, h_lines, sub_lines, pill_text, layout_mode, pal_idx, min_d, max_c, closest = best_tuple
+    _score, base, h_lines, sub_lines, pill_text, layout_mode, pal_idx, min_d, max_c, closest, pri_min_d, pri_max_c, pri_ok = best_tuple
     W, H = COVER_WIDTH, COVER_HEIGHT
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -859,6 +915,10 @@ def compose_episode_cover(
             "min_dhash_dist": min_d,
             "max_cos_sim": round(max_c, 4),
             "closest_peer": closest,
+            "priority_peer_count": len(priority_hashes),
+            "priority_min_dhash_dist": pri_min_d,
+            "priority_max_cos_sim": round(pri_max_c, 4),
+            "priority_ok": bool(pri_ok),
         },
     }
 
