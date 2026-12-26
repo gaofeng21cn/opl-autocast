@@ -562,6 +562,21 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             self.assertFalse(res_asr["passed"], res_asr)
             self.assertFalse(res_asr["asr_ok"])
 
+            glued_asr = {
+                "text": "各位好我是Dr.Me今天来聊聊。",
+                "segments": [{"words": [
+                    {"word": "各位好我是", "start": 0.0, "end": 0.25},
+                    {"word": "Dr.Me", "start": 0.26, "end": 0.88},
+                    {"word": "今天来聊聊", "start": 1.0, "end": 1.4},
+                ]}],
+            }
+            res_glued = bpg.evaluate_brand_take(good_wav, rules[0], transcribe_fn=lambda _: glued_asr)
+            self.assertTrue(res_glued["passed"], res_glued)
+            self.assertIsNotNone(res_glued["brand_span"])
+
+        rn_src = (WB_SCRIPTS / "render_narration.py").read_text(encoding="utf-8")
+        self.assertIn('"key": f"{_bjb[\'key\']}_bw{_w_idx}_{_ci}"', rn_src)
+
 
 if __name__ == "__main__":
     unittest.main()
