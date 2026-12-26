@@ -170,6 +170,50 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
         lines = cec.split_chinese_two_lines_smart("原醛吃药只盯血压达标？肾素去抑制金标准")
         self.assertEqual(lines, ["原醛吃药只盯血压达标？", "肾素去抑制金标准"])
 
+    def test_verify_layout_bounds_allows_nonfinal_comma_rejects_terminal_punct(self) -> None:
+        base_kwargs = {
+            "text_safe_zone": (0, 0, 1000, 800),
+            "pill_box": (40, 40, 200, 80),
+            "head_boxes": [(40, 120, 480, 180), (40, 200, 440, 260)],
+            "sub_boxes": [(40, 320, 460, 360), (40, 380, 420, 420)],
+            "sig_box": (40, 700, 300, 740),
+            "sticker_boxes": [],
+            "divider_coord": None,
+            "is_horizontal": False,
+        }
+        ok_res = cec._verify_layout_bounds(
+            rendered_lines=[
+                "血脂指南 · 第03集",
+                "Same LDL 3.1 mmol/L,",
+                "two different risks",
+                "ApoB explains residual risk,",
+                "not LDL cholesterol alone",
+            ],
+            **base_kwargs,
+        )
+        self.assertTrue(ok_res["ok"], ok_res)
+
+        bad_pill = cec._verify_layout_bounds(
+            rendered_lines=["血脂指南：", "Same LDL 3.1 mmol/L,", "two different risks", "Line 1", "Line 2"],
+            **base_kwargs,
+        )
+        self.assertFalse(bad_pill["ok"])
+        self.assertIn("dangling_punct:血脂指南：", bad_pill["issues"])
+
+        bad_head = cec._verify_layout_bounds(
+            rendered_lines=["血脂指南 · 第03集", "Same LDL 3.1 mmol/L,", "two different risks,", "Line 1", "Line 2"],
+            **base_kwargs,
+        )
+        self.assertFalse(bad_head["ok"])
+        self.assertIn("dangling_punct:two different risks,", bad_head["issues"])
+
+        bad_sub = cec._verify_layout_bounds(
+            rendered_lines=["血脂指南 · 第03集", "Line 1", "Line 2", "Sub line 1,", "Sub line 2:"],
+            **base_kwargs,
+        )
+        self.assertFalse(bad_sub["ok"])
+        self.assertIn("dangling_punct:Sub line 2:", bad_sub["issues"])
+
     def test_priority_sibling_dedup_under_cross_series_noise(self) -> None:
         if cec.Image is None:
             self.skipTest("Pillow not available")
