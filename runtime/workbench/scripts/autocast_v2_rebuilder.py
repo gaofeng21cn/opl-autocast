@@ -1642,7 +1642,7 @@ def _build_narrative_episode_shots(
                 silent_read = "说书人近景拍案点评并展开右侧宣纸线索卡与朱红印章，镜头微推完整保留四边。"
                 body_ts = (
                     f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, "
-                    f"stampText: {_ts_str(stamp_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + _extract_clean_short_phrase(act['title'], 14, act['title']))}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                    f"stampText: {_ts_str(stamp_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
                     f"actStagePuppet(c, {{ blocking: 'storyteller_desk_closeup', rig: HOST_RIG, "
                     f"dramaStyle: 'storyteller', punchAt: {punch_t}, {prop_timing}, "
                     f"moodOpen: 'focus', moodPeak: 'warm', moodPunch: {_ts_str(mood_p)}, "
@@ -1690,7 +1690,7 @@ def _build_narrative_episode_shots(
             score_changed = True
             host_note_ts = (
                 f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, "
-                f"stampText: {_ts_str(stamp_u)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + _extract_clean_short_phrase(act['title'], 14, act['title']))}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                f"stampText: {_ts_str(stamp_u)}, headline: {_ts_str(heading)}, subnote: {_ts_str(act['chapter_label'] + ' · ' + act['title'])}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
                 if use_closeup
                 else f"drawStoryPuppetTheatreStage(c, {{ backdropTheme: {_ts_str(act_theme)}, cx: 836, cy: 306, w: 716, h: 368, actors: [{json.dumps({**cast[0], 'x': 836, 'y': 458, 'scale': 0.94}, ensure_ascii=False)}], dark: true }});\n      "
             )
