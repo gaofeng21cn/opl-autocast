@@ -1482,7 +1482,12 @@ def compose_episode_cover(
             raise
 
     sha = hashlib.sha256(jpg_bytes).hexdigest()
-    cutout_ids = [p.parent.parent.name if p.name.startswith("payload.") and p.parent.name == "files" else p.stem for p in valid_cutouts[:2]]
+    cutout_ids = [
+        p.parent.parent.parent.name
+        if p.name.startswith("payload.") and p.parent.name == "files" and p.parent.parent.parent.name
+        else p.stem
+        for p in valid_cutouts[:2]
+    ]
     return {
         "domain_pack_id": pack.get("id"),
         "cover_edition": COVER_EDITION,

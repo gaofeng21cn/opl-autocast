@@ -153,7 +153,7 @@ class TestAntiRecurrenceCoverAndCopy(unittest.TestCase):
                     subtitle_text=long_sub,
                     out_jpg=out_dir / f"long_lm{lm}.jpg",
                     domain_pack="general_science",
-                    account_signature="旅行中的人类学家 · 立体剪纸博物志",
+                    account_signature="通识博物剧场 · 立体剪纸图谱",
                     cutout_paths=cutouts,
                     layout_override=lm,
                     palette_override=lm % len(cec.EDITORIAL_PALETTES),
