@@ -332,6 +332,155 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
             self.assertTrue(rep["master_denoise"]["enabled"])
             self.assertTrue(out_wav.is_file())
 
+    def test_auto_fleet_cuda_proxy_scope_defaults_single_node_and_honors_env(self) -> None:
+        import os
+        from unittest import mock
+
+        seen_max_nodes: list[int] = []
+
+        class _DummyPool:
+            def __init__(self, max_n: int) -> None:
+                self.nodes = [
+                    fcp.LeasedCudaNode(
+                        node_id="ws-4090",
+                        ssh_alias="ws-4090",
+                        gpu_name="RTX 4090",
+                        score=600,
+                        lease_id="l1",
+                        generation=1,
+                        nonce="n1",
+                        owner_task="t1",
+                        ttl_seconds=300,
+                        daemon_url="http://127.0.0.1:19999",
+                        daemon_formats=("tar",),
+                        max_shards=1,
+                    )
+                ]
+                self.max_n = max_n
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_acquire(**kwargs):
+            seen_max_nodes.append(int(kwargs["max_nodes"]))
+            return _DummyPool(int(kwargs["max_nodes"]))
+
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = Path(td) / "model"
+            model_dir.mkdir()
+            (model_dir / "model.safetensors").write_bytes(b"\x00" * (10 * 1024 * 1024 + 16))
+            settings = {"definition": "voxcpm_2", "model_root": str(model_dir)}
+            base_env = {
+                "OPL_AUTO_FLEET_CUDA": "1",
+                "OPL_DISABLE_LOCAL_VOXCPM_DAEMON": "0",
+                "OPL_FORCE_AUTO_FLEET_CUDA_IN_TESTS": "1",
+                "OPL_BILI_DUAL_CUDA_PROXY_ACTIVE": "0",
+                "OPL_FLEET_CUDA_PROXY_ACTIVE": "0",
+                "OPL_LOCAL_VOXCPM_PORT": "18940",
+            }
+            with mock.patch.object(fcp, "acquire_cuda_pool", side_effect=_fake_acquire), mock.patch.object(
+                fcr, "_probe_daemon_streams_max", return_value=2
+            ):
+                with mock.patch.dict(os.environ, base_env, clear=False):
+                    os.environ.pop("OPL_AUTO_FLEET_CUDA_MAX_NODES", None)
+                    with fcr.auto_fleet_cuda_proxy_scope(Path(td), settings) as rtr:
+                        self.assertIsNotNone(rtr)
+                with mock.patch.dict(os.environ, {**base_env, "OPL_AUTO_FLEET_CUDA_MAX_NODES": "2"}, clear=False):
+                    with fcr.auto_fleet_cuda_proxy_scope(Path(td), settings) as rtr:
+                        self.assertIsNotNone(rtr)
+        self.assertEqual(seen_max_nodes, [1, 2])
+
+    def test_acquire_cuda_pool_spreads_least_busy_and_preserves_lock_pid(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_dir = Path(td) / "locks"
+            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py.write_text("# stub\n", encoding="utf-8")
+            nodes_meta = {
+                "ws-4090": {"approved": True, "labels": ["cuda", "wsl"], "scheduling": {"priority": 600}},
+                "ws-3090": {"approved": True, "labels": ["cuda", "wsl"], "scheduling": {"priority": 500}},
+            }
+            routes_map = {
+                "ws-4090": {"lan_ssh": "ws-4090", "voxcpm_daemon_url": "http://127.0.0.1:28941"},
+                "ws-3090": {"lan_ssh": "ws-3090", "voxcpm_daemon_url": "http://127.0.0.1:28942"},
+            }
+            cands = [{"node_id": "ws-4090", "score": 600}, {"node_id": "ws-3090", "score": 500}]
+
+            # 1. Local flock counting spreads 4 consecutive single-node acquires as 4090, 3090, 4090, 3090
+            #    even when remote /healthz still reports streams_busy=0.
+            def _probe_zero(node_id, route, timeout=1.5):
+                return (
+                    route["voxcpm_daemon_url"],
+                    {
+                        "total_vram_mib": 24576,
+                        "foreign_vram_mib": 0,
+                        "temp_c": 40,
+                        "streams_max": 2,
+                        "streams_busy": 0,
+                        "workers_max": 1,
+                        "gpu_name": "RTX 4090" if node_id == "ws-4090" else "RTX 3090",
+                        "formats": ["tar"],
+                        "sub_engines": {"voice_engine": "2.8.1"},
+                    },
+                )
+
+            held_pools = []
+            with mock.patch.object(fcp, "LOCAL_GPU_COEXEC_LOCK_DIR", lock_dir), mock.patch.object(
+                fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)
+            ), mock.patch.object(
+                fcp, "_discover_cuda_candidates", return_value=(list(cands), "")
+            ), mock.patch.object(fcp, "_fast_screen_lan_node", return_value=(True, True)), mock.patch.object(
+                fcp, "_probe_voxcpm_daemon", side_effect=_probe_zero
+            ), mock.patch.object(fcp, "_sync_worker_and_anchors", return_value=None):
+                try:
+                    for _ in range(4):
+                        p = fcp.acquire_cuda_pool(
+                            owner_prefix="lb-test",
+                            local_worker_py=worker_py,
+                            max_nodes=1,
+                            wait_if_busy=False,
+                            allow_wake=False,
+                        )
+                        p.__enter__()
+                        held_pools.append(p)
+                    picked = [p.nodes[0].node_id for p in held_pools]
+                    self.assertEqual(picked, ["ws-4090", "ws-3090", "ws-4090", "ws-3090"])
+
+                    # Lock-contention must NOT truncate the active holder PID.
+                    lock_0 = lock_dir / "ws-4090_dslot_0.lock"
+                    self.assertEqual(lock_0.read_text(encoding="utf-8").strip(), str(os.getpid()))
+                    self.assertIsNone(fcp._try_acquire_daemon_slot_lock("ws-4090", slot_cap=2))
+                    self.assertEqual(lock_0.read_text(encoding="utf-8").strip(), str(os.getpid()))
+                finally:
+                    for p in held_pools:
+                        p.__exit__(None, None, None)
+
+                # 2. Remote /healthz reporting streams_busy=1 on ws-4090 routes first request to idle ws-3090.
+                def _probe_4090_busy(node_id, route, timeout=1.5):
+                    url, snap = _probe_zero(node_id, route, timeout=timeout)
+                    if node_id == "ws-4090":
+                        snap["streams_busy"] = 1
+                    return url, snap
+
+                with mock.patch.object(fcp, "_probe_voxcpm_daemon", side_effect=_probe_4090_busy):
+                    p_idle = fcp.acquire_cuda_pool(
+                        owner_prefix="lb-test-remote-busy",
+                        local_worker_py=worker_py,
+                        max_nodes=1,
+                        wait_if_busy=False,
+                        allow_wake=False,
+                    )
+                    p_idle.__enter__()
+                    try:
+                        self.assertEqual(p_idle.nodes[0].node_id, "ws-3090")
+                    finally:
+                        p_idle.__exit__(None, None, None)
+
 
 if __name__ == "__main__":
     unittest.main()

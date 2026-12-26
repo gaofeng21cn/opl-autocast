@@ -440,6 +440,35 @@ def _try_acquire_local_gpu_coexec_lock(node_id: str) -> Any | None:
         return None
 
 
+def _count_held_daemon_slots(node_id: str, slot_cap: int = 2) -> int:
+    """Count currently held local flock slots for `node_id` without modifying or truncating lock files."""
+    safe_n = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in node_id)
+    coexec_p = LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}.lock"
+    if coexec_p.is_file():
+        chk_fh = coexec_p.open("r", encoding="utf-8")
+        try:
+            fcntl.flock(chk_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(chk_fh.fileno(), fcntl.LOCK_UN)
+        except BlockingIOError:
+            return max(1, int(slot_cap))
+        finally:
+            chk_fh.close()
+    held = 0
+    for idx in range(max(1, int(slot_cap))):
+        slot_p = LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}_dslot_{idx}.lock"
+        if not slot_p.is_file():
+            continue
+        chk_fh = slot_p.open("r", encoding="utf-8")
+        try:
+            fcntl.flock(chk_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(chk_fh.fileno(), fcntl.LOCK_UN)
+        except BlockingIOError:
+            held += 1
+        finally:
+            chk_fh.close()
+    return held
+
+
 def _try_acquire_daemon_slot_lock(node_id: str, slot_cap: int = 2) -> Any | None:
     """Acquire one of `slot_cap` concurrent micro-batch HTTP dispatch slots for a persistent `voxcpm-daemon` node."""
     LOCAL_GPU_COEXEC_LOCK_DIR.mkdir(parents=True, exist_ok=True)
@@ -455,9 +484,11 @@ def _try_acquire_daemon_slot_lock(node_id: str, slot_cap: int = 2) -> Any | None
         finally:
             chk_fh.close()
     for idx in range(max(1, int(slot_cap))):
-        fh = (LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}_dslot_{idx}.lock").open("w", encoding="utf-8")
+        fh = (LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}_dslot_{idx}.lock").open("a+", encoding="utf-8")
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fh.seek(0)
+            fh.truncate(0)
             fh.write(f"{os.getpid()}\n")
             fh.flush()
             return fh
@@ -1060,6 +1091,45 @@ def acquire_cuda_pool(
                     screen_by_id[_nid] = _fast_screen_lan_node(_nid, routes_map.get(_nid) or {})
             any_lan_peer_awake = any(is_up for _nid, (_has_s, is_up) in screen_by_id.items() if is_up and not gaming_flags.get(_nid))
 
+            # Pre-probe awake non-gaming daemons once and sort healthy CUDA nodes by lowest utilization first.
+            preprobed_daemons: dict[str, tuple[str | None, dict[str, Any]]] = {}
+            for _c in candidates:
+                _nid = str(_c.get("node_id") or "").strip()
+                if not _nid:
+                    continue
+                _is_mps = bool(_c.get("mps_spillover"))
+                _route = dict(routes_map.get(_nid) or {})
+                if _is_mps and not _route and _nid in ("local", "local-mps"):
+                    _route = {"local": True, "voxcpm_daemon_url": os.environ.get("OPL_LOCAL_VOXCPM_URL", "http://127.0.0.1:18940")}
+                _lan_ssh_cfg = str(_route.get("lan_ssh") or "").strip()
+                if gaming_flags.get(_nid) is True or (_lan_ssh_cfg and gaming_flags.get(_lan_ssh_cfg) is True):
+                    continue
+                _has_s, _lan_up = screen_by_id.get(_nid, (False, True))
+                if _is_mps or not (_has_s and not _lan_up):
+                    preprobed_daemons[_nid] = _probe_voxcpm_daemon(_nid, _route, timeout=0.8 if _is_mps else 3.5)
+
+            def _candidate_sort_key(c_obj: dict[str, Any]) -> tuple[int, int, int, float, int, int, str]:
+                _nid = str(c_obj.get("node_id") or "").strip()
+                if bool(c_obj.get("mps_spillover")):
+                    return (1, 0, 0, 0.0, 0, -int(c_obj.get("score") or 180), _nid)
+                _d_url, _snap = preprobed_daemons.get(_nid, (None, {}))
+                if _d_url and isinstance(_snap, dict) and "total_vram_mib" in _snap:
+                    _fenced = bool(required_sub_engines and not sub_engines_satisfy(_snap.get("sub_engines"), required_sub_engines))
+                    _temp_ok = int(_snap.get("temp_c") or 0) < MAX_GPU_TEMP_CELSIUS
+                    _vram_ok = int(_snap.get("foreign_vram_mib") or 0) <= MAX_PREEXISTING_VRAM_MIB
+                    if not _fenced and _temp_ok and _vram_ok:
+                        _raw_smax = _snap.get("streams_max")
+                        _slot_cap = max(1, int(_raw_smax if _raw_smax is not None else (_snap.get("workers_max") or 2)))
+                        _raw_sbusy = _snap.get("streams_busy")
+                        _d_busy = int(_raw_sbusy if _raw_sbusy is not None else (_snap.get("workers_busy") or 0))
+                        _eff_busy = max(_d_busy, _count_held_daemon_slots(_nid, slot_cap=_slot_cap))
+                        _saturated = 1 if _eff_busy >= _slot_cap else 0
+                        _throttled = 1 if _snap.get("thermal_throttled") else 0
+                        return (0, _saturated, _throttled, round(_eff_busy / float(_slot_cap), 4), _eff_busy, -int(c_obj.get("score") or 500), _nid)
+                return (0, 2, 0, 2.0, 999, -int(c_obj.get("score") or 500), _nid)
+
+            candidates = sorted(candidates, key=_candidate_sort_key)
+
             for cand in candidates:
                 if len(leased) >= max(1, max_nodes):
                     break
@@ -1107,7 +1177,10 @@ def acquire_cuda_pool(
                 # Lock-Free Per-Slot Persistent Daemon Fast-Path (<5ms HTTP healthz, zero SSH inventory/lease bubble):
                 # Activates when live voxcpm_daemon v1.1+ reports real GPU/MPS telemetry (`total_vram_mib` present).
                 if is_mps_spill or not (has_lan_screen and not lan_awake):
-                    fast_d_url, fast_d_snap = _probe_voxcpm_daemon(node_id, route, timeout=0.8 if is_mps_spill else 3.5)
+                    if node_id in preprobed_daemons:
+                        fast_d_url, fast_d_snap = preprobed_daemons[node_id]
+                    else:
+                        fast_d_url, fast_d_snap = _probe_voxcpm_daemon(node_id, route, timeout=0.8 if is_mps_spill else 3.5)
                     if fast_d_url and isinstance(fast_d_snap, dict) and "total_vram_mib" in fast_d_snap:
                         if required_sub_engines and not sub_engines_satisfy(fast_d_snap.get("sub_engines"), required_sub_engines):
                             skip_reasons.append(f"{node_id}:version_fenced")
