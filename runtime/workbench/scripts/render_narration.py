@@ -437,7 +437,7 @@ def _read_pcm_wav_mono(path_obj):
 
 
 def audit_episode_voice_consistency_v28(records, composite_plans, settings):
-    """Post-splice whole-episode F0, intra-beat stability, and timbre consistency audit (`voice_engine 2.8.0`)."""
+    """Post-splice whole-episode F0, intra-beat stability, and timbre consistency audit (`voice_engine 2.8.1`)."""
     import math
     try:
         import numpy as np
@@ -445,7 +445,7 @@ def audit_episode_voice_consistency_v28(records, composite_plans, settings):
     except Exception as exc:
         return {
             "schema": "opl_voice_consistency_audit/v1",
-            "voice_engine": "2.8.0",
+            "voice_engine": "2.8.1",
             "prompt_anchored": bool(settings.get("prompt_text")),
             "passed": True,
             "skipped_reason": repr(exc),
@@ -558,7 +558,7 @@ def audit_episode_voice_consistency_v28(records, composite_plans, settings):
         tracks_summary[f"{spk}:{lcode}"] = trk_entry
     return {
         "schema": "opl_voice_consistency_audit/v1",
-        "voice_engine": "2.8.0",
+        "voice_engine": "2.8.1",
         "prompt_anchored": bool(settings.get("prompt_text")),
         "passed": all_passed,
         "tracks": tracks_summary,
@@ -1069,6 +1069,7 @@ def synthesize(
     # dedupe, two staging entries tried to move the same temporary file and the
     # second move failed after the first one had already succeeded.
     jobs = list({b["key"]: b for b in jobs}.values())
+    cuda_routing_receipt = None
     if jobs:
         # Synthesize into a private staging directory; failed retries preserve successful takes.
         staging = tempfile.TemporaryDirectory(prefix="mac-takes-", dir=output)
@@ -1077,80 +1078,91 @@ def synthesize(
             for b in jobs:
                 b["output"] = str(Path(staging.name) / (b["key"] + ".wav"))
             if spec["definition"] == "voxcpm_2":
-                used_local_daemon = False
-                if os.environ.get("OPL_DISABLE_LOCAL_VOXCPM_DAEMON", "0").strip() != "1":
-                    import http.client as _hclient
-                    import shutil as _shutil
-                    _lconn = None
-                    try:
-                        _lport = int(os.environ.get("OPL_LOCAL_VOXCPM_PORT", "18940") or "18940")
-                        _lconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=3.0)
-                        _lconn.request("GET", "/healthz")
-                        _lresp = _lconn.getresponse()
-                        _lh = json.loads(_lresp.read().decode("utf-8")) if _lresp.status == 200 else {}
-                        _lconn.close()
+                import fleet_cuda_router as _fcr
+                with _fcr.auto_fleet_cuda_proxy_scope(root, settings) as _auto_router:
+                    used_local_daemon = False
+                    if os.environ.get("OPL_DISABLE_LOCAL_VOXCPM_DAEMON", "0").strip() != "1":
+                        import http.client as _hclient
+                        import shutil as _shutil
                         _lconn = None
-                        if _lh.get("ok"):
-                            _body = json.dumps({**settings, "beats": jobs}, ensure_ascii=False).encode("utf-8")
-                            _lconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=3600.0)
-                            _lconn.request(
-                                "POST",
-                                "/synthesize-shard?format=json",
-                                body=_body,
-                                headers={"Content-Type": "application/json", "Content-Length": str(len(_body))},
+                        try:
+                            _lport = int(os.environ.get("OPL_LOCAL_VOXCPM_PORT", "18940") or "18940")
+                            _lconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=3.0)
+                            _lconn.request("GET", "/healthz")
+                            _lresp = _lconn.getresponse()
+                            _lh = json.loads(_lresp.read().decode("utf-8")) if _lresp.status == 200 else {}
+                            _lconn.close()
+                            _lconn = None
+                            if _lh.get("ok"):
+                                _body = json.dumps({**settings, "beats": jobs}, ensure_ascii=False).encode("utf-8")
+                                _lconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=3600.0)
+                                _lconn.request(
+                                    "POST",
+                                    "/synthesize-shard?format=json",
+                                    body=_body,
+                                    headers={"Content-Type": "application/json", "Content-Length": str(len(_body))},
+                                )
+                                _sresp = _lconn.getresponse()
+                                _sraw = _sresp.read()
+                                if _sresp.status == 200:
+                                    _sdoc = json.loads(_sraw.decode("utf-8"))
+                                    if _sdoc.get("ok"):
+                                        if isinstance(_sdoc.get("cuda_receipt"), dict):
+                                            cuda_routing_receipt = dict(_sdoc["cuda_receipt"])
+                                        elif _auto_router is not None and getattr(_auto_router, "last_receipt", None):
+                                            cuda_routing_receipt = dict(_auto_router.last_receipt)
+                                        _out_by_name = {
+                                            Path(_op).name: Path(_op)
+                                            for _op in (_sdoc.get("outputs") or [])
+                                            if isinstance(_op, str) and _op.strip()
+                                        }
+                                        _rt_runs = (
+                                            Path(str(_lh.get("runtime_root"))).expanduser() / "runs"
+                                            if _lh.get("runtime_root")
+                                            else None
+                                        )
+                                        for _jb in jobs:
+                                            _dst_p = Path(_jb["output"])
+                                            if _dst_p.is_file():
+                                                continue
+                                            _src_p = _out_by_name.get(_dst_p.name)
+                                            if (_src_p is None or not _src_p.is_file()) and _rt_runs is not None:
+                                                _cand_p = _rt_runs / _dst_p.parent.name / _dst_p.name
+                                                if _cand_p.is_file():
+                                                    _src_p = _cand_p
+                                            if _src_p is not None and _src_p.is_file():
+                                                _dst_p.parent.mkdir(parents=True, exist_ok=True)
+                                                _tmp_p = _dst_p.with_suffix(".wav.tmp")
+                                                _shutil.copy2(_src_p, _tmp_p)
+                                                _tmp_p.replace(_dst_p)
+                                                try:
+                                                    _src_p.unlink()
+                                                except OSError:
+                                                    pass
+                                        if all(Path(b["output"]).is_file() for b in jobs):
+                                            used_local_daemon = True
+                        except Exception:
+                            if _auto_router is not None:
+                                raise
+                            used_local_daemon = False
+                        finally:
+                            if _lconn is not None:
+                                try:
+                                    _lconn.close()
+                                except Exception:
+                                    pass
+                    if not used_local_daemon:
+                        if _auto_router is not None:
+                            raise RuntimeError("Fleet Dual-CUDA auto-router active but shard synthesis did not complete")
+                        with tempfile.TemporaryDirectory(prefix="mac-narration-") as tmp:
+                            job = Path(tmp) / "job.json"
+                            save(job, {**settings, "beats": jobs})
+                            subprocess.run(
+                                [python, str(Path(__file__).with_name("voxcpm_worker.py")), "--job", str(job)],
+                                cwd=settings["runtime_root"],
+                                check=True,
+                                timeout=3600,
                             )
-                            _sresp = _lconn.getresponse()
-                            _sraw = _sresp.read()
-                            if _sresp.status == 200:
-                                _sdoc = json.loads(_sraw.decode("utf-8"))
-                                if _sdoc.get("ok"):
-                                    _out_by_name = {
-                                        Path(_op).name: Path(_op)
-                                        for _op in (_sdoc.get("outputs") or [])
-                                        if isinstance(_op, str) and _op.strip()
-                                    }
-                                    _rt_runs = (
-                                        Path(str(_lh.get("runtime_root"))).expanduser() / "runs"
-                                        if _lh.get("runtime_root")
-                                        else None
-                                    )
-                                    for _jb in jobs:
-                                        _dst_p = Path(_jb["output"])
-                                        if _dst_p.is_file():
-                                            continue
-                                        _src_p = _out_by_name.get(_dst_p.name)
-                                        if (_src_p is None or not _src_p.is_file()) and _rt_runs is not None:
-                                            _cand_p = _rt_runs / _dst_p.parent.name / _dst_p.name
-                                            if _cand_p.is_file():
-                                                _src_p = _cand_p
-                                        if _src_p is not None and _src_p.is_file():
-                                            _dst_p.parent.mkdir(parents=True, exist_ok=True)
-                                            _tmp_p = _dst_p.with_suffix(".wav.tmp")
-                                            _shutil.copy2(_src_p, _tmp_p)
-                                            _tmp_p.replace(_dst_p)
-                                            try:
-                                                _src_p.unlink()
-                                            except OSError:
-                                                pass
-                                    if all(Path(b["output"]).is_file() for b in jobs):
-                                        used_local_daemon = True
-                    except Exception:
-                        used_local_daemon = False
-                    finally:
-                        if _lconn is not None:
-                            try:
-                                _lconn.close()
-                            except Exception:
-                                pass
-                if not used_local_daemon:
-                    with tempfile.TemporaryDirectory(prefix="mac-narration-") as tmp:
-                        job = Path(tmp) / "job.json"
-                        save(job, {**settings, "beats": jobs})
-                        subprocess.run(
-                            [python, str(Path(__file__).with_name("voxcpm_worker.py")), "--job", str(job)],
-                            cwd=settings["runtime_root"],
-                            check=True,
-                        )
             else:
                 import asyncio
                 raise ValueError("edge_tts backend has been retired; configure voxcpm or openai_compat")  # edge retired
@@ -1182,6 +1194,7 @@ def synthesize(
                             b["output"],
                         ],
                         check=True,
+                        timeout=120,
                     )
             for b in jobs:
                 out_p = Path(b["output"])
@@ -1197,6 +1210,7 @@ def synthesize(
                     subprocess.run(
                         ["ffmpeg", "-v", "error", "-i", b["output"], "-f", "null", "-"],
                         check=True,
+                        timeout=60,
                     )
             for b in jobs:
                 candidate = Path(b["output"])
@@ -1240,10 +1254,20 @@ def synthesize(
                 _audio_codec.voice_cas_store(b["key"], target, receipt_doc)
         finally:
             staging.cleanup()
-    # Keep the tested splice implementation as the single source of truth.
-    # A second inline implementation had drifted from narration_splice.join;
-    # fixes made there therefore did not necessarily reach fresh synthesis.
-    rate = 24000
+    # Preserve 48 kHz AudioVAE brilliance end-to-end whenever takes are >=44.1 kHz (24 kHz fallback for legacy/test fixtures).
+    _candidate_take_paths = [
+        *(Path(sub["audio"]) for _pl in composite_plans.values() for sub in (_pl.get("subs") or [])),
+        *(Path(b["audio"]) for b in records if b["id"] not in composite_plans),
+    ]
+    _max_take_sr = 0
+    for _tp in _candidate_take_paths:
+        if _tp.is_file() and is_audio_container(_tp):
+            try:
+                with wave.open(str(_tp), "rb") as _twf:
+                    _max_take_sr = max(_max_take_sr, int(_twf.getframerate() or 0))
+            except Exception:
+                pass
+    rate = 48000 if _max_take_sr >= 44100 else 24000
     if composite_plans:
         with tempfile.TemporaryDirectory(prefix="mac-comp-", dir=output) as ctmp:
             ctmp_dir = Path(ctmp)
@@ -1447,14 +1471,14 @@ def synthesize(
             row["preserved_frames"] = row["placed_end_frame"] - row["placed_start_frame"]
         with wave.open(str(raw), "rb") as w:
             if w.getnchannels() != 1 or w.getframerate() != rate:
-                raise ValueError("旁白拼接输出不是 24 kHz 单声道 PCM")
+                raise ValueError(f"旁白拼接输出不是 {rate // 1000} kHz 单声道 PCM")
             raw_duration = w.getnframes() / w.getframerate()
         normalized = tmp_dir / "narration-normalized.wav"
-        normalize(raw, normalized)
+        normalize(raw, normalized, rate=rate)
         if use_otc and bool(narration_doc.get("shared_stage_acoustics", True)):
             stage_norm = tmp_dir / "narration-stage.wav"
             stage_info = _otc.apply_shared_stage_acoustics(normalized, stage_norm)
-            normalize(stage_norm, normalized)
+            normalize(stage_norm, normalized, rate=rate)
             if otc_telemetry is not None:
                 otc_telemetry["shared_stage_acoustics"] = stage_info
         with wave.open(str(normalized), "rb") as w:
@@ -1470,7 +1494,7 @@ def synthesize(
         and not voice_consistency_audit.get("passed", True)
     ):
         raise ValueError(
-            f"整集音色一致性声学门禁未通过 (voice_engine 2.8.0): {json.dumps(voice_consistency_audit, ensure_ascii=False)}"
+            f"整集音色一致性声学门禁未通过 (voice_engine 2.8.1): {json.dumps(voice_consistency_audit, ensure_ascii=False)}"
         )
     generated_job_keys = {j["key"] for j in jobs}
     generated_beat_ids = [
@@ -1486,7 +1510,9 @@ def synthesize(
         "source": str(Path(narration).resolve()),
         "author_profile": str(profile),
         "backend": backend,
-        "voice_engine": "2.8.0",
+        "voice_engine": "2.8.1",
+        "sample_rate": rate,
+        **({"cuda_routing": cuda_routing_receipt} if cuda_routing_receipt is not None else {}),
         "voice_rolling_continuation_v27": eff_rolling,
         "voice_consistency_v28": True,
         "voice_consistency_audit": voice_consistency_audit,

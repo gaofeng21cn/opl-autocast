@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Unconstrained-duration looped BGM sidechain-ducked mixer & LUFS master for OPL AutoCast."""
+"""Unconstrained-duration looped BGM sidechain-ducked mixer, harmonic-preserved denoiser & LUFS master for OPL AutoCast."""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from typing import Any
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
 
 
 def sha256_file(p: Path) -> str:
@@ -47,7 +54,8 @@ def mix_looped_bgm(
     true_peak_db: float = -1.5,
     bgm_gain_db: float = -17.5,
     tail_pad_sec: float = 0.8,
-) -> dict:
+    denoise_master: bool | None = None,
+) -> dict[str, Any]:
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("ffmpeg and ffprobe are required for looped BGM mastering")
     voice_dur = probe_duration(voice_wav)
@@ -81,6 +89,8 @@ def mix_looped_bgm(
             "48000",
             "-ac",
             "2",
+            "-c:a",
+            "pcm_s16le",
             str(out_wav),
         ],
         capture_output=True,
@@ -88,6 +98,26 @@ def mix_looped_bgm(
         check=True,
         timeout=300,
     )
+
+    eff_denoise = (
+        bool(denoise_master)
+        if denoise_master is not None
+        else (os.environ.get("OPL_BGM_MIX_DENOISE", "1").strip() != "0")
+    )
+    denoise_report: dict[str, Any] = {"enabled": eff_denoise, "denoised": False}
+    if eff_denoise:
+        try:
+            import voice_noise_guard as vng
+
+            if getattr(vng, "np", None) is not None:
+                audio_f32, sr = vng._read_wav_f32(out_wav)
+                cleaned_f32, dsp_rep = vng.denoise_mixed_program_waveform(audio_f32, sr)
+                if dsp_rep.get("denoised"):
+                    vng._write_wav_pcm16_atomic(out_wav, cleaned_f32, sr)
+                denoise_report = {"enabled": True, **dsp_rep}
+        except Exception as exc:
+            denoise_report = {"enabled": True, "denoised": False, "skipped_reason": repr(exc)}
+
     return {
         "ok": True,
         "voice_wav": str(voice_wav),
@@ -98,6 +128,7 @@ def mix_looped_bgm(
         "voice_sha256": sha256_file(voice_wav),
         "bgm_sha256": sha256_file(bgm_wav),
         "output_sha256": sha256_file(out_wav),
+        "master_denoise": denoise_report,
     }
 
 
@@ -109,6 +140,7 @@ def main() -> int:
     ap.add_argument("--target-lufs", type=float, default=-16.0)
     ap.add_argument("--true-peak-db", type=float, default=-1.5)
     ap.add_argument("--bgm-gain-db", type=float, default=-17.5)
+    ap.add_argument("--no-denoise-master", action="store_true", help="Disable post-mix harmonic-preserving broadband static removal")
     args = ap.parse_args()
     res = mix_looped_bgm(
         args.voice.resolve(),
@@ -117,6 +149,7 @@ def main() -> int:
         target_lufs=args.target_lufs,
         true_peak_db=args.true_peak_db,
         bgm_gain_db=args.bgm_gain_db,
+        denoise_master=not bool(args.no_denoise_master),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0

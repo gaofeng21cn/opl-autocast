@@ -28,8 +28,8 @@
   },
   "cover_theme": {
     "palette_family": "editorial",
-    "default_signature": "OPL AutoCast · 立体剪纸博物志",
-    "bilingual_signature": "OPL AutoCast · 双语立体剪纸博物志"
+    "default_signature": "通识人文博物志",
+    "bilingual_signature": "双语通识博物志"
   },
   "compliance_pack_path": "contracts/compliance_packs/xiaohongshu_rule195.json",
   "miniapp": {
