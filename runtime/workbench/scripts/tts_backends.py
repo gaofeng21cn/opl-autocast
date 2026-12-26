@@ -366,7 +366,7 @@ class NanoVllmTTSBackend:
         raw_max_seqs = int(os.environ.get("OPL_NANOVLLM_MAX_NUM_SEQS", "16"))
         max_num_seqs = max(raw_max_seqs, 8 * eff_streams)
         raw_batched_tokens = int(os.environ.get("OPL_NANOVLLM_MAX_BATCHED_TOKENS", "8192"))
-        max_batched_tokens = max(raw_batched_tokens, 8192 * eff_streams, 4096)
+        max_batched_tokens = max(raw_batched_tokens, min(16384, 8192 * eff_streams), 4096)
         default_steps = 25 if device.startswith("cuda") else 10
         base_steps = int(inference_timesteps) if inference_timesteps is not None else default_steps
         env_steps_raw = os.environ.get("OPL_NANOVLLM_INFERENCE_TIMESTEPS", "").strip()

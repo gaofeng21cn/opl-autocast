@@ -2238,6 +2238,116 @@ def heal_zh_cues_list(
     return final_cues
 
 
+_POLYPHONE_BOUNDARY_TOKENIZER = None
+_ASPECT_ZHE_POLYPHONES: frozenset[str] = frozenset({"着重", "着手", "着陆"})
+_ZHUO_ZHONG_BLOCK_RIGHT_RE = re.compile(
+    r"^(?:力|达|量|物|压|甲|心|担|任|伤|病|罪|锤|拳|炮|装|型|度|大|要|点|症|灾|金|礼|荷|负|创|复|建|新|叠|塑|组|演|逢|现|返|启|申|温|播|影|的)"
+)
+_ZHUO_SHOU_BLOCK_RIGHT_CHARS: frozenset[str] = frozenset("机里中心背掌腕指臂脚推电套帕杖环表链")
+_POLYPHONE_BOUNDARY_COMMON_WORDS: tuple[str, ...] = (
+    "重达",
+    "重甲",
+    "重荷",
+    "重负",
+    "重锤",
+    "重拳",
+    "重炮",
+    "重装",
+    "重罪",
+    "重担",
+    "重任",
+    "手推车",
+    "大宛",
+    "良马",
+)
+
+
+def _get_polyphone_boundary_tokenizer():
+    global _POLYPHONE_BOUNDARY_TOKENIZER
+    if jieba is None:
+        return None
+    if _POLYPHONE_BOUNDARY_TOKENIZER is None:
+        tok = jieba.Tokenizer()
+        tok.initialize()
+        if hasattr(tok, "del_word"):
+            tok.del_word("宛良马")
+        for w in _POLYPHONE_BOUNDARY_COMMON_WORDS:
+            tok.add_word(w, freq=5000)
+        _POLYPHONE_BOUNDARY_TOKENIZER = tok
+    return _POLYPHONE_BOUNDARY_TOKENIZER
+
+
+def _tokenize_for_polyphone_boundary(plain: str) -> list[tuple[str, int, int]]:
+    btok = _get_polyphone_boundary_tokenizer()
+    if btok is None or not plain:
+        return []
+    return list(btok.tokenize(plain, HMM=False))
+
+
+def _is_polyphone_cross_boundary(
+    plain: str,
+    idx: int,
+    end: int,
+    phrase: str,
+    toks: list[tuple[str, int, int]],
+) -> bool:
+    for _t, s, e in toks:
+        if idx < s < end < e:
+            return True
+    if phrase in _ASPECT_ZHE_POLYPHONES:
+        for _t, s, e in toks:
+            if s < idx < e < end:
+                return True
+        if phrase == "着重" and _ZHUO_ZHONG_BLOCK_RIGHT_RE.match(plain[end:]):
+            return True
+        if phrase == "着手" and plain[end : end + 1] in _ZHUO_SHOU_BLOCK_RIGHT_CHARS:
+            return True
+    return False
+
+
+def strip_boundary_corrupted_polyphone_annotations(tts_text: str) -> tuple[str, int]:
+    """Strip auto-injected `<word|PINYIN>` tags that straddle a lexical boundary."""
+    if not tts_text or "<" not in tts_text or cjk_count(tts_text) == 0:
+        return tts_text, 0
+    plain_parts: list[str] = []
+    matches: list[tuple[int, int, int, int, str, str]] = []
+    last = 0
+    plain_len = 0
+    for m in ANNOTATION_RE.finditer(tts_text):
+        seg = tts_text[last : m.start()]
+        if seg:
+            plain_parts.append(seg)
+            plain_len += len(seg)
+        word = m.group(1)
+        py = m.group(2)
+        p_start = plain_len
+        plain_parts.append(word)
+        plain_len += len(word)
+        matches.append((m.start(), m.end(), p_start, plain_len, word, py))
+        last = m.end()
+    if not matches:
+        return tts_text, 0
+    tail = tts_text[last:]
+    if tail:
+        plain_parts.append(tail)
+    plain = "".join(plain_parts)
+    toks = _tokenize_for_polyphone_boundary(plain)
+    out: list[str] = []
+    cur = 0
+    stripped = 0
+    for r_start, r_end, p_start, p_end, word, py in matches:
+        expected_py = AUTO_ANNOTATE_POLYPHONES.get(word)
+        if expected_py and py == expected_py and _is_polyphone_cross_boundary(plain, p_start, p_end, word, toks):
+            out.append(tts_text[cur:r_start])
+            out.append(word)
+            cur = r_end
+            stripped += 1
+    if not stripped:
+        return tts_text, 0
+    out.append(tts_text[cur:])
+    return "".join(out), stripped
+
+
 def find_unannotated_high_risk_polyphones(tts_text: str) -> list[dict[str, str]]:
     """Return unannotated occurrences of Tier-1 high-risk polyphones inside `tts_text`."""
     if not tts_text or cjk_count(tts_text) == 0:
@@ -2258,6 +2368,7 @@ def find_unannotated_high_risk_polyphones(tts_text: str) -> list[dict[str, str]]
     plain_chars.extend(tail)
     annotated_mask.extend([False] * len(tail))
     plain = "".join(plain_chars)
+    toks = _tokenize_for_polyphone_boundary(plain)
 
     covered = list(annotated_mask)
     hits: list[dict[str, str]] = []
@@ -2273,6 +2384,9 @@ def find_unannotated_high_risk_polyphones(tts_text: str) -> list[dict[str, str]]
             if idx < 0:
                 break
             end = idx + len(phrase)
+            if _is_polyphone_cross_boundary(plain, idx, end, phrase, toks):
+                start = idx + 1
+                continue
             # Consider covered if the target heteronym character itself is already inside an annotation
             if not covered[idx + t_rel]:
                 hits.append({
@@ -2292,19 +2406,31 @@ def annotate_unambiguous_polyphones(tts_text: str) -> tuple[str, int]:
     if not tts_text or cjk_count(tts_text) == 0:
         return tts_text, 0
 
-    pieces: list[tuple[bool, str]] = []
+    pieces: list[tuple[bool, str, int]] = []
+    plain_parts: list[str] = []
+    plain_len = 0
     last = 0
     for m in ANNOTATION_RE.finditer(tts_text):
         if m.start() > last:
-            pieces.append((False, tts_text[last : m.start()]))
-        pieces.append((True, m.group(0)))
+            seg = tts_text[last : m.start()]
+            pieces.append((False, seg, plain_len))
+            plain_parts.append(seg)
+            plain_len += len(seg)
+        word = m.group(1)
+        pieces.append((True, m.group(0), plain_len))
+        plain_parts.append(word)
+        plain_len += len(word)
         last = m.end()
     if last < len(tts_text):
-        pieces.append((False, tts_text[last:]))
+        seg = tts_text[last:]
+        pieces.append((False, seg, plain_len))
+        plain_parts.append(seg)
+    plain = "".join(plain_parts)
+    toks = _tokenize_for_polyphone_boundary(plain)
 
     injected_total = 0
 
-    def _inject_plain(chunk: str) -> str:
+    def _inject_plain(chunk: str, chunk_offset: int) -> str:
         nonlocal injected_total
         if not chunk or cjk_count(chunk) == 0:
             return chunk
@@ -2319,6 +2445,9 @@ def annotate_unambiguous_polyphones(tts_text: str) -> tuple[str, int]:
                 if idx < 0:
                     break
                 end = idx + len(phrase)
+                if _is_polyphone_cross_boundary(plain, chunk_offset + idx, chunk_offset + end, phrase, toks):
+                    start = idx + 1
+                    continue
                 if not any(taken[idx:end]):
                     spans_to_apply.append((idx, end, phrase, py))
                     for k in range(idx, end):
@@ -2337,7 +2466,7 @@ def annotate_unambiguous_polyphones(tts_text: str) -> tuple[str, int]:
         out.append(chunk[cur:])
         return "".join(out)
 
-    rebuilt = "".join(seg if is_ann else _inject_plain(seg) for is_ann, seg in pieces)
+    rebuilt = "".join(seg if is_ann else _inject_plain(seg, off) for is_ann, seg, off in pieces)
     return rebuilt, injected_total
 
 
@@ -2970,6 +3099,7 @@ def polish_narration_doc(
     stats = {
         "healed_text_units": 0,
         "healed_cue_lists": 0,
+        "polyphones_stripped": 0,
         "polyphones_injected": 0,
         "typos_fixed": 0,
     }
@@ -3022,6 +3152,8 @@ def polish_narration_doc(
                             stats["healed_text_units"] += 1
                         new_tts = _reconcile_tts_with_healed_text(s_raw, s_tts, healed_text)
                         if auto_polyphones and not s_is_yue:
+                            new_tts, n_strip = strip_boundary_corrupted_polyphone_annotations(new_tts)
+                            stats["polyphones_stripped"] += n_strip
                             new_tts, n_inj = annotate_unambiguous_polyphones(new_tts)
                             stats["polyphones_injected"] += n_inj
                         seg["text"] = healed_text
@@ -3101,6 +3233,8 @@ def polish_narration_doc(
                     stats["healed_text_units"] += 1
                 new_tts = _reconcile_tts_with_healed_text(b_raw, b_tts, healed_text)
                 if auto_polyphones and not b_is_yue:
+                    new_tts, n_strip = strip_boundary_corrupted_polyphone_annotations(new_tts)
+                    stats["polyphones_stripped"] += n_strip
                     new_tts, n_inj = annotate_unambiguous_polyphones(new_tts)
                     stats["polyphones_injected"] += n_inj
                 beat["text"] = healed_text
