@@ -675,8 +675,14 @@ def read_fleet_workload_alignment_snapshot(max_age_sec: float = 180.0) -> dict[s
         if (now_mono - _FLEET_ALIGN_CACHE[0]) < 5.0:
             return dict(_FLEET_ALIGN_CACHE[1])
     state_root_raw = os.environ.get("OPL_FLEET_STATE_ROOT", "").strip()
-    state_root = Path(state_root_raw).expanduser() if state_root_raw else (Path.home() / ".local/state/opl-fleet")
-    snap_path = state_root / "controller/workload_alignment_snapshot.json"
+    if state_root_raw:
+        cands = [Path(state_root_raw).expanduser() / "controller/workload_alignment_snapshot.json"]
+    else:
+        cands = [
+            Path.home() / ".local/state/opl-flow/fleet/controller/workload_alignment_snapshot.json",
+            Path.home() / ".local/state/opl-fleet/controller/workload_alignment_snapshot.json",
+        ]
+    snap_path = next((p for p in cands if p.is_file()), cands[0])
     result: dict[str, dict[str, Any]] = {}
     if snap_path.is_file():
         try:
