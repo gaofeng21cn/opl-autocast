@@ -133,6 +133,60 @@ class OplCoverEnginePackageTests(unittest.TestCase):
             self.assertEqual(rep["zeros"], 0)
             self.assertTrue(rep["ok"], rep)
 
+    def test_curated_asset_ids_filters_rigs_generic_clones_and_organ_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_rig = _make_cutout(td_p / "rig.png", (180, 60, 60, 255), variant=0)
+            p_gen = _make_cutout(td_p / "gen.png", (160, 120, 60, 255), variant=1)
+            p_breast = _make_cutout(td_p / "breast.png", (200, 100, 130, 255), variant=0)
+            p_colon1 = _make_cutout(td_p / "colon1.png", (50, 130, 160, 255), variant=1)
+            p_colon2 = _make_cutout(td_p / "colon2.png", (60, 160, 90, 255), variant=0)
+            records = [
+                {"asset_id": "bone_marrow_lineage_rig_v1", "path": p_rig, "hay": "bone marrow rig 骨髓", "is_generic_template": False},
+                {"asset_id": "colon_cancer_clinical_followup_instrument_papercut_v2", "path": p_gen, "hay": "colon follow up 随访", "is_generic_template": True},
+                {"asset_id": "breast_axillary_lymphedema_papercut_v2", "path": p_breast, "hay": "breast axillary 乳腺 腋窝", "is_generic_template": False},
+                {"asset_id": "colon_polyp_resected_papercut_v2", "path": p_colon1, "hay": "colon ctdna mrd 结肠 肠癌 息肉", "is_generic_template": False},
+                {"asset_id": "colon_stage2_mrd_papercut_v2", "path": p_colon2, "hay": "colon stage2 mrd 结肠 复发 肠癌", "is_generic_template": False},
+            ]
+            # 1. All curated items invalid (rig / generic template / cross-organ conflict) -> falls back to semantic ranker!
+            res = oce.select_cutouts_from_records(
+                records,
+                series_id="pro_ctdna_mrd_adjuvant_trials",
+                episode_id="01_dynamic_stage2_colon_rct",
+                xhs_title="结肠癌ctDNA检测怎么选",
+                curated_asset_ids=[
+                    "bone_marrow_lineage_rig_v1",
+                    "colon_cancer_clinical_followup_instrument_papercut_v2",
+                    "breast_axillary_lymphedema_papercut_v2",
+                ],
+                anat_conflict_fn=lambda q, h: ("colon" in q or "结肠" in q) and ("breast" in h or "乳腺" in h),
+            )
+            self.assertEqual(res["mode"], "semantic_bm25_ontology")
+            self.assertIn(res["asset_ids"][0], {"colon_polyp_resected_papercut_v2", "colon_stage2_mrd_papercut_v2"})
+            self.assertNotIn("bone_marrow_lineage_rig_v1", res["asset_ids"])
+            self.assertNotIn("colon_cancer_clinical_followup_instrument_papercut_v2", res["asset_ids"])
+            self.assertNotIn("breast_axillary_lymphedema_papercut_v2", res["asset_ids"])
+
+            # 2. Sibling avoid_asset_ids prefers unused valid curated item first.
+            res2 = oce.select_cutouts_from_records(
+                records,
+                series_id="pro_ctdna_mrd_adjuvant_trials",
+                episode_id="02_stage2",
+                xhs_title="结肠癌随访分期",
+                curated_asset_ids=["colon_polyp_resected_papercut_v2", "colon_stage2_mrd_papercut_v2"],
+                avoid_asset_ids={"colon_polyp_resected_papercut_v2"},
+            )
+            self.assertEqual(res2["mode"], "curated")
+            self.assertEqual(res2["asset_ids"], ["colon_stage2_mrd_papercut_v2"])
+
+    def test_split_chinese_two_lines_no_midword_splits(self) -> None:
+        l_sleep = oce.poster_4x3.split_chinese_two_lines_smart("乱食助眠药半夜易跌倒")
+        self.assertEqual(len(l_sleep), 2)
+        self.assertTrue("助眠药" in l_sleep[0] or "助眠药" in l_sleep[1], l_sleep)
+        l_blind = oce.poster_4x3.split_chinese_two_lines_smart("富兰克林盲测拆穿磁疗")
+        self.assertEqual(len(l_blind), 2)
+        self.assertTrue("盲测" in l_blind[0] or "盲测" in l_blind[1], l_blind)
+
 
 if __name__ == "__main__":
     unittest.main()
