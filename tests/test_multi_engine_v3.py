@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -819,6 +820,71 @@ class MultiEngineV3Tests(unittest.TestCase):
 
         chrome_src = (REPO_ROOT / "runtime/engines/shared/stage_chrome.mjs").read_text(encoding="utf-8")
         self.assertIn(f"export const STAGE_CHROME_SEMVER = '{rhe.STAGE_CHROME_SEMVER}';", chrome_src)
+
+    def test_11_fleet_alignment_gate_blocks_drifting_and_syncing_nodes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opl_fleet_gate_") as td:
+            ctrl_dir = Path(td) / "controller"
+            ctrl_dir.mkdir(parents=True)
+            snap_p = ctrl_dir / "workload_alignment_snapshot.json"
+            snap_p.write_text(
+                json.dumps({
+                    "schema": "opl_fleet_workload_alignment_snapshot.v1",
+                    "nodes": {
+                        "fleet-ok": {
+                            "fleet_node_id": "fleet-ok",
+                            "autocast_node_id": "ws-ok",
+                            "alignment_status": "aligned",
+                            "dispatch_eligible": True,
+                        },
+                        "fleet-lag": {
+                            "fleet_node_id": "fleet-lag",
+                            "autocast_node_id": "pub-03",
+                            "alignment_status": "drifting",
+                            "dispatch_eligible": False,
+                            "drift_reasons": ["renderd_version:0.5.0<0.7.0"],
+                        },
+                        "fleet-sync": {
+                            "fleet_node_id": "fleet-sync",
+                            "autocast_node_id": "ws-sync",
+                            "alignment_status": "syncing",
+                            "dispatch_eligible": False,
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            old_env = os.environ.get("OPL_FLEET_STATE_ROOT")
+            old_auto = os.environ.get("OPL_FLEET_AUTO_SYNC_ON_DRIFT")
+            try:
+                os.environ["OPL_FLEET_STATE_ROOT"] = td
+                os.environ["OPL_FLEET_AUTO_SYNC_ON_DRIFT"] = "0"
+                with rcc._FLEET_ALIGN_LOCK:
+                    rcc._FLEET_ALIGN_CACHE = (0.0, {})
+                self.assertEqual(rcc.is_node_fleet_aligned("ws-ok"), (True, "aligned"))
+                self.assertEqual(rcc.is_node_fleet_aligned("pub-03"), (False, "fleet_drifting"))
+                self.assertEqual(rcc.is_node_fleet_aligned("ws-sync"), (False, "fleet_syncing"))
+                self.assertFalse(
+                    rcc.node_supports_engine_request("pub-03", {"_engines": {"papercut_theatre": {"available": True}}}, engine_id="papercut_theatre")
+                )
+                self.assertTrue(
+                    rcc.node_supports_engine_request("ws-ok", {"_engines": {"papercut_theatre": {"available": True}}}, engine_id="papercut_theatre")
+                )
+                stale_ts = time.time() - 600.0
+                os.utime(snap_p, (stale_ts, stale_ts))
+                with rcc._FLEET_ALIGN_LOCK:
+                    rcc._FLEET_ALIGN_CACHE = (0.0, {})
+                self.assertEqual(rcc.is_node_fleet_aligned("pub-03"), (True, "aligned_untracked"))
+            finally:
+                if old_env is None:
+                    os.environ.pop("OPL_FLEET_STATE_ROOT", None)
+                else:
+                    os.environ["OPL_FLEET_STATE_ROOT"] = old_env
+                if old_auto is None:
+                    os.environ.pop("OPL_FLEET_AUTO_SYNC_ON_DRIFT", None)
+                else:
+                    os.environ["OPL_FLEET_AUTO_SYNC_ON_DRIFT"] = old_auto
+                with rcc._FLEET_ALIGN_LOCK:
+                    rcc._FLEET_ALIGN_CACHE = (0.0, {})
 
 
 if __name__ == "__main__":
