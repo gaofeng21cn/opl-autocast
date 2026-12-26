@@ -444,6 +444,7 @@ def select_cutouts_from_records(
     avoid_dhashes: set[int] | None = None,
     ranker: SemanticCutoutRanker | None = None,
     anat_conflict_fn: Callable[[str, str], bool] | None = anatomical_domain_conflict,
+    allow_generic_curated: bool = False,
     generic_badge_tokens: tuple[str, ...] = (
         "_clinical_followup_instrument_",
         "_trio_card_",
@@ -456,7 +457,8 @@ def select_cutouts_from_records(
     """Select verified cutouts from normalized asset records (account-agnostic)."""
     if not records:
         return {"paths": [], "asset_ids": [], "semantic_fit_0_1": 0.0, "matched_terms": [], "mode": "empty"}
-    by_id = {r["asset_id"]: r["path"] for r in records}
+    rec_by_id = {r["asset_id"]: r for r in records}
+    by_id = {aid: r["path"] for aid, r in rec_by_id.items()}
     chosen: list[Path] = []
     chosen_ids: list[str] = []
     seen_ids: set[str] = set()
@@ -464,6 +466,38 @@ def select_cutouts_from_records(
     seen_dhashes: list[int] = []
     avoid_ids_set = {str(x).strip() for x in (avoid_asset_ids or set()) if str(x).strip()}
     avoid_dh_list = list(avoid_dhashes or set())
+
+    nar_blob = ""
+    if isinstance(nar_doc, dict):
+        nar_blob = " ".join(
+            str(b.get("title") or "") + " " + str(b.get("text") or "")
+            for b in (nar_doc.get("beats") or [])[:6]
+            if isinstance(b, dict)
+        )
+    query_text = f"{series_id} {episode_id} {series_title} {xhs_title} {full_title} {nar_blob}".lower()
+
+    def _is_curated_allowed(cid_s: str) -> bool:
+        if not cid_s or cid_s not in rec_by_id:
+            return False
+        cl = cid_s.lower()
+        if (
+            "articulated_rig" in cl
+            or "_rig_" in cl
+            or cl.startswith("rig_")
+            or "fullbody" in cl
+            or "sprite_sheet" in cl
+            or "generic_clone" in cl
+        ):
+            return False
+        rec = rec_by_id[cid_s]
+        if not allow_generic_curated:
+            if rec.get("is_generic_template") or any(cl.endswith(sfx) for sfx in GENERIC_TEMPLATE_ASSET_SUFFIXES):
+                return False
+            if any(tok in cl for tok in ("_clinical_followup_instrument_", "_treated_healthy_relieved_", "_untreated_pathology_state_")):
+                return False
+        if anat_conflict_fn is not None and anat_conflict_fn(query_text, str(rec.get("hay") or cid_s)):
+            return False
+        return True
 
     def _try_add(aid_s: str, p: Path, *, allow_avoided: bool = False) -> bool:
         if aid_s in seen_ids:
@@ -483,28 +517,35 @@ def select_cutouts_from_records(
             seen_dhashes.append(dh)
         return True
 
-    for cid in curated_asset_ids or []:
-        cid_s = str(cid or "").strip()
-        if not cid_s or "articulated_rig" in cid_s or "fullbody" in cid_s:
-            continue
-        if cid_s in by_id and _try_add(cid_s, by_id[cid_s], allow_avoided=True) and len(chosen) >= 2:
-            return {"paths": chosen, "asset_ids": chosen_ids, "semantic_fit_0_1": 1.0, "matched_terms": ["curated"], "mode": "curated"}
-    if curated_asset_ids and chosen:
-        return {"paths": chosen, "asset_ids": chosen_ids, "semantic_fit_0_1": 1.0, "matched_terms": ["curated"], "mode": "curated"}
+    def _pick_curated_ids(raw_ids: list[Any], *, label: str) -> dict[str, Any] | None:
+        valid_ids = [str(x or "").strip() for x in raw_ids if _is_curated_allowed(str(x or "").strip())]
+        if not valid_ids:
+            return None
+        # Pass 1: respect sibling avoid_asset_ids / avoid_dhashes first for visual diversity.
+        for cid_s in valid_ids:
+            if _try_add(cid_s, by_id[cid_s], allow_avoided=False) and len(chosen) >= 2:
+                return {"paths": chosen, "asset_ids": chosen_ids, "semantic_fit_0_1": 1.0, "matched_terms": [label], "mode": "curated"}
+        # Pass 2: if zero non-avoided candidates remained, fall back to valid curated items.
+        if not chosen:
+            for cid_s in valid_ids:
+                if _try_add(cid_s, by_id[cid_s], allow_avoided=True) and len(chosen) >= 2:
+                    break
+        if chosen:
+            return {"paths": chosen, "asset_ids": chosen_ids, "semantic_fit_0_1": 1.0, "matched_terms": [label], "mode": "curated"}
+        return None
 
-    nar_blob = ""
+    if curated_asset_ids:
+        cur_hit = _pick_curated_ids(list(curated_asset_ids), label="curated")
+        if cur_hit is not None:
+            return cur_hit
+
     if isinstance(nar_doc, dict):
-        for c_id in nar_doc.get("curated_props") or nar_doc.get("curated_asset_ids") or []:
-            c_id_s = str(c_id)
-            if c_id_s in by_id and _try_add(c_id_s, by_id[c_id_s], allow_avoided=True) and len(chosen) >= 2:
-                return {"paths": chosen, "asset_ids": chosen_ids, "semantic_fit_0_1": 1.0, "matched_terms": ["narration_curated"], "mode": "curated"}
-        nar_blob = " ".join(
-            str(b.get("title") or "") + " " + str(b.get("text") or "")
-            for b in (nar_doc.get("beats") or [])[:6]
-            if isinstance(b, dict)
-        )
+        nar_cur = nar_doc.get("curated_props") or nar_doc.get("curated_asset_ids") or []
+        if nar_cur:
+            nar_hit = _pick_curated_ids(list(nar_cur), label="narration_curated")
+            if nar_hit is not None:
+                return nar_hit
 
-    query_text = f"{series_id} {episode_id} {series_title} {xhs_title} {full_title} {nar_blob}".lower()
     q_words = {w for w in re.split(r"[^a-z0-9]+", f"{series_id} {episode_id}".lower()) if len(w) >= 3}
     seed_off = int(hashlib.md5(f"{series_id}:{episode_id}:{ep_num}".encode("utf-8")).hexdigest()[:6], 16)
 
