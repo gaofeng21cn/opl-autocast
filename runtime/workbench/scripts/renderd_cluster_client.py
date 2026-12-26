@@ -42,6 +42,9 @@ _REMOTE_CAS_KNOWN: dict[str, set[str]] = {}
 _RENDERD_HEALTH_LOCK = threading.Lock()
 _RENDERD_HEALTH_CACHE: dict[str, tuple[float, bool, str, dict[str, Any]]] = {}
 _RENDERD_ENGINES_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
+_FLEET_ALIGN_LOCK = threading.Lock()
+_FLEET_ALIGN_CACHE: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
+_FLEET_SYNC_LAST_TS: dict[str, float] = {}
 _TCP_SCREEN_LOCK = threading.Lock()
 _TCP_SCREEN_CACHE: dict[str, tuple[float, bool]] = {}
 
@@ -291,6 +294,9 @@ def _probe_node_renderd(node: dict[str, Any]) -> tuple[bool, str, dict[str, Any]
                         enc = str(doc.get("encoder") or encoders_obj.get("h264") or "").strip().lower()
                         if enc:
                             caps["_encoder"] = enc
+                        rd_ver = str(doc.get("version") or "").strip()
+                        if rd_ver:
+                            caps["_renderd_version"] = rd_ver
                         raw_max_jobs = doc.get("maxJobs") if doc.get("maxJobs") is not None else doc.get("max_jobs")
                         if raw_max_jobs is not None:
                             try:
@@ -661,6 +667,89 @@ def probe_cluster_engines_union() -> dict[str, dict[str, Any]]:
     return union
 
 
+def read_fleet_workload_alignment_snapshot(max_age_sec: float = 180.0) -> dict[str, dict[str, Any]]:
+    """Read OPL Fleet's atomic `workload_alignment_snapshot.json` with a 5s TTL cache (Fail-Open)."""
+    global _FLEET_ALIGN_CACHE
+    now_mono = time.monotonic()
+    with _FLEET_ALIGN_LOCK:
+        if (now_mono - _FLEET_ALIGN_CACHE[0]) < 5.0:
+            return dict(_FLEET_ALIGN_CACHE[1])
+    state_root_raw = os.environ.get("OPL_FLEET_STATE_ROOT", "").strip()
+    state_root = Path(state_root_raw).expanduser() if state_root_raw else (Path.home() / ".local/state/opl-fleet")
+    snap_path = state_root / "controller/workload_alignment_snapshot.json"
+    result: dict[str, dict[str, Any]] = {}
+    if snap_path.is_file():
+        try:
+            age_sec = max(0.0, time.time() - snap_path.stat().st_mtime)
+            if max_age_sec <= 0 or age_sec <= max_age_sec:
+                doc = json.loads(snap_path.read_text(encoding="utf-8"))
+                nodes_map = doc.get("nodes") if isinstance(doc, dict) else {}
+                if isinstance(nodes_map, dict):
+                    for fid, entry in nodes_map.items():
+                        if not isinstance(entry, dict):
+                            continue
+                        norm_e = dict(entry)
+                        fid_k = str(fid).strip().lower()
+                        aid_k = str(entry.get("autocast_node_id") or fid).strip().lower()
+                        if fid_k:
+                            result[fid_k] = norm_e
+                        if aid_k:
+                            result[aid_k] = norm_e
+        except (OSError, ValueError):
+            result = {}
+    with _FLEET_ALIGN_LOCK:
+        _FLEET_ALIGN_CACHE = (now_mono, result)
+    return dict(result)
+
+
+def _maybe_trigger_fleet_node_sync(fleet_node_id: str) -> None:
+    if os.environ.get("OPL_FLEET_AUTO_SYNC_ON_DRIFT", "1").strip() == "0":
+        return
+    opl_fleet = shutil.which("opl-fleet")
+    if not opl_fleet:
+        return
+    now_mono = time.monotonic()
+    with _FLEET_ALIGN_LOCK:
+        if (now_mono - _FLEET_SYNC_LAST_TS.get(fleet_node_id, 0.0)) < 180.0:
+            return
+        _FLEET_SYNC_LAST_TS[fleet_node_id] = now_mono
+
+    def _run_sync() -> None:
+        try:
+            subprocess.run(
+                [opl_fleet, "workload", "sync", "renderd", "--node", fleet_node_id],
+                capture_output=True,
+                timeout=300,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_run_sync, daemon=True, name=f"fleet-sync-{fleet_node_id[:16]}").start()
+
+
+def is_node_fleet_aligned(
+    node_id: str,
+    rd_caps: dict[str, Any] | None = None,
+    *,
+    trigger_sync: bool = True,
+) -> tuple[bool, str]:
+    """Return `(eligible, reason)` from OPL Fleet's alignment snapshot; Fail-Open when absent/stale."""
+    del rd_caps  # reserved for future inline cross-check
+    snap = read_fleet_workload_alignment_snapshot()
+    entry = snap.get(str(node_id or "").strip().lower())
+    if not entry:
+        return True, "aligned_untracked"
+    status = str(entry.get("alignment_status") or "").strip().lower()
+    if entry.get("dispatch_eligible") is False or status in ("drifting", "syncing"):
+        if status == "drifting" and trigger_sync:
+            fid = str(entry.get("fleet_node_id") or node_id).strip()
+            if fid:
+                _maybe_trigger_fleet_node_sync(fid)
+        return False, f"fleet_{status or 'drifting'}"
+    return True, "aligned"
+
+
 def node_supports_engine_request(
     node_id: str,
     rd_caps: dict[str, Any],
@@ -668,8 +757,13 @@ def node_supports_engine_request(
     engine_id: str | None = None,
     alpha: bool = False,
     time_offset_sec: float | None = None,
+    enforce_fleet_alignment: bool = True,
 ) -> bool:
-    """Verify whether an online `opl-renderd` node satisfies engine, alpha, and time-slicing capabilities."""
+    """Verify whether an online `opl-renderd` node satisfies Fleet alignment, engine, alpha, and time-slicing capabilities."""
+    if enforce_fleet_alignment:
+        aligned_ok, _reason = is_node_fleet_aligned(node_id, rd_caps, trigger_sync=True)
+        if not aligned_ok:
+            return False
     eff_engine = str(engine_id or "papercut_theatre").strip() or "papercut_theatre"
     engines_map = get_cached_node_engines(node_id, rd_caps)
 
@@ -1310,6 +1404,7 @@ def render_episode_on_cluster(
                 is_long_episode=is_long_episode,
                 coretext_lane_active=_CORETEXT_LANE_ACTIVE.is_set(),
                 exclude_node_ids=(timed_out_nodes | fenced_nodes),
+                capability_filter=lambda nid, caps: is_node_fleet_aligned(nid, caps, trigger_sync=True)[0],
             )
             probed_map: dict[str, tuple[str, dict[str, Any]]] = plan["probed_map"]
             if wait_s >= 35.0 or allow_full_overflow:
@@ -1334,6 +1429,9 @@ def render_episode_on_cluster(
                     if not ok_h:
                         continue
                     if require_coretext and not node_is_apple_coretext(node, rd_caps):
+                        continue
+                    aligned_ok, _align_reason = is_node_fleet_aligned(nid, rd_caps, trigger_sync=True)
+                    if not aligned_ok:
                         continue
 
                 online_non_tripped += 1
