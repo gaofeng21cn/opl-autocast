@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import errno
+from functools import lru_cache
 import hashlib
 import io
 import json
@@ -109,12 +110,14 @@ NO_SPLIT_WORDS = (
     "颈椎病", "前列腺", "肾结石", "慢性肾病", "蛋白尿", "高尿酸", "白内障", "青光眼",
     "干眼症", "耳石症", "偏头痛", "鼻窦炎", "牙周炎", "种植牙", "胰岛素", "血常规",
     "螺内酯", "醛固酮", "肾上腺", "糖耐量", "甲减", "双相", "小剂量", "达标",
+    "血脂", "血糖", "血压", "尿酸", "血钾", "肾素", "他汀", "痛风", "结节", "息肉",
+    "骨龄", "英文", "科普", "同样", "达标线",
 )
 BREAK_BEFORE_TOKENS = (
     "为什么", "为何", "如何", "怎么", "竟是", "竟然", "居然", "背后", "却是",
     "先看", "记住", "分清", "可能是", "可能", "加上", "先别", "千万", "不如",
 )
-BREAK_AFTER_CHARS = set("的与和及或：:，、？?！!")
+BREAK_AFTER_CHARS = set("的与和及或：:，、？?！!｜|")
 OPENING_PUNCT = set("“‘《（【([「『")
 CLOSING_PUNCT = set("”’》）】)]」』，。、：:；;！!？?")
 BRACKET_PAIRS: tuple[tuple[str, str], ...] = (
@@ -357,19 +360,74 @@ def _close_unbalanced_brackets(text: str) -> str:
     return out
 
 
+@lru_cache(maxsize=512)
+def _cjk_word_spans(text: str) -> tuple[tuple[int, int], ...]:
+    """Return multi-char lexical spans via jieba (HMM=False) so headlines never split words mid-compound."""
+    if not text:
+        return ()
+    try:
+        import jieba  # type: ignore[import-untyped]
+
+        jieba.setLogLevel(30)
+        return tuple(
+            (int(start), int(end))
+            for _w, start, end in jieba.tokenize(text, HMM=False)
+            if (end - start) >= 2
+        )
+    except Exception:
+        return ()
+
+
+_PILL_NATURAL_SEPS = frozenset("与、及和，·— ")
+
+
+def _truncate_series_on_boundary(text: str, max_units: float, *, min_units: float = 6.0) -> str:
+    """Shorten a long series title at a natural separator or word boundary (never mid-word)."""
+    if not text:
+        return ""
+    if _display_units(text) <= max_units:
+        return text
+    # 1. Prefer rightmost natural separator inside [min_units, max_units].
+    best_sep = -1
+    acc_u = 0.0
+    for idx, ch in enumerate(text):
+        if idx > 0 and ch in _PILL_NATURAL_SEPS and min_units <= acc_u <= max_units:
+            best_sep = idx
+        acc_u += _display_units(ch)
+        if acc_u > max_units:
+            break
+    if best_sep > 0:
+        cand = text[:best_sep].rstrip("与、及和的，·— ")
+        if cand:
+            return cand
+    # 2. Otherwise step back from max_units to avoid splitting any lexical word or bracketed phrase.
+    hi = 0
+    acc_u = 0.0
+    for ch in text:
+        cu = _display_units(ch)
+        if acc_u + cu > max_units - 0.5:
+            break
+        acc_u += cu
+        hi += 1
+    if hi <= 1:
+        return text[:1]
+    min_cut = max(1, int(hi * 0.5))
+    for cut in range(hi, min_cut - 1, -1):
+        if not _violates_word_or_quote_boundary(text, cut):
+            cand = text[:cut].rstrip("与、及和的，·— ")
+            if cand:
+                return cand
+    return text[:hi].rstrip("与、及和的，·— ") or text[:hi]
+
+
 def clean_series_short(series_name: str) -> str:
     s = re.sub(r"（英文双语版）|（英文版）|\(English.*?\)", "", str(series_name or "")).strip()
     s = s.split("：")[0].split(":")[0].strip().strip("《》")
     s = re.sub(r"（.*?）|\(.*?\)", "", s).strip()
     s = re.sub(r"_(?:papercut_theatre|paper_theatre|papercut|en_s0\d+|s0\d+)$", "", s)
-    if _display_units(s) <= 14.2:
+    if _display_units(s) <= 16.5:
         return s
-    acc = ""
-    for ch in s:
-        if _display_units(acc + ch) > 13.8:
-            break
-        acc += ch
-    return acc.rstrip("与、及和的 ") or acc
+    return _truncate_series_on_boundary(s, 16.5, min_units=6.0)
 
 
 def _violates_word_or_quote_boundary(text: str, cut_pos: int) -> bool:
@@ -389,6 +447,9 @@ def _violates_word_or_quote_boundary(text: str, cut_pos: int) -> bool:
             if idx < cut_pos < idx + len(w):
                 return True
             start = idx + 1
+    for ws, we in _cjk_word_spans(text):
+        if ws < cut_pos < we:
+            return True
     if (
         text[cut_pos - 1].isascii()
         and (text[cut_pos - 1].isalnum() or text[cut_pos - 1] in "-./")
@@ -505,7 +566,7 @@ def _wrap_text_lines_balanced(
             score = -(hi - cut) * 1.15
             if _violates_word_or_quote_boundary(remaining, cut):
                 score -= 28.0
-            if remaining[cut - 1] in "，、：:；;！？!? ":
+            if remaining[cut - 1] in "，、：:；;！？!?｜| ":
                 score += 10.0
             elif remaining[cut - 1] in BREAK_AFTER_CHARS:
                 score += 4.5
@@ -1147,7 +1208,22 @@ def _render_cover_canvas(
         pw_txt, ph_txt, pb = _text_size(draw, pill_text, f_pill)
     if (pw_txt + pad_x * 2) > pill_max_w:
         while pill_s_short and (pw_txt + pad_x * 2) > pill_max_w:
-            pill_s_short = pill_s_short[:-1].rstrip("与、及和的 ")
+            # Prefer retreating to a natural separator or word boundary instead of mid-word chopping.
+            next_short = ""
+            for idx in range(len(pill_s_short) - 1, 0, -1):
+                if pill_s_short[idx] in _PILL_NATURAL_SEPS:
+                    cand = pill_s_short[:idx].rstrip("与、及和的，·— ")
+                    if cand and len(cand) < len(pill_s_short):
+                        next_short = cand
+                        break
+            if not next_short:
+                for idx in range(len(pill_s_short) - 1, 0, -1):
+                    if not _violates_word_or_quote_boundary(pill_s_short, idx):
+                        cand = pill_s_short[:idx].rstrip("与、及和的，·— ")
+                        if cand and len(cand) < len(pill_s_short):
+                            next_short = cand
+                            break
+            pill_s_short = next_short if next_short else pill_s_short[:-1].rstrip("与、及和的 ")
             pill_text = f"{pill_s_short}… · {ep_badge}" if pill_s_short else ep_badge
             pw_txt, ph_txt, pb = _text_size(draw, pill_text, f_pill)
     pw, ph = pw_txt + pad_x * 2, ph_txt + pad_y * 2
