@@ -113,14 +113,17 @@ def _fleet_env() -> dict[str, str]:
 
 
 def _run_fleet_json(args: list[str], timeout: int = 35) -> tuple[int, dict[str, Any], str]:
-    cp = subprocess.run(
-        [_opl_fleet_bin(), *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=_fleet_env(),
-        check=False,
-    )
+    try:
+        cp = subprocess.run(
+            [_opl_fleet_bin(), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_fleet_env(),
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return -1, {}, f"{type(exc).__name__}: {exc}"
     payload: dict[str, Any] = {}
     raw_out = (cp.stdout or "").strip()
     if raw_out:
@@ -1267,7 +1270,7 @@ def acquire_cuda_pool(
                                     "--allow-drifted",
                                     "--allow-interactive",
                                 ],
-                                timeout=8,
+                                timeout=12,
                             )
                             lease_doc = (l_pay.get("lease") if isinstance(l_pay, dict) else None) or {}
                             if l_rc == 0 and isinstance(lease_doc, dict) and lease_doc.get("lease_id"):
