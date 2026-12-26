@@ -346,7 +346,7 @@ class NanoVllmTTSBackend:
         model_root: str,
         *,
         device: str = "cuda",
-        inference_timesteps: int = 10,
+        inference_timesteps: int | None = None,
         max_streams: int = 2,
     ) -> None:
         t0 = time.perf_counter()
@@ -366,7 +366,10 @@ class NanoVllmTTSBackend:
         max_num_seqs = max(raw_max_seqs, 8 * eff_streams)
         raw_batched_tokens = int(os.environ.get("OPL_NANOVLLM_MAX_BATCHED_TOKENS", "8192"))
         max_batched_tokens = max(raw_batched_tokens, 8192 * eff_streams, 4096)
-        eff_steps = int(os.environ.get("OPL_NANOVLLM_INFERENCE_TIMESTEPS", str(inference_timesteps)))
+        default_steps = 25 if device.startswith("cuda") else 10
+        base_steps = int(inference_timesteps) if inference_timesteps is not None else default_steps
+        env_steps_raw = os.environ.get("OPL_NANOVLLM_INFERENCE_TIMESTEPS", "").strip()
+        eff_steps = max(1, int(env_steps_raw) if env_steps_raw else base_steps)
 
         self._server = VoxCPM.from_pretrained(
             model=model_root,
@@ -380,6 +383,7 @@ class NanoVllmTTSBackend:
         )
         self._closed = False
         self.device = device
+        self.inference_timesteps = eff_steps
         self.max_streams = eff_streams
         self.max_num_seqs = max_num_seqs
         self.max_batched_tokens = max_batched_tokens
