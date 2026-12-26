@@ -161,6 +161,60 @@ class TestV3StagePrimitives(unittest.TestCase):
                 self.assertEqual(d2["compliance_ok"], 0)
             v3p._reset_rule195_caches_for_tests()
 
+    def test_medical_science_profile_blocks_meta_and_all_surface_violations(self) -> None:
+        import json as _json
+        import os as _os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            pack_p = Path(td) / "xiaohongshu_rule195.json"
+            pack_p.write_text(
+                _json.dumps(
+                    {
+                        "version": "2026.12.25-rev2.1",
+                        "shared_rule195_rules": {"inhalant_slang": {"pattern": "笑气", "flags": "g"}},
+                        "medical_science_rules": {
+                            "non_subtitle_rules": [
+                                {"code": "uncertified_doctor_persona_claim", "pattern": r"(?<![住出医])本院", "flags": "g"}
+                            ],
+                            "all_surface_rules": [
+                                {"code": "medical_efficacy_or_drug_absolute", "pattern": r"铁律|救命", "flags": "g"}
+                            ],
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            v3p._reset_rule195_caches_for_tests()
+            with mock.patch.dict(_os.environ, {"OPL_RULE195_PACK_PATH": str(pack_p)}, clear=False):
+                ep_benyuan = self._sample_spec("单中心队列分析")
+                ep_benyuan["title"] = "本院内测AUC 0.95外部跌到0.66"
+                ep_benyuan["compliance_profile"] = "medical-science"
+                d_med_1 = v3p.compile_effective_digest(ep_benyuan)
+                self.assertEqual(d_med_1["compliance_ok"], 0)
+                self.assertIn("本院", d_med_1["compliance_violations"])
+
+                ep_tielv = self._sample_spec("术后酮体监测")
+                ep_tielv["title"] = "提前3-4天停药铁律"
+                ep_tielv["compliance_profile"] = "medical-science"
+                d_med_2 = v3p.compile_effective_digest(ep_tielv)
+                self.assertEqual(d_med_2["compliance_ok"], 0)
+                self.assertIn("铁律", d_med_2["compliance_violations"])
+
+                ep_chcopy = self._sample_spec("免疫治疗随访")
+                ep_chcopy["channels_copy"] = "不要停掉救命的抗肿瘤免疫药"
+                ep_chcopy["compliance_profile"] = "medical-science"
+                d_med_3 = v3p.compile_effective_digest(ep_chcopy)
+                self.assertEqual(d_med_3["compliance_ok"], 0)
+                self.assertIn("救命", d_med_3["compliance_violations"])
+
+                # Same phrasing passes under general profile
+                ep_gen = dict(ep_benyuan, compliance_profile="general")
+                d_gen = v3p.compile_effective_digest(ep_gen)
+                self.assertEqual(d_gen["compliance_ok"], 1)
+            v3p._reset_rule195_caches_for_tests()
+
 
 if __name__ == "__main__":
     unittest.main()

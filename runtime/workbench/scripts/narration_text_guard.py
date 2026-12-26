@@ -179,6 +179,34 @@ def _load_compiled_compliance_pack_cached(resolved_path_str: str, mtime_ns: int)
             for r in (shared.get("direct_rules") or [])
             if isinstance(r, dict) and r.get("pattern") and r.get("code") not in {"graphic_surgical_gore", "high_risk_cervical_manipulation", "unregulated_iv_or_cosmetic_injection"}
         ],
+        "med_non_subtitle_rules": tuple(
+            (
+                str(r.get("code") or "medical_science_violation"),
+                re.compile(str(r["pattern"]), _py_re_flags(r.get("flags", ""))),
+                int(r["capture_group"]) if r.get("capture_group") is not None else None,
+            )
+            for r in ((raw.get("medical_science_rules") or {}).get("non_subtitle_rules") or ())
+            if isinstance(r, dict) and r.get("pattern")
+        ),
+        "med_all_surface_rules": tuple(
+            (
+                str(r.get("code") or "medical_science_violation"),
+                re.compile(str(r["pattern"]), _py_re_flags(r.get("flags", ""))),
+            )
+            for r in ((raw.get("medical_science_rules") or {}).get("all_surface_rules") or ())
+            if isinstance(r, dict) and r.get("pattern")
+        ),
+        "med_guideline_guard": (
+            (
+                str(gg.get("code") or "mismatched_clinical_guideline_citation"),
+                str(gg["citation_term"]),
+                re.compile(str(gg["required_context_pattern"])),
+            )
+            if isinstance((gg := (raw.get("medical_science_rules") or {}).get("guideline_context_guard")), dict)
+            and gg.get("citation_term")
+            and gg.get("required_context_pattern")
+            else None
+        ),
     }
 
 
@@ -202,6 +230,9 @@ def load_shared_compliance_rules(pack_path: Path | str | None = None) -> dict[st
         "iv_re": re.compile(r"(?:输|打|挂|排队输)(?:点)?(?:活血|通血管|疏通血管|冲血管)(?:通血管)?(?:针|液|水)|活血通血管针|通血管针|美白针|水光针|溶脂针|童颜针|少女针|(?i:\bvessel-flushing\s+iv\s+drips?\b)|(?i:\bflushing\s+blood\s+vessels\s+with\s+iv\b)"),
         "visual_iv_re": re.compile(r"(?i:\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|thiamine[_\s-]+bag|infusion[_\s-]+bag|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b)|(?i:iv_hydration_[a-z0-9_]+|iv_bag_[a-z0-9_]+|syringe_[a-z0-9_]+)|输液袋|吊瓶|注射器|针管"),
         "custom_extra_rules": [],
+        "med_non_subtitle_rules": (),
+        "med_all_surface_rules": (),
+        "med_guideline_guard": None,
     }
 
 
@@ -226,14 +257,27 @@ XHS_HAZARD_OR_INJECTION_ASSET_RE = re.compile(
 )
 
 
+def _normalize_compliance_profile(profile: str | None) -> str:
+    raw = str(profile or "").strip().lower()
+    if raw in ("off", "none", "false", "0"):
+        return "off"
+    if raw in ("medical", "medical-science", "medical-popular-science", "clinical", "clinical-peer", "rule195"):
+        return "medical-science"
+    return "general"
+
+
 def audit_platform_compliance_text(
     text: str,
     *,
     surface: str = "text",
     pack_path: Path | str | None = None,
+    compliance_profile: str | None = None,
 ) -> list[dict[str, Any]]:
     """Scan copy, narration, subtitles, or stage TypeScript/JSON OCR strings using shared compliance_packs SSOT."""
     if not text:
+        return []
+    eff_profile = _normalize_compliance_profile(compliance_profile)
+    if eff_profile == "off":
         return []
     rules = load_shared_compliance_rules(pack_path)
     cleaned = ANNOTATION_RE.sub(lambda m: m.group(1), text)
@@ -347,6 +391,28 @@ def audit_platform_compliance_text(
         for m_ex in extra_re.finditer(cleaned):
             ctx = cleaned[max(0, m_ex.start() - 10) : min(len(cleaned), m_ex.end() + 10)].replace("\n", " ").strip()
             _record(extra_code, m_ex.group(0), f"[{surface}] {extra_msg}（{ctx!r}）", matched=m_ex.group(0))
+
+    if eff_profile == "medical-science":
+        is_sub_surface = surface.startswith("subtitle/") or surface.endswith(".sub")
+        if not is_sub_surface:
+            for med_code, med_re, cap_g in rules.get("med_non_subtitle_rules") or ():
+                for m_med in med_re.finditer(cleaned):
+                    tok = (
+                        m_med.group(cap_g)
+                        if (cap_g is not None and cap_g <= (m_med.lastindex or 0) and m_med.group(cap_g))
+                        else m_med.group(0)
+                    )
+                    ctx = cleaned[max(0, m_med.start() - 8) : min(len(cleaned), m_med.end() + 10)].replace("\n", " ").strip()
+                    _record(med_code, ctx, f"[{surface}] 命中医疗科普合规词“{tok}”（{ctx!r}）", matched=tok)
+        for med_code, ma_re in rules.get("med_all_surface_rules") or ():
+            for m_ma in ma_re.finditer(cleaned):
+                ctx = cleaned[max(0, m_ma.start() - 8) : min(len(cleaned), m_ma.end() + 10)].replace("\n", " ").strip()
+                _record(med_code, ctx, f"[{surface}] 命中全表层医疗绝对化/夸大词“{m_ma.group(0)}”（{ctx!r}）", matched=m_ma.group(0))
+        gg = rules.get("med_guideline_guard")
+        if not is_sub_surface and gg is not None:
+            g_code, citation_term, req_ctx_re = gg
+            if citation_term in cleaned and not req_ctx_re.search(cleaned.replace(citation_term, "")):
+                _record(g_code, citation_term, f"[{surface}] 疑似错误引用临床指南《{citation_term}》", matched=citation_term)
 
     return violations
 
@@ -1671,10 +1737,19 @@ def main() -> None:
         report["stats"]["error_count"] = len(report["errors"])
         report["stats"]["warning_count"] = len(report["warnings"])
         failed = bool(report["errors"]) or (args.strict_warnings and bool(report["warnings"]))
+        eff_doc_profile = str(doc.get("compliance_profile") or "").strip()
+        if not eff_doc_profile and (
+            str(doc.get("account_id") or "").strip() in {"dr-mie", "clinician-pro", "dr_mie"}
+            or str(doc.get("author_id") or "").strip() in {"dr-mie", "clinician-pro", "dr_mie"}
+            or str(doc.get("domain_pack") or "").strip().lower() == "medical"
+        ):
+            eff_doc_profile = "medical-science"
         for t_field in ("title", "title_zh"):
             ep_title = str(doc.get(t_field) or "")
             if ep_title:
-                title_errs = audit_platform_compliance_text(ep_title, surface=f"episode.{t_field}")
+                title_errs = audit_platform_compliance_text(
+                    ep_title, surface=f"episode.{t_field}", compliance_profile=eff_doc_profile or None,
+                )
                 if title_errs:
                     report["errors"].extend({"beat": "episode", **e} for e in title_errs)
                     report["stats"]["error_count"] = len(report["errors"])
