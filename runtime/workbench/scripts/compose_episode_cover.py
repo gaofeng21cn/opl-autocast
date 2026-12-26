@@ -418,18 +418,32 @@ def prepare_diecut_sticker(img_path: Path, max_box: int) -> Any:
     nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
     im = im.resize((nw, nh), Image.Resampling.LANCZOS)
 
-    pad = 32
-    canvas = Image.new("RGBA", (nw + pad * 2, nh + pad * 2), (0, 0, 0, 0))
+    pad = 52
+    cw, ch = nw + pad * 2, nh + pad * 2
+    canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
     alpha = im.getchannel("A")
-    shadow_mask = alpha.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(11))
-    shadow = Image.new("RGBA", im.size, (12, 14, 18, 142))
-    shadow.putalpha(shadow_mask)
-    canvas.alpha_composite(shadow, (pad + 7, pad + 13))
 
-    rim_mask = alpha.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.GaussianBlur(1.2))
-    rim = Image.new("RGBA", im.size, (250, 244, 232, 248))
+    shadow_src = Image.new("L", (cw, ch), 0)
+    shadow_src.paste(alpha, (pad + 7, pad + 13))
+    shadow_mask = (
+        shadow_src.filter(ImageFilter.MaxFilter(7))
+        .filter(ImageFilter.GaussianBlur(11))
+        .point(lambda a: (a * 142) // 255)
+    )
+    shadow = Image.new("RGBA", (cw, ch), (12, 14, 18, 255))
+    shadow.putalpha(shadow_mask)
+    canvas.alpha_composite(shadow, (0, 0))
+
+    rim_src = Image.new("L", (cw, ch), 0)
+    rim_src.paste(alpha, (pad, pad))
+    rim_mask = (
+        rim_src.filter(ImageFilter.MaxFilter(9))
+        .filter(ImageFilter.GaussianBlur(1.2))
+        .point(lambda a: (a * 248) // 255)
+    )
+    rim = Image.new("RGBA", (cw, ch), (250, 244, 232, 255))
     rim.putalpha(rim_mask)
-    canvas.alpha_composite(rim, (pad, pad))
+    canvas.alpha_composite(rim, (0, 0))
     canvas.alpha_composite(im, (pad, pad))
     return canvas
 

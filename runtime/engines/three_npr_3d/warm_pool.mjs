@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { buildChromiumLaunchOptions } from './browser_launch.mjs';
 
 const ENGINE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_WB_DIR = path.resolve(ENGINE_DIR, '../../workbench');
@@ -66,16 +67,7 @@ function resetIdleTimer() {
 
 async function ensureBrowser() {
   if (browser && browser.isConnected()) return browser;
-  browser = await chromium.launch({
-    headless: true,
-    args: [
-      '--use-gl=angle',
-      '--use-angle=metal',
-      '--enable-webgl',
-      '--ignore-gpu-blocklist',
-      '--disable-dev-shm-usage',
-    ],
-  });
+  browser = await chromium.launch(buildChromiumLaunchOptions());
   return browser;
 }
 
