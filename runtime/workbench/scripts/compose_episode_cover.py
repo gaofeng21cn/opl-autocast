@@ -993,12 +993,12 @@ def _render_cover_canvas(
     elif lm == 2:
         # 2: Right Framed Archival Grid Cabinet (v4 high-craft grid plate, high-contrast split)
         draw.rounded_rectangle((48, 48, W - 48, H - 48), radius=32, fill=_hex_rgba(bg_hex, 255), outline=_hex_rgba(acc_hex, 148), width=2)
-        _draw_corner_brackets(draw, (80, 80, W - 80, H - 80), _hex_rgba(acc_hex, 178))
         cab = (792, 76, W - 76, H - 76)
         draw.rounded_rectangle(cab, radius=24, fill=_hex_rgba(showcase_bg_hex, 255), outline=_hex_rgba(acc_hex, 196), width=3)
         _draw_archival_grid(draw, cab, showcase_grid_rgba, step=48)
         draw.rounded_rectangle((cab[0] + 14, cab[1] + 14, cab[2] - 14, cab[3] - 14), radius=18, outline=showcase_ring_rgba, width=1)
         draw.ellipse((cab[0] + 64, 240, cab[2] - 64, 816), fill=showcase_halo_rgba, outline=_hex_rgba(acc_hex, 112), width=2)
+        _draw_corner_brackets(draw, (78, 78, 762, H - 78), _hex_rgba(acc_hex, 168), arm=22, width=2)
         text_safe_zone = (98, 96, 762, H - 96)
         text_x, max_text_w = 110, 636
         pill_y = 186
@@ -1011,7 +1011,7 @@ def _render_cover_canvas(
     elif lm == 3:
         # 3: Upper Curated Plaque + Lower Panoramic Museum Plinth (framed double-rule)
         draw.rounded_rectangle((44, 44, W - 44, H - 44), radius=28, fill=_hex_rgba(bg_hex, 255), outline=_hex_rgba(acc_hex, 150), width=2)
-        draw.rectangle((46, 464, W - 46, H - 46), fill=_hex_rgba(showcase_bg_hex, 255))
+        draw.rounded_rectangle((46, 464, W - 46, H - 46), radius=26, corners=(False, False, True, True), fill=_hex_rgba(showcase_bg_hex, 255))
         draw.rectangle((46, 456, W - 46, 468), fill=_hex_rgba(acc_hex, 240))
         draw.line([(68, 444), (W - 68, 444)], fill=_hex_rgba(acc_hex, 112), width=1)
         _draw_archival_grid(draw, (48, 470, W - 48, H - 48), showcase_grid_rgba, step=52)
@@ -1037,7 +1037,7 @@ def _render_cover_canvas(
         draw.rounded_rectangle((cab[0] + 14, cab[1] + 14, cab[2] - 14, cab[3] - 14), radius=18, outline=showcase_ring_rgba, width=1)
         draw.ellipse((cab[0] + 46, 260, cab[2] - 46, 796), fill=showcase_halo_rgba, outline=_hex_rgba(acc_hex, 118), width=2)
         draw.rectangle((650, 76, 658, H - 76), fill=_hex_rgba(acc_hex, 224))
-        _draw_corner_brackets(draw, (80, 80, W - 80, H - 80), _hex_rgba(acc_hex, 172))
+        _draw_corner_brackets(draw, (682, 78, W - 78, H - 78), _hex_rgba(acc_hex, 168), arm=22, width=2)
         text_safe_zone = (684, 96, W - 96, H - 96)
         text_x, max_text_w = 702, W - 814
         pill_y = 186
@@ -1050,7 +1050,7 @@ def _render_cover_canvas(
     else:
         # 5: Upper Panoramic Exhibit Vitrine + Lower Curated Plaque (framed double-rule)
         draw.rounded_rectangle((44, 44, W - 44, H - 44), radius=28, fill=_hex_rgba(bg_hex, 255), outline=_hex_rgba(acc_hex, 150), width=2)
-        draw.rectangle((46, 46, W - 46, 608), fill=_hex_rgba(showcase_bg_hex, 255))
+        draw.rounded_rectangle((46, 46, W - 46, 608), radius=26, corners=(True, True, False, False), fill=_hex_rgba(showcase_bg_hex, 255))
         _draw_archival_grid(draw, (48, 48, W - 48, 604), showcase_grid_rgba, step=52)
         draw.rectangle((46, 604, W - 46, 616), fill=_hex_rgba(acc_hex, 240))
         draw.line([(68, 628), (W - 68, 628)], fill=_hex_rgba(acc_hex, 112), width=1)
