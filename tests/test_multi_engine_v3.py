@@ -968,6 +968,34 @@ class MultiEngineV3Tests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "severely short"):
                 rhe._normalize_shot_clip_frame_count(tiny_p, expected_frames=24, width=320, height=180, fps=24)
 
+    def test_14_assemble_timeline_heterogeneous_timescales_zero_drift(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory(prefix="opl_het_concat_") as td:
+            root = Path(td)
+            clips = []
+            for idx, (color, ts) in enumerate((("navy", 12288), ("teal", 15360), ("crimson", 24000))):
+                out_p = root / f"clip_{idx}_{ts}.mp4"
+                subprocess.run([
+                    "ffmpeg", "-v", "error", "-y",
+                    "-f", "lavfi", "-i", f"color=c={color}:s=320x180:r=24",
+                    "-frames:v", "24",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-video_track_timescale", str(ts),
+                    str(out_p),
+                ], check=True)
+                clips.append(out_p)
+            transitions = [
+                {"type": "cut", "overlap_frames": 0, "duration": 0.0, "offset_sec": 0.0}
+                for _ in clips
+            ]
+            out_mp4, is_concat = rhe._assemble_timeline_video(
+                clips, transitions, root, width=320, height=180, fps=24, total_frames=72,
+            )
+            self.assertFalse(is_concat)
+            self.assertTrue(out_mp4.is_file())
+            n_frames, _ = rhe.probe_video_frame_count_and_duration(out_mp4, 24)
+            self.assertEqual(n_frames, 72)
+
 
 if __name__ == "__main__":
     unittest.main()

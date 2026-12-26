@@ -485,9 +485,32 @@ def _assemble_timeline_video(
     """
     has_xfade = any(tr["type"] != "cut" and tr["overlap_frames"] > 0 for tr in transitions[1:])
     if not has_xfade:
-        concat_txt = work_dir / "concat.txt"
-        concat_txt.write_text("".join(f"file '{p.as_posix()}'\n" for p in clip_paths), encoding="utf-8")
-        return concat_txt, True
+        concat_mp4 = work_dir / "timeline_concat.mp4"
+        cmd = ["ffmpeg", "-v", "error", "-y"]
+        for cp in clip_paths:
+            cmd.extend(["-i", str(cp)])
+        fc_parts: list[str] = []
+        in_pads: list[str] = []
+        for idx in range(len(clip_paths)):
+            fc_parts.append(
+                f"[{idx}:v]scale={width}:{height},fps={fps},format=yuv420p,setsar=1,settb=AVTB,setpts=PTS-STARTPTS[s{idx}]"
+            )
+            in_pads.append(f"[s{idx}]")
+        fc_parts.append(
+            f"{''.join(in_pads)}concat=n={len(clip_paths)}:v=1:a=0,"
+            f"fps={fps},tpad=stop_mode=clone:stop_duration=0.25,setpts=PTS-STARTPTS[vout]"
+        )
+        cmd.extend([
+            "-filter_complex", ";".join(fc_parts),
+            "-map", "[vout]",
+            "-frames:v", str(total_frames),
+            "-an",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p",
+            "-video_track_timescale", "12288",
+            str(concat_mp4),
+        ])
+        _run_checked_pgid(cmd, timeout_sec=480.0)
+        return concat_mp4, False
 
     xfade_mp4 = work_dir / "timeline_xfade.mp4"
     cmd = ["ffmpeg", "-v", "error", "-y"]
@@ -570,22 +593,23 @@ def _mux_with_streaming_stage_chrome(
             ass_chain = f",ass={subtitles_ass.as_posix()}" if (subtitles_ass and subtitles_ass.is_file()) else ""
             ff_cmd.extend([
                 "-filter_complex",
-                f"[0:v]scale={width}:{height},fps={fps},tpad=stop_mode=clone:stop_duration=0.25,setsar=1[bg];"
+                f"[0:v]setpts=PTS-STARTPTS,scale={width}:{height},fps={fps},tpad=stop_mode=clone:stop_duration=0.25,setsar=1[bg];"
                 f"[bg][1:v]overlay=x=0:y=0:eof_action=pass:format=auto{ass_chain}[vout]",
                 "-map", "[vout]", "-map", "2:a:0",
             ])
         else:
             ff_cmd.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"])
-            vf_parts = [f"fps={fps}", "tpad=stop_mode=clone:stop_duration=0.25"]
+            vf_parts = ["setpts=PTS-STARTPTS", f"fps={fps}", "tpad=stop_mode=clone:stop_duration=0.25"]
             if subtitles_ass and subtitles_ass.is_file():
                 vf_parts.append(f"ass={subtitles_ass.as_posix()}")
             ff_cmd.extend(["-vf", ",".join(vf_parts)])
 
+        safe_t = max(float(duration), total_frames / float(fps) + 0.05)
         ff_cmd.extend([
             "-frames:v", str(total_frames),
             "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-            "-t", f"{duration:.6f}",
+            "-t", f"{safe_t:.6f}",
             str(temp_out),
         ])
 
