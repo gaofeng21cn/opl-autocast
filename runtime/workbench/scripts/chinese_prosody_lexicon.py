@@ -3281,13 +3281,16 @@ def audit_timed_cues_and_srt_verbatim(
         bi_sub_lines: list[str] = []
         mono_foreign_lines: list[str] = []
         all_mono_lines: list[str] = []
+        ordered_spoken_lines: list[str] = []
         for it in items:
             t_main = str(it.get("text") or "").strip()
             t_sub = str(it.get("subtext") or "").strip()
             if t_sub:
                 bi_sub_lines.append(t_sub)
+                ordered_spoken_lines.append(t_sub)
             elif t_main:
                 all_mono_lines.append(t_main)
+                ordered_spoken_lines.append(t_main)
                 if cjk_count(t_main) > 0:
                     mono_zh_lines.append(t_main)
                 else:
@@ -3295,7 +3298,16 @@ def audit_timed_cues_and_srt_verbatim(
 
         if zh_spoken_parts:
             full_zh_spoken = "".join(zh_spoken_parts)
-            if not is_zh_cues_verbatim(full_zh_spoken, mono_zh_lines) and not is_zh_cues_verbatim(full_zh_spoken, all_mono_lines):
+            verbatim_ok = (
+                is_zh_cues_verbatim(full_zh_spoken, mono_zh_lines)
+                or is_zh_cues_verbatim(full_zh_spoken, all_mono_lines)
+                or (
+                    not alpha_foreign_parts
+                    and bool(bi_sub_lines)
+                    and is_zh_cues_verbatim(full_zh_spoken, ordered_spoken_lines)
+                )
+            )
+            if not verbatim_ok:
                 errs.append({
                     "surface": surface_label,
                     "code": "compiled_zh_cues_not_verbatim",
