@@ -142,7 +142,11 @@ def _build_dr_honorific_tts_patterns() -> tuple[re.Pattern[str], ...]:
                 parts.append(r"\s*")
             else:
                 parts.append(re.escape(ch))
-        tail_guard = r"(?![A-Za-z])" if stem[-1].isascii() and stem[-1].isalpha() else ""
+        tail_guard = (
+            r"(?![A-Za-z])"
+            if (stem[-1].isascii() and stem[-1].isalpha())
+            else r"(?!(?:\s*Pro(?![A-Za-z])|[A-Za-z]))"
+        )
         try:
             pats.append(re.compile(rf"(?i)(?<![A-Za-z])Dr\.?\s*(?=\s*{''.join(parts)}{tail_guard})"))
         except re.error:

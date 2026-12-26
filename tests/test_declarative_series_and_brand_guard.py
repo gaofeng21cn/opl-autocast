@@ -114,6 +114,85 @@ class TestDeclarativeSeriesAndBrandGuard(unittest.TestCase):
         self.assertNotIn("extreme_overlong_clause", err_codes, f"Guard report: {rep['errors']}")
         self.assertNotIn("mid_word_comma_split", err_codes, f"Guard report: {rep['errors']}")
 
+    def test_forbidden_account_handle_blocked_across_single_and_multisegment_narration(self) -> None:
+        import brand_rules as br
+
+        prev = os.environ.get("OPL_BRAND_RULES_JSON")
+        os.environ["OPL_BRAND_RULES_JSON"] = json.dumps(
+            {
+                "brand_terms": ["Dr.云"],
+                "forbidden_aliases": [
+                    {
+                        "pattern": r"(?i)(?:Dr\.?|Doctor|刀客特)\s*(?:云|<云\|[^<>|]+>)\s*Pro(?![A-Za-z])",
+                        "canonical": "Dr.云",
+                        "code": "forbidden_account_handle_in_narration",
+                        "message": "Dr.云Pro 为账号名称，口播与字幕人设统一使用“Dr.云”",
+                    }
+                ],
+                "tts_pronunciations": [
+                    {
+                        "pattern": r"(?i)(?<![A-Za-z])Dr\.\s*云(?!\||\s*Pro(?![A-Za-z]))",
+                        "replacement": "云医生",
+                        "languages": ["yue", "cantonese", "zh-yue"],
+                    },
+                    {
+                        "pattern": r"(?i)(?<![A-Za-z])Dr\.\s*云(?!\||\s*Pro(?![A-Za-z]))",
+                        "replacement": "刀客特<云|YUN2>",
+                        "exclude_languages": ["yue", "cantonese", "zh-yue"],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+        try:
+            good_beats = [
+                {
+                    "id": "B01",
+                    "text": "大家好，我是Dr.云，今天结合最新循证指南拆解围术期管理。",
+                    "tts_text": "大家好，我是Dr.云，今天结合最新循证指南拆解围术期管理。",
+                }
+            ]
+            ok_rep = ntg.validate_narration_beats(good_beats, normalize=False, language="zh")
+            self.assertEqual(ok_rep["errors"], [])
+            self.assertIn("刀客特{yun2}", rn.voxcpm_text("我是Dr.云", lang="zh"))
+            self.assertIn("云医生", rn.voxcpm_text("我是Dr.云", lang="yue"))
+
+            self.assertEqual(br.apply_tts_brand_pronunciations("我是Dr.云Pro", lang="zh"), "我是Dr.云Pro")
+
+            single_bad = ntg.validate_narration_beats(
+                [{"id": "B01", "text": "欢迎来到Dr.云Pro临床笔记。", "tts_text": "欢迎来到Dr.云Pro临床笔记。"}],
+                normalize=False,
+                language="zh",
+            )
+            self.assertIn("forbidden_account_handle_in_narration", [e["code"] for e in single_bad["errors"]])
+
+            multiseg_bad = ntg.validate_narration_beats(
+                [
+                    {
+                        "id": "B02",
+                        "segments": [
+                            {
+                                "id": "s1",
+                                "lang": "en",
+                                "text": "Welcome to Dr.云Pro clinical review.",
+                                "tts_text": "Welcome to Dr.云Pro clinical review.",
+                                "bilingual_cues": [
+                                    {"text": "欢迎来到Dr.云Pro临床笔记", "subtext": "Welcome to Dr.云Pro clinical review."}
+                                ],
+                            }
+                        ],
+                    }
+                ],
+                normalize=False,
+                language="zh-en",
+            )
+            self.assertIn("forbidden_account_handle_in_narration", [e["code"] for e in multiseg_bad["errors"]])
+        finally:
+            if prev is None:
+                os.environ.pop("OPL_BRAND_RULES_JSON", None)
+            else:
+                os.environ["OPL_BRAND_RULES_JSON"] = prev
+
 
 if __name__ == "__main__":
     unittest.main()

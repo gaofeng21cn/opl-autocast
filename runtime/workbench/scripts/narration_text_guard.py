@@ -835,6 +835,16 @@ def validate_narration_beats(
                             "snippet": typo_hit["snippet"],
                             "message": f"{s_id} 字幕含常见错别字“{typo_hit['wrong']}”（{typo_hit['snippet']!r}），应写作“{typo_hit['expected']}”",
                         })
+                    for fb in get_forbidden_aliases():
+                        if fb["regex"].search(s_sub) and not any(
+                            e.get("beat") == s_id and e.get("code") == fb["code"] for e in errors
+                        ):
+                            errors.append({
+                                "beat": s_id,
+                                "code": fb["code"],
+                                "snippet": s_sub[:48],
+                                "message": fb["message"] or f"{s_id} 字幕含禁用称谓，请统一使用账号标准名“{fb['canonical']}”",
+                            })
                 for s_sub in seg_subs:
                     m_sub_c = EXTERNAL_RECORDING_CLICHE_RE.search(s_sub)
                     if m_sub_c:
@@ -871,6 +881,16 @@ def validate_narration_beats(
                 if not s_lang.startswith("zh") and not s_is_yue:
                     for comp_err in audit_platform_compliance_text(s_raw, surface=s_id):
                         errors.append({"beat": s_id, **comp_err})
+                    for fb in get_forbidden_aliases():
+                        if (fb["regex"].search(s_raw) or fb["regex"].search(s_tts)) and not any(
+                            e.get("beat") == s_id and e.get("code") == fb["code"] for e in errors
+                        ):
+                            errors.append({
+                                "beat": s_id,
+                                "code": fb["code"],
+                                "snippet": s_raw[:48],
+                                "message": fb["message"] or f"{s_id} 旁白含禁用称谓，请统一使用账号标准名“{fb['canonical']}”",
+                            })
                     _validate_foreign_unit(
                         s_id, s_raw, s_tts, normalize=normalize, errors=errors, warnings=warnings
                     )
