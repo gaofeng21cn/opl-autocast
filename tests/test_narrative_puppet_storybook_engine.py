@@ -326,6 +326,133 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             self.assertIn("missing_storyteller_anchor_blocking", codes)
             self.assertIn("conversational_filler_stage_tag", codes)
 
+    def test_sync_sound_materials_and_strict_quarantine_and_storyteller_pacing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # Minimal valid transparent-corner RGBA PNG so anti_ppt_gate accepts it as a papercut cutout
+            from PIL import Image
+            dummy_png = base / "dummy.png"
+            im_stub = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+            for _px in range(4, 12):
+                for _py in range(4, 12):
+                    im_stub.putpixel((_px, _py), (200, 80, 60, 255))
+            im_stub.save(dummy_png)
+
+            fake_catalog = [
+                {
+                    "slug": "lipids_risk_stratified_ldl_target_meter_papercut_v21",
+                    "payload_path": dummy_png,
+                    "display_title": "血脂LDL靶目标",
+                    "asset_kind": "atomic_cutout",
+                    "search_tokens": {"一个", "两个", "个人", "同一", "数字", "普通", "lipids", "ldl"},
+                    "series_norms": set(),
+                },
+                {
+                    "slug": "burn_cool_running_water_20min_no_toothpaste_papercut_v2",
+                    "payload_path": dummy_png,
+                    "display_title": "烫伤冲水不要涂牙膏",
+                    "asset_kind": "atomic_cutout",
+                    "search_tokens": {"干净", "水冲", "流动", "生物", "直接", "第一", "burn", "water"},
+                    "series_norms": set(),
+                },
+                {
+                    "slug": "contraception_tier1_iud_implant_vs_emergency_myth_papercut_v2",
+                    "payload_path": dummy_png,
+                    "display_title": "长效避孕科普",
+                    "asset_kind": "atomic_cutout",
+                    "search_tokens": {"也必", "只有", "哪怕", "安全", "必须", "病变", "contraception"},
+                    "series_norms": set(),
+                },
+                {
+                    "slug": "cpr_sternal_compression_recoil_aed_rig_v1",
+                    "payload_path": dummy_png,
+                    "display_title": "CPR除颤",
+                    "asset_kind": "articulated_rig",
+                    "search_tokens": {"cpr", "aed", "按压", "除颤", "急救", "气道", "呼吸"},
+                    "series_norms": set(),
+                    "rig_json_path": None,
+                },
+                {
+                    "slug": "pharynx_sagittal_airway_patent_papercut_v1",
+                    "payload_path": dummy_png,
+                    "display_title": "咽喉矢状位通畅气道",
+                    "asset_kind": "atomic_cutout",
+                    "search_tokens": {"airway", "pharynx", "咽喉", "气道", "呼吸", "气流", "通道"},
+                    "series_norms": set(),
+                },
+            ]
+
+            story_lines = [
+                f"第{i}句：维也纳第一产房产妇死亡率恐怖高热，普通医生两个数字直接接触，安全流动水冲干净。"
+                for i in range(1, 16)
+            ]
+            ep_story = _seed_narrative_episode(
+                base,
+                format_mode="solo_storyteller",
+                series_id="drmie_clinical_detective_storyteller_s01",
+                title="维也纳总医院最恐怖的双门悬案：为什么名医云集的第一产房死亡率是三倍？",
+                lines=story_lines,
+            )
+            # Pre-seed an unrelated orphan file in assets/ to verify cleanup
+            (ep_story / "assets/lipids_risk_stratified_ldl_target_meter_papercut_v21.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            with (
+                patch.object(autocast_v2_rebuilder, "get_med_curated_catalog", return_value=(fake_catalog, {}, [], {})),
+                patch.object(autocast_v2_rebuilder, "get_med_assets_index", return_value={}),
+            ):
+                res_s = autocast_v2_rebuilder.rebuild_episode_v2(ep_story, compile_bundle=False)
+
+            self.assertTrue(res_s["ok"])
+            self.assertEqual(res_s["curated_prop_count"], 0)
+            self.assertEqual(res_s["articulated_rig_count"], 0)
+            self.assertEqual(list((ep_story / "assets").glob("*.png")), [])
+
+            sm_dst = ep_story / "scripts/sound_materials.py"
+            self.assertTrue(sm_dst.is_file())
+            sm_txt = sm_dst.read_text(encoding="utf-8")
+            for k in ("rimshot", "whoosh_flip", "stamp_thud", "record_stop"):
+                self.assertIn(k, sm_txt)
+
+            sb_s = json.loads((ep_story / "preproduction/storyboard.json").read_text(encoding="utf-8"))
+            closeups = [s for s in sb_s["shots"] if s["host_blocking"] == "storyteller_desk_closeup"]
+            self.assertGreaterEqual(len(closeups), 2)
+            self.assertEqual(validate_paper_theatre_storyboard.validate(ep_story / "preproduction/storyboard.json")["status"], "passed")
+            self.assertTrue(anti_ppt_gate.audit_project_anti_ppt(ep_story)["ok"])
+
+            ts_s = (ep_story / "src/episodeshots.ts").read_text(encoding="utf-8")
+            s02_block = ts_s.split('id: "S02"')[1].split('id: "S03"')[0]
+            s02_l_part = s02_block.split('S02_l')[1].split('S02_r')[0]
+            self.assertNotIn('"mood": "smug"', s02_l_part)
+            self.assertNotIn('"mood": "happy"', s02_l_part)
+
+            # Check heading strips leading conjunction
+            h_clean, _, _ = autocast_v2_rebuilder.extract_narrative_stage_copy("也千万别把我送进第一产科", "也千万别把我送进第一产科。", set())
+            self.assertFalse(h_clean.startswith("也"))
+
+            # Stand-up episode: allows highly specific pharynx airway asset, blocks cpr/burn/contraception
+            standup_lines = [
+                f"第{i}句：咽喉食管共用十字路口，呼吸气道呛咳漏洞，安全急救按压除颤普通水冲干净。"
+                for i in range(1, 10)
+            ]
+            ep_up = _seed_narrative_episode(
+                base,
+                format_mode="solo_standup",
+                series_id="drmie_body_bug_standup_s01",
+                title="哪个天才建筑师把咽喉气道airway和食管修成了共用十字路口？",
+                lines=standup_lines,
+            )
+            with (
+                patch.object(autocast_v2_rebuilder, "get_med_curated_catalog", return_value=(fake_catalog, {}, [], {})),
+                patch.object(autocast_v2_rebuilder, "get_med_assets_index", return_value={}),
+            ):
+                res_u = autocast_v2_rebuilder.rebuild_episode_v2(ep_up, compile_bundle=False)
+
+            self.assertTrue(res_u["ok"])
+            ts_u = (ep_up / "src/episodeshots.ts").read_text(encoding="utf-8")
+            self.assertIn("pharynx_sagittal_airway_patent_papercut_v1", ts_u)
+            for forbidden in ("cpr_sternal", "burn_cool_running_water", "contraception", "lipids_risk"):
+                self.assertNotIn(forbidden, ts_u)
+
 
 if __name__ == "__main__":
     unittest.main()
