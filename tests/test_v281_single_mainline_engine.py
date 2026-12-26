@@ -30,7 +30,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
         self.assertEqual(subs.get("voice_engine"), "2.8.1")
         self.assertEqual(subs.get("package_engine"), "2.5.1")
         self.assertIn("brand_rules.py", fcp.RUNTIME_SYNC_MODULES)
-        self.assertIn("fleet_cuda_router.py", fcp.RUNTIME_SYNC_MODULES)
+        self.assertNotIn("fleet_cuda_router.py", fcp.RUNTIME_SYNC_MODULES)
         self.assertIn("voice_noise_guard.py", fcp.RUNTIME_SYNC_MODULES)
 
     def test_default_domain_pack_and_cover_zero_craft_jargon(self) -> None:

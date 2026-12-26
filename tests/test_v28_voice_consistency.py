@@ -452,6 +452,28 @@ class TestV28VoiceConsistency(unittest.TestCase):
             upstream.shutdown()
             upstream.server_close()
 
+    def test_cuda_runtime_sync_modules_matches_daemon_worker_runtime_files(self) -> None:
+        import ast
+        from pathlib import Path
+        import sys as _sys
+
+        scripts_dir = Path(__file__).resolve().parents[1] / "runtime" / "workbench" / "scripts"
+        if str(scripts_dir) not in _sys.path:
+            _sys.path.insert(0, str(scripts_dir))
+        import fleet_cuda_pool as fcp
+
+        daemon_ast = ast.parse((scripts_dir / "voxcpm_daemon.py").read_text(encoding="utf-8"))
+        worker_files: tuple[str, ...] | None = None
+        for node in daemon_ast.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "WORKER_RUNTIME_FILES":
+                worker_files = tuple(ast.literal_eval(node.value))
+                break
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "WORKER_RUNTIME_FILES" for t in node.targets):
+                worker_files = tuple(ast.literal_eval(node.value))
+                break
+        self.assertIsNotNone(worker_files)
+        self.assertEqual(tuple(fcp.RUNTIME_SYNC_MODULES), worker_files)
+
 
 if __name__ == "__main__":
     unittest.main()
