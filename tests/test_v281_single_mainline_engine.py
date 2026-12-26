@@ -57,6 +57,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                     subtitle_text=long_sub,
                     account_signature="。立体剪纸评书剧场",
                     out_jpg=out_jpg,
+                    allow_missing_cutouts=True,
                 )
                 self.assertTrue(out_jpg.is_file())
                 self.assertEqual(res["cover_dimensions"], [1440, 1080])
