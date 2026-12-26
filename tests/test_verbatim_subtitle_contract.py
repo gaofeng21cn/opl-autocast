@@ -300,6 +300,36 @@ class TestVerbatimSubtitleContract(unittest.TestCase):
         self.assertTrue(all(c.get("langBadge") == "葡萄牙语 · Português" for c in pt_cues))
         self.assertTrue(all(c.get("langBadge") == "印地语 · हिन्दी" for c in hi_cues))
 
+    def test_flattened_polyglot_narration_accepts_exact_bilingual_srt_and_blocks_drift(self) -> None:
+        nar_doc = {
+            "language": "zh",
+            "beats": [
+                {
+                    "id": "B01",
+                    "text": (
+                        "他在门楣挂出俏皮招牌吆喝道："
+                        " Bouillon restaurant, venez restaurer votre estomac. "
+                        "这碗热汤就叫恢复汤。"
+                    ),
+                }
+            ],
+        }
+        exact_srt = (
+            "1\n00:00:00,000 --> 00:00:02,000\n他在门楣挂出俏皮招牌吆喝道\n\n"
+            "2\n00:00:02,000 --> 00:00:05,000\n滋补元气清汤，快来修复您的脾胃。\n"
+            "Bouillon restaurant, venez restaurer votre estomac.\n\n"
+            "3\n00:00:05,000 --> 00:00:07,000\n这碗热汤就叫恢复汤\n"
+        )
+        self.assertEqual(cpl.audit_timed_cues_and_srt_verbatim(nar_doc, cues=None, srt_text=exact_srt), [])
+
+        dropped_zh_srt = exact_srt.replace("他在门楣挂出俏皮招牌吆喝道", "他在门楣挂出招牌吆喝道")
+        errs_zh = cpl.audit_timed_cues_and_srt_verbatim(nar_doc, cues=None, srt_text=dropped_zh_srt)
+        self.assertEqual({e["code"] for e in errs_zh}, {"compiled_zh_cues_not_verbatim"})
+
+        dropped_fr_srt = exact_srt.replace("venez restaurer votre estomac.", "venez restaurer.")
+        errs_fr = cpl.audit_timed_cues_and_srt_verbatim(nar_doc, cues=None, srt_text=dropped_fr_srt)
+        self.assertEqual({e["code"] for e in errs_fr}, {"compiled_zh_cues_not_verbatim"})
+
 
 if __name__ == "__main__":
     unittest.main()
