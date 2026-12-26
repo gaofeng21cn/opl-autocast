@@ -215,6 +215,29 @@ class TestV3StagePrimitives(unittest.TestCase):
                 self.assertEqual(d_gen["compliance_ok"], 1)
             v3p._reset_rule195_caches_for_tests()
 
+    def test_bundled_rule195_rev21_and_xhs_tags_gate(self) -> None:
+        import json as _json
+
+        pack_path = REPO_ROOT / "compliance_packs" / "xiaohongshu_rule195.json"
+        pack_doc = _json.loads(pack_path.read_text(encoding="utf-8"))
+        self.assertEqual(pack_doc.get("version"), "2026.12.25-rev2.1")
+
+        v3p._reset_rule195_caches_for_tests()
+        for bad_tag in ("#司美格鲁肽", "#保命", "#夺命"):
+            ep_med = self._sample_spec("肠促胰素代谢作用机制解读")
+            ep_med["compliance_profile"] = "medical-science"
+            ep_med["xhs_tags"] = ["#健康科普", bad_tag]
+            d_med = v3p.compile_effective_digest(ep_med)
+            self.assertEqual(d_med["compliance_ok"], 0, f"expected medical-science block on {bad_tag}")
+            self.assertTrue(
+                any(bad_tag.lstrip("#") in str(v) for v in d_med["compliance_violations"]),
+                f"missing violation for {bad_tag}: {d_med['compliance_violations']}",
+            )
+
+            ep_gen = dict(ep_med, compliance_profile="general")
+            d_gen = v3p.compile_effective_digest(ep_gen)
+            self.assertEqual(d_gen["compliance_ok"], 1, f"general profile should not block {bad_tag}")
+
 
 if __name__ == "__main__":
     unittest.main()
