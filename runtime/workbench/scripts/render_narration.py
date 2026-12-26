@@ -491,16 +491,28 @@ def audit_episode_voice_consistency_v28(records, composite_plans, settings):
         offending_candidates = []
         lo_bound = float(limits["min_median_hz"]) - 5.0
         hi_bound = float(limits["max_median_hz"]) + 7.0
-        for _uid, wav_p, txt_u in items:
+        def _measure_unit(item_t: tuple[int, str, Path, str]):
+            u_idx, uid_v, wav_p, txt_u = item_t
             if not wav_p.is_file() or not is_audio_container(wav_p):
-                continue
+                return u_idx, uid_v, txt_u, None
             try:
                 arr, sr = _read_pcm_wav_mono(wav_p)
             except Exception:
-                continue
+                return u_idx, uid_v, txt_u, None
             if arr is None or sr <= 0 or arr.size < int(sr * 0.9):
+                return u_idx, uid_v, txt_u, None
+            return u_idx, uid_v, txt_u, _vw.measure_waveform_acoustics(arr, sr, spoken_units=_vw.estimate_spoken_units(txt_u))
+
+        indexed_items = [(i, uid_v, wav_p, txt_u) for i, (uid_v, wav_p, txt_u) in enumerate(items)]
+        if len(indexed_items) > 2:
+            with _cf.ThreadPoolExecutor(max_workers=min(8, len(indexed_items))) as _m_pool:
+                measured_rows = sorted(_m_pool.map(_measure_unit, indexed_items), key=lambda r: r[0])
+        else:
+            measured_rows = [_measure_unit(it) for it in indexed_items]
+
+        for _u_idx, _uid, txt_u, ac in measured_rows:
+            if ac is None:
                 continue
-            ac = _vw.measure_waveform_acoustics(arr, sr, spoken_units=_vw.estimate_spoken_units(txt_u))
             fm = ac.get("f0_med")
             if fm is not None and int(ac.get("voiced_frames") or 0) >= 16:
                 f_val = float(fm)
@@ -1232,6 +1244,7 @@ def synthesize(
                         check=True,
                         timeout=60,
                     )
+            cas_pending = []
             for b in jobs:
                 candidate = Path(b["output"])
                 target = originals[b["key"]]
@@ -1271,7 +1284,13 @@ def synthesize(
                     "full_listening": "pending",
                 }
                 save(target.with_suffix(".json"), receipt_doc)
-                _audio_codec.voice_cas_store(b["key"], target, receipt_doc)
+                cas_pending.append((b["key"], target, receipt_doc))
+            if len(cas_pending) > 1:
+                with _cf.ThreadPoolExecutor(max_workers=min(8, len(cas_pending))) as _cas_pool:
+                    list(_cas_pool.map(lambda it: _audio_codec.voice_cas_store(it[0], it[1], it[2]), cas_pending))
+            elif cas_pending:
+                k0, t0, r0 = cas_pending[0]
+                _audio_codec.voice_cas_store(k0, t0, r0)
         finally:
             staging.cleanup()
     # Preserve 48 kHz AudioVAE brilliance end-to-end whenever takes are >=44.1 kHz (24 kHz fallback for legacy/test fixtures).
@@ -1291,7 +1310,9 @@ def synthesize(
     if composite_plans:
         with tempfile.TemporaryDirectory(prefix="mac-comp-", dir=output) as ctmp:
             ctmp_dir = Path(ctmp)
-            for bid, plan in composite_plans.items():
+
+            def _build_composite_one(entry: tuple[str, dict]):
+                bid, plan = entry
                 c_target = Path(plan["target"])
                 c_receipt = c_target.with_suffix(".json")
                 sub_paths = []
@@ -1382,6 +1403,13 @@ def synthesize(
                         "full_listening": "pending",
                     },
                 )
+
+            cp_items = list(composite_plans.items())
+            if len(cp_items) > 1:
+                with _cf.ThreadPoolExecutor(max_workers=min(8, len(cp_items))) as _cp_pool:
+                    list(_cp_pool.map(_build_composite_one, cp_items))
+            elif cp_items:
+                _build_composite_one(cp_items[0])
     if not 0 <= effective_gap <= 3:
         raise ValueError("声段停顿须在 0 到 3 秒之间")
     source_paths = [Path(b["audio"]) for b in records]

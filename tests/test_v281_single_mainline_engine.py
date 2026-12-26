@@ -430,7 +430,11 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                 )
 
             held_pools = []
-            with mock.patch.object(fcp, "LOCAL_GPU_COEXEC_LOCK_DIR", lock_dir), mock.patch.object(
+            with mock.patch.dict(os.environ, {"OPL_CUDA_USE_FLEET_SHARED_SLOTS": "0"}, clear=False), mock.patch.object(
+                fcp, "LOCAL_GPU_COEXEC_LOCK_DIR", lock_dir
+            ), mock.patch.object(
+                fcp, "_read_cached_lease_snapshot", return_value={"leases": []}
+            ), mock.patch.object(
                 fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)
             ), mock.patch.object(
                 fcp, "_discover_cuda_candidates", return_value=(list(cands), "")
@@ -480,6 +484,146 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                         self.assertEqual(p_idle.nodes[0].node_id, "ws-3090")
                     finally:
                         p_idle.__exit__(None, None, None)
+
+    def test_fleet_shared_slot_lease_semantics_and_fail_open(self) -> None:
+        import os
+        from unittest import mock
+
+        leases = [
+            {"node_id": "ws-4090", "state": "leased", "exclusive_node": False, "exclusive_tags": [], "slots": 1},
+            {"node_id": "ws-3090", "state": "leased", "exclusive_node": True, "exclusive_tags": ["gpu-exclusive"], "slots": 1},
+            {"node_id": "ws-legacy", "state": "leased", "slots": 1},
+        ]
+        self.assertFalse(fcp._lease_list_blocks_gpu_node(leases, "ws-4090"))
+        self.assertTrue(fcp._lease_list_blocks_gpu_node(leases, "ws-3090"))
+        self.assertTrue(fcp._lease_list_blocks_gpu_node(leases, "ws-legacy"))
+        self.assertEqual(fcp._count_fleet_active_slots("ws-4090", {"leases": leases}), 1)
+        self.assertEqual(fcp._count_fleet_active_slots("ws-missing", {"leases": leases}), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_dir = Path(td) / "locks"
+            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py.write_text("# stub\n", encoding="utf-8")
+            nodes_meta = {
+                "ws-4090": {"approved": True, "labels": ["cuda", "wsl"], "scheduling": {"priority": 600}},
+                "ws-3090": {"approved": True, "labels": ["cuda", "wsl"], "scheduling": {"priority": 500}},
+            }
+            routes_map = {
+                "ws-4090": {"lan_ssh": "ws-4090", "voxcpm_daemon_url": "http://127.0.0.1:28941"},
+                "ws-3090": {"lan_ssh": "ws-3090", "voxcpm_daemon_url": "http://127.0.0.1:28942"},
+            }
+            cands = [{"node_id": "ws-4090", "score": 600}, {"node_id": "ws-3090", "score": 500}]
+            fleet_calls: list[list[str]] = []
+
+            def _probe(node_id, route, timeout=1.5):
+                return (
+                    route["voxcpm_daemon_url"],
+                    {
+                        "total_vram_mib": 24576,
+                        "foreign_vram_mib": 0,
+                        "temp_c": 40,
+                        "streams_max": 2,
+                        "streams_busy": 0,
+                        "workers_max": 1,
+                        "gpu_name": "RTX 4090" if node_id == "ws-4090" else "RTX 3090",
+                        "formats": ["tar"],
+                        "sub_engines": {"voice_engine": "2.8.1"},
+                    },
+                )
+
+            def _fake_fleet(args, timeout=35):
+                fleet_calls.append(list(args))
+                if args[:2] == ["lease", "acquire"]:
+                    return (
+                        0,
+                        {"lease": {"lease_id": "fl-123", "generation": 7, "nonce": "sec-abc", "slots": 1, "exclusive_node": False}},
+                        "",
+                    )
+                return (0, {"ok": True}, "")
+
+            with mock.patch.dict(os.environ, {"OPL_CUDA_USE_FLEET_SHARED_SLOTS": "1"}, clear=False), mock.patch.object(
+                fcp, "LOCAL_GPU_COEXEC_LOCK_DIR", lock_dir
+            ), mock.patch.object(
+                fcp, "_read_cached_lease_snapshot", return_value={"leases": [leases[0]]}
+            ), mock.patch.object(
+                fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)
+            ), mock.patch.object(
+                fcp, "_discover_cuda_candidates", return_value=(list(cands), "")
+            ), mock.patch.object(fcp, "_fast_screen_lan_node", return_value=(True, True)), mock.patch.object(
+                fcp, "_probe_voxcpm_daemon", side_effect=_probe
+            ), mock.patch.object(fcp, "_sync_worker_and_anchors", return_value=None), mock.patch.object(
+                fcp, "_run_fleet_json", side_effect=_fake_fleet
+            ):
+                # ws-4090 already has 1 active shared slot in lease_snapshot -> pick idle ws-3090 via native opl-fleet
+                p = fcp.acquire_cuda_pool(
+                    owner_prefix="fleet-shared",
+                    local_worker_py=worker_py,
+                    max_nodes=1,
+                    wait_if_busy=False,
+                    allow_wake=False,
+                )
+                p.__enter__()
+                try:
+                    self.assertEqual(p.nodes[0].node_id, "ws-3090")
+                    self.assertFalse(p.nodes[0].local_coexec_only)
+                    self.assertEqual(p.nodes[0].lease_id, "fl-123")
+                finally:
+                    p.__exit__(None, None, None)
+                self.assertEqual(fleet_calls[0][:3], ["lease", "acquire", "ws-3090"])
+                self.assertIn("--shared-node", fleet_calls[0])
+                self.assertEqual(fleet_calls[1][:3], ["lease", "release", "ws-3090"])
+
+                # Transient CLI error fails open to local flock cleanly
+                fleet_calls.clear()
+                with mock.patch.object(fcp, "_run_fleet_json", return_value=(1, {}, "timeout")):
+                    p2 = fcp.acquire_cuda_pool(
+                        owner_prefix="fleet-fallback",
+                        local_worker_py=worker_py,
+                        max_nodes=1,
+                        wait_if_busy=False,
+                        allow_wake=False,
+                    )
+                    p2.__enter__()
+                    try:
+                        self.assertEqual(p2.nodes[0].node_id, "ws-3090")
+                        self.assertTrue(p2.nodes[0].local_coexec_only)
+                    finally:
+                        p2.__exit__(None, None, None)
+
+                # Explicit capacity rejection MUST be respected (skip node, do not bypass via flock)
+                with mock.patch.object(
+                    fcp, "_run_fleet_json", return_value=(1, {"error_code": "slot_capacity_exceeded"}, "slot_capacity_exceeded")
+                ):
+                    with self.assertRaises(RuntimeError):
+                        fcp.acquire_cuda_pool(
+                            owner_prefix="fleet-reject",
+                            local_worker_py=worker_py,
+                            max_nodes=1,
+                            wait_if_busy=False,
+                            allow_wake=False,
+                        )
+
+    def test_one_take_continuity_parallel_order_preserved(self) -> None:
+        if otc.np is None:
+            self.skipTest("numpy not installed")
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            sr = 24000
+            specs = []
+            for idx, freq in enumerate((180.0, 200.0, 220.0)):
+                wav_p = tdir / f"b{idx}.wav"
+                t = otc.np.arange(int(sr * 1.2), dtype=otc.np.float64) / float(sr)
+                sig = 0.25 * otc.np.sin(2.0 * math.pi * freq * t)
+                pcm = otc.np.clip(otc.np.rint(sig * 32767.0), -32768.0, 32767.0).astype("<i2")
+                with wave.open(str(wav_p), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(pcm.tobytes())
+                specs.append({"id": f"B0{idx + 1}", "speaker": "spk_a", "text": "测试语音并行连续性处理结果。", "wav_path": wav_p, "skip_pace": True})
+            res = otc.equalize_episode_takes(specs, tdir / "otc")
+            self.assertEqual([Path(p).name for p in res["wav_paths"]], ["otc_000_final.wav", "otc_001_final.wav", "otc_002_final.wav"])
+            self.assertEqual([b["id"] for b in res["telemetry"]["beats"]], ["B01", "B02", "B03"])
 
 
 if __name__ == "__main__":

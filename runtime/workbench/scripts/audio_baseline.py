@@ -12,6 +12,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import wave
 from pathlib import Path
 from typing import Any
@@ -103,7 +104,7 @@ def _apply_pedalboard_gain_and_limit(source: Path, output: Path, gain_db: float,
             _PbLimiter(threshold_db=float(max_tp_db), release_ms=60.0),
         ])
         processed = board(audio.T, sr).T
-        tmp = output.with_name(f".{output.name}.pb.{os.getpid()}.wav")
+        tmp = output.with_name(f".{output.name}.pb.{os.getpid()}.{threading.get_ident()}.wav")
         try:
             _sf.write(str(tmp), processed[:, 0] if processed.shape[1] == 1 else processed, sr, format="WAV", subtype="PCM_16")
             os.replace(tmp, output)
@@ -234,7 +235,7 @@ def _apply_linear_gain_pcm16_fast(source: Path, output: Path, gain_db: float) ->
     gain = 10.0 ** (gain_db / 20.0)
     arr = _np.frombuffer(raw_bytes, dtype=_np.int16).astype(_np.float64)
     scaled = _np.clip(_np.rint(arr * gain), -32768.0, 32767.0).astype(_np.int16)
-    tmp = output.with_name(f".{output.name}.tmp.{os.getpid()}")
+    tmp = output.with_name(f".{output.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
         with wave.open(str(tmp), "wb") as wf:
             wf.setnchannels(ch)

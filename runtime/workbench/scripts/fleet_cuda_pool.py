@@ -387,11 +387,37 @@ def _lease_list_blocks_gpu_node(leases: list[Any], node_id: str) -> bool:
         rec_node = str(it.get("node_id") or "")
         if rec_node and rec_node != node_id:
             continue
-        if str(it.get("state") or "") == "leased":
-            tags = {str(t) for t in (it.get("exclusive_tags") or [])}
-            if bool(it.get("exclusive_node")) or not tags or "gpu-exclusive" in tags:
-                return True
+        if str(it.get("state") or "") != "leased":
+            continue
+        tags = {str(t) for t in (it.get("exclusive_tags") or [])}
+        excl_flag = it.get("exclusive_node")
+        # Legacy v2 records omit `exclusive_node` (treat as exclusive); v3 shared-node leases
+        # without `gpu-exclusive` do NOT block discovery of remaining streams/slots.
+        if excl_flag is None or bool(excl_flag) or "gpu-exclusive" in tags:
+            return True
     return False
+
+
+def _count_fleet_active_slots(node_id: str, snap: dict[str, Any] | None = None) -> int:
+    """Sum active `opl-fleet` leased slots on `node_id` from `<1ms` cached `lease_snapshot.json`."""
+    if not node_id:
+        return 0
+    doc = snap if snap is not None else _read_cached_lease_snapshot()
+    if not isinstance(doc, dict):
+        return 0
+    total = 0
+    for it in (doc.get("leases") or []):
+        if not isinstance(it, dict):
+            continue
+        if str(it.get("node_id") or "") != node_id:
+            continue
+        if str(it.get("state") or "") != "leased":
+            continue
+        try:
+            total += max(1, int(it.get("slots") or 1))
+        except (TypeError, ValueError):
+            total += 1
+    return total
 
 
 def _node_confirmed_unleased_gpu(node_id: str) -> bool:
@@ -1092,6 +1118,7 @@ def acquire_cuda_pool(
             any_lan_peer_awake = any(is_up for _nid, (_has_s, is_up) in screen_by_id.items() if is_up and not gaming_flags.get(_nid))
 
             # Pre-probe awake non-gaming daemons once and sort healthy CUDA nodes by lowest utilization first.
+            lease_snap = _read_cached_lease_snapshot()
             preprobed_daemons: dict[str, tuple[str | None, dict[str, Any]]] = {}
             for _c in candidates:
                 _nid = str(_c.get("node_id") or "").strip()
@@ -1122,7 +1149,8 @@ def acquire_cuda_pool(
                         _slot_cap = max(1, int(_raw_smax if _raw_smax is not None else (_snap.get("workers_max") or 2)))
                         _raw_sbusy = _snap.get("streams_busy")
                         _d_busy = int(_raw_sbusy if _raw_sbusy is not None else (_snap.get("workers_busy") or 0))
-                        _eff_busy = max(_d_busy, _count_held_daemon_slots(_nid, slot_cap=_slot_cap))
+                        _fleet_slots = _count_fleet_active_slots(_nid, lease_snap)
+                        _eff_busy = max(_d_busy, _count_held_daemon_slots(_nid, slot_cap=_slot_cap), _fleet_slots)
                         _saturated = 1 if _eff_busy >= _slot_cap else 0
                         _throttled = 1 if _snap.get("thermal_throttled") else 0
                         return (0, _saturated, _throttled, round(_eff_busy / float(_slot_cap), 4), _eff_busy, -int(c_obj.get("score") or 500), _nid)
@@ -1202,10 +1230,67 @@ def acquire_cuda_pool(
                             int(raw_smax if raw_smax is not None else (fast_d_snap.get("workers_max") or (1 if is_mps_spill else 2))),
                         )
                         slot_cap = d_wmax
-                        dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
-                        if dslot_fh is None:
+                        raw_sbusy = fast_d_snap.get("streams_busy")
+                        d_busy = int(raw_sbusy if raw_sbusy is not None else (fast_d_snap.get("workers_busy") or 0))
+                        fleet_busy_now = _count_fleet_active_slots(node_id, lease_snap) if not is_mps_spill else 0
+                        if not is_mps_spill and max(d_busy, fleet_busy_now) >= slot_cap:
                             skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
                             continue
+
+                        owner_task = f"{owner_prefix}-{uuid.uuid4().hex[:8]}"
+                        lease_id_eff = f"daemon-slot-{uuid.uuid4().hex[:8]}"
+                        lease_gen_eff = 1
+                        lease_nonce_eff = "daemon"
+                        local_coexec_only_eff = True
+                        dslot_fh: Any = None
+                        use_fleet_shared = (
+                            (not is_mps_spill)
+                            and (os.environ.get("OPL_CUDA_USE_FLEET_SHARED_SLOTS", "1").strip() != "0")
+                        )
+                        if use_fleet_shared:
+                            l_rc, l_pay, l_err = _run_fleet_json(
+                                [
+                                    "lease",
+                                    "acquire",
+                                    node_id,
+                                    "--owner-task",
+                                    owner_task,
+                                    "--workload-class",
+                                    "background",
+                                    "--priority",
+                                    str(priority),
+                                    "--ttl-seconds",
+                                    str(ttl_seconds),
+                                    "--slots",
+                                    "1",
+                                    "--shared-node",
+                                    "--allow-drifted",
+                                    "--allow-interactive",
+                                ],
+                                timeout=8,
+                            )
+                            lease_doc = (l_pay.get("lease") if isinstance(l_pay, dict) else None) or {}
+                            if l_rc == 0 and isinstance(lease_doc, dict) and lease_doc.get("lease_id"):
+                                lease_id_eff = str(lease_doc["lease_id"])
+                                lease_gen_eff = int(lease_doc.get("generation") or 1)
+                                lease_nonce_eff = str(lease_doc.get("nonce") or "")
+                                local_coexec_only_eff = False
+                            else:
+                                err_blob = f"{(l_pay or {}).get('error_code') if isinstance(l_pay, dict) else ''} {l_err}".lower()
+                                if any(tok in err_blob for tok in ("slot_capacity_exceeded", "active_lease", "exclusive_tag_conflict")):
+                                    skip_reasons.append(f"{node_id}:fleet_slot_rejected")
+                                    continue
+                                # Fail-open to local flock when opl-fleet CLI is unavailable or returns non-capacity errors.
+                                dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
+                                if dslot_fh is None:
+                                    skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
+                                    continue
+                        else:
+                            dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
+                            if dslot_fh is None:
+                                skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
+                                continue
+
                         fast_ssh = (
                             "local"
                             if route.get("local") is True
@@ -1218,7 +1303,25 @@ def acquire_cuda_pool(
                         try:
                             _sync_worker_and_anchors(fast_ssh, local_worker_py, anchors, daemon_health=fast_d_snap, daemon_url=fast_d_url)
                         except Exception as sync_exc:
-                            dslot_fh.close()
+                            if not local_coexec_only_eff:
+                                _run_fleet_json(
+                                    [
+                                        "lease",
+                                        "release",
+                                        node_id,
+                                        "--lease-id",
+                                        lease_id_eff,
+                                        "--generation",
+                                        str(lease_gen_eff),
+                                        "--nonce",
+                                        lease_nonce_eff,
+                                        "--owner-task",
+                                        owner_task,
+                                    ],
+                                    timeout=10,
+                                )
+                            if dslot_fh is not None:
+                                dslot_fh.close()
                             skip_reasons.append(f"{node_id}:anchor_sync_failed({str(sync_exc)[:40]})")
                             continue
                         gpu_name = str(fast_d_snap.get("gpu_name") or ("Apple Silicon MPS" if is_mps_spill else "CUDA GPU"))
@@ -1227,8 +1330,6 @@ def acquire_cuda_pool(
                         is_24gb = (not is_mps_spill) and (is_4090 or ("3090" in gpu_name) or (vram_total_mib >= 22000))
                         raw_fmts = fast_d_snap.get("formats")
                         daemon_fmts = tuple(str(x).lower() for x in raw_fmts) if isinstance(raw_fmts, list) and raw_fmts else ("json", "tar")
-                        raw_sbusy = fast_d_snap.get("streams_busy")
-                        d_busy = int(raw_sbusy if raw_sbusy is not None else (fast_d_snap.get("workers_busy") or 0))
                         base_w = 0.42 if is_mps_spill else (1.45 if is_4090 else (1.05 if is_24gb else 0.65))
                         eff_weight = base_w * (1.0 if d_busy == 0 else (0.72 if d_busy == 1 else 0.45))
                         leased.append(
@@ -1237,10 +1338,10 @@ def acquire_cuda_pool(
                                 ssh_alias=fast_ssh,
                                 gpu_name=gpu_name,
                                 score=int(cand.get("score") or 500),
-                                lease_id=f"daemon-slot-{uuid.uuid4().hex[:8]}",
-                                generation=1,
-                                nonce="daemon",
-                                owner_task=f"{owner_prefix}-{uuid.uuid4().hex[:8]}",
+                                lease_id=lease_id_eff,
+                                generation=lease_gen_eff,
+                                nonce=lease_nonce_eff,
+                                owner_task=owner_task,
                                 ttl_seconds=ttl_seconds,
                                 woken=False,
                                 max_shards=1,
@@ -1248,7 +1349,7 @@ def acquire_cuda_pool(
                                 keepawake_pid=None,
                                 daemon_url=fast_d_url,
                                 daemon_formats=daemon_fmts,
-                                local_coexec_only=True,
+                                local_coexec_only=local_coexec_only_eff,
                                 local_lock_fh=dslot_fh,
                             )
                         )
