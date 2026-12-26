@@ -179,6 +179,18 @@ class OplCoverEnginePackageTests(unittest.TestCase):
             self.assertEqual(res2["mode"], "curated")
             self.assertEqual(res2["asset_ids"], ["colon_stage2_mrd_papercut_v2"])
 
+            # 3. When ALL curated items are in avoid_asset_ids, semantic ranker picks a fresh non-sibling match (>=4.0).
+            res3 = oce.select_cutouts_from_records(
+                records,
+                series_id="pro_ctdna_mrd_adjuvant_trials",
+                episode_id="03_stage2_colon_mrd",
+                xhs_title="结肠癌复发监测",
+                curated_asset_ids=["colon_polyp_resected_papercut_v2"],
+                avoid_asset_ids={"colon_polyp_resected_papercut_v2"},
+            )
+            self.assertEqual(res3["mode"], "semantic_bm25_ontology")
+            self.assertEqual(res3["asset_ids"][0], "colon_stage2_mrd_papercut_v2")
+
     def test_split_chinese_two_lines_no_midword_splits(self) -> None:
         l_sleep = oce.poster_4x3.split_chinese_two_lines_smart("乱食助眠药半夜易跌倒")
         self.assertEqual(len(l_sleep), 2)

@@ -175,6 +175,14 @@ ONTOLOGY_CLUSTERS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
      ("cup", "teapot", "kettle", "chalice", "goblet", "spice", "jar", "key", "bell", "cutlery", "茶", "杯", "瓶")),
     (("城市", "电网", "水厂", "供水", "电梯", "冰箱", "空调", "管道", "urban", "grid", "power", "water"),
      ("gear", "valve", "pipe", "transformer", "clock", "lamp", "meter", "blueprint", "齿轮", "阀门", "仪表")),
+    (("木塔", "万神殿", "斗拱", "穹顶", "柱廊", " pagodas", "pagoda", "pantheon", "dome", "dougong"),
+     ("pagoda", "pantheon", "dome", "temple", "arch", "pillar", "blueprint", "timber", "木塔", "穹顶", "神庙", "建筑")),
+    (("牵星板", "航海", "独木舟", "星图", "星盘", "六分仪", "洋流", "kamal", "polynesian", "canoe", "stick_chart"),
+     ("canoe", "outrigger", "star", "astrolabe", "sextant", "compass", "ship", "vessel", "独木舟", "星象", "罗盘", "航海")),
+    (("符木", "骑缝章", "契约", "印章", "蜡印", "过所", "关防", "tally", "contract", "seal", "indenture"),
+     ("tally", "seal", "wax", "passport", "scroll", "bulla", "tablet", "parchment", "契约", "印章", "蜡印", "竹简")),
+    (("冰窖", "风塔", "降温", "冷藏", "制冰", "冰块", "yakhchal", "ice_pit", "icehouse", "refrigerat"),
+     ("yakhchal", "ice", "snow", "dome", "kiln", "wind", "thermo", "pot", "冰窖", "风塔", "冰")),
 )
 
 _CUTOUT_DHASH_CACHE: OrderedDict[tuple[str, int, int], int | None] = OrderedDict()
@@ -517,34 +525,54 @@ def select_cutouts_from_records(
             seen_dhashes.append(dh)
         return True
 
-    def _pick_curated_ids(raw_ids: list[Any], *, label: str) -> dict[str, Any] | None:
+    def _pick_curated_ids(raw_ids: list[Any], *, label: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         valid_ids = [str(x or "").strip() for x in raw_ids if _is_curated_allowed(str(x or "").strip())]
         if not valid_ids:
-            return None
+            return None, None
         # Pass 1: respect sibling avoid_asset_ids / avoid_dhashes first for visual diversity.
         for cid_s in valid_ids:
             if _try_add(cid_s, by_id[cid_s], allow_avoided=False) and len(chosen) >= 2:
-                return {"paths": chosen, "asset_ids": chosen_ids, "semantic_fit_0_1": 1.0, "matched_terms": [label], "mode": "curated"}
-        # Pass 2: if zero non-avoided candidates remained, fall back to valid curated items.
-        if not chosen:
-            for cid_s in valid_ids:
-                if _try_add(cid_s, by_id[cid_s], allow_avoided=True) and len(chosen) >= 2:
-                    break
+                return {"paths": chosen, "asset_ids": chosen_ids, "semantic_fit_0_1": 1.0, "matched_terms": [label], "mode": "curated"}, None
         if chosen:
-            return {"paths": chosen, "asset_ids": chosen_ids, "semantic_fit_0_1": 1.0, "matched_terms": [label], "mode": "curated"}
-        return None
+            return {"paths": chosen, "asset_ids": chosen_ids, "semantic_fit_0_1": 1.0, "matched_terms": [label], "mode": "curated"}, None
+        # Pass 2: defer avoided curated candidates so semantic ranker can first seek a fresh non-sibling asset.
+        fb_paths: list[Path] = []
+        fb_ids: list[str] = []
+        fb_seen_ids: set[str] = set()
+        fb_seen_paths: set[str] = set()
+        fb_seen_dhashes: list[int] = []
+        for cid_s in valid_ids:
+            p = by_id[cid_s]
+            if cid_s in fb_seen_ids or is_visually_duplicate_cutout(p, fb_seen_paths, fb_seen_dhashes, min_hamming=10):
+                continue
+            dh = cutout_dhash(p)
+            fb_paths.append(p)
+            fb_ids.append(cid_s)
+            fb_seen_ids.add(cid_s)
+            fb_seen_paths.add(os.path.realpath(str(p)))
+            if dh is not None:
+                fb_seen_dhashes.append(dh)
+            if len(fb_paths) >= 2:
+                break
+        fb_res = {"paths": fb_paths, "asset_ids": fb_ids, "semantic_fit_0_1": 1.0, "matched_terms": [label], "mode": "curated"} if fb_paths else None
+        return None, fb_res
 
+    avoided_curated_fallback: dict[str, Any] | None = None
     if curated_asset_ids:
-        cur_hit = _pick_curated_ids(list(curated_asset_ids), label="curated")
+        cur_hit, cur_fb = _pick_curated_ids(list(curated_asset_ids), label="curated")
         if cur_hit is not None:
             return cur_hit
+        if cur_fb is not None and avoided_curated_fallback is None:
+            avoided_curated_fallback = cur_fb
 
     if isinstance(nar_doc, dict):
         nar_cur = nar_doc.get("curated_props") or nar_doc.get("curated_asset_ids") or []
         if nar_cur:
-            nar_hit = _pick_curated_ids(list(nar_cur), label="narration_curated")
+            nar_hit, nar_fb = _pick_curated_ids(list(nar_cur), label="narration_curated")
             if nar_hit is not None:
                 return nar_hit
+            if nar_fb is not None and avoided_curated_fallback is None:
+                avoided_curated_fallback = nar_fb
 
     q_words = {w for w in re.split(r"[^a-z0-9]+", f"{series_id} {episode_id}".lower()) if len(w) >= 3}
     seed_off = int(hashlib.md5(f"{series_id}:{episode_id}:{ep_num}".encode("utf-8")).hexdigest()[:6], 16)
@@ -580,10 +608,14 @@ def select_cutouts_from_records(
                     top_terms = list(entry["matched_terms"])
                 if len(chosen) >= 2:
                     break
+        if not chosen and avoided_curated_fallback is not None:
+            return avoided_curated_fallback
         if not chosen and ranked:
             _try_add(ranked[0]["asset_id"], ranked[0]["path"], allow_avoided=True)
             top_fit = float(ranked[0]["semantic_fit_0_1"])
             top_terms = list(ranked[0]["matched_terms"])
+        if chosen and avoided_curated_fallback is not None and ranked and float(ranked[0]["score"]) < 4.0:
+            return avoided_curated_fallback
         return {
             "paths": chosen,
             "asset_ids": chosen_ids,

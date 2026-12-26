@@ -193,6 +193,7 @@ class TestCoverV6P0P2(unittest.TestCase):
                 fams.append(res["cover_template_family"])
                 peers.append(dst)
             self.assertGreaterEqual(len(set(fams)), 2, f"Expected heterogeneous families, got {fams}")
+            self.assertNotIn("cinema_fullbleed", fams, f"auto mode must exclude cinema_fullbleed (lm=6), got {fams}")
 
     def test_mobile_critic_flags_tiny_font_and_low_contrast(self) -> None:
         im = cec.Image.new("RGB", (1440, 1080), (140, 140, 140))
