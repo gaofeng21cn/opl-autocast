@@ -64,6 +64,7 @@ export type ComicPanelSpec = {
   fxBadge?: ComicFxKind;
   accent?: string;
   bgColor?: string;
+  backdropTheme?: StoryBackdropTheme;
   revealAt?: number;
 };
 
@@ -710,10 +711,33 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     const isRight = opts.blocking === "desk_right";
     const isStoryCloseup = opts.blocking === "storyteller_desk_closeup";
     const isStoryteller = opts.blocking === "storyteller_desk" || isStoryCloseup;
-    const px = isRight ? 1066 : isStoryCloseup ? 302 : isStoryteller ? 214 : 210;
-    const podiumY = isStoryCloseup ? 446 : 426;
-    const puppetW = isStoryCloseup ? 248 : 178;
-    const puppetBaseY = isStoryCloseup ? podiumY + 148 : podiumY + 106;
+    const px = isRight ? 1066 : isStoryCloseup ? 292 : isStoryteller ? 202 : 210;
+    const podiumY = isStoryCloseup ? 452 : 428;
+    const puppetW = isStoryCloseup ? 228 : 172;
+    const puppetBaseY = isStoryCloseup ? podiumY + 138 : podiumY + 104;
+
+    if (isStoryteller) {
+      const gSpot = c.stage.g;
+      const prevSpot = c.stage.tracking;
+      c.stage.tracking = false;
+      gSpot.save();
+      const coneHalfW = isStoryCloseup ? 178 : 142;
+      const coneGrad = gSpot.createLinearGradient(px, 24, px, podiumY + 40);
+      coneGrad.addColorStop(0, "rgba(255, 224, 148, 0.22)");
+      coneGrad.addColorStop(0.7, "rgba(255, 210, 125, 0.10)");
+      coneGrad.addColorStop(1, "rgba(255, 210, 125, 0.0)");
+      gSpot.fillStyle = coneGrad;
+      gSpot.beginPath();
+      gSpot.moveTo(px - 36, 0);
+      gSpot.lineTo(px + 36, 0);
+      gSpot.lineTo(px + coneHalfW, podiumY + 40);
+      gSpot.lineTo(px - coneHalfW, podiumY + 40);
+      gSpot.closePath();
+      gSpot.fill();
+      gSpot.restore();
+      c.stage.tracking = prevSpot;
+    }
+
     drawPuppetRig(c.stage, localT, {
       rig: opts.rig,
       beats,
@@ -750,24 +774,38 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     g.stroke();
 
     if (isStoryteller) {
-      // Folding bamboo-and-paper storyteller fan (`折扇`) opening gently on `fanSnapAt`
+      // Folding bamboo-and-paper storyteller fan (`折扇`) with 5 bamboo ribs & brass pivot
       const fanOpenU =
         opts.fanSnapAt !== undefined
           ? clamp((localT - opts.fanSnapAt) / 0.24, 0, 1)
           : 0;
       g.save();
-      g.translate(px - (isStoryCloseup ? 74 : 54), podiumY - 3);
+      g.translate(px - (isStoryCloseup ? 74 : 56), podiumY - 3);
       if (fanOpenU > 0.05) {
-        const spanAng = 0.14 + fanOpenU * 0.92;
+        const spanAng = 0.16 + fanOpenU * 0.96;
+        const rFan = isStoryCloseup ? 44 : 38;
         g.fillStyle = "#f4e6c7";
         g.strokeStyle = "#704a2b";
-        g.lineWidth = 1.5;
+        g.lineWidth = 1.6;
         g.beginPath();
         g.moveTo(0, 2);
-        g.arc(0, 2, 42, -Math.PI * 0.5 - spanAng * 0.5, -Math.PI * 0.5 + spanAng * 0.5);
+        g.arc(0, 2, rFan, -Math.PI * 0.5 - spanAng * 0.5, -Math.PI * 0.5 + spanAng * 0.5);
         g.closePath();
         g.fill();
         g.stroke();
+        g.strokeStyle = "rgba(112, 74, 43, 0.55)";
+        g.lineWidth = 1.1;
+        for (let rib = -2; rib <= 2; rib++) {
+          const rAng = -Math.PI * 0.5 + (rib / 4) * spanAng;
+          g.beginPath();
+          g.moveTo(0, 2);
+          g.lineTo(Math.cos(rAng) * (rFan - 2), 2 + Math.sin(rAng) * (rFan - 2));
+          g.stroke();
+        }
+        g.fillStyle = "#d9b066";
+        g.beginPath();
+        g.arc(0, 2, 2.8, 0, Math.PI * 2);
+        g.fill();
       } else {
         g.rotate(-0.08);
         roundRectPath(g, -30, -5, 60, 8, 3);
@@ -776,40 +814,61 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
         g.strokeStyle = "#704a2b";
         g.lineWidth = 1.3;
         g.stroke();
+        g.fillStyle = "#d9b066";
+        g.beginPath();
+        g.arc(24, -1, 2.2, 0, Math.PI * 2);
+        g.fill();
       }
       g.restore();
 
-      // Warm porcelain teacup on storyteller closeup desk corner
+      // Celadon covered teacup (`盖碗青瓷茶杯`) with saucer, handle & two subtle curved steam wisps
       if (isStoryCloseup) {
-        const tx = px + 96;
-        const ty = podiumY - 12;
+        const tx = px + 100;
+        const ty = podiumY - 10;
         g.save();
-        roundRectPath(g, tx - 14, ty - 6, 28, 18, 6);
-        g.fillStyle = "#f6efe1";
-        g.fill();
-        g.strokeStyle = "#8a6845";
-        g.lineWidth = 1.5;
-        g.stroke();
-        const steamShift = Math.sin(localT * 2.8) * 3;
-        g.strokeStyle = "rgba(255, 248, 232, 0.55)";
-        g.lineWidth = 2;
+        g.fillStyle = "#d8e0d6";
+        g.strokeStyle = "#6c7f72";
+        g.lineWidth = 1.3;
         g.beginPath();
-        g.moveTo(tx - 3, ty - 10);
-        g.quadraticCurveTo(tx + steamShift, ty - 22, tx - 2, ty - 34);
+        g.ellipse(tx, ty + 10, 17, 4, 0, 0, Math.PI * 2);
+        g.fill();
+        g.stroke();
+        g.strokeStyle = "#7c8f80";
+        g.lineWidth = 1.8;
+        g.beginPath();
+        g.arc(tx + 12, ty + 1, 5, -Math.PI * 0.5, Math.PI * 0.5);
+        g.stroke();
+        roundRectPath(g, tx - 13, ty - 7, 26, 17, 5);
+        g.fillStyle = "#e8eee5";
+        g.fill();
+        g.strokeStyle = "#6e8275";
+        g.lineWidth = 1.4;
+        g.stroke();
+        g.fillStyle = "#c7d4c6";
+        g.fillRect(tx - 11, ty - 6, 22, 3);
+        const wisp = Math.sin(localT * 2.4) * 2.2;
+        g.strokeStyle = "rgba(255, 248, 232, 0.34)";
+        g.lineWidth = 1.5;
+        g.lineCap = "round";
+        g.beginPath();
+        g.moveTo(tx - 4, ty - 11);
+        g.bezierCurveTo(tx - 7 + wisp, ty - 16, tx - 1 - wisp, ty - 21, tx - 4 + wisp * 0.5, ty - 26);
+        g.moveTo(tx + 4, ty - 11);
+        g.bezierCurveTo(tx + 1 - wisp, ty - 16, tx + 7 + wisp, ty - 20, tx + 3, ty - 25);
         g.stroke();
         g.restore();
       }
 
-      // Rosewood Storyteller Gavel (`醒木`) with crisp strike impulse & concentric acoustic ripple
+      // Rosewood Storyteller Gavel (`醒木`) with bevel highlight & double acoustic ripple
       const gavelAt = opts.gavelAt ?? 0.35;
       const gDt = localT - gavelAt;
       let gavelLift = 0;
       if (gDt >= -0.22 && gDt < 0) {
-        gavelLift = Math.sin(((gDt + 0.22) / 0.22) * Math.PI * 0.5) * 18;
+        gavelLift = Math.sin(((gDt + 0.22) / 0.22) * Math.PI * 0.5) * 16;
       } else if (gDt >= 0 && gDt < 0.16) {
-        gavelLift = (1 - gDt / 0.16) * -1.8;
+        gavelLift = (1 - gDt / 0.16) * -1.6;
       }
-      const gx = px + (isStoryCloseup ? 52 : 56);
+      const gx = px + (isStoryCloseup ? 44 : 52);
       const gy = podiumY - 8 - gavelLift;
       g.save();
       g.shadowColor = "rgba(24,12,6,0.32)";
@@ -818,19 +877,26 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
       roundRectPath(g, gx - 24, gy - 7, 48, 14, 3);
       g.fillStyle = "#5c2018";
       g.fill();
+      g.fillStyle = "#8a3a29";
+      g.fillRect(gx - 21, gy - 5, 42, 4);
       g.strokeStyle = "#f3d39c";
       g.lineWidth = 1.4;
+      roundRectPath(g, gx - 24, gy - 7, 48, 14, 3);
       g.stroke();
       g.restore();
 
-      if (gDt >= 0 && gDt <= 0.78) {
-        const ripU = clamp(gDt / 0.78, 0, 1);
+      if (gDt >= 0 && gDt <= 0.72) {
+        const ripU = clamp(gDt / 0.72, 0, 1);
         g.save();
-        g.strokeStyle = `rgba(235, 194, 112, ${(1 - ripU) * 0.78})`;
-        g.lineWidth = 2.4 * (1 - ripU * 0.5);
-        g.beginPath();
-        g.arc(gx, podiumY - 8, 20 + ripU * 52, Math.PI * 1.08, Math.PI * 1.92);
-        g.stroke();
+        for (const [dr, alphaMul] of [[0, 0.72], [-10, 0.42]] as const) {
+          const rad = 16 + ripU * 42 + dr;
+          if (rad <= 4) continue;
+          g.strokeStyle = `rgba(235, 194, 112, ${(1 - ripU) * alphaMul})`;
+          g.lineWidth = 2.0 * (1 - ripU * 0.45);
+          g.beginPath();
+          g.arc(gx, podiumY - 8, rad, Math.PI * 1.12, Math.PI * 1.88);
+          g.stroke();
+        }
         g.restore();
       }
     }
@@ -840,19 +906,21 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     if (opts.fxBadge) {
       drawComicFxBadge(c, {
         kind: opts.fxBadge,
-        x: px + (isRight ? -82 : 82),
-        y: isStoryCloseup ? 204 : 232,
+        x: px + (isRight ? -puppetW * 0.48 : puppetW * 0.48),
+        y: puppetBaseY - puppetW * 1.52,
         at: opts.punchAt ?? opts.gavelAt ?? 0.45,
-        scale: isStoryCloseup ? 1.1 : 0.9,
+        scale: isStoryCloseup ? 0.78 : 0.68,
       });
     }
     return;
   }
 
   const floorY =
-    opts.blocking === "standup_mic_closeup" || opts.blocking === "standup_spotlight_center"
-      ? 508
-      : 466;
+    opts.blocking === "standup_mic_closeup"
+      ? 514
+      : opts.blocking === "standup_spotlight_center"
+        ? 512
+        : 466;
   let targetX = 198;
   let walkFromX: number | undefined;
   let facing: "left" | "right" = "right";
@@ -869,18 +937,19 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
       facing = "right";
       break;
     case "standup_mic_left":
-      targetX = 186;
+      targetX = 178;
       facing = "right";
+      rigW = 142;
       break;
     case "standup_mic_closeup":
-      targetX = 280;
+      targetX = 276;
       facing = "right";
-      rigW = 236;
+      rigW = 214;
       break;
     case "standup_spotlight_center":
       targetX = 640;
       facing = "right";
-      rigW = 224;
+      rigW = 208;
       break;
     case "right_walk_in":
       targetX = 1082;
@@ -1007,10 +1076,10 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
   if (opts.fxBadge) {
     drawComicFxBadge(c, {
       kind: opts.fxBadge,
-      x: targetX + (facing === "right" ? 76 : -76),
-      y: floorY - rigW * 1.15,
+      x: targetX + (facing === "right" ? rigW * 0.52 : -rigW * 0.52),
+      y: floorY - rigW * 1.50,
       at: opts.punchAt ?? 0.42,
-      scale: rigW > 200 ? 1.1 : 0.9,
+      scale: rigW > 200 ? 0.78 : 0.68,
     });
   }
 }
@@ -2464,62 +2533,65 @@ export function drawComicFxBadge(
     g.shadowOffsetY = 2;
 
     if (opts.kind === "exclamation") {
-      roundRectPath(g, -22, -26, 44, 52, 10);
-      g.fillStyle = "#faf1de";
+      // Refined 2.5D narrow papercut vermilion pennant slip (no chunky boxy sign)
+      g.rotate(0.12);
+      roundRectPath(g, -11, -24, 22, 46, 7);
+      g.fillStyle = "#f7ebd1";
       g.fill();
       g.strokeStyle = accent;
-      g.lineWidth = 3;
+      g.lineWidth = 2.0;
       g.stroke();
       g.fillStyle = accent;
-      roundRectPath(g, -6, -18, 12, 24, 5);
+      roundRectPath(g, -3.5, -16, 7, 20, 3.5);
       g.fill();
       g.beginPath();
-      g.arc(0, 15, 6, 0, Math.PI * 2);
+      g.arc(0, 13, 3.6, 0, Math.PI * 2);
       g.fill();
     } else if (opts.kind === "question") {
       g.fillStyle = "#faf1de";
       g.strokeStyle = accent;
-      g.lineWidth = 3;
+      g.lineWidth = 2.4;
       g.beginPath();
-      g.arc(0, 0, 24, 0, Math.PI * 2);
+      g.arc(0, 0, 20, 0, Math.PI * 2);
       g.fill();
       g.stroke();
       if (!c.clean) {
-        c.stage.text("?", 0, 2, 30, accent, { weight: 800 });
+        c.stage.text("?", 0, 2, 24, accent, { weight: 800 });
       }
     } else if (opts.kind === "shock_bolts") {
       for (let i = 0; i < 3; i++) {
-        const ang = -1.2 + i * 0.65;
+        const ang = -1.05 + i * 0.56;
         g.save();
         g.rotate(ang);
-        g.fillStyle = "#fff4db";
+        g.fillStyle = "#ffe8a3";
         g.strokeStyle = accent;
-        g.lineWidth = 2.2;
+        g.lineWidth = 1.6;
         g.beginPath();
-        g.moveTo(0, -10);
-        g.lineTo(-7, -34);
-        g.lineTo(0, -28);
-        g.lineTo(7, -38);
+        g.moveTo(0, -6);
+        g.lineTo(-4.5, -22);
+        g.lineTo(0, -18);
+        g.lineTo(4.5, -26);
         g.closePath();
         g.fill();
         g.stroke();
         g.restore();
       }
     } else if (opts.kind === "sweat_drop") {
-      const bob = Math.sin(dt * 4.5) * 2.5;
+      const bob = Math.sin(dt * 4.5) * 2.0;
       g.translate(0, bob);
+      g.rotate(0.22);
       g.fillStyle = "#f7f3ea";
       g.beginPath();
-      g.moveTo(0, -22);
-      g.quadraticCurveTo(16, 4, 0, 20);
-      g.quadraticCurveTo(-16, 4, 0, -22);
+      g.moveTo(0, -20);
+      g.quadraticCurveTo(11, 4, 0, 16);
+      g.quadraticCurveTo(-11, 4, 0, -20);
       g.closePath();
       g.fill();
       g.fillStyle = accent;
       g.beginPath();
-      g.moveTo(0, -16);
-      g.quadraticCurveTo(11, 4, 0, 15);
-      g.quadraticCurveTo(-11, 4, 0, -16);
+      g.moveTo(0, -14);
+      g.quadraticCurveTo(7.5, 4, 0, 12);
+      g.quadraticCurveTo(-7.5, 4, 0, -14);
       g.closePath();
       g.fill();
     } else if (opts.kind === "steam_puff") {
@@ -2551,26 +2623,152 @@ export function drawComicFxBadge(
       g.stroke();
     } else if (opts.kind === "stamp_seal") {
       const label = (opts.stampText ?? "反转").trim().slice(0, 6);
-      const sw = Math.max(76, label.length * 22 + 26);
+      const sw = Math.max(82, label.length * 24 + 28);
       g.rotate(-0.14);
-      roundRectPath(g, -sw * 0.5, -24, sw, 48, 6);
-      g.fillStyle = "rgba(196, 63, 49, 0.92)";
+      roundRectPath(g, -sw * 0.5, -26, sw, 52, 6);
+      g.fillStyle = "rgba(196, 63, 49, 0.94)";
       g.fill();
       g.strokeStyle = "#fff1dc";
       g.lineWidth = 2.6;
       g.stroke();
-      roundRectPath(g, -sw * 0.5 + 5, -19, sw - 10, 38, 4);
-      g.strokeStyle = "rgba(255, 241, 220, 0.65)";
+      roundRectPath(g, -sw * 0.5 + 5, -21, sw - 10, 42, 4);
+      g.strokeStyle = "rgba(255, 241, 220, 0.7)";
       g.lineWidth = 1.4;
       g.stroke();
       if (!c.clean && label) {
-        c.stage.text(label, 0, 2, 22, "#fff7e8", { weight: 800 });
+        c.stage.text(label, 0, 2, 24, "#fff7e8", { weight: 820 });
       }
     }
     g.restore();
   } finally {
     c.stage.tracking = prev;
   }
+}
+
+function splitScrollTitleLines(title: string): string[] {
+  const clean = title.trim();
+  if (clean.length <= 11) return [clean];
+  const mid = Math.floor(clean.length / 2);
+  let best = -1;
+  for (let delta = 0; delta <= 4; delta++) {
+    for (const pos of [mid - delta, mid + delta]) {
+      if (pos > 3 && pos < clean.length - 3 && /[：:·，,、？?！!\s]/.test(clean[pos])) {
+        best = pos;
+        break;
+      }
+    }
+    if (best > 0) break;
+  }
+  if (best > 0) {
+    const a = clean.slice(0, best).trim();
+    const b = clean.slice(best + 1).trim();
+    if (a && b) return [a, b];
+  }
+  return [clean.slice(0, mid), clean.slice(mid)];
+}
+
+/**
+ * 2.5D illustrated paper punchline / clue card displayed opposite close-up host commentary.
+ * All text suppresses cleanly under `c.clean === true`.
+ */
+export function drawNarrativePointCard(
+  c: ShotContext,
+  opts: {
+    cx?: number;
+    cy?: number;
+    w?: number;
+    h?: number;
+    stampText?: string;
+    headline: string;
+    subnote?: string;
+    accent?: string;
+    at?: number;
+  },
+): { centerPt: Point } {
+  const cx = opts.cx ?? 856;
+  const cy = opts.cy ?? 296;
+  const w = opts.w ?? 486;
+  const h = opts.h ?? 256;
+  const accent = opts.accent ?? "#9b2f24";
+  const at = opts.at ?? 0.14;
+  const u = clamp((c.t - at) / 0.36, 0, 1);
+  const ease = springEase(u, SPRING.card);
+
+  const g = c.stage.g;
+  const prev = c.stage.tracking;
+  c.stage.tracking = false;
+  try {
+    g.save();
+    g.translate(cx, cy + (1 - ease) * 20);
+    g.scale(0.94 + 0.06 * ease, 0.94 + 0.06 * ease);
+    g.shadowColor = "rgba(18, 10, 6, 0.32)";
+    g.shadowBlur = 16;
+    g.shadowOffsetY = 7;
+
+    // Cream layered cardstock backing
+    roundRectPath(g, -w * 0.5 + 8, -h * 0.5 + 8, w, h, 14);
+    g.fillStyle = "#d9c293";
+    g.fill();
+
+    roundRectPath(g, -w * 0.5, -h * 0.5, w, h, 14);
+    g.fillStyle = "#f7eed7";
+    g.fill();
+    g.strokeStyle = accent;
+    g.lineWidth = 3;
+    g.stroke();
+
+    // Top colored ledger band
+    roundRectPath(g, -w * 0.5 + 14, -h * 0.5 + 14, w - 28, 36, 8);
+    g.fillStyle = accent;
+    g.fill();
+
+    // Inner ruled ornament line
+    g.strokeStyle = "rgba(122, 74, 38, 0.35)";
+    g.lineWidth = 1.4;
+    g.beginPath();
+    g.moveTo(-w * 0.5 + 36, h * 0.5 - 52);
+    g.lineTo(w * 0.5 - 36, h * 0.5 - 52);
+    g.stroke();
+
+    if (!c.clean) {
+      const topLabel = (opts.subnote ?? "本回看点").trim().slice(0, 16);
+      const topFit = fitCanvasFontSize(g, topLabel, 18, w - 64, { minSize: 14, weight: 760 });
+      c.stage.text(topLabel, 0, -h * 0.5 + 33, topFit.size, "#fff4dd", { weight: 760 });
+
+      const lines = splitScrollTitleLines(opts.headline.slice(0, 24));
+      if (lines.length === 1) {
+        const f = fitCanvasFontSize(g, lines[0], 34, w - 68, { minSize: 24, weight: 820 });
+        c.stage.text(lines[0], 0, 2, f.size, "#2a1f16", { weight: 820 });
+      } else {
+        const f0 = fitCanvasFontSize(g, lines[0], 30, w - 64, { minSize: 22, weight: 820 });
+        const f1 = fitCanvasFontSize(g, lines[1], 30, w - 64, { minSize: 22, weight: 820 });
+        const sz = Math.min(f0.size, f1.size);
+        c.stage.text(lines[0], 0, -18, sz, "#2a1f16", { weight: 820 });
+        c.stage.text(lines[1], 0, 24, sz, "#2a1f16", { weight: 820 });
+      }
+
+      if (opts.stampText) {
+        const lbl = opts.stampText.trim().slice(0, 6);
+        const sw = Math.max(76, lbl.length * 22 + 24);
+        g.save();
+        g.translate(-w * 0.5 + sw * 0.5 + 22, -h * 0.5 + 62);
+        g.rotate(-0.14);
+        roundRectPath(g, -sw * 0.5, -20, sw, 40, 6);
+        g.fillStyle = "rgba(196, 63, 49, 0.94)";
+        g.fill();
+        g.strokeStyle = "#fff1dc";
+        g.lineWidth = 2.2;
+        g.stroke();
+        c.stage.text(lbl, 0, 2, 20, "#fff7e8", { weight: 820 });
+        g.restore();
+      }
+      c.stage.text("剧场笔记 · 核心悬念", 0, h * 0.5 - 28, 17, "#6b4d34", { weight: 650 });
+    }
+    g.restore();
+  } finally {
+    c.stage.tracking = prev;
+  }
+  return { centerPt: { x: cx, y: cy } };
 }
 
 /**
@@ -2638,20 +2836,48 @@ export function drawChapterScrollInterlude(
       const alpha = clamp((unfoldU - 0.45) / 0.4, 0, 1);
       g.save();
       g.globalAlpha *= alpha;
-      // Chapter ribbon label
-      const chapW = Math.max(150, opts.chapterLabel.length * 20 + 44);
-      roundRectPath(g, cx - chapW * 0.5, cy - 102, chapW, 38, 19);
+      // Chapter ribbon label (larger legible badge)
+      const chapW = Math.max(176, opts.chapterLabel.length * 24 + 54);
+      roundRectPath(g, cx - chapW * 0.5, cy - 114, chapW, 44, 22);
       g.fillStyle = accent;
       g.fill();
-      c.stage.text(opts.chapterLabel.slice(0, 16), cx, cy - 82, 18, "#fff4dd", { weight: 800 });
+      c.stage.text(opts.chapterLabel.slice(0, 16), cx, cy - 91, 22, "#fff4dd", { weight: 820 });
 
-      // Main chapter title (auto-fitted so long titles never clip)
-      const fittedSize = fitCanvasFontSize(g, opts.title, w - 120, 42, 24, 800);
-      c.stage.text(opts.title, cx, cy - 6, fittedSize, "#2a1f16", { weight: 820 });
+      // Main chapter title (FIXED fitCanvasFontSize arg order + `.size` extraction + 2-line wrap)
+      const titleLines = splitScrollTitleLines(opts.title);
+      if (titleLines.length === 1) {
+        const fitted = fitCanvasFontSize(g, titleLines[0], 44, w - 130, { minSize: 32, weight: 820 });
+        c.stage.text(titleLines[0], cx, cy - 14, fitted.size, "#2a1f16", { weight: 820 });
+      } else {
+        const f0 = fitCanvasFontSize(g, titleLines[0], 40, w - 130, { minSize: 30, weight: 820 });
+        const f1 = fitCanvasFontSize(g, titleLines[1], 40, w - 130, { minSize: 30, weight: 820 });
+        const sz = Math.min(f0.size, f1.size);
+        c.stage.text(titleLines[0], cx, cy - 36, sz, "#2a1f16", { weight: 820 });
+        c.stage.text(titleLines[1], cx, cy + 12, sz, "#2a1f16", { weight: 820 });
+      }
+
+      // Antique-gold horizontal divider rule + diamond center ornament
+      const divY = titleLines.length > 1 ? cy + 52 : cy + 36;
+      g.strokeStyle = "rgba(138, 90, 50, 0.58)";
+      g.lineWidth = 1.8;
+      g.beginPath();
+      g.moveTo(cx - 210, divY);
+      g.lineTo(cx - 18, divY);
+      g.moveTo(cx + 18, divY);
+      g.lineTo(cx + 210, divY);
+      g.stroke();
+      g.fillStyle = accent;
+      g.beginPath();
+      g.moveTo(cx, divY - 6);
+      g.lineTo(cx + 8, divY);
+      g.lineTo(cx, divY + 6);
+      g.lineTo(cx - 8, divY);
+      g.closePath();
+      g.fill();
 
       if (opts.subtitle) {
-        const subSize = fitCanvasFontSize(g, opts.subtitle, w - 140, 20, 14, 600);
-        c.stage.text(opts.subtitle, cx, cy + 56, subSize, "#5e4633", { weight: 650 });
+        const subFit = fitCanvasFontSize(g, opts.subtitle, 22, w - 180, { minSize: 16, weight: 650 });
+        c.stage.text(opts.subtitle, cx, divY + 34, subFit.size, "#5e4633", { weight: 650 });
       }
       g.restore();
     }
@@ -2673,14 +2899,14 @@ export function drawChapterScrollInterlude(
       g.translate(sealPt.x, sealPt.y);
       g.scale(0.6 + 0.4 * sealU, 0.6 + 0.4 * sealU);
       g.rotate(-0.08);
-      roundRectPath(g, -34, -34, 68, 68, 6);
+      roundRectPath(g, -37, -37, 74, 74, 6);
       g.fillStyle = accent;
       g.fill();
       g.strokeStyle = "#f9ebd0";
       g.lineWidth = 2.6;
       g.stroke();
       if (!c.clean) {
-        c.stage.text((opts.sealText ?? "开讲").slice(0, 4), 0, 2, 22, "#fff5df", { weight: 800 });
+        c.stage.text((opts.sealText ?? "开讲").slice(0, 4), 0, 2, 24, "#fff5df", { weight: 820 });
       }
       g.restore();
     }
@@ -2728,25 +2954,26 @@ export function drawComicPanelStrip(
       const pCenter: Point = { x: px + pw * 0.5, y: py + panelH * 0.5 };
       panelPts.push(pCenter);
 
-      const revealAt = panel.revealAt ?? idx * 0.85;
-      const u = clamp((c.t - revealAt) / 0.42, 0, 1);
-      if (u <= 0.01) return;
-      const ease = springEase(u, SPRING.card);
+      const revealAt = panel.revealAt ?? idx * 0.62;
+      const isRevealed = c.t >= revealAt;
+      const u = isRevealed ? clamp((c.t - revealAt) / 0.36, 0, 1) : 0;
+      const ease = isRevealed ? springEase(u, SPRING.card) : 0;
+      const cardAlpha = isRevealed ? 0.52 + 0.48 * clamp(u * 1.6, 0, 1) : 0.42;
 
       g.save();
-      g.translate(pCenter.x, pCenter.y + (1 - ease) * 32);
-      g.scale(0.88 + 0.12 * ease, 0.88 + 0.12 * ease);
-      g.globalAlpha *= clamp(u * 1.4, 0, 1);
+      g.translate(pCenter.x, pCenter.y + (isRevealed ? (1 - ease) * 18 : 0));
+      g.scale(isRevealed ? 0.94 + 0.06 * ease : 0.98, isRevealed ? 0.94 + 0.06 * ease : 0.98);
+      g.globalAlpha *= cardAlpha;
 
-      // Hand-cut thick cream comic frame
+      // Hand-cut thick cream comic frame (always visible as storyboard preview!)
       g.shadowColor = "rgba(18, 12, 8, 0.30)";
       g.shadowBlur = 12;
       g.shadowOffsetY = 6;
       roundRectPath(g, -pw * 0.5, -panelH * 0.5, pw, panelH, 10);
       g.fillStyle = "#f9f1de";
       g.fill();
-      g.strokeStyle = panel.accent ?? "#3a2c22";
-      g.lineWidth = 3.2;
+      g.strokeStyle = isRevealed ? (panel.accent ?? "#3a2c22") : "#8a7c66";
+      g.lineWidth = isRevealed ? 3.2 : 2.2;
       g.stroke();
 
       // Inner tinted backdrop well
@@ -2755,12 +2982,19 @@ export function drawComicPanelStrip(
       g.fill();
       g.restore();
 
-      // Clip interior & draw asset or procedural StoryPuppet actor
+      // Clip interior & draw miniature backdrop scenery + asset or procedural StoryPuppet actor
       g.save();
+      g.globalAlpha *= cardAlpha;
       roundRectPath(g, px + 14, py + 14, pw - 28, panelH - 60, 5);
       g.clip();
+      if (panel.backdropTheme) {
+        drawStoryBackdropScenery(g, panel.backdropTheme, px + 14, py + 14, pw - 28, panelH - 60, c.t);
+      } else {
+        g.fillStyle = "rgba(122, 80, 50, 0.55)";
+        g.fillRect(px + 14, py + panelH - 64, pw - 28, 22);
+      }
       const im = panel.assetId ? c.stage.images[panel.assetId] : undefined;
-      if (im) {
+      if (im && isRevealed) {
         const iw = im.naturalWidth || 220;
         const ih = im.naturalHeight || 220;
         const sc = Math.min((pw - 44) / iw, (panelH - 78) / ih);
@@ -2772,12 +3006,12 @@ export function drawComicPanelStrip(
         drawStoryPuppet(c, {
           ...panel.actor,
           x: pCenter.x,
-          y: py + panelH - 62,
-          scale: Math.min(0.92, panel.actor.scale ?? 0.86),
+          y: py + panelH - 58,
+          scale: Math.min(1.0, panel.actor.scale ?? 0.94),
           label: undefined,
+          enterAt: 0,
         });
       } else {
-        // Tactile geometric storybook motif fallback
         g.fillStyle = panel.accent ?? "#c3934d";
         g.globalAlpha *= 0.28;
         g.beginPath();
@@ -2786,13 +3020,13 @@ export function drawComicPanelStrip(
       }
       g.restore();
 
-      if (panel.fxBadge) {
+      if (panel.fxBadge && isRevealed) {
         drawComicFxBadge(c, {
           kind: panel.fxBadge,
-          x: px + pw - 42,
+          x: px + pw - 38,
           y: py + 44,
-          at: revealAt + 0.25,
-          scale: 0.72,
+          at: revealAt + 0.22,
+          scale: 0.68,
           accent: panel.accent,
         });
       }
@@ -2800,15 +3034,20 @@ export function drawComicPanelStrip(
       if (!c.clean) {
         // Numbered comic index badge in top-left corner
         g.save();
-        roundRectPath(g, px + 16, py + 16, 30, 26, 6);
-        g.fillStyle = panel.accent ?? "#9b2f24";
+        g.globalAlpha *= cardAlpha;
+        roundRectPath(g, px + 16, py + 16, 32, 28, 6);
+        g.fillStyle = isRevealed ? (panel.accent ?? "#9b2f24") : "#6f6353";
         g.fill();
-        c.stage.text(String(idx + 1), px + 31, py + 30.5, 15, "#fff5df", { weight: 800 });
+        c.stage.text(String(idx + 1), px + 32, py + 31.5, 16, "#fff5df", { weight: 800 });
         g.restore();
 
         const caption = (panel.title ?? panel.stampText ?? "").trim().slice(0, 10);
         if (caption) {
-          c.stage.text(caption, pCenter.x, py + panelH - 24, 18, "#2a1f16", { weight: 760 });
+          const capFit = fitCanvasFontSize(g, caption, 20, pw - 28, { minSize: 15, weight: 780 });
+          g.save();
+          g.globalAlpha *= isRevealed ? 1 : 0.68;
+          c.stage.text(caption, pCenter.x, py + panelH - 23, capFit.size, "#2a1f16", { weight: 780 });
+          g.restore();
         }
       }
     });
@@ -2856,29 +3095,79 @@ function drawStoryBackdropScenery(
   g.fillRect(x, y, w, h);
 
   if (theme === "vienna_snow_street") {
-    // Cut-paper European roof silhouettes + glowing arched iron gate + animated snow
+    // Cut-paper European roof silhouettes + hospital stone arch & wrought-iron gate + glowing lamp
+    const sideW = Math.min(188, w * 0.20);
     g.fillStyle = "#142231";
-    g.fillRect(x, floorY - 125, 190, 125);
-    g.fillRect(x + w - 210, floorY - 140, 210, 140);
+    g.fillRect(x, floorY - Math.min(125, h * 0.42), sideW, Math.min(125, h * 0.42));
+    g.fillRect(x + w - sideW, floorY - Math.min(138, h * 0.46), sideW, Math.min(138, h * 0.46));
     g.fillStyle = "#d9c9a8";
-    g.fillRect(x + 48, floorY - 90, 26, 38);
-    g.fillRect(x + 96, floorY - 90, 26, 38);
-    g.fillRect(x + w - 150, floorY - 96, 30, 42);
-    // Warm streetlamp glow
-    const lx = x + w * 0.5;
-    g.fillStyle = "rgba(255, 224, 142, 0.22)";
-    g.beginPath();
-    g.arc(lx, y + 115, 76, 0, Math.PI * 2);
-    g.fill();
-    g.fillStyle = "#1c2229";
-    g.fillRect(lx - 3, y + 118, 6, floorY - (y + 118));
-    // Gentle deterministic snowfall
-    g.fillStyle = "rgba(255, 250, 240, 0.72)";
-    for (let i = 0; i < 24; i++) {
-      const fx = x + ((i * 97 + t * (16 + (i % 5) * 6)) % w);
-      const fy = y + ((i * 53 + t * (28 + (i % 4) * 8)) % (h - 28));
+    if (w > 460) {
+      g.fillRect(x + 42, floorY - 88, 24, 34);
+      g.fillRect(x + 88, floorY - 88, 24, 34);
+      g.fillRect(x + w - 120, floorY - 94, 26, 38);
+      // Midground hospital stone archway + iron vertical bars
+      const ax = x + w * 0.5;
+      const aw = Math.min(260, w * 0.34);
+      const ah = Math.min(138, h * 0.45);
+      g.fillStyle = "#203347";
       g.beginPath();
-      g.arc(fx, fy, 2 + (i % 3) * 0.9, 0, Math.PI * 2);
+      g.arc(ax, floorY - ah + 48, aw * 0.48, Math.PI, 0);
+      g.lineTo(ax + aw * 0.48, floorY);
+      g.lineTo(ax - aw * 0.48, floorY);
+      g.closePath();
+      g.fill();
+      g.strokeStyle = "#8a99a8";
+      g.lineWidth = 3;
+      g.stroke();
+      g.strokeStyle = "#0f1924";
+      g.lineWidth = 2.6;
+      for (let bx = ax - aw * 0.42; bx <= ax + aw * 0.42; bx += 22) {
+        g.beginPath();
+        g.moveTo(bx, floorY);
+        g.lineTo(bx, floorY - ah + 32);
+        g.stroke();
+      }
+      g.fillRect(ax - aw * 0.46, floorY - ah * 0.46, aw * 0.92, 5);
+    }
+    // Warm radial-glow European wrought-iron streetlamp
+    const lx = x + w * 0.5;
+    const ly = y + Math.min(92, h * 0.28);
+    const halo = g.createRadialGradient(lx, ly, 4, lx, ly, 78);
+    halo.addColorStop(0, "rgba(255, 242, 186, 0.72)");
+    halo.addColorStop(0.35, "rgba(255, 214, 128, 0.28)");
+    halo.addColorStop(1, "rgba(255, 214, 128, 0.0)");
+    g.fillStyle = halo;
+    g.beginPath();
+    g.arc(lx, ly, 78, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#161d24";
+    g.fillRect(lx - 3, ly + 12, 6, floorY - (ly + 12));
+    // Lantern glass housing & iron cap
+    g.fillStyle = "#fff8dc";
+    g.strokeStyle = "#2b2520";
+    g.lineWidth = 2.2;
+    g.beginPath();
+    g.moveTo(lx - 11, ly + 12);
+    g.lineTo(lx - 14, ly - 8);
+    g.lineTo(lx + 14, ly - 8);
+    g.lineTo(lx + 11, ly + 12);
+    g.closePath();
+    g.fill();
+    g.stroke();
+    g.fillStyle = "#1c2229";
+    g.beginPath();
+    g.moveTo(lx - 18, ly - 7);
+    g.lineTo(lx, ly - 22);
+    g.lineTo(lx + 18, ly - 7);
+    g.closePath();
+    g.fill();
+    // Soft restrained snowfall (14 flakes)
+    g.fillStyle = "rgba(255, 250, 240, 0.54)";
+    for (let i = 0; i < 14; i++) {
+      const fx = x + ((i * 113 + t * (14 + (i % 4) * 5)) % w);
+      const fy = y + ((i * 67 + t * (22 + (i % 3) * 7)) % (h - 28));
+      g.beginPath();
+      g.arc(fx, fy, 1.6 + (i % 3) * 0.7, 0, Math.PI * 2);
       g.fill();
     }
   } else if (theme === "hospital_twin_doors") {
@@ -2990,14 +3279,17 @@ export function drawStoryPuppetTheatreStage(
     backdropTheme: StoryBackdropTheme;
     cx?: number;
     cy?: number;
+    w?: number;
+    h?: number;
     actors: readonly StoryPuppetActorSpec[];
     propAssetId?: string;
     evidenceMetric?: string;
     metricLabel?: string;
     fxBadges?: readonly {
       kind: ComicFxKind;
-      x: number;
-      y: number;
+      x?: number;
+      y?: number;
+      anchorActorId?: string;
       at?: number;
       stampText?: string;
     }[];
@@ -3006,8 +3298,8 @@ export function drawStoryPuppetTheatreStage(
 ): { leftPt: Point; centerPt: Point; rightPt: Point; actorHeadPts: Record<string, Point> } {
   const cx = opts.cx ?? 640;
   const cy = opts.cy ?? 304;
-  const boxW = 940;
-  const boxH = 382;
+  const boxW = opts.w ?? 940;
+  const boxH = opts.h ?? 382;
   const bx = cx - boxW * 0.5;
   const by = Math.max(92, cy - boxH * 0.5);
   const floorY = by + boxH - 42;
@@ -3051,13 +3343,16 @@ export function drawStoryPuppetTheatreStage(
 
   if (opts.fxBadges) {
     for (const fx of opts.fxBadges) {
+      const anchor = fx.anchorActorId ? vig.actorHeadPts[fx.anchorActorId] : undefined;
+      const fxX = fx.x ?? (anchor ? anchor.x + 42 : cx);
+      const fxY = fx.y ?? (anchor ? anchor.y - 26 : by + 96);
       drawComicFxBadge(c, {
         kind: fx.kind,
-        x: fx.x,
-        y: fx.y,
+        x: fxX,
+        y: fxY,
         at: fx.at,
         stampText: fx.stampText,
-        scale: 0.88,
+        scale: 0.72,
       });
     }
   }
@@ -3069,14 +3364,14 @@ export function drawStoryPuppetTheatreStage(
     const prevM = c.stage.tracking;
     c.stage.tracking = false;
     try {
-      const mw = Math.max(146, metricTxt.length * 16 + 44);
+      const mw = Math.max(158, metricTxt.length * 18 + 46);
       const mx = bx + boxW - mw - 22;
       const my = by + 20;
       g.save();
       g.shadowColor = "rgba(18, 10, 6, 0.28)";
       g.shadowBlur = 8;
       g.shadowOffsetY = 3;
-      roundRectPath(g, mx, my, mw, labelTxt ? 68 : 48, 8);
+      roundRectPath(g, mx, my, mw, labelTxt ? 72 : 52, 8);
       g.fillStyle = "#faf1de";
       g.fill();
       g.strokeStyle = "#9b2f24";
@@ -3084,10 +3379,10 @@ export function drawStoryPuppetTheatreStage(
       g.stroke();
       g.restore();
       if (labelTxt) {
-        c.stage.text(labelTxt, mx + mw * 0.5, my + 20, 13, "#6b4d34", { weight: 700 });
-        c.stage.text(metricTxt, mx + mw * 0.5, my + 46, 22, "#9b2f24", { weight: 820 });
+        c.stage.text(labelTxt, mx + mw * 0.5, my + 22, 15, "#6b4d34", { weight: 740 });
+        c.stage.text(metricTxt, mx + mw * 0.5, my + 50, 24, "#9b2f24", { weight: 820 });
       } else {
-        c.stage.text(metricTxt, mx + mw * 0.5, my + 26, 22, "#9b2f24", { weight: 820 });
+        c.stage.text(metricTxt, mx + mw * 0.5, my + 28, 24, "#9b2f24", { weight: 820 });
       }
     } finally {
       c.stage.tracking = prevM;

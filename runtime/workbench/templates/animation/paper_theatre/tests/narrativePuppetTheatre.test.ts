@@ -309,25 +309,33 @@ test("theatreDirector narrative primitives and closeup anchor blockings render c
   });
   td.drawChapterScrollInterlude(c, {
     chapterLabel: "第一回",
-    title: "维也纳产房悬案",
+    title: "维也纳产房悬案为什么第一产房死亡率三倍",
+    subtitle: "一墙之隔的两间免费产房",
     sealText: "开讲",
     gavelAt: 0.3,
   });
+  td.drawNarrativePointCard(c, {
+    headline: "两间产房竟差三倍死亡率",
+    subnote: "第一回 · 线索笔记",
+    stampText: "蹊跷",
+  });
   const strip = td.drawComicPanelStrip(c, {
     panels: [
-      { id: "p1", title: "铺垫", actor: { id: "a1", archetype: "historical_doctor", x: 0, y: 0, facing: "right", mood: "neutral", action: "talk" } },
-      { id: "p2", title: "反转", fxBadge: "shock_bolts", revealAt: 0.4, actor: { id: "a2", archetype: "pompous_authority", x: 0, y: 0, facing: "left", mood: "shocked", action: "argue" } },
+      { id: "p1", backdropTheme: "vienna_snow_street", title: "现场困境", actor: { id: "a1", archetype: "historical_doctor", x: 0, y: 0, facing: "right", mood: "neutral", action: "talk" } },
+      { id: "p2", backdropTheme: "vienna_snow_street", title: "反差冲突", fxBadge: "shock_bolts", revealAt: 2.4, actor: { id: "a2", archetype: "pompous_authority", x: 0, y: 0, facing: "left", mood: "shocked", action: "argue" } },
     ],
   });
   assert.equal(strip.panelPts.length, 2);
+  assert.ok(mock.texts.includes("反差冲突"), "unrevealed comic panels must still render preview frame caption");
   td.drawStoryPuppetTheatreStage(c, {
     backdropTheme: "vienna_snow_street",
+    w: 716,
     actors: [
       { id: "x1", archetype: "citizen_patient", variant: "b", x: 460, y: 460, facing: "right", mood: "panicked", action: "panic_wave" },
     ],
     evidenceMetric: "18% vs 3%",
     metricLabel: "死亡率",
-    fxBadges: [{ kind: "stamp_seal", x: 640, y: 210, at: 0.4, stampText: "反转" }],
+    fxBadges: [{ kind: "stamp_seal", anchorActorId: "x1", at: 0.4, stampText: "反转" }],
   });
   assert.ok(mock.texts.includes("第一回"));
   assert.ok(mock.texts.includes("18% vs 3%"));
@@ -336,6 +344,7 @@ test("theatreDirector narrative primitives and closeup anchor blockings render c
   const cleanMock = makeMockCtx();
   const cClean = { ...c, stage: cleanMock.stage, clean: true };
   td.drawChapterScrollInterlude(cClean, { chapterLabel: "第一回", title: "秘密标题", sealText: "开讲", gavelAt: 0.3 });
+  td.drawNarrativePointCard(cClean, { headline: "秘密金句", subnote: "隐藏", stampText: "隐藏" });
   td.drawStoryPuppetTheatreStage(cClean, {
     backdropTheme: "teahouse_parlor",
     actors: [{ id: "x2", archetype: "cantonese_elder", x: 640, y: 460, facing: "right", mood: "happy", action: "talk", label: "阿公" }],

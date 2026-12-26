@@ -646,11 +646,31 @@ function drawPuppetHeadAccessories(
     g.fill();
     g.stroke();
   } else {
-    // Citizen / patient headscarf or soft cap
-    g.fillStyle = isB ? pal.hatColor : pal.hair;
-    g.beginPath();
-    g.arc(-2, -10, 22, Math.PI * 0.88, Math.PI * 2.08);
-    g.fill();
+    // Citizen / patient: variant b renders female silhouette (soft side hair, low bun & vintage headscarf)
+    if (isB) {
+      g.fillStyle = "#4d3428";
+      g.beginPath();
+      g.arc(-20, -4, 9, 0, Math.PI * 2);
+      g.fill();
+      g.beginPath();
+      g.arc(-1, -9, 23, Math.PI * 0.82, Math.PI * 2.02);
+      g.fill();
+      g.fillStyle = "#b56962";
+      g.strokeStyle = "#f7ead3";
+      g.lineWidth = 1.4;
+      g.beginPath();
+      g.arc(-2, -11, 22.5, Math.PI * 0.92, Math.PI * 1.94);
+      g.lineTo(14, -18);
+      g.quadraticCurveTo(-2, -25, -20, -14);
+      g.closePath();
+      g.fill();
+      g.stroke();
+    } else {
+      g.fillStyle = pal.hair;
+      g.beginPath();
+      g.arc(-2, -10, 22, Math.PI * 0.88, Math.PI * 2.08);
+      g.fill();
+    }
   }
 }
 
@@ -758,6 +778,12 @@ export function drawStoryPuppet(
   }
 
   const pal = ARCHETYPE_PALETTES[spec.archetype];
+  const isFemale =
+    spec.archetype === "midwife_nurse" ||
+    (spec.archetype === "citizen_patient" && spec.variant === "b") ||
+    (spec.archetype === "cantonese_elder" && spec.variant === "b");
+  const isFemalePatient = spec.archetype === "citizen_patient" && spec.variant === "b";
+  const coatFill = isFemalePatient ? "#9d6b66" : pal.coat;
   const accent = spec.accentColor ?? pal.badgeColor;
   const g = c.stage.g;
   const prevTrack = c.stage.tracking;
@@ -774,20 +800,43 @@ export function drawStoryPuppet(
     g.shadowOffsetX = 2 * signX;
     g.shadowOffsetY = 4;
 
-    // 1. Lower body / legs cardstock block
+    // 1. Lower body: A-line pleated skirt + apron for female archetypes, trousers otherwise
     g.save();
     g.translate(0, pose.lowerBodyY);
     g.rotate(pose.lowerBodyRot);
-    roundedRect(g, -18, -48, 15, 46, 5);
-    g.fillStyle = pal.trousers;
-    g.fill();
-    g.strokeStyle = pal.cardBorder;
-    g.lineWidth = 2.2;
-    g.stroke();
-    roundedRect(g, 3, -48, 15, 46, 5);
-    g.fillStyle = pal.trousers;
-    g.fill();
-    g.stroke();
+    if (isFemale) {
+      g.beginPath();
+      g.moveTo(-22, -48);
+      g.lineTo(22, -48);
+      g.lineTo(31, -8);
+      g.lineTo(-31, -8);
+      g.closePath();
+      g.fillStyle = isFemalePatient ? "#7d5451" : pal.trousers;
+      g.fill();
+      g.strokeStyle = pal.cardBorder;
+      g.lineWidth = 2.2;
+      g.stroke();
+      // Cream front apron panel
+      g.beginPath();
+      g.moveTo(-10, -48);
+      g.lineTo(13, -48);
+      g.lineTo(17, -10);
+      g.lineTo(-12, -10);
+      g.closePath();
+      g.fillStyle = "rgba(247, 239, 224, 0.72)";
+      g.fill();
+    } else {
+      roundedRect(g, -18, -48, 15, 46, 5);
+      g.fillStyle = pal.trousers;
+      g.fill();
+      g.strokeStyle = pal.cardBorder;
+      g.lineWidth = 2.2;
+      g.stroke();
+      roundedRect(g, 3, -48, 15, 46, 5);
+      g.fillStyle = pal.trousers;
+      g.fill();
+      g.stroke();
+    }
     // Shoes
     roundedRect(g, -19, -9, 20, 9, 4);
     g.fillStyle = "#261d18";
@@ -806,7 +855,7 @@ export function drawStoryPuppet(
     g.translate(10, -48);
     g.rotate(pose.armFarUpper);
     roundedRect(g, -6, -4, 12, 32, 5);
-    g.fillStyle = pal.coat;
+    g.fillStyle = coatFill;
     g.globalAlpha *= 0.88;
     g.fill();
     g.strokeStyle = pal.cardBorder;
@@ -815,7 +864,7 @@ export function drawStoryPuppet(
     g.translate(0, 26);
     g.rotate(pose.armFarFore);
     roundedRect(g, -5, -3, 10, 26, 4);
-    g.fillStyle = pal.coat;
+    g.fillStyle = coatFill;
     g.fill();
     g.stroke();
     g.fillStyle = pal.skin;
@@ -831,21 +880,53 @@ export function drawStoryPuppet(
     g.lineTo(28, 6);
     g.lineTo(-28, 6);
     g.closePath();
-    g.fillStyle = pal.coat;
+    g.fillStyle = coatFill;
     g.fill();
     g.strokeStyle = pal.cardBorder;
     g.lineWidth = 2.6;
     g.stroke();
 
-    // Coat collar / sash trim
-    g.fillStyle = pal.coatTrim;
-    g.beginPath();
-    g.moveTo(-10, -56);
-    g.lineTo(10, -56);
-    g.lineTo(2, -16);
-    g.lineTo(-4, -16);
-    g.closePath();
-    g.fill();
+    // Coat collar / shawl / stethoscope differentiation
+    if (isFemalePatient) {
+      g.fillStyle = "#eedac0";
+      g.beginPath();
+      g.moveTo(-23, -55);
+      g.lineTo(23, -55);
+      g.lineTo(10, -28);
+      g.lineTo(-12, -28);
+      g.closePath();
+      g.fill();
+      g.strokeStyle = "#b56962";
+      g.lineWidth = 1.4;
+      g.stroke();
+    } else if (spec.archetype === "historical_doctor") {
+      g.fillStyle = "#f4efe4";
+      g.beginPath();
+      g.moveTo(-14, -56);
+      g.lineTo(14, -56);
+      g.lineTo(3, -12);
+      g.lineTo(-5, -12);
+      g.closePath();
+      g.fill();
+      g.strokeStyle = "#d9b066";
+      g.lineWidth = 2.2;
+      g.beginPath();
+      g.arc(0, -48, 12, 0.2, Math.PI - 0.2);
+      g.stroke();
+      g.fillStyle = "#e2bc6b";
+      g.beginPath();
+      g.arc(10, -34, 3.8, 0, Math.PI * 2);
+      g.fill();
+    } else {
+      g.fillStyle = pal.coatTrim;
+      g.beginPath();
+      g.moveTo(-10, -56);
+      g.lineTo(10, -56);
+      g.lineTo(2, -16);
+      g.lineTo(-4, -16);
+      g.closePath();
+      g.fill();
+    }
     brassPin(g, 0, -48, 2.8);
 
     // Head group
@@ -872,7 +953,7 @@ export function drawStoryPuppet(
     g.translate(-4, -46);
     g.rotate(pose.armNearUpper);
     roundedRect(g, -6.5, -5, 13, 33, 5);
-    g.fillStyle = pal.coat;
+    g.fillStyle = coatFill;
     g.fill();
     g.strokeStyle = pal.cardBorder;
     g.lineWidth = 2.2;
@@ -882,7 +963,7 @@ export function drawStoryPuppet(
     g.translate(0, 26);
     g.rotate(pose.armNearFore);
     roundedRect(g, -5.5, -4, 11, 28, 4.5);
-    g.fillStyle = pal.coat;
+    g.fillStyle = coatFill;
     g.fill();
     g.stroke();
     brassPin(g, 0, 0, 2.6);
@@ -892,7 +973,13 @@ export function drawStoryPuppet(
     g.arc(0, 25, 6.8, 0, Math.PI * 2);
     g.fill();
     if (spec.prop && spec.prop !== "none") {
+      g.save();
+      if (spec.prop === "clipboard") {
+        g.scale(1.25, 1.25);
+        g.rotate(0.18);
+      }
       drawHeldProp(g, spec.prop, accent);
+      g.restore();
     }
     g.restore();
 
@@ -903,21 +990,21 @@ export function drawStoryPuppet(
     if (spec.label && !c.clean) {
       const lbl = spec.label.trim().slice(0, 8);
       if (lbl) {
-        const bw = Math.max(66, lbl.length * 16 + 24);
+        const bw = Math.max(72, lbl.length * 17 + 26);
         const bx = clamp(pose.curX, 90, 1190) - bw * 0.5;
         const by = Math.min(506, pose.footY + 8);
         g.save();
         g.shadowColor = "rgba(18, 12, 8, 0.22)";
         g.shadowBlur = 4;
         g.shadowOffsetY = 2;
-        roundedRect(g, bx, by, bw, 26, 6);
+        roundedRect(g, bx, by, bw, 28, 6);
         g.fillStyle = "#faf2e2";
         g.fill();
         g.strokeStyle = accent;
         g.lineWidth = 2;
         g.stroke();
         g.restore();
-        c.stage.text(lbl, bx + bw * 0.5, by + 14.5, 14, "#2c2219", { weight: 760 });
+        c.stage.text(lbl, bx + bw * 0.5, by + 15.5, 15, "#2c2219", { weight: 780 });
       }
     }
   } finally {

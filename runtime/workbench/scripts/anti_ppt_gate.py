@@ -48,6 +48,7 @@ PHYSICAL_MECHANISM_TOKENS = (
     "drawChapterScrollInterlude",
     "actStoryPuppetVignette",
     "drawComicFxBadge",
+    "drawNarrativePointCard",
     "turnPage",
     "unfoldMap",
     "tearSheet",
