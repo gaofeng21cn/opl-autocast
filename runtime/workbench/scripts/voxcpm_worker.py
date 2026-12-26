@@ -476,6 +476,7 @@ def _run_hard_gate_rescue_wave(
     best_penalty, best_audio, best_ac, best_reasons, attempts_used, best_feat_cpu, waves_used = best_tuple
     lo_bound = float(beat_f0_limits["min_median_hz"]) - 5.0
     hi_bound = float(beat_f0_limits["max_median_hz"]) + 7.0
+    intra_rescue_cap = max(4.20, float(beat_f0_limits.get("max_intra_span_semitones", 2.7)) + 0.35)
 
     def _is_oob(ac_d: dict[str, Any]) -> bool:
         fm = ac_d.get("f0_med")
@@ -483,7 +484,7 @@ def _run_hard_gate_rescue_wave(
 
     cur_intra = float(best_ac.get("intra_f0_span_st") or 0.0)
     cur_oob = _is_oob(best_ac)
-    if cur_intra <= 4.20 and not cur_oob:
+    if cur_intra <= intra_rescue_cap and not cur_oob:
         return (*best_tuple, False)
 
     rescued_used = False
@@ -512,8 +513,8 @@ def _run_hard_gate_rescue_wave(
         cur_oob = r1_oob
         rescued_used = True
 
-    # Stage 2: Punctuation sub-split rescue when single long clause still swings > 4.20 st
-    if cur_intra > 4.20:
+    # Stage 2: Punctuation sub-split rescue when single long clause still swings > intra_rescue_cap
+    if cur_intra > intra_rescue_cap:
         parts = _split_clause_for_intra_rescue(target_text)
         if parts is not None and np is not None:
             left_txt, right_txt = parts
@@ -524,7 +525,8 @@ def _run_hard_gate_rescue_wave(
                 p_units = estimate_spoken_units(part_txt)
                 def _eval_half(a_arr: Any, _pu: float = p_units) -> tuple[float, dict[str, Any], list[str]]:
                     ac_h = measure_waveform_acoustics(a_arr, sample_rate, spoken_units=_pu)
-                    return score_f0_guard(ac_h, beat_f0_limits.get("anchor_med"), beat_f0_limits)
+                    pen_h, reas_h = score_f0_guard(ac_h, beat_f0_limits.get("anchor_med"), beat_f0_limits)
+                    return pen_h, ac_h, reas_h
                 _, h_audio, _h_ac, _h_reas, h_att, _h_feat, h_waves = _tts_backends.select_best_candidate_from_waves(
                     backend=backend,
                     target_text=part_txt,

@@ -28,6 +28,30 @@ import _opl_audio_codec as _audio_codec
 import fleet_cuda_pool as _fcp
 
 
+_DETERMINISTIC_WORKER_ERROR_TOKENS = (
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "NameError",
+    "AttributeError",
+    "SyntaxError",
+    "AssertionError",
+    "ZeroDivisionError",
+    "ImportError",
+    "FileNotFoundError",
+    "UnboundLocalError",
+)
+
+
+def _is_deterministic_worker_error(status_code: int, body_text: str) -> bool:
+    """Return True when retrying on the same or sibling GPU node cannot fix a code/data fault."""
+    if status_code in (400, 409):
+        return True
+    if status_code in (500, 502):
+        return any(tok in body_text for tok in _DETERMINISTIC_WORKER_ERROR_TOKENS)
+    return False
+
+
 def dashboard_node_id(raw_node_id: str) -> str:
     low = str(raw_node_id or "").strip().lower()
     if "workstation" in low or "4090" in low:
@@ -320,7 +344,10 @@ class FleetCudaWholeEpisodeProxy:
                                 status_code = resp.status
                                 if status_code == 200 and tar_raw:
                                     break
-                                last_err = f"http_{status_code}:{tar_raw[:180].decode('utf-8', errors='replace')}"
+                                err_text = tar_raw[:400].decode("utf-8", errors="replace")
+                                last_err = f"http_{status_code}:{err_text}"
+                                if _is_deterministic_worker_error(status_code, err_text):
+                                    break
                             except Exception as net_exc:
                                 last_err = repr(net_exc)
                             finally:
@@ -476,6 +503,8 @@ class DualCudaRoundRobinRouter:
                                         outer.last_receipt = dict(rdoc["cuda_receipt"])
                             except Exception:
                                 pass
+                            break
+                        if _is_deterministic_worker_error(last_status, last_raw.decode("utf-8", errors="replace")):
                             break
                     except Exception as exc:
                         last_raw = json.dumps({"ok": False, "error": repr(exc)}).encode("utf-8")
