@@ -56,7 +56,7 @@ class TestWave1ToWave3Primitives(unittest.TestCase):
         pack_path = REPO_ROOT / "compliance_packs/xiaohongshu_rule195.json"
         raw = pack_path.read_text(encoding="utf-8")
         data = json.loads(raw)
-        self.assertEqual(data["version"], "2026.12.24-rev2.0")
+        self.assertEqual(data["version"], "2026.12.25-rev2.1")
         self.assertNotIn("replacement_py", raw)
         self.assertLess(len(raw.encode("utf-8")), 20_000)
 
@@ -67,7 +67,7 @@ class TestWave1ToWave3Primitives(unittest.TestCase):
             resolved_r = narration_text_guard.resolve_shared_compliance_pack_path()
             self.assertEqual(resolved_r, pack_path.resolve())
             loaded = narration_text_guard.load_shared_compliance_rules()
-            self.assertEqual(loaded["version"], "2026.12.24-rev2.0")
+            self.assertEqual(loaded["version"], "2026.12.25-rev2.1")
 
             os.environ.pop("OPL_RULE195_PACK_PATH", None)
             os.environ["OPL_COMPLIANCE_PACK_PATH"] = str(pack_path)
