@@ -49,6 +49,11 @@ PHYSICAL_MECHANISM_TOKENS = (
     "actStoryPuppetVignette",
     "drawComicFxBadge",
     "drawNarrativePointCard",
+    "drawStoryMapRoute",
+    "drawSplitContrastStage",
+    "drawArtifactLedgerBoard",
+    "drawIllustratedStoryStage",
+    "drawParallaxDioramaStage",
     "turnPage",
     "unfoldMap",
     "tearSheet",
@@ -272,7 +277,22 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
             for a_item in am_doc.get("assets") or []:
                 aid = str(a_item.get("asset_id") or a_item.get("id") or "")
                 vlayer = str(a_item.get("visual_layer") or "")
-                if not aid or "fullbody" in aid or "puppet" in aid or vlayer in ("character", "environment", "backdrop"):
+                if (
+                    not aid
+                    or "fullbody" in aid
+                    or "puppet" in aid
+                    or vlayer in (
+                        "character",
+                        "environment",
+                        "backdrop",
+                        "story_plate",
+                        "comic_panel",
+                        "parallax_bg",
+                        "parallax_mid",
+                        "parallax_fg",
+                    )
+                    or str(a_item.get("source") or "") == "narrative_plate_studio"
+                ):
                     continue
                 ab = a_item.get("alpha_bounds")
                 w = a_item.get("width")

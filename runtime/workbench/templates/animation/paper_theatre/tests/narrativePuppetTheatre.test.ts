@@ -502,3 +502,142 @@ test("storyPuppets and theatreDirector render all 6 humanities archetypes, 8 new
   assert.ok(mock.calls.length > 50);
   assert.equal(mock.stage.tracking, true);
 });
+
+test("storyPuppets supports deterministic multi-beat acting, accessories, and clean-gated speech bubbles", async () => {
+  const sp = await bundleKitEntry("src/kit/storyPuppets.ts");
+  if (!sp) return;
+  const actor = {
+    id: "artisan_01",
+    archetype: "craftsman_artisan",
+    x: 460,
+    y: 462,
+    facing: "right" as const,
+    mood: "neutral" as const,
+    action: "idle" as const,
+    prop: "lantern" as const,
+    coatColor: "#5c2e2e",
+    hatOverride: "beret" as const,
+    facialHair: "mustache" as const,
+    eyewear: "monocle" as const,
+    cape: true,
+    beats: [
+      { at: 0.0, mood: "neutral" as const, action: "talk" as const, speechBubble: { text: "先看账本", style: "speech" as const, duration: 1.5 } },
+      { at: 2.0, mood: "shocked" as const, action: "panic_wave" as const, prop: "letter_sealed" as const, moveToX: 620, moveDuration: 0.5, facing: "left" as const, speechBubble: { text: "叛国重罪！", style: "shout" as const, duration: 2.0 } },
+    ],
+  };
+
+  const s0 = sp.resolveStoryPuppetBeatState(0.5, actor);
+  assert.equal(s0.mood, "neutral");
+  assert.equal(s0.action, "talk");
+  assert.equal(s0.activeSpeechBubble?.text, "先看账本");
+
+  const s2 = sp.resolveStoryPuppetBeatState(2.8, actor);
+  assert.equal(s2.mood, "shocked");
+  assert.equal(s2.action, "panic_wave");
+  assert.equal(s2.prop, "letter_sealed");
+  assert.equal(s2.facing, "left");
+  assert.ok(s2.curX > 580, `expected smooth moveToX near 620, got ${s2.curX}`);
+  assert.equal(s2.activeSpeechBubble?.style, "shout");
+
+  // Determinism on random seek
+  const pA = sp.solveStoryPuppetPose(2.8, actor, 6.0);
+  const pB = sp.solveStoryPuppetPose(2.8, actor, 6.0);
+  assert.deepEqual(pA, pB);
+
+  // Speech bubble suppressed when clean=true
+  const mockLive = makeMockCtx();
+  sp.drawStoryPuppet({ stage: mockLive.stage, t: 2.3, globalTime: 2.3, beat: { id: "S01", title: "t", start: 0, end: 6, events: {} }, score: { fps: 24, duration: 6, shots: [], cues: [], sounds: [] }, performanceStates: [], actingProfiles: {}, clean: false }, actor);
+  assert.ok(mockLive.texts.includes("叛国重罪！"), `expected bubble text, got ${mockLive.texts}`);
+
+  const mockClean = makeMockCtx();
+  sp.drawStoryPuppet({ stage: mockClean.stage, t: 2.3, globalTime: 2.3, beat: { id: "S01", title: "t", start: 0, end: 6, events: {} }, score: { fps: 24, duration: 6, shots: [], cues: [], sounds: [] }, performanceStates: [], actingProfiles: {}, clean: true }, actor);
+  assert.equal(mockClean.texts.length, 0);
+});
+
+test("theatreDirector Phase A/B/C narrative primitives render cleanly with cover-fit & Fail-Open fallback", async () => {
+  const td = await bundleKitEntry("src/kit/theatreDirector.ts");
+  if (!td) return;
+
+  const mock = makeMockCtx();
+  mock.stage.images.plate_demo = { naturalWidth: 1280, naturalHeight: 720 };
+  mock.stage.images.dio_bg = { naturalWidth: 1280, naturalHeight: 720 };
+  mock.stage.images.dio_mid = { naturalWidth: 1280, naturalHeight: 720 };
+  mock.stage.images.dio_fg = { naturalWidth: 1280, naturalHeight: 720 };
+
+  const c: any = {
+    stage: mock.stage,
+    t: 2.2,
+    globalTime: 2.2,
+    beat: { id: "S02", title: "Story", start: 0, end: 8, events: {} },
+    score: { fps: 24, duration: 8, shots: [], cues: [{ start: 0, end: 4, text: "test" }], sounds: [] },
+    performanceStates: [],
+    actingProfiles: {},
+    clean: false,
+  };
+
+  const mapOut = td.drawStoryMapRoute(c, {
+    title: "玻璃匠逃亡路线",
+    nodes: [
+      { id: "m1", label: "穆拉诺", xRatio: 0.2, yRatio: 0.6, year: "1665" },
+      { id: "m2", label: "阿尔卑斯", xRatio: 0.5, yRatio: 0.35 },
+      { id: "m3", label: "巴黎", xRatio: 0.8, yRatio: 0.5, year: "1666" },
+    ],
+    travelerKind: "ship",
+  });
+  assert.equal(mapOut.nodePts.length, 3);
+
+  td.drawSplitContrastStage(c, {
+    left: { header: "官方话术", caption: "祖传手工", badge: "包装", backdropTheme: "european_palace_court", assetId: "plate_demo" },
+    right: { header: "真实成本", caption: "工业流水线", badge: "打脸", backdropTheme: "office_cubicle_floor" },
+    vsBadge: "真相",
+    revealRightAt: 1.0,
+  });
+
+  td.drawArtifactLedgerBoard(c, {
+    variant: "bounty",
+    title: "十人委员会密令",
+    rows: [
+      { label: "私自出境", value: "抄没家产", strike: true },
+      { label: "拒不归国", value: "派人追杀", highlight: true },
+    ],
+    stampText: "绝密",
+    sealAt: 0.8,
+  });
+
+  td.drawIllustratedStoryStage(c, {
+    assetId: "plate_demo",
+    callouts: [{ xRatio: 0.42, yRatio: 0.48, label: "锡汞玻璃炉", at: 0.5 }],
+    stampText: "史料",
+    evidenceMetric: "1665",
+    metricLabel: "密逃年份",
+  });
+
+  // Fail-Open when illustration asset is missing
+  td.drawIllustratedStoryStage(c, { assetId: "missing_plate", fallbackTheme: "harbor_bazaar" });
+
+  // Phase C 3-layer parallax diorama (with and without missing mid/fg)
+  td.drawParallaxDioramaStage(c, {
+    bgAssetId: "dio_bg",
+    midAssetId: "dio_mid",
+    fgAssetId: "dio_fg",
+    atmosphere: "mist",
+    callouts: [{ xRatio: 0.5, yRatio: 0.55, label: "暗夜渡船", at: 0.4 }],
+    stampText: "奇案",
+  });
+  td.drawParallaxDioramaStage(c, { bgAssetId: "missing_bg", fallbackTheme: "vienna_snow_street" });
+
+  // Cover-fit comic panel with bubble
+  td.drawComicPanelStrip(c, {
+    panels: [
+      { id: "cp1", assetId: "plate_demo", title: "秘密登船", speechBubble: "快走！", revealAt: 0.0 },
+      { id: "cp2", assetId: "missing_panel", backdropTheme: "harbor_bazaar", title: "海上雾夜", revealAt: 0.4 },
+      { id: "cp3", assetId: "plate_demo", title: "抵达巴黎", revealAt: 0.8 },
+    ],
+  });
+
+  assert.ok(mock.calls.includes("drawImage"), "expected cover-fit drawImage calls");
+  assert.ok(mock.texts.includes("穆拉诺"));
+  assert.ok(mock.texts.includes("快走！"));
+  assert.ok(mock.texts.includes("锡汞玻璃炉"));
+  assert.equal(mock.stage.tracking, true);
+});

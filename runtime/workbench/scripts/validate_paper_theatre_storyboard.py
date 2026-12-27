@@ -42,7 +42,15 @@ NARRATIVE_FORMAT_MODES = frozenset({
     "solo_standup",
     "solo_standup_social",
 })
-CONTINUOUS_NARRATIVE_MECHANISMS = frozenset({"drawStoryPuppetTheatreStage", "drawComicPanelStrip"})
+CONTINUOUS_NARRATIVE_MECHANISMS = frozenset({
+    "drawStoryPuppetTheatreStage",
+    "drawComicPanelStrip",
+    "drawStoryMapRoute",
+    "drawSplitContrastStage",
+    "drawArtifactLedgerBoard",
+    "drawIllustratedStoryStage",
+    "drawParallaxDioramaStage",
+})
 
 REQUIRED_V2_ROOT = ["schema", "episode_id", "title", "shots"]
 REQUIRED_V2_SHOT = [

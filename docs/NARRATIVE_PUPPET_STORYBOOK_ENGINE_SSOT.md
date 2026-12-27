@@ -77,10 +77,38 @@
 ### Layer 4：体裁感知质量门禁
 
 1. **`runtime/workbench/scripts/anti_ppt_gate.py`**：
-   - 将 `drawStoryPuppetTheatreStage`、`drawComicPanelStrip`、`drawChapterScrollInterlude`、`actStoryPuppetVignette`、`drawComicFxBadge` 纳入 `PHYSICAL_MECHANISM_TOKENS`。
+   - 将 `drawStoryPuppetTheatreStage`、`drawComicPanelStrip`、`drawChapterScrollInterlude`、`actStoryPuppetVignette`、`drawComicFxBadge`、`drawStoryMapRoute`、`drawSplitContrastStage`、`drawArtifactLedgerBoard`、`drawIllustratedStoryStage`、`drawParallaxDioramaStage` 纳入 `PHYSICAL_MECHANISM_TOKENS`。
+   - `1b` 抠图检查豁免 `story_plate` / `comic_panel` / `parallax_bg` / `parallax_mid` / `parallax_fg` 故事图板层。
    - 对叙事体裁独立校验：至少 `>= 3` 种视觉机制（`<= 4` 镜至少 `>= 2` 种）、至少 `>= 2` 种走位模式、**强制锚点到位**（评书含 `storyteller_desk*`，脱口秀含 `standup_mic*`/`standup_spotlight*`）、`offstage` 比例门槛（评书 `>= 40%`，脱口秀 `>= 35%`）、连站同一机位放宽至 `<= 4` 镜，并拦截口语寒暄碎片贴签（`conversational_filler_stage_tag`）。
 2. **`runtime/workbench/scripts/validate_paper_theatre_storyboard.py`**：
-   - 叙事体裁允许连续镜头复用 `drawStoryPuppetTheatreStage` 或 `drawComicPanelStrip` 以保持大幕连贯；其余 `standard` 模式校验完全不变。
+   - 叙事体裁允许连续镜头复用 `drawStoryPuppetTheatreStage`、`drawComicPanelStrip` 及 Phase A/B/C 叙事图板原语以保持大幕连贯；其余 `standard` 模式校验完全不变。
+
+### Layer 5（Phase A）：LLM 导演剧本 DSL、多拍子表演、漫画气泡与叙事图板原语
+
+1. **`contracts/narrative_director.v1.schema.json` + `runtime/workbench/scripts/narrative_director.py`**：
+   - 可选 `preproduction/narrative_director.json`（向前兼容 `additionalProperties: true`，缺失时无缝回落默认节拍编排），支持角色卡司复用（`cast`）、大幕自定义（`acts`）、统一风格无字图板清单（`visual_plates`）以及 11 种镜头角色（`opener | chapter_interlude | puppet_skit | comic_strip | illustrated_stage | parallax_diorama | map_route | split_contrast | artifact_ledger | host_closeup | closing_dossier`）。
+2. **`storyPuppets.ts` 扩展**：
+   - 确定性 `resolveStoryPuppetBeatState` 支持镜内 `beats[]` 累积切换情绪、动作、道具、朝向、位移与短对白气泡（`speech | shout | thought | whisper`，`c.clean === true` 自动隐藏）。
+   - 模块配件覆写（`coatColor`、`hatOverride`、`facialHair`、`eyewear`、`cape`）与 6 类叙事道具（`scroll_edict | money_bag | mirror_hand | gavel_small | letter_sealed | lantern`）。
+3. **`theatreDirector.ts` 新增 3 个高叙事原语**：
+   - `drawStoryMapRoute`（复古羊皮纸路线/迁徙/演化地图）、`drawSplitContrastStage`（左右分屏手撕纸缝打脸对照台）、`drawArtifactLedgerBoard`（账本/悬赏令/敕令/小票物证板）。
+
+### Layer 6（Phase B）：无字一致性剪纸插画与连环画图板通道
+
+1. **`drawIllustratedStoryStage` + 全出血 `drawComicPanelStrip`**：
+   - 漫画格支持 cover-fit 全出血插画 + 格内 Ken Burns 推进 + 顶部短气泡；故事大舞台支持缓慢推拉、体积光尘与确定性矢量红圈批注 `callouts[]`（生图严格 `NO TEXT`，所有汉字与气泡由 Canvas2D 确定性叠加）。
+   - 缺图或质检未通过时 Fail-Open 回退 `drawStoryBackdropScenery`，保证零黑框。
+2. **`runtime/workbench/scripts/narrative_plate_studio.py`**：
+   - 效果优先可插拔后端路由：`staged`（默认）/ `gemini_nano_banana`（主用云端 Nano Banana，支持参考图锁定与净底背景编辑）/ `openai_gpt_image`（备用 `gpt-image-2.6`）/ `qwen_image_local`（预留本地 GPU 槽位）。
+   - 支持单张三联 `comic_triptych` 自动分缝裁切与高精独立参考图 `comic_panel_set`，内置分辨率、方差、透明占比与可选 macOS `VNRecognizeTextRequest` OCR 质检，原子写入 `assets/story_plates/*.webp` 与 `asset_manifest.json`（豁免 `narrative_strict_quarantine` 清理）。
+
+### Layer 7（Phase C）：3 层 2.5D 立体书景深视差舞台
+
+1. **`drawParallaxDioramaStage`**：双层压纹立体盒内驱动 `bg`（`0.35×`）→ 体积光/雾带 → `mid` RGBA（`0.78×` + 软投影）→ 可选群演偶 → `fg` RGBA（`1.28×` + 深投影）→ 顶层矢量标注与印章；缺层逐级平滑降级。
+2. **三级分解策略（`decompose-parallax`）**：
+   - `native_layer_pair`（最高画质）：Nano Banana / `gpt-image-2.6` 图像编辑生成净底背板 + macOS Vision 锐利前景抠图，前景大幅横移零残影；
+   - `qwen_layered`（预留）：直接归一化 `Qwen-Image-Layered` 预拆 `_layer_0/1/2.png`；
+   - `vision_inpaint`（离线自动回落）：macOS Vision 掩码 + 10px 膨胀多尺度高斯归一化卷积修补背板（非 macOS CI 自动回落 `numpy/scipy` 软分层）。
 
 ---
 
