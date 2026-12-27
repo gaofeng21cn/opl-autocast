@@ -76,6 +76,20 @@ class OplCoverEnginePackageTests(unittest.TestCase):
             self.assertNotIn("uterus_ovary_papercut_v1", res["asset_ids"])
             self.assertGreater(res["semantic_fit_0_1"], 0.0)
 
+    def test_exclusive_hero_excluded_from_auto_rank_but_allowed_when_curated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p_ex = _make_cutout(Path(td) / "ex.png", (190, 120, 60, 255), variant=0)
+            p_reg = _make_cutout(Path(td) / "reg.png", (60, 120, 170, 255), variant=1)
+            records = [
+                {"asset_id": "ta_hero_financial_bubble_tulip_v1", "path": p_ex, "hay": "tulip bubble tax 郁金香 泡沫 税", "is_generic_template": False, "is_exclusive_hero": True},
+                {"asset_id": "window_brick_arch_atomic", "path": p_reg, "hay": "window brick tax london 窗户 税 砖墙", "is_generic_template": False, "is_exclusive_hero": False},
+            ]
+            auto_res = oce.select_cutouts_from_records(records, series_id="city_s01", episode_id="05_window_tax", xhs_title="英国窗户税")
+            self.assertNotIn("ta_hero_financial_bubble_tulip_v1", auto_res["asset_ids"])
+            self.assertEqual(auto_res["asset_ids"][0], "window_brick_arch_atomic")
+            cur_res = oce.select_cutouts_from_records(records, series_id="bubble_s01", episode_id="01_south_sea", xhs_title="南海泡沫", curated_asset_ids=["ta_hero_financial_bubble_tulip_v1"])
+            self.assertEqual(cur_res["asset_ids"][0], "ta_hero_financial_bubble_tulip_v1")
+
     def test_ontology_dental_goiter_sleep_and_quackery_regressions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)

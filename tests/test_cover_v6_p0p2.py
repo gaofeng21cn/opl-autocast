@@ -227,7 +227,7 @@ class TestCoverV6P0P2(unittest.TestCase):
         )
         self.assertEqual(ep_hook, "退入地下古冢的爱尔兰神族")
         self.assertNotIn("欧亚神话03", ep_hook)
-        self.assertEqual(ep_sub, "欧亚神话03")
+        self.assertEqual(ep_sub, "")
         ep_keep, _ = cec.distill_mobile_cover_hook(
             "腰突3条红线：急性期禁练小燕飞",
             "",
@@ -235,14 +235,22 @@ class TestCoverV6P0P2(unittest.TestCase):
         )
         self.assertEqual(ep_keep, "腰突3条红线：急性期禁练小燕飞")
         prep_h, prep_s = cec._prepare_headline_and_subtitle(
-            xhs_title="欧亚神话03：退入地下古冢的爱尔兰神族",
-            full_title="退入地下仙丘的达南神族：爱尔兰精灵传说里的新石器巨石古墓记忆",
-            subtitle_text="退入地下仙丘的达南神族：爱尔兰精灵传说里的新石器巨石古墓记忆",
-            episode_id="03_tuatha_de_danann_sidhe_newgrange_megaliths_en",
+            xhs_title="站台说书05：求救口令为何喊Mayday",
+            full_title="求救口令为何喊Mayday：从巴黎到克罗伊登机场",
+            subtitle_text="求救口令为何喊Mayday：从巴黎到克罗伊登机场",
+            episode_id="05_mayday_radio",
         )
-        self.assertEqual(prep_h, "退入地下古冢的爱尔兰神族")
-        self.assertNotIn("欧亚神话03", prep_h)
-        self.assertTrue(prep_s)
+        self.assertEqual(prep_h, "求救口令为何喊Mayday")
+        self.assertNotIn("站台说书05", prep_s)
+        self.assertIn("克罗伊登机场", prep_s)
+        slug_h, slug_s = cec._prepare_headline_and_subtitle(
+            xhs_title="动态心电图室性早搏负荷怎么看",
+            full_title="03_holter_24h_burden_and_ablation_boundary",
+            subtitle_text="03_holter_24h_burden_and_ablation_boundary",
+            episode_id="03_holter_24h_burden_and_ablation_boundary",
+        )
+        self.assertEqual(slug_h, "动态心电图室性早搏负荷怎么看")
+        self.assertEqual(slug_s, "")
 
     def test_wrap_subtitle_lossless_eliminates_two_char_orphan_tail(self) -> None:
         im = cec.Image.new("RGBA", (1200, 200), (0, 0, 0, 0))

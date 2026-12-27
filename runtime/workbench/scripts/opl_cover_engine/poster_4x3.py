@@ -478,8 +478,8 @@ def distill_mobile_cover_hook(
         rest_title = m_ep.group(2).strip(_TRAILING_DANGLING_PUNCT)
         if rest_title and _display_units(rest_title) >= 4.0:
             hook = rest_title
-            if not sub or sub == orig_hook:
-                sub = prefix_tag
+            if sub == orig_hook:
+                sub = ""
             if _display_units(hook) <= max_units:
                 return _close_unbalanced_brackets(hook), _close_unbalanced_brackets(sub)
     if _display_units(hook) <= max_units:
@@ -1076,8 +1076,8 @@ def _prepare_headline_and_subtitle(
         )
         if is_series_prefix:
             hook = right
-            if not sub or sub == raw_xhs or sub == raw_full:
-                sub = left
+            if sub == raw_xhs:
+                sub = ""
         elif len(hook) > 18 and left and right and len(left) >= 6:
             hook = left
             if not sub or sub == raw_xhs or sub == raw_full:
@@ -1103,6 +1103,8 @@ def _prepare_headline_and_subtitle(
         if len(tail) >= 4:
             sub_norm = tail
     if sub_norm == hook:
+        sub_norm = ""
+    if sub_norm and _SNAKE_SLUG_RE.fullmatch(re.sub(r"^\d{1,2}_", "", sub_norm)):
         sub_norm = ""
     # Drop unbalanced quotes only if somehow corrupted upstream by closing cleanly.
     if _unbalanced_brackets(hook):
