@@ -40,6 +40,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import polyglot_seedvc as _polyglot_seedvc  # noqa: E402
 import tts_backends as _tts_backends  # noqa: E402
 
 APP = FastAPI(title="OPL Breeze TTS 2 Daemon", version="3.0.0")
@@ -48,6 +49,7 @@ _SYNC_FILES = (
     "tts_worker.py",
     "tts_daemon.py",
     "tts_backends.py",
+    "polyglot_seedvc.py",
     "breeze_homophone_compiler.py",
     "brand_rules.py",
     "brand_pronunciation_gate.py",
@@ -532,6 +534,7 @@ class BreezeWorkerPool:
             "voice_engine": "3.0.0",
             "device": self.device,
             "runtime_root": str(self.runtime_root),
+            "polyglot_seedvc_ready": _polyglot_seedvc.is_polyglot_runtime_ready(self.runtime_root),
             "sub_engines": _load_worker_sub_engines(self.runtime_root),
             "workers_loaded": loaded,
             "workers_busy": busy,

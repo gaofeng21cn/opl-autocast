@@ -28,7 +28,7 @@
    - 在 `tts_worker.py` 中，中文/粤语推理固定锁定 `cfg=1.0`（严禁传 `cfg>1.0`），纯英文采用 `cfg=4.0`。`Dr.咩` 等双语品牌词保留原文，由 `two_turn_anchor_pair` / `brand_anchor_pair` 两轮同风格 48 kHz 锚点对锁死发音，禁止退回单锚点覆盖或旧 `{D AA1 K T ER0}` 花括号。
    - **锁死机制**：
      1. `render_narration.py` 在 `cross_lingual_edit` 模式下保留中文 `prompt_text`，在纯英文轨下按锚点语言匹配避免中文韵律串扰；`tts_worker.py` 统一输出 `24 kHz -> 48 kHz` 高阶 `resample_poly` 重采样波形。
-     2. 实测多语混用（FR/ES/IT/DE/NL/RU/EL）在 Breeze TTS 2 上存在非中英文外语发音混淆（Whisper 评估确认），历史 `polyglot_*` 剧集应保留原音轨或仅替换中文讲解段。
+     2. **30+ 全语种零降级路由（`PolyglotSeedVC`）**：中文、英文与粤语走原生 `Breeze TTS 2`；其余 30+ 语种（覆盖 `LANGUAGE_BADGE_REGISTRY` 全部条目：`ar/da/de/el/grc/es/fa/fi/fr/he/hi/id/it/ja/km/ko/la/lo/ms/my/nl/no/pl/pt/ru/sa/sv/sw/th/tl/tr/vi`）由 `polyglot_seedvc.py` 自动按主播性别经 `Edge-TTS >= 7.4.3`（P0）或本地 `Meta MMS-TTS`（P1 离线自动兜底）生成母语自然韵律源音，再经本地懒加载常驻 `Seed-VC DiT`（`~1.5 GiB` VRAM，闲置 `180s` 自动卸载）迁移至当前锚点声纹并升采样至 `48 kHz PCM_16`（跳过中文标点改写与 CJK/拉丁语速启发式，保留完整 4D/6D F0/倾斜/音色/底噪护栏）。未安装 `.venv-polyglot` / `seed-vc` 的节点直接 Fail-Closed 报错，禁止静默送入 Breeze 中文朗读。
      3. 远端双卡并发合成（WS-4090 + WS-3090，各 `--workers 1 --max-batch-size 24`）必须按**整集连续分片**派发，严禁将同一集或同一幕的 `s1/s2` 奇偶交错拆分至不同 worker 进程。
 2. **彻底下线英文 CMU 音素花括号（`{...}` 仅限中文带调拼音）**：
    - 实测听辨证实：`VoxCPM2` 原生 `{...}` 音素标记**仅支持小写带调汉语拼音**（如 `<还|HAI2>` → `{hai2}`、`<拓片|TA4 PIAN4>` → `{ta4}{pian4}`），传入英文 CMU ARPAbet（如 `{HH AH0 L OW1}`）会导致严重乱码吞音。`render_narration.py` 已在合成前静态拦截任何非拼音花括号注音。
