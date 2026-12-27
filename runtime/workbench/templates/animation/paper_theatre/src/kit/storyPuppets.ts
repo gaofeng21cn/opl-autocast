@@ -8,7 +8,13 @@ export type StoryPuppetArchetype =
   | "citizen_patient"
   | "cantonese_elder"
   | "organ_worker"
-  | "midwife_nurse";
+  | "midwife_nurse"
+  | "merchant_trader"
+  | "aristocrat_dandy"
+  | "craftsman_artisan"
+  | "office_worker"
+  | "customs_clerk"
+  | "traveler_explorer";
 
 export type StoryPuppetMood =
   | "neutral"
@@ -41,7 +47,15 @@ export type StoryPuppetProp =
   | "teacup"
   | "fan"
   | "bell"
-  | "magnet_wand";
+  | "magnet_wand"
+  | "ledger_book"
+  | "coin_pouch"
+  | "suitcase"
+  | "spyglass"
+  | "coffee_cup"
+  | "briefcase"
+  | "quill_pen"
+  | "map_scroll";
 
 export type StoryPuppetActorSpec = {
   id: string;
@@ -161,6 +175,66 @@ const ARCHETYPE_PALETTES: Record<StoryPuppetArchetype, ArchetypePalette> = {
     hatColor: "#f3eee3",
     badgeColor: "#3d7a72",
     cardBorder: "#f8efda",
+  },
+  merchant_trader: {
+    coat: "#263c59",
+    coatTrim: "#d9b066",
+    trousers: "#1f2b38",
+    skin: "#f1c59d",
+    hair: "#473123",
+    hatColor: "#1e2a3a",
+    badgeColor: "#c8974b",
+    cardBorder: "#f7eedb",
+  },
+  aristocrat_dandy: {
+    coat: "#6e2a3c",
+    coatTrim: "#f3e5c7",
+    trousers: "#2d1f26",
+    skin: "#f5cfb0",
+    hair: "#e9e3d5",
+    hatColor: "#3f1c29",
+    badgeColor: "#d9b066",
+    cardBorder: "#fbf3e2",
+  },
+  craftsman_artisan: {
+    coat: "#966039",
+    coatTrim: "#e8dac0",
+    trousers: "#3d332c",
+    skin: "#edc096",
+    hair: "#463022",
+    hatColor: "#5c4738",
+    badgeColor: "#c87b3b",
+    cardBorder: "#f8efdc",
+  },
+  office_worker: {
+    coat: "#4e6d84",
+    coatTrim: "#edf2f5",
+    trousers: "#2f3d48",
+    skin: "#f4caa4",
+    hair: "#322620",
+    hatColor: "#2d3b47",
+    badgeColor: "#d26249",
+    cardBorder: "#f7f3ea",
+  },
+  customs_clerk: {
+    coat: "#2f5348",
+    coatTrim: "#d8b46a",
+    trousers: "#213630",
+    skin: "#eec198",
+    hair: "#3d2c22",
+    hatColor: "#233f36",
+    badgeColor: "#d8b46a",
+    cardBorder: "#f6eedb",
+  },
+  traveler_explorer: {
+    coat: "#9f8459",
+    coatTrim: "#c85b42",
+    trousers: "#473c30",
+    skin: "#f1c49a",
+    hair: "#442f22",
+    hatColor: "#755a3b",
+    badgeColor: "#2b6b68",
+    cardBorder: "#f9f1e0",
   },
 };
 
@@ -557,6 +631,133 @@ function drawHeldProp(
       g.fillRect(-11.5, -14, 5, 5);
       g.fillRect(6.5, -14, 5, 5);
       break;
+    case "ledger_book":
+      roundedRect(g, -13, -17, 26, 30, 3);
+      g.fillStyle = "#5c2c26";
+      g.fill();
+      g.strokeStyle = "#f2dfb8";
+      g.lineWidth = 1.8;
+      g.stroke();
+      g.fillStyle = "#d9b066";
+      g.fillRect(-13, -17, 5, 30);
+      g.fillStyle = "#faf3e3";
+      g.fillRect(-4, -10, 12, 3);
+      g.fillRect(-4, -4, 10, 2);
+      g.fillRect(-4, 2, 11, 2);
+      break;
+    case "coin_pouch":
+      g.fillStyle = "#b88a44";
+      g.strokeStyle = "#f7ead0";
+      g.lineWidth = 1.6;
+      g.beginPath();
+      g.moveTo(-6, -12);
+      g.lineTo(-10, -18);
+      g.lineTo(10, -18);
+      g.lineTo(6, -12);
+      g.quadraticCurveTo(15, 0, 11, 12);
+      g.quadraticCurveTo(0, 17, -11, 12);
+      g.quadraticCurveTo(-15, 0, -6, -12);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      g.fillStyle = "#e6c46e";
+      g.fillRect(-6.5, -13, 13, 3.5);
+      break;
+    case "suitcase":
+      roundedRect(g, -16, -8, 32, 24, 4);
+      g.fillStyle = "#7a4d2f";
+      g.fill();
+      g.strokeStyle = "#f5e6c8";
+      g.lineWidth = 1.8;
+      g.stroke();
+      g.strokeStyle = "#d9b066";
+      g.lineWidth = 2.6;
+      g.beginPath();
+      g.arc(0, -8, 6, Math.PI, 0);
+      g.stroke();
+      g.fillStyle = "#d9b066";
+      g.fillRect(-11, -8, 3, 24);
+      g.fillRect(8, -8, 3, 24);
+      break;
+    case "spyglass":
+      g.save();
+      g.rotate(-0.45);
+      roundedRect(g, -4, -22, 8, 18, 2);
+      g.fillStyle = "#c99a45";
+      g.fill();
+      roundedRect(g, -5.5, -6, 11, 16, 2);
+      g.fillStyle = "#784c28";
+      g.fill();
+      roundedRect(g, -6.5, 8, 13, 8, 2);
+      g.fillStyle = "#e0bc6f";
+      g.fill();
+      g.restore();
+      break;
+    case "coffee_cup":
+      roundedRect(g, -9, -10, 18, 21, 4);
+      g.fillStyle = "#f6efe0";
+      g.fill();
+      g.strokeStyle = "#7a5b3e";
+      g.lineWidth = 1.6;
+      g.stroke();
+      g.fillStyle = "#b87a4b";
+      g.fillRect(-9, -2, 18, 7);
+      g.fillStyle = "#3f2e24";
+      g.fillRect(-11, -13, 22, 4);
+      break;
+    case "briefcase":
+      roundedRect(g, -16, -6, 32, 21, 3);
+      g.fillStyle = "#383e45";
+      g.fill();
+      g.strokeStyle = "#eef0f2";
+      g.lineWidth = 1.6;
+      g.stroke();
+      g.strokeStyle = "#8a949e";
+      g.lineWidth = 2.4;
+      g.beginPath();
+      g.arc(0, -6, 6, Math.PI, 0);
+      g.stroke();
+      g.fillStyle = "#d9b066";
+      g.fillRect(-3, 2, 6, 4);
+      break;
+    case "quill_pen":
+      g.save();
+      g.rotate(0.28);
+      g.fillStyle = "#faf3e3";
+      g.strokeStyle = "#8a7961";
+      g.lineWidth = 1.4;
+      g.beginPath();
+      g.moveTo(0, 16);
+      g.quadraticCurveTo(10, -4, 4, -26);
+      g.quadraticCurveTo(-8, -10, -2, 8);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      g.strokeStyle = "#5c3e18";
+      g.lineWidth = 2;
+      g.beginPath();
+      g.moveTo(0, 18);
+      g.lineTo(2, -22);
+      g.stroke();
+      g.restore();
+      break;
+    case "map_scroll":
+      roundedRect(g, -14, -14, 28, 22, 4);
+      g.fillStyle = "#f2e1bc";
+      g.fill();
+      g.strokeStyle = "#9c7444";
+      g.lineWidth = 1.8;
+      g.stroke();
+      g.fillStyle = "#7a5230";
+      g.fillRect(-16, -15, 5, 24);
+      g.fillRect(11, -15, 5, 24);
+      g.strokeStyle = "#b54b3a";
+      g.lineWidth = 1.8;
+      g.beginPath();
+      g.moveTo(-7, -3);
+      g.quadraticCurveTo(0, -9, 7, 1);
+      g.stroke();
+      break;
   }
   g.restore();
 }
@@ -645,6 +846,131 @@ function drawPuppetHeadAccessories(
     g.closePath();
     g.fill();
     g.stroke();
+  } else if (spec.archetype === "merchant_trader") {
+    g.fillStyle = pal.hair;
+    g.beginPath();
+    g.arc(-3, -11, 22, Math.PI * 0.86, Math.PI * 2.1);
+    g.fill();
+    if (!isB) {
+      g.fillStyle = pal.hatColor;
+      g.fillRect(-27, -21, 54, 6);
+      g.beginPath();
+      g.arc(0, -21, 18, Math.PI, 0);
+      g.closePath();
+      g.fill();
+      g.fillStyle = "#d9b066";
+      g.fillRect(-18, -25, 36, 4);
+    } else {
+      g.fillStyle = pal.hatColor;
+      roundedRect(g, -22, -29, 44, 12, 4);
+      g.fill();
+      g.fillStyle = "#d9b066";
+      g.fillRect(-16, -21, 32, 3.5);
+      g.fillStyle = "#161d24";
+      g.fillRect(6, -18, 19, 4.5);
+    }
+  } else if (spec.archetype === "aristocrat_dandy") {
+    g.fillStyle = pal.hair;
+    g.beginPath();
+    g.arc(-6, -6, 23, Math.PI * 0.72, Math.PI * 2.08);
+    g.fill();
+    g.beginPath();
+    g.arc(-18, 4, 8, 0, Math.PI * 2);
+    g.arc(-16, -6, 8, 0, Math.PI * 2);
+    g.fill();
+    if (isB) {
+      g.fillStyle = pal.hatColor;
+      g.beginPath();
+      g.ellipse(0, -22, 24, 9, -0.1, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#f7ead0";
+      g.beginPath();
+      g.ellipse(-10, -34, 11, 16, -0.35, 0, Math.PI * 2);
+      g.fill();
+    } else {
+      g.fillStyle = pal.hatColor;
+      g.beginPath();
+      g.moveTo(-28, -18);
+      g.lineTo(0, -34);
+      g.lineTo(28, -18);
+      g.closePath();
+      g.fill();
+      g.fillStyle = "#d9b066";
+      g.fillRect(-20, -20, 40, 3.5);
+    }
+  } else if (spec.archetype === "craftsman_artisan") {
+    g.fillStyle = pal.hair;
+    g.beginPath();
+    g.arc(-2, -10, 22, Math.PI * 0.88, Math.PI * 2.08);
+    g.fill();
+    g.fillStyle = pal.hatColor;
+    roundedRect(g, -23, -27, 46, 11, 5);
+    g.fill();
+    g.fillRect(8, -20, 17, 4.5);
+    if (!isB) {
+      g.fillStyle = "#d9b066";
+      g.beginPath();
+      g.arc(6, -24, 5.5, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#b8dfe6";
+      g.beginPath();
+      g.arc(6, -24, 3.2, 0, Math.PI * 2);
+      g.fill();
+    }
+  } else if (spec.archetype === "office_worker") {
+    if (isB) {
+      g.fillStyle = "#3a2922";
+      g.beginPath();
+      g.arc(-3, -7, 23.5, Math.PI * 0.72, Math.PI * 2.06);
+      g.fill();
+      g.fillRect(-24, -4, 13, 24);
+    } else {
+      g.fillStyle = pal.hair;
+      g.beginPath();
+      g.arc(-2, -11, 22.5, Math.PI * 0.86, Math.PI * 2.1);
+      g.fill();
+      g.fillRect(10, -24, 10, 6);
+    }
+    g.strokeStyle = "#2d3b47";
+    g.lineWidth = 1.9;
+    g.beginPath();
+    g.arc(7, -2, 6, 0, Math.PI * 2);
+    g.stroke();
+  } else if (spec.archetype === "customs_clerk") {
+    g.fillStyle = pal.hair;
+    g.beginPath();
+    g.arc(-2, -10, 21.5, Math.PI * 0.9, Math.PI * 2.08);
+    g.fill();
+    g.fillStyle = pal.hatColor;
+    roundedRect(g, -22, -31, 44, 14, 4);
+    g.fill();
+    g.fillStyle = "#182421";
+    g.fillRect(2, -19, 24, 5);
+    g.fillStyle = "#e2bc6b";
+    g.beginPath();
+    g.arc(6, -25, 4.2, 0, Math.PI * 2);
+    g.fill();
+  } else if (spec.archetype === "traveler_explorer") {
+    if (isB) {
+      g.fillStyle = "#4d3428";
+      g.beginPath();
+      g.arc(-20, -4, 8.5, 0, Math.PI * 2);
+      g.fill();
+      g.beginPath();
+      g.arc(-2, -10, 22.5, Math.PI * 0.82, Math.PI * 2.04);
+      g.fill();
+    } else {
+      g.fillStyle = pal.hair;
+      g.beginPath();
+      g.arc(-2, -10, 22, Math.PI * 0.88, Math.PI * 2.08);
+      g.fill();
+    }
+    g.fillStyle = pal.hatColor;
+    g.fillRect(-30, -21, 60, 6);
+    roundedRect(g, -17, -37, 34, 18, 6);
+    g.fill();
+    g.fillStyle = "#c85b42";
+    g.fillRect(-17, -25, 34, 4.5);
   } else {
     // Citizen / patient: variant b renders female silhouette (soft side hair, low bun & vintage headscarf)
     if (isB) {
@@ -781,9 +1107,16 @@ export function drawStoryPuppet(
   const isFemale =
     spec.archetype === "midwife_nurse" ||
     (spec.archetype === "citizen_patient" && spec.variant === "b") ||
-    (spec.archetype === "cantonese_elder" && spec.variant === "b");
+    (spec.archetype === "cantonese_elder" && spec.variant === "b") ||
+    (spec.archetype === "aristocrat_dandy" && spec.variant === "b") ||
+    (spec.archetype === "office_worker" && spec.variant === "b") ||
+    (spec.archetype === "traveler_explorer" && spec.variant === "b");
   const isFemalePatient = spec.archetype === "citizen_patient" && spec.variant === "b";
-  const coatFill = isFemalePatient ? "#9d6b66" : pal.coat;
+  const coatFill = isFemalePatient
+    ? "#9d6b66"
+    : spec.archetype === "aristocrat_dandy" && spec.variant === "b"
+      ? "#38577a"
+      : pal.coat;
   const accent = spec.accentColor ?? pal.badgeColor;
   const g = c.stage.g;
   const prevTrack = c.stage.tracking;

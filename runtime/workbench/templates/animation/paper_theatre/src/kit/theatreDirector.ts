@@ -53,6 +53,12 @@ export type StoryBackdropTheme =
   | "victorian_salon"
   | "teahouse_parlor"
   | "evolution_blueprint"
+  | "harbor_bazaar"
+  | "stock_exchange_hall"
+  | "european_palace_court"
+  | "office_cubicle_floor"
+  | "railway_terminal_platform"
+  | "artisan_workshop_guild"
   | "generic_theatre";
 
 export type ComicPanelSpec = {
@@ -3091,6 +3097,12 @@ function drawStoryBackdropScenery(
     victorian_salon: ["#3c2226", "#64343a"],
     teahouse_parlor: ["#4a3222", "#755033"],
     evolution_blueprint: ["#153048", "#224e73"],
+    harbor_bazaar: ["#18364d", "#2c6178"],
+    stock_exchange_hall: ["#1b362d", "#335c4b"],
+    european_palace_court: ["#3b1d26", "#6b3140"],
+    office_cubicle_floor: ["#2a3945", "#486073"],
+    railway_terminal_platform: ["#1f2e3a", "#3c5468"],
+    artisan_workshop_guild: ["#38261b", "#64442e"],
     generic_theatre: ["#282329", "#473b40"],
   };
   const [cTop, cBot] = wallColor[theme];
@@ -3263,6 +3275,205 @@ function drawStoryBackdropScenery(
     g.fillStyle = "rgba(182, 224, 212, 0.34)";
     for (let i = 0; i < 4; i++) {
       roundRectPath(g, x + 90 + i * 165, floorY - 165, 32, 45, 8);
+      g.fill();
+    }
+  } else if (theme === "harbor_bazaar") {
+    // Night port sea shimmer + sailboat mast silhouettes + striped market awning arches
+    const seaY = floorY - Math.min(72, h * 0.24);
+    g.fillStyle = "#143044";
+    g.fillRect(x, seaY, w, floorY - seaY);
+    g.strokeStyle = "rgba(244, 220, 165, 0.22)";
+    g.lineWidth = 2;
+    for (let i = 0; i < 7; i++) {
+      const rx = x + ((i * 140 + Math.sin(t * 1.4 + i) * 16) % w);
+      g.beginPath();
+      g.moveTo(rx, seaY + 12 + (i % 3) * 15);
+      g.lineTo(rx + 46, seaY + 12 + (i % 3) * 15);
+      g.stroke();
+    }
+    // Sailboat masts & triangular sails
+    for (const mx of [x + w * 0.22, x + w * 0.74]) {
+      g.fillStyle = "#18242e";
+      g.fillRect(mx - 2, seaY - 115, 4, 118);
+      g.fillStyle = "rgba(245, 232, 200, 0.26)";
+      g.beginPath();
+      g.moveTo(mx + 2, seaY - 108);
+      g.lineTo(mx + 44, seaY - 36);
+      g.lineTo(mx + 2, seaY - 22);
+      g.closePath();
+      g.fill();
+    }
+    // Striped bazaar canopy at top edge
+    const awH = Math.min(34, h * 0.14);
+    const segW = Math.max(28, w / 16);
+    for (let i = 0; i < 16; i++) {
+      g.fillStyle = i % 2 === 0 ? "rgba(186, 78, 56, 0.72)" : "rgba(245, 229, 194, 0.68)";
+      g.fillRect(x + i * segW, y, segW + 1, awH);
+    }
+  } else if (theme === "stock_exchange_hall") {
+    // Tall arched ledger windows + wooden quotation chalkboard grid + classical columns
+    g.fillStyle = "rgba(22, 42, 34, 0.72)";
+    const bx0 = x + w * 0.18;
+    const bw0 = w * 0.64;
+    const bh0 = Math.min(156, h * 0.50);
+    roundRectPath(g, bx0, y + 32, bw0, bh0, 8);
+    g.fill();
+    g.strokeStyle = "#d9b066";
+    g.lineWidth = 3;
+    g.stroke();
+    g.strokeStyle = "rgba(235, 214, 165, 0.18)";
+    g.lineWidth = 1.4;
+    for (let row = 1; row <= 4; row++) {
+      const ry = y + 32 + (bh0 / 5) * row;
+      g.beginPath();
+      g.moveTo(bx0 + 18, ry);
+      g.lineTo(bx0 + bw0 - 18, ry);
+      g.stroke();
+    }
+    // Subtle ticker bars gently drifting
+    const cols = Math.max(4, Math.floor(bw0 / 90));
+    for (let i = 0; i < cols; i++) {
+      const pulse = 0.5 + 0.5 * Math.sin(t * 1.8 + i * 1.1);
+      g.fillStyle = i % 2 === 0 ? "rgba(214, 96, 74, 0.58)" : "rgba(116, 196, 152, 0.58)";
+      const barH = 18 + pulse * 44;
+      g.fillRect(bx0 + 36 + i * ((bw0 - 72) / cols), y + 32 + bh0 - 18 - barH, 16, barH);
+    }
+    // Side classical columns
+    g.fillStyle = "#243d32";
+    g.fillRect(x + 28, y, 36, floorY - y);
+    g.fillRect(x + w - 64, y, 36, floorY - y);
+  } else if (theme === "european_palace_court") {
+    // Crimson/gold wainscoting + arched hall mirrors + gently swaying chandelier
+    g.strokeStyle = "rgba(224, 188, 120, 0.34)";
+    g.lineWidth = 2.4;
+    for (const mx of [x + w * 0.24, x + w * 0.5, x + w * 0.76]) {
+      const mw = Math.min(92, w * 0.14);
+      const mh = Math.min(165, h * 0.54);
+      g.fillStyle = "rgba(242, 224, 184, 0.12)";
+      g.beginPath();
+      g.arc(mx, floorY - mh + mw * 0.5, mw * 0.5, Math.PI, 0);
+      g.lineTo(mx + mw * 0.5, floorY - 22);
+      g.lineTo(mx - mw * 0.5, floorY - 22);
+      g.closePath();
+      g.fill();
+      g.stroke();
+    }
+    // Chandelier swaying gently at top center
+    const sway = Math.sin(t * 1.4) * 0.04;
+    g.save();
+    g.translate(x + w * 0.5, y);
+    g.rotate(sway);
+    g.strokeStyle = "#e2bc6b";
+    g.lineWidth = 2.2;
+    g.beginPath();
+    g.moveTo(0, 0);
+    g.lineTo(0, 38);
+    g.stroke();
+    g.beginPath();
+    g.moveTo(-48, 44);
+    g.quadraticCurveTo(0, 62, 48, 44);
+    g.stroke();
+    g.fillStyle = "rgba(255, 240, 186, 0.85)";
+    for (const lx of [-42, -16, 16, 42]) {
+      g.beginPath();
+      g.arc(lx, 42, 5, 0, Math.PI * 2);
+      g.fill();
+    }
+    g.restore();
+  } else if (theme === "office_cubicle_floor") {
+    // Cool slate office blinds + modular cubicle divider silhouettes + ceiling strip lights
+    g.fillStyle = "rgba(182, 212, 230, 0.14)";
+    g.fillRect(x + 48, y + 26, w - 96, Math.min(130, h * 0.42));
+    g.strokeStyle = "rgba(232, 240, 246, 0.18)";
+    g.lineWidth = 1.6;
+    const winH = Math.min(130, h * 0.42);
+    for (let by = y + 36; by < y + 26 + winH; by += 16) {
+      g.beginPath();
+      g.moveTo(x + 48, by);
+      g.lineTo(x + w - 48, by);
+      g.stroke();
+    }
+    // Overhead fluorescent strips
+    g.fillStyle = "rgba(236, 246, 255, 0.48)";
+    for (const fx of [x + w * 0.28, x + w * 0.72]) {
+      roundRectPath(g, fx - 64, y + 10, 128, 7, 3);
+      g.fill();
+    }
+    // Cubicle partition walls
+    g.fillStyle = "#364957";
+    g.fillRect(x + 28, floorY - 82, Math.min(190, w * 0.24), 82);
+    g.fillRect(x + w - Math.min(218, w * 0.24 + 28), floorY - 82, Math.min(190, w * 0.24), 82);
+    g.fillStyle = "#6c8496";
+    g.fillRect(x + 28, floorY - 82, Math.min(190, w * 0.24), 5);
+    g.fillRect(x + w - Math.min(218, w * 0.24 + 28), floorY - 82, Math.min(190, w * 0.24), 5);
+  } else if (theme === "railway_terminal_platform") {
+    // Cast-iron vaulted station arch + big station clock + drifting steam puffs
+    g.strokeStyle = "rgba(182, 200, 214, 0.28)";
+    g.lineWidth = 5;
+    g.beginPath();
+    g.arc(x + w * 0.5, floorY - 40, Math.min(w * 0.46, h * 0.85), Math.PI, 0);
+    g.stroke();
+    g.lineWidth = 2;
+    g.beginPath();
+    g.arc(x + w * 0.5, floorY - 40, Math.min(w * 0.34, h * 0.65), Math.PI, 0);
+    g.stroke();
+    // Hanging station clock
+    const clX = x + w * 0.5;
+    const clY = y + Math.min(72, h * 0.26);
+    g.fillStyle = "#f4ebd5";
+    g.strokeStyle = "#d9b066";
+    g.lineWidth = 4;
+    g.beginPath();
+    g.arc(clX, clY, 26, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+    g.strokeStyle = "#2b2420";
+    g.lineWidth = 2.4;
+    g.beginPath();
+    g.moveTo(clX, clY);
+    g.lineTo(clX, clY - 16);
+    g.moveTo(clX, clY);
+    g.lineTo(clX + Math.cos(t * 0.35) * 14, clY + Math.sin(t * 0.35) * 14);
+    g.stroke();
+    // Soft steam wisps rising from platform edge
+    g.fillStyle = "rgba(235, 240, 245, 0.14)";
+    for (let i = 0; i < 6; i++) {
+      const sx = x + ((i * 155 + t * 18) % w);
+      const sy = floorY - 22 - ((t * 14 + i * 23) % 72);
+      g.beginPath();
+      g.arc(sx, sy, 22 + (i % 3) * 10, 0, Math.PI * 2);
+      g.fill();
+    }
+  } else if (theme === "artisan_workshop_guild") {
+    // Stone masonry shelves + warm kiln glow + silhouette gear wheel
+    const glowX = x + w * 0.5;
+    const glowY = floorY - 62;
+    const kGrad = g.createRadialGradient(glowX, glowY, 12, glowX, glowY, 145);
+    kGrad.addColorStop(0, "rgba(244, 152, 68, 0.48)");
+    kGrad.addColorStop(0.55, "rgba(196, 86, 42, 0.18)");
+    kGrad.addColorStop(1, "rgba(196, 86, 42, 0)");
+    g.fillStyle = kGrad;
+    g.beginPath();
+    g.arc(glowX, glowY, 145, 0, Math.PI * 2);
+    g.fill();
+    // Background kiln arch
+    g.fillStyle = "#2b1c14";
+    g.strokeStyle = "#b88a54";
+    g.lineWidth = 3;
+    g.beginPath();
+    g.arc(glowX, floorY - 52, 56, Math.PI, 0);
+    g.lineTo(glowX + 56, floorY);
+    g.lineTo(glowX - 56, floorY);
+    g.closePath();
+    g.fill();
+    g.stroke();
+    // Glass vessels & shelves
+    g.fillStyle = "#3c271c";
+    g.fillRect(x + 42, floorY - 122, Math.min(180, w * 0.24), 8);
+    g.fillRect(x + w - Math.min(222, w * 0.24 + 42), floorY - 122, Math.min(180, w * 0.24), 8);
+    g.fillStyle = "rgba(232, 206, 152, 0.34)";
+    for (let i = 0; i < 3; i++) {
+      roundRectPath(g, x + 64 + i * 44, floorY - 154, 20, 32, 6);
       g.fill();
     }
   } else {

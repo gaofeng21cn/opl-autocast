@@ -653,6 +653,183 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
         rn_src = (WB_SCRIPTS / "render_narration.py").read_text(encoding="utf-8")
         self.assertIn('"key": f"{_bjb[\'key\']}_bw{_w_idx}_{_ci}"', rn_src)
 
+    def test_humanities_narrative_modes_zero_medical_cast_and_dynamic_comic_titles(self) -> None:
+        self.assertEqual(
+            autocast_v2_rebuilder.resolve_format_mode({}, {}, "travelers_fraud_and_heist_chronicles_s01"),
+            "solo_storyteller",
+        )
+        self.assertEqual(
+            autocast_v2_rebuilder.resolve_format_mode({}, {}, "guild_espionage_chronicles_storyteller_s01"),
+            "solo_storyteller",
+        )
+        self.assertEqual(
+            autocast_v2_rebuilder.resolve_format_mode({}, {}, "polyglot_bazaar_storyteller_s01"),
+            "solo_polyglot_storyteller",
+        )
+        self.assertEqual(
+            autocast_v2_rebuilder.resolve_format_mode({}, {}, "fieldwork_flaneur_eurasian_cities_s01"),
+            "solo_fieldwork_flaneur",
+        )
+        self.assertEqual(
+            autocast_v2_rebuilder.resolve_format_mode({}, {}, "aristocratic_absurdities_standup_s01"),
+            "solo_standup",
+        )
+
+        med_archetypes = {"organ_worker", "historical_doctor", "midwife_nurse", "cantonese_elder"}
+        hum_archetypes = {
+            "merchant_trader",
+            "aristocrat_dandy",
+            "craftsman_artisan",
+            "office_worker",
+            "customs_clerk",
+            "traveler_explorer",
+            "pompous_authority",
+        }
+        samples = [
+            ("solo_standup", "写字楼上班加班打卡，中产面子税与钻戒营销故事", "office_cubicle_floor"),
+            ("solo_standup", "凡尔赛宫廷贵族香水与松糕鞋荒诞晚宴", "european_palace_court"),
+            ("solo_storyteller", "交易所国债泡沫破产与把埃菲尔铁塔卖两次的骗局", "stock_exchange_hall"),
+            ("solo_polyglot_storyteller", "老码头集市海关走私与菜单酒馆千年行话词根", "harbor_bazaar"),
+            ("solo_fieldwork_flaneur", "百年中央车站站台护照边境与城市街头走读", "railway_terminal_platform"),
+            ("solo_storyteller", "穆拉诺玻璃岛窑炉工匠配方与水力丝车跨国偷师", "artisan_workshop_guild"),
+        ]
+        for fmt, blob, expected_theme in samples:
+            theme, cast = autocast_v2_rebuilder._pick_narrative_backdrop_and_cast(blob, fmt, is_medical=False)
+            self.assertEqual(theme, expected_theme, blob)
+            for actor in cast:
+                self.assertNotIn(actor["archetype"], med_archetypes, f"medical leak in {blob}: {actor}")
+                self.assertIn(actor["archetype"], hum_archetypes)
+
+        # End-to-end rebuild for non-medical general-science-video across 4 formats
+        fake_fitness = type(
+            "FakeFitness",
+            (),
+            {"plan_episode_bespoke_assets": staticmethod(lambda _cat, _nar: {"fitness_audit": {"qualified_assets": []}, "missing_gaps": []})},
+        )
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cases = [
+                (
+                    "solo_standup",
+                    "middle_class_status_tax_standup_s01",
+                    "1947年钻戒营销与中产面子税",
+                    [
+                        "各位好，一百年前求婚根本不送钻戒，后来被写进了营销手册。",
+                        "戴比尔斯在1947年甩出口号，硬把石头绑定成爱情刚需。",
+                        "广告部算出两个月工资标准，让全球写字楼打工人集体买单。",
+                        "二手钻戒回收瞬间缩水一半，面子税规则让所有人不好意思转手。",
+                        "换个角度看奢侈品定价权，本质是制造社交尴尬和群体攀比。",
+                        "下次刷卡之前先想三秒，你买的是心意还是百年广告剧本。",
+                    ],
+                ),
+                (
+                    "solo_storyteller",
+                    "guild_espionage_chronicles_storyteller_s01",
+                    "穆拉诺玻璃岛的黄金牢笼",
+                    [
+                        "醒木一拍，1291年威尼斯下令把全部玻璃窑炉迁往穆拉诺孤岛。",
+                        "城邦给顶尖玻璃匠人颁发特权，却严禁任何人携配方跨海离境。",
+                        "1665年法国财相柯尔贝尔暗夜派船，重金挖走二十名核心镜匠。",
+                        "巴黎工坊水银蒸气弥漫，追兵密探甚至混入酒馆下毒警告。",
+                        "最终金属台浇铸滚压法问世，彻底掀翻威尼斯三百年吹制垄断。",
+                        "前专利时代的商业护城河，终究挡不住技术扩散与流程革新。",
+                    ],
+                ),
+                (
+                    "solo_polyglot_storyteller",
+                    "polyglot_bazaar_storyteller_s01",
+                    "一句集市行话活了三千年",
+                    [
+                        "欢迎来到四海行话评书场，王宫石碑短命而菜市场行话长青。",
+                        "罗马运盐津贴拉丁语叫salarium，今天工资和老练词根都在里面。",
+                        "老码头同桌掰面包叫companion，跨国商帮听见就知道是自家伙伴。",
+                        "威尼斯港口通知价目表阿语叫tarif，绕地球一圈成了全球关税。",
+                        "雅典集市与恒河早市的招呼声，隔着三千年依然能彼此听懂。",
+                        "真正穿越王朝更替的档案，往往就藏在日常买卖的舌尖声音里。",
+                    ],
+                ),
+                (
+                    "solo_fieldwork_flaneur",
+                    "fieldwork_flaneur_eurasian_cities_s01",
+                    "中央车站与城市街头的五百年",
+                    [
+                        "走进欧洲百年火车站台，大圆钟和铸铁拱顶藏着时间统一史。",
+                        "铁路提速之前每座城镇各有太阳时，站长天天对着电报校准钟表。",
+                        "穿过边境护照大厅与免税长廊，空间设计正在悄悄引导旅人动线。",
+                        "街角老酒店保留的铸铁栏杆与排水石槽，都是卫生转型的化石。",
+                        "下一次赶车不妨放慢脚步，抬头看一眼站台铭牌与地砖接缝。",
+                        "城市从来不是冷冰冰的水泥块，每一寸细节都在记录人的妥协。",
+                    ],
+                ),
+            ]
+            for fmt, sid, title, lines in cases:
+                ep_dir = base / "general-science-video/productions" / sid / "01_pilot/v1"
+                (ep_dir / "src").mkdir(parents=True)
+                (ep_dir / "preproduction").mkdir(parents=True)
+                (ep_dir / "assets").mkdir(parents=True)
+                rig = _make_minimal_rig_json()
+                rig["actorId"] = "demo_field_host"
+                rig["imageId"] = "field_host_papercut_fullbody_v1"
+                (ep_dir / "src/anthropologist-rig.json").write_text(json.dumps(rig), encoding="utf-8")
+                (ep_dir / "src/main.ts").write_text('import { shots } from "./episodeshots"; console.log(shots.length);\n', encoding="utf-8")
+                (ep_dir / "project.json").write_text(
+                    json.dumps({"schema": "paper_project/v1", "series_id": sid, "episode_id": "01_pilot", "title": title, "format_mode": fmt, "style_id": "papercut_theatre"}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                (ep_dir / "asset_manifest.json").write_text(
+                    json.dumps({"schema": "medical_animation_assets/v1", "assets": [], "shots": []}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                (ep_dir / "brand.json").write_text(json.dumps({"text": "田野说书人", "ink": "#213f4b", "accent": "#b55243", "paper": "#f5eddc"}, ensure_ascii=False), encoding="utf-8")
+                (ep_dir / "index.html").write_text("<!doctype html><script src='dist/film.js'></script>", encoding="utf-8")
+                shots, cues, beats = [], [], []
+                cur = 0.0
+                for i, text in enumerate(lines, start=1):
+                    dur = 6.2
+                    shots.append({"id": f"S{i:02d}", "title": text[:16], "start": round(cur, 3), "end": round(cur + dur, 3), "events": {}})
+                    cue_obj = {"start": round(cur + 0.1, 3), "end": round(cur + dur - 0.2, 3), "text": text}
+                    beat_obj = {"id": f"B{i:02d}", "title": text[:16], "text": text, "tts_text": text}
+                    if fmt == "solo_polyglot_storyteller" and i == 2:
+                        cue_obj["subtext"] = "salarium"
+                        beat_obj["subtext"] = "salarium"
+                        beat_obj["segments"] = [
+                            {"lang": "zh", "text": "罗马运盐津贴拉丁语叫"},
+                            {"lang": "la", "text": "salarium", "subtext": "salarium", "gloss_zh": "盐钱"},
+                        ]
+                    cues.append(cue_obj)
+                    beats.append(beat_obj)
+                    cur += dur
+                (ep_dir / "score.json").write_text(json.dumps({"fps": 24, "duration": round(cur, 3), "style": {"styleId": "papercut_theatre", "renderer": "canvas2d"}, "shots": shots, "cues": cues, "sounds": []}, ensure_ascii=False), encoding="utf-8")
+                (ep_dir / "preproduction/narration.json").write_text(json.dumps({"schema": "general_science_narration_script/v1", "series_id": sid, "episode_id": "01_pilot", "title": title, "language": "zh", "format_mode": fmt, "references": ["[1] Historical Archive Record"], "beats": beats}, ensure_ascii=False), encoding="utf-8")
+
+                with (
+                    patch.object(autocast_v2_rebuilder, "audit_episode_fitness", fake_fitness),
+                    patch.object(autocast_v2_rebuilder, "get_opl_catalog_doc", return_value={"version": "1.4.0", "assets": []}),
+                    patch.object(autocast_v2_rebuilder, "get_opl_morph_pairs", return_value=[]),
+                    patch.object(autocast_v2_rebuilder, "get_opl_assets_catalog", return_value=[]),
+                    patch.object(autocast_v2_rebuilder, "get_opl_asset_meta", return_value={}),
+                ):
+                    res = autocast_v2_rebuilder.rebuild_episode_v2(ep_dir, compile_bundle=False)
+
+                self.assertTrue(res["ok"], f"{fmt} failed")
+                self.assertFalse(res["is_medical"])
+                ts_src = (ep_dir / "src/episodeshots.ts").read_text(encoding="utf-8")
+                for bad_arch in med_archetypes:
+                    self.assertNotIn(bad_arch, ts_src, f"{fmt} leaked {bad_arch}")
+                self.assertNotIn("现场困境", ts_src, f"{fmt} still uses hardcoded comic title")
+                gap_doc = json.loads((ep_dir / "qa/asset_fitness_gap.json").read_text(encoding="utf-8"))
+                self.assertEqual(gap_doc["asset_policy"], "narrative_strict_quarantine")
+                val_rep = validate_paper_theatre_storyboard.validate(ep_dir / "preproduction/storyboard.json")
+                self.assertEqual(val_rep["status"], "passed", val_rep)
+                gate_rep = anti_ppt_gate.audit_project_anti_ppt(ep_dir)
+                self.assertTrue(gate_rep["ok"], gate_rep["violations"])
+                if fmt == "solo_polyglot_storyteller":
+                    sc_after = json.loads((ep_dir / "score.json").read_text(encoding="utf-8"))
+                    self.assertTrue(
+                        any("salarium" in str(q.get("subtext") or "") or "salarium" in str(q.get("text") or "") for q in sc_after["cues"]),
+                        sc_after["cues"],
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

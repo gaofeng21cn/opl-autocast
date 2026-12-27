@@ -58,6 +58,16 @@ export type PuppetFarGesture =
   | "present_both"
   | "counter_balance";
 
+export type PuppetExpressionOverlaySpec = {
+  /** Logical head-local coordinates relative to head part top-left (or normalized 0..1 when <= 1.5) */
+  anchorX?: number;
+  eyeY?: number;
+  browY?: number;
+  eyeSpan?: number;
+  browWidth?: number;
+  skinColor?: string;
+};
+
 export type PuppetMouthOverlaySpec = {
   /** Logical head-local coordinates relative to head part top-left (or normalized 0..1 when <= 1.5) */
   anchorX: number;
@@ -108,6 +118,7 @@ export type PuppetRigSpec = {
     midOpen: string;
   };
   mouthOverlay?: PuppetMouthOverlaySpec;
+  expressionOverlay?: PuppetExpressionOverlaySpec;
   forearmNearVariants: {
     rest: string;
     open_palm?: string;
@@ -849,17 +860,46 @@ function drawMoodExpressionOverlay(
   headScale: number,
 ) {
   if (!headPartRect || !DRAMATIC_OVERLAY_MOODS.includes(mood)) return;
-  const spec = resolveMouthOverlay(rig, headPartRect);
-  const eyeY = spec.anchorY - headPartRect.h * 0.145;
-  const browY = eyeY - headPartRect.h * 0.068;
-  const eyeSpan = headPartRect.w * 0.115;
-  const browW = headPartRect.w * 0.088;
+  const expr = rig.expressionOverlay;
+  let anchorX: number;
+  let eyeY: number;
+  let browY: number;
+  let eyeSpan: number;
+  let browW: number;
+  let skinColor: string;
+  if (expr) {
+    const toLocalX = (v: number | undefined, fallbackNorm: number) => {
+      const n = v !== undefined ? (v <= 1.5 ? v : v / headPartRect.w) : fallbackNorm;
+      return (n - headPartRect.pivotX) * headPartRect.w;
+    };
+    const toLocalY = (v: number | undefined, fallbackNorm: number) => {
+      const n = v !== undefined ? (v <= 1.5 ? v : v / headPartRect.h) : fallbackNorm;
+      return (n - headPartRect.pivotY) * headPartRect.h;
+    };
+    const toSpan = (v: number | undefined, fallbackPx: number) =>
+      v !== undefined ? (v <= 1.5 ? v * headPartRect.w : v) : fallbackPx;
+    const baseSpec = resolveMouthOverlay(rig, headPartRect);
+    anchorX = expr.anchorX !== undefined ? toLocalX(expr.anchorX, 0.5) : baseSpec.anchorX;
+    eyeY = expr.eyeY !== undefined ? toLocalY(expr.eyeY, 0.56) : baseSpec.anchorY - headPartRect.h * 0.145;
+    browY = expr.browY !== undefined ? toLocalY(expr.browY, 0.48) : eyeY - headPartRect.h * 0.068;
+    eyeSpan = toSpan(expr.eyeSpan, headPartRect.w * 0.115);
+    browW = toSpan(expr.browWidth, headPartRect.w * 0.088);
+    skinColor = expr.skinColor ?? baseSpec.skinColor;
+  } else {
+    const spec = resolveMouthOverlay(rig, headPartRect);
+    anchorX = spec.anchorX;
+    eyeY = spec.anchorY - headPartRect.h * 0.145;
+    browY = eyeY - headPartRect.h * 0.068;
+    eyeSpan = headPartRect.w * 0.115;
+    browW = headPartRect.w * 0.088;
+    skinColor = spec.skinColor;
+  }
   const ink = "#3a251a";
   const g = stage.g;
 
   g.save();
   if (headScale !== 1) g.scale(headScale, headScale);
-  g.translate(spec.anchorX, 0);
+  g.translate(anchorX, 0);
   g.shadowColor = "transparent";
   g.lineCap = "round";
   g.lineJoin = "round";
@@ -897,7 +937,7 @@ function drawMoodExpressionOverlay(
     }
   } else if (mood === "deadpan") {
     // Heavy flat deadpan half-lid cardstock bars + level brows (classic dry stand-up eye roll)
-    g.fillStyle = spec.skinColor;
+    g.fillStyle = skinColor;
     g.beginPath();
     g.rect(-eyeSpan - browW * 0.65, eyeY - 13, browW * 1.3, 13);
     g.rect(eyeSpan - browW * 0.65, eyeY - 13, browW * 1.3, 13);

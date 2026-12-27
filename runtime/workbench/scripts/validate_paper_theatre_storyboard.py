@@ -34,7 +34,14 @@ REQUIRED_V3_SHOT = ["shot_id", "silent_read"]
 ALLOWED_CHROME_PRESETS = {"papercut_walnut", "editorial_clean", "clinical_minimal", "none", "legacy_inset"}
 ALLOWED_CHROME_MODES = {"external", "legacy_inset", "none"}
 ALLOWED_TRANSITION_TYPES = {"cut", "fade", "wipeleft", "slideleft", "smoothleft"}
-NARRATIVE_FORMAT_MODES = frozenset({"solo_storyteller", "cantonese_storyteller", "solo_standup", "solo_standup_social"})
+NARRATIVE_FORMAT_MODES = frozenset({
+    "solo_storyteller",
+    "cantonese_storyteller",
+    "solo_polyglot_storyteller",
+    "solo_fieldwork_flaneur",
+    "solo_standup",
+    "solo_standup_social",
+})
 CONTINUOUS_NARRATIVE_MECHANISMS = frozenset({"drawStoryPuppetTheatreStage", "drawComicPanelStrip"})
 
 REQUIRED_V2_ROOT = ["schema", "episode_id", "title", "shots"]
