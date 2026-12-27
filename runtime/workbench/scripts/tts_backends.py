@@ -79,6 +79,22 @@ def _is_cantonese(lang: str | None) -> bool:
     return raw == "zh-yue" or prim in ("yue", "cantonese")
 
 
+def normalize_breeze_device(device: str | None, torch_mod: Any) -> str:
+    """Normalize CLI/config device aliases so `torch.cuda.set_device(...)` receives indexed `cuda:N`."""
+    raw = str(device or "").strip().lower()
+    local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")) or "0")
+    if raw in ("", "auto"):
+        if torch_mod is not None and torch_mod.cuda.is_available():
+            return f"cuda:{local_rank}"
+        mps_mod = getattr(getattr(torch_mod, "backends", None), "mps", None)
+        if mps_mod is not None and mps_mod.is_available():
+            return "mps"
+        return "cpu"
+    if raw == "cuda":
+        return f"cuda:{local_rank}"
+    return raw
+
+
 def upsample_24k_to_48k(audio: Any, src_sr: int = MODEL_SAMPLE_RATE, dst_sr: int = OUTPUT_SAMPLE_RATE) -> Any:
     """Polyphase resample Breeze 24 kHz mono float32 audio up to 48 kHz studio PCM."""
     if np is None:
@@ -234,7 +250,6 @@ class BreezeTTS2Backend:
         from breeze_infer import templates as b_templates
         from breeze_infer.runtime import (
             load_runtime,
-            resolve_device,
             set_all_seeds,
             update_generation_config_for_breeze,
         )
@@ -246,7 +261,7 @@ class BreezeTTS2Backend:
         self._update_gen_cfg = update_generation_config_for_breeze
         self._logits_proc = LogitsProcessorList([GeneratedTokenRepetitionPenaltyLogitsProcessor(1.1)])
 
-        eff_dev = resolve_device(device if device else None)
+        eff_dev = normalize_breeze_device(device, torch)
         self.device = eff_dev
         self.tokenizer, self.model, self.audio_tokenizer = load_runtime(
             self.model_root,

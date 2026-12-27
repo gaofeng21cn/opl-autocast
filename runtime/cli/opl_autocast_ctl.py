@@ -644,6 +644,8 @@ def main() -> int:
     p_cc.add_argument("--number", type=int, default=1)
     p_cc.add_argument("--xhs-title", required=True)
     p_cc.add_argument("--full-title", default="")
+    p_cc.add_argument("--cutout", action="append", default=None)
+    p_cc.add_argument("--allow-missing-cutouts", action="store_true")
     p_cc.add_argument("--output", type=Path, required=True)
     p_cc.add_argument("--domain-pack", default="")
     p_cc.set_defaults(func=cmd_compose_cover)
@@ -720,6 +722,8 @@ def cmd_compose_cover(args: argparse.Namespace) -> int:
         full_title=args.full_title or args.xhs_title,
         out_jpg=args.output.resolve(),
         domain_pack=args.domain_pack.strip() or None,
+        cutout_paths=args.cutout or None,
+        allow_missing_cutouts=bool(args.allow_missing_cutouts),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0

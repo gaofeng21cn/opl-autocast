@@ -121,6 +121,23 @@ class TestBreezeTtsBackend(unittest.TestCase):
         self.assertFalse((SCRIPTS_DIR / "voxcpm_daemon.py").exists())
         self.assertFalse((SCRIPTS_DIR.parent / "backends/voxcpm").exists())
 
+    def test_normalize_breeze_device(self) -> None:
+        from types import SimpleNamespace
+
+        fake_cuda = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True),
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+        )
+        fake_mps = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: False),
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+        )
+        self.assertEqual(tb.normalize_breeze_device("cuda", fake_cuda), "cuda:0")
+        self.assertEqual(tb.normalize_breeze_device("auto", fake_cuda), "cuda:0")
+        self.assertEqual(tb.normalize_breeze_device("auto", fake_mps), "mps")
+        self.assertEqual(tb.normalize_breeze_device("cuda:1", fake_cuda), "cuda:1")
+        self.assertEqual(tb.normalize_breeze_device("mps", fake_mps), "mps")
+
 
 if __name__ == "__main__":
     unittest.main()
