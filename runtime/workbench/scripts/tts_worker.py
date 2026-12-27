@@ -457,7 +457,8 @@ def _resolve_beat_request(beat: dict[str, Any], job: dict[str, Any], runtime_roo
         tts_txt = compiled["tts_text"]
 
     ref_wav = _resolve_anchor_file(beat.get("reference") or job.get("reference"), runtime_root)
-    ref_txt = str(beat.get("prompt_text") if beat.get("prompt_text") is not None else (job.get("prompt_text") or "")).strip()
+    beat_ref_txt = str(beat.get("prompt_text") or "").strip()
+    ref_txt = beat_ref_txt or str(job.get("prompt_text") or "").strip()
     mode = str(beat.get("synthesis_mode") or rt.get("synthesis_mode") or "").strip().lower()
     pair = beat.get("two_turn_anchor_pair") or rt.get("two_turn_anchor_pair")
     brand_pair = beat.get("brand_anchor_pair") or rt.get("brand_anchor_pair")

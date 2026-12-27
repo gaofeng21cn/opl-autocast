@@ -658,7 +658,11 @@ def synthesize(
             )
         )
         style_lang = (style_profile.get("language") if style_profile else None) or voice.get("language", "zh")
-        is_breeze_xling = str(rt_profile.get("synthesis_mode") or "").lower() == "cross_lingual_edit"
+        eff_doc_lang_prim = str(settings.get("language", "zh") or "zh").strip().lower().split("-", 1)[0]
+        is_breeze_xling = (
+            str(rt_profile.get("synthesis_mode") or "").lower() == "cross_lingual_edit"
+            or eff_doc_lang_prim == "en"
+        )
         if (
             not explicit_prompt_text
             and not is_breeze_xling
@@ -836,8 +840,10 @@ def synthesize(
                 s_lang_prim = s_lang.lower().split("-")[0]
                 s_spk = str(seg.get("speaker") or b.get("speaker") or "default")
                 s_trk = (s_spk, s_lang_prim)
+                s_is_breeze_en_xling = s_lang_prim == "en"
                 s_clear_mismatched_prompt = (
                     bool(settings.get("prompt_text"))
+                    and not s_is_breeze_en_xling
                     and not prompt_matches_language(
                         settings.get("prompt_text"), s_lang, settings.get("language", "zh")
                     )
@@ -866,6 +872,14 @@ def synthesize(
                         }
                         s_eff_settings["runtime_profile"] = s_eff_rt
                         s_rt_override = s_eff_rt
+                elif s_is_breeze_en_xling and isinstance(s_eff_settings.get("runtime_profile"), dict):
+                    s_eff_rt = {
+                        **s_eff_settings["runtime_profile"],
+                        "pace_guard": False,
+                        "prompt_only_continuation": False,
+                    }
+                    s_eff_settings["runtime_profile"] = s_eff_rt
+                    s_rt_override = s_eff_rt
                 s_brand_rule = (
                     _bpg.match_brand_anchor_rule(
                         s_actual,
@@ -874,7 +888,7 @@ def synthesize(
                         reference_path=s_eff_settings.get("reference") or s_eff_settings.get("prompt_wav_path"),
                         current_prompt_text=s_eff_settings.get("prompt_text"),
                     )
-                    if not s_clear_mismatched_prompt
+                    if not s_clear_mismatched_prompt and not s_is_breeze_en_xling
                     else None
                 )
                 if s_brand_rule is not None:
