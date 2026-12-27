@@ -394,14 +394,34 @@ test("puppetRig expressionOverlay keeps mouthVisemes active while calibrating dr
   );
   const mock = makeMockCtx();
   mod.drawPuppetRig(mock.stage, 0.5, {
-    rig,
+    rig: { ...rig, expressionOverlay: { ...rig.expressionOverlay, maskBrows: true } },
     beats: [{ at: 0, mood: "shock", gesture: "gavel_strike" }],
     x: 300,
     y: 520,
     width: 240,
     spanOrBeat: 6.0,
+    suppressInlineMoodFx: true,
   });
   assert.ok(mock.calls.length > 0);
+  // Ensure drawNarrativePointCard preserves >16-char subnotes without hard slice(0, 16)
+  const tdMod = await bundleKitEntry("src/kit/theatreDirector.ts");
+  if (tdMod) {
+    const cardMock = makeMockCtx();
+    tdMod.drawNarrativePointCard(
+      {
+        stage: cardMock.stage,
+        t: 1.0,
+        globalTime: 1.0,
+        beat: { id: "S01", title: "T", start: 0, end: 8, events: {} },
+        score: { fps: 24, duration: 8, shots: [], cues: [], sounds: [] },
+        performanceStates: [],
+        actingProfiles: {},
+        clean: false,
+      },
+      { headline: "完整标题测试", subnote: "第一回 · 威尼斯泻湖上没有围墙的孤岛" },
+    );
+    assert.ok(cardMock.texts.some((s) => s.includes("威尼斯泻湖上没有围墙的孤岛")), cardMock.texts.join("|"));
+  }
 });
 
 test("storyPuppets and theatreDirector render all 6 humanities archetypes, 8 new props, and 6 new backdrops", async (t) => {
