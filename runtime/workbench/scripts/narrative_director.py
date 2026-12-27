@@ -477,12 +477,15 @@ def load_and_validate_director_plan(
                 shots_by_id[sc_sid]["subshot_total"] = int(sc_sh["subshot_total"])
             continue
         sc_bid = str(sc_sh.get("beat_id") or "").strip()
+        sc_parent = str(sc_sh.get("parent_shot_id") or "").strip()
         extra_sub = {}
         if sc_sh.get("subshot_index") is not None:
             extra_sub["subshot_index"] = int(sc_sh["subshot_index"])
         if sc_sh.get("subshot_total") is not None:
             extra_sub["subshot_total"] = int(sc_sh["subshot_total"])
-        if sc_bid and sc_bid in raw_by_beat:
+        if sc_parent and sc_parent in raw_by_stem:
+            shots_by_id[sc_sid] = {**raw_by_stem[sc_parent], "shot_id": sc_sid, "inherited_from": sc_parent, **extra_sub}
+        elif sc_bid and sc_bid in raw_by_beat:
             shots_by_id[sc_sid] = {**raw_by_beat[sc_bid], "shot_id": sc_sid, "inherited_from": f"beat:{sc_bid}", **extra_sub}
         elif sc_sid in subshot_parent and subshot_parent[sc_sid] in raw_by_stem:
             p_sid = subshot_parent[sc_sid]

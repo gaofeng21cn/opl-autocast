@@ -2639,13 +2639,20 @@ def normalize_visual_shots(score_doc: dict[str, Any], is_pure_en: bool) -> tuple
         cut_points.append(s1)
 
         base_id = str(sh["id"])
+        base_parent = str(sh.get("parent_shot_id") or base_id)
+        base_sub_idx = int(sh.get("subshot_index") or 0)
+        n_parts_out = len(cut_points) - 1
+        eff_sub_tot = max(n_parts_out, int(sh.get("subshot_total") or 1))
         suffixes = ["", "b", "c", "d", "e"]
-        for k in range(len(cut_points) - 1):
+        for k in range(n_parts_out):
             sub_id = f"{base_id}{suffixes[k]}" if k < len(suffixes) else f"{base_id}s{k}"
             sub_sh = dict(sh)
             sub_sh["id"] = sub_id
             sub_sh["start"] = cut_points[k]
             sub_sh["end"] = cut_points[k + 1]
+            sub_sh["parent_shot_id"] = base_parent
+            sub_sh["subshot_index"] = base_sub_idx + k
+            sub_sh["subshot_total"] = max(eff_sub_tot, base_sub_idx + n_parts_out)
             if k > 0:
                 sub_span = cut_points[k + 1] - cut_points[k]
                 sub_sh["events"] = {f"{sub_id.lower()}_reveal": round(min(0.85, sub_span * 0.22), 3)}

@@ -1187,6 +1187,26 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             self.assertEqual(sb_ch.get("format_mode"), "narrative_chapter")
             self.assertEqual(sb_ch.get("director_plan_ref"), "preproduction/narrative_director.json")
 
+    def test_normalize_visual_shots_emits_subshot_indices_and_parent_id(self) -> None:
+        score = {
+            "duration": 23.0,
+            "cues": [
+                {"start": 0.0, "end": 7.5, "text": "第一句"},
+                {"start": 7.5, "end": 15.0, "text": "第二句"},
+                {"start": 15.0, "end": 23.0, "text": "第三句"},
+            ],
+            "shots": [
+                {"id": "S03b", "beat_id": "B03", "start": 0.0, "end": 23.0, "events": {"s03b_reveal": 0.5}},
+            ],
+        }
+        out, changed = autocast_v2_rebuilder.normalize_visual_shots(score, is_pure_en=False)
+        self.assertTrue(changed)
+        shots = out["shots"]
+        self.assertGreaterEqual(len(shots), 2)
+        self.assertEqual([s["subshot_index"] for s in shots], list(range(len(shots))))
+        self.assertTrue(all(s["subshot_total"] == len(shots) for s in shots))
+        self.assertTrue(all(s["parent_shot_id"] == "S03b" for s in shots))
+
 
 if __name__ == "__main__":
     unittest.main()
