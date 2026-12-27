@@ -11,18 +11,21 @@ sharding (RTX 4090 2-shard + RTX 3090 2-shard).
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures as cf
 import fcntl
 import getpass
 import hashlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -40,10 +43,73 @@ GAMING_YIELD_STATE_PATH = Path("/tmp/opl_wsl_gaming_yield.json")
 WAKE_COOLDOWN_STATE_PATH = Path("/tmp/opl_cuda_wake_cooldown.json")
 FAST_LAN_TCP_TIMEOUT_SEC = 0.12
 WAKE_COOLDOWN_SECONDS = 300.0
+DEFAULT_LEASE_TTL_SECONDS = 240
+MAX_SHARED_LEASE_TTL_SECONDS = 240
+DEFAULT_RENEW_INTERVAL_SEC = 60.0
 _FAST_LAN_SCREEN_CACHE: dict[str, tuple[float, bool]] = {}
 _ANCHOR_SYNC_LOCK = threading.Lock()
 _ANCHOR_SYNC_CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
 _POST_KEEPAWAKE_CACHE: dict[str, float] = {}
+_ACTIVE_POOLS_LOCK = threading.Lock()
+_ACTIVE_POOLS: weakref.WeakSet["FleetCudaLeasePool"] = weakref.WeakSet()
+_ATEXIT_REGISTERED = False
+_SIGTERM_HOOK_INSTALLED = False
+_PREV_SIGTERM_HANDLER: Any = None
+
+
+def _effective_lease_ttl(requested_ttl: int, *, shared_node: bool = True) -> int:
+    req = max(60, int(requested_ttl or DEFAULT_LEASE_TTL_SECONDS))
+    if not shared_node:
+        return req
+    raw_cap = os.environ.get("OPL_CUDA_SHARED_LEASE_MAX_TTL_SECONDS", str(MAX_SHARED_LEASE_TTL_SECONDS)).strip()
+    try:
+        cap = max(90, int(raw_cap or MAX_SHARED_LEASE_TTL_SECONDS))
+    except ValueError:
+        cap = MAX_SHARED_LEASE_TTL_SECONDS
+    return min(req, cap)
+
+
+def _effective_keepawake_seconds(requested_ttl: int) -> int:
+    return max(int(requested_ttl or DEFAULT_LEASE_TTL_SECONDS) + 300, 1800)
+
+
+def _release_all_active_pools(*, fast_signal_path: bool = False) -> None:
+    if fast_signal_path:
+        pools = list(_ACTIVE_POOLS)
+    else:
+        with _ACTIVE_POOLS_LOCK:
+            pools = list(_ACTIVE_POOLS)
+    for pool in pools:
+        try:
+            pool.close(fast_signal_path=fast_signal_path)
+        except Exception:
+            pass
+
+
+def _handle_sigterm(signum: int, frame: Any) -> None:
+    try:
+        _release_all_active_pools(fast_signal_path=True)
+    except Exception:
+        pass
+    prev = _PREV_SIGTERM_HANDLER
+    if callable(prev) and prev is not _handle_sigterm:
+        prev(signum, frame)
+        return
+    if prev == signal.SIG_IGN:
+        return
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _install_process_release_hooks() -> None:
+    global _ATEXIT_REGISTERED, _SIGTERM_HOOK_INSTALLED, _PREV_SIGTERM_HANDLER
+    if not _ATEXIT_REGISTERED:
+        atexit.register(_release_all_active_pools)
+        _ATEXIT_REGISTERED = True
+    if not _SIGTERM_HOOK_INSTALLED and threading.current_thread() is threading.main_thread():
+        _PREV_SIGTERM_HANDLER = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        _SIGTERM_HOOK_INSTALLED = True
 
 
 
@@ -907,14 +973,25 @@ class LeasedCudaNode:
 class FleetCudaLeasePool:
     """Context-managed multi-node OPL Fleet Lease v3 (`gpu-exclusive`) pool with background renewal."""
 
-    def __init__(self, nodes: list[LeasedCudaNode], renew_interval_sec: float = 120.0) -> None:
+    def __init__(self, nodes: list[LeasedCudaNode], renew_interval_sec: float | None = None) -> None:
         self.nodes = nodes
-        self._renew_interval_sec = renew_interval_sec
+        if renew_interval_sec is not None:
+            self._renew_interval_sec = float(renew_interval_sec)
+        else:
+            leased_ttls = [int(n.ttl_seconds or DEFAULT_LEASE_TTL_SECONDS) for n in nodes if not n.local_coexec_only]
+            min_ttl = min(leased_ttls) if leased_ttls else DEFAULT_LEASE_TTL_SECONDS
+            self._renew_interval_sec = min(DEFAULT_RENEW_INTERVAL_SEC, max(15.0, float(min_ttl) / 4.0))
         self._stop_event = threading.Event()
         self._renew_thread: threading.Thread | None = None
+        self._closed = False
+        self._close_lock = threading.Lock()
+        if self.nodes:
+            with _ACTIVE_POOLS_LOCK:
+                _ACTIVE_POOLS.add(self)
+            _install_process_release_hooks()
 
     def __enter__(self) -> "FleetCudaLeasePool":
-        if self.nodes:
+        if self.nodes and not self._closed and (self._renew_thread is None or not self._renew_thread.is_alive()):
             self._renew_thread = threading.Thread(
                 target=self._renew_loop,
                 name="opl-fleet-cuda-lease-renew",
@@ -959,11 +1036,57 @@ class FleetCudaLeasePool:
                         if isinstance(next_nonce, str) and next_nonce:
                             node.nonce = next_nonce
 
-    def close(self) -> None:
+    def close(self, *, fast_signal_path: bool = False) -> None:
+        if fast_signal_path:
+            if self._closed:
+                return
+            self._closed = True
+            self._stop_event.set()
+            nodes_to_release = list(self.nodes)
+            self.nodes.clear()
+            _ACTIVE_POOLS.discard(self)
+            for node in nodes_to_release:
+                if not node.local_coexec_only:
+                    try:
+                        _run_fleet_json(
+                            [
+                                "lease",
+                                "release",
+                                node.node_id,
+                                "--lease-id",
+                                node.lease_id,
+                                "--generation",
+                                str(node.generation),
+                                "--nonce",
+                                node.nonce,
+                                "--owner-task",
+                                node.owner_task,
+                            ],
+                            timeout=4,
+                        )
+                    except Exception:
+                        pass
+                if node.local_lock_fh is not None:
+                    try:
+                        node.local_lock_fh.close()
+                    except Exception:
+                        pass
+                    node.local_lock_fh = None
+                node.keepawake_pid = None
+            return
+
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            nodes_to_release = list(self.nodes)
+            self.nodes.clear()
+        with _ACTIVE_POOLS_LOCK:
+            _ACTIVE_POOLS.discard(self)
         self._stop_event.set()
         if self._renew_thread and self._renew_thread.is_alive():
             self._renew_thread.join(timeout=3.0)
-        for node in list(self.nodes):
+        for node in nodes_to_release:
             with node._lock:
                 if not node.local_coexec_only:
                     _run_fleet_json(
@@ -999,7 +1122,6 @@ class FleetCudaLeasePool:
                         _POST_KEEPAWAKE_CACHE[node.ssh_alias] = now_ka
                         _start_lease_keepawake(node.ssh_alias, 900)
                 node.keepawake_pid = None
-        self.nodes.clear()
 
 
 def _discover_cuda_candidates(nodes_meta: dict[str, Any], allow_wake: bool) -> tuple[list[dict[str, Any]], str]:
@@ -1081,7 +1203,7 @@ def acquire_cuda_pool(
     required_sub_engines: dict[str, str] | None = None,
     max_nodes: int = 2,
     priority: int = 450,
-    ttl_seconds: int = 3600,
+    ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
     allow_wake: bool = True,
     wait_if_busy: bool = True,
     poll_seconds: float = 12.0,
@@ -1090,6 +1212,8 @@ def acquire_cuda_pool(
 ) -> FleetCudaLeasePool:
     """Discover, safety-gate, wake if needed, and acquire up to `max_nodes` CUDA (+ optional MPS spillover) leases."""
     anchors = local_anchor_wavs or {}
+    eff_shared_ttl = _effective_lease_ttl(ttl_seconds, shared_node=True)
+    keepawake_sec = _effective_keepawake_seconds(ttl_seconds)
     while True:
         nodes_meta, routes_map = _load_fleet_registry_and_routes()
         candidates, sel_err = _discover_cuda_candidates(nodes_meta, allow_wake)
@@ -1264,7 +1388,7 @@ def acquire_cuda_pool(
                                     "--priority",
                                     str(priority),
                                     "--ttl-seconds",
-                                    str(ttl_seconds),
+                                    str(eff_shared_ttl),
                                     "--slots",
                                     "1",
                                     "--shared-node",
@@ -1346,7 +1470,7 @@ def acquire_cuda_pool(
                                 generation=lease_gen_eff,
                                 nonce=lease_nonce_eff,
                                 owner_task=owner_task,
-                                ttl_seconds=ttl_seconds,
+                                ttl_seconds=eff_shared_ttl,
                                 woken=False,
                                 max_shards=1,
                                 weight=eff_weight,
@@ -1381,7 +1505,7 @@ def acquire_cuda_pool(
                         continue
                     woken = True
                     ssh_alias = resolve_fast_ssh_alias(node_id, route)
-                    early_keepawake_pid = _start_lease_keepawake(ssh_alias, ttl_seconds + 300)
+                    early_keepawake_pid = _start_lease_keepawake(ssh_alias, keepawake_sec)
                 else:
                     ssh_alias = (
                         str(route.get("lan_ssh") or route.get("ssh") or node_id).strip()
@@ -1414,7 +1538,7 @@ def acquire_cuda_pool(
                             continue
                         woken = True
                         ssh_alias = resolve_fast_ssh_alias(node_id, route)
-                        early_keepawake_pid = _start_lease_keepawake(ssh_alias, ttl_seconds + 300)
+                        early_keepawake_pid = _start_lease_keepawake(ssh_alias, keepawake_sec)
 
                 inv = _collect_live_remote_inventory(ssh_alias)
                 if inv is not None:
@@ -1492,7 +1616,7 @@ def acquire_cuda_pool(
                     "--exclusive-tags",
                     "gpu-exclusive",
                     "--ttl-seconds",
-                    str(ttl_seconds),
+                    str(eff_shared_ttl),
                     "--allow-drifted",
                 ]
                 if woken:
@@ -1531,7 +1655,7 @@ def acquire_cuda_pool(
                     gen = 1
 
                 keepawake_pid = early_keepawake_pid or _start_lease_keepawake(
-                    ssh_alias, ttl_seconds + 300
+                    ssh_alias, keepawake_sec
                 )
                 gpu_name = str(gpu_info.get("gpu_name") or "CUDA GPU")
                 vram_total_mib = int(gpu_info.get("vram_total_mib") or 0)
@@ -1554,7 +1678,7 @@ def acquire_cuda_pool(
                     generation=gen,
                     nonce=nonce,
                     owner_task=owner_task,
-                    ttl_seconds=ttl_seconds,
+                    ttl_seconds=eff_shared_ttl,
                     woken=woken,
                     max_shards=d_wmax_slow,
                     weight=1.40 if is_4090 else (1.00 if is_24gb_dual_shard else 0.65),

@@ -605,7 +605,7 @@ def auto_fleet_cuda_proxy_scope(
             local_anchor_wavs=anchors,
             required_sub_engines={"voice_engine": "2.8.0"},
             max_nodes=auto_max_nodes,
-            ttl_seconds=1800,
+            ttl_seconds=_fcp.DEFAULT_LEASE_TTL_SECONDS,
             allow_wake=True,
             wait_if_busy=True,
         )
