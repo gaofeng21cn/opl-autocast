@@ -1041,8 +1041,9 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             self.assertEqual(ddoc["shots_by_id"]["S06"]["panels"][0]["title"], "暗夜登船")
 
             # Rebuild must preserve story_plate assets despite narrative_strict_quarantine & pass all gates
+            has_esbuild = any(p.is_file() for p in autocast_v2_rebuilder.SHARED_ESBUILD_CANDIDATES)
             with patch.object(autocast_v2_rebuilder, "get_opl_assets_catalog", return_value=[]):
-                res = autocast_v2_rebuilder.rebuild_episode_v2(ep_dir, compile_bundle=True)
+                res = autocast_v2_rebuilder.rebuild_episode_v2(ep_dir, compile_bundle=has_esbuild)
             self.assertTrue(res["ok"])
             ts_src = (ep_dir / "src/episodeshots.ts").read_text(encoding="utf-8")
             for sym in (
