@@ -1581,8 +1581,6 @@ def synthesize(
                         / sha256_file(target)
                     )
                     history.mkdir(parents=True, exist_ok=True)
-                    import shutil
-
                     shutil.copy2(target, history / "audio.wav")
                     if target.with_suffix(".json").exists():
                         shutil.copy2(
