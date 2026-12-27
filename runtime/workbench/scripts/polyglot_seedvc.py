@@ -438,10 +438,10 @@ def _run_seed_vc_convert(
     ref_wav: Path,
     out_wav: Path,
     seed: int = 42,
-    diffusion_steps: int = 30,
+    diffusion_steps: int = 25,
     inference_cfg_rate: float = 0.7,
     length_adjust: float = 1.0,
-    prealign_f0: bool = True,
+    prealign_f0: bool = False,
 ) -> dict[str, Any]:
     import librosa
     import numpy as np
@@ -632,10 +632,10 @@ def _run_worker_loop(seed_vc_root: Path, device_arg: str) -> None:
                         ref_wav=ref_wav,
                         out_wav=out_wav,
                         seed=int(req.get("seed", 42)),
-                        diffusion_steps=int(req.get("diffusion_steps", 30)),
+                        diffusion_steps=int(req.get("diffusion_steps", 25)),
                         inference_cfg_rate=float(req.get("inference_cfg_rate", 0.7)),
                         length_adjust=float(req.get("length_adjust", 1.0)),
-                        prealign_f0=bool(req.get("prealign_f0", True)),
+                        prealign_f0=bool(req.get("prealign_f0", False)),
                     )
                     send({
                         "event": "done",
@@ -799,9 +799,9 @@ class PolyglotSeedVCClient:
         out_wav: Path,
         gender: str = "male",
         seed: int = 42,
-        diffusion_steps: int = 30,
+        diffusion_steps: int = 25,
         inference_cfg_rate: float = 0.7,
-        prealign_f0: bool = True,
+        prealign_f0: bool = False,
         force_mms: bool = False,
     ) -> dict[str, Any]:
         req_id = uuid.uuid4().hex[:12]

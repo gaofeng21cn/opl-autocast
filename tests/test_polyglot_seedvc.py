@@ -166,6 +166,16 @@ class TestPolyglotSeedVC(unittest.TestCase):
             resolved = tw.resolve_worker_runtime_root(prod_root / "checkpoints" / "Breeze-TTS-2")
             self.assertEqual(str(resolved), str(prod_root))
 
+    def test_polyglot_defaults_disable_prealign_and_use_25_steps(self) -> None:
+        import inspect
+
+        sig_conv = inspect.signature(psv._run_seed_vc_convert)
+        self.assertFalse(sig_conv.parameters["prealign_f0"].default)
+        self.assertEqual(sig_conv.parameters["diffusion_steps"].default, 25)
+        sig_cli = inspect.signature(psv.PolyglotSeedVCClient.convert_to_wav)
+        self.assertFalse(sig_cli.parameters["prealign_f0"].default)
+        self.assertEqual(sig_cli.parameters["diffusion_steps"].default, 25)
+
 
 if __name__ == "__main__":
     unittest.main()

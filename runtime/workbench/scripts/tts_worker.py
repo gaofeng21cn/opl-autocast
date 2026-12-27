@@ -636,7 +636,13 @@ def synthesize_job_with_backend(
 
             best_tuple = None
             for wav in candidates_by_idx[idx]:
-                trimmed = trim_waveform_breath_edges(wav, sr) if bool(r["rt"].get("trim_preroll_breath", True)) else wav
+                if bool(r["rt"].get("trim_preroll_breath", True)):
+                    if r["synthesis_mode"] == "polyglot_seedvc":
+                        trimmed = trim_waveform_breath_edges(wav, sr, pre_cushion_ms=140, post_cushion_ms=180)
+                    else:
+                        trimmed = trim_waveform_breath_edges(wav, sr)
+                else:
+                    trimmed = wav
                 ac = measure_waveform_acoustics(trimmed, sr, spoken_units=units)
                 pen, reasons = score_f0_guard(
                     ac,
@@ -691,7 +697,13 @@ def synthesize_job_with_backend(
                 units = estimate_spoken_units(r["tts_text"])
                 best_tuple = chosen[o_idx]
                 for wav in rescue_candidates_by_idx[o_idx]:
-                    trimmed = trim_waveform_breath_edges(wav, sr) if bool(r["rt"].get("trim_preroll_breath", True)) else wav
+                    if bool(r["rt"].get("trim_preroll_breath", True)):
+                        if r["synthesis_mode"] == "polyglot_seedvc":
+                            trimmed = trim_waveform_breath_edges(wav, sr, pre_cushion_ms=140, post_cushion_ms=180)
+                        else:
+                            trimmed = trim_waveform_breath_edges(wav, sr)
+                    else:
+                        trimmed = wav
                     ac = measure_waveform_acoustics(trimmed, sr, spoken_units=units)
                     pen, reasons = score_f0_guard(ac, anc_f0, limits, prev_stats=prev_stats, anchor_stats=anc_stats)
                     if pen < best_tuple[0]:
