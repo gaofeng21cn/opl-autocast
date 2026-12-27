@@ -821,6 +821,7 @@ RUNTIME_SYNC_MODULES: tuple[str, ...] = (
     "tts_worker.py",
     "tts_daemon.py",
     "tts_backends.py",
+    "polyglot_seedvc.py",
     "breeze_homophone_compiler.py",
     "brand_rules.py",
     "brand_pronunciation_gate.py",

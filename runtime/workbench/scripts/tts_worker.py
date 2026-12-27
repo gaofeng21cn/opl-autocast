@@ -36,6 +36,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import breeze_homophone_compiler as _bhc  # noqa: E402
+import polyglot_seedvc as _polyglot_seedvc  # noqa: E402
 import tts_backends as _tts_backends  # noqa: E402
 
 _CJK_UNIT_RE = re.compile(r"[\u3400-\u9fff]")
@@ -446,8 +447,14 @@ def _resolve_beat_request(beat: dict[str, Any], job: dict[str, Any], runtime_roo
         rt.update(beat["runtime_profile"])
     lang = str(beat.get("lang") or job.get("language") or "zh").strip().lower()
     raw_txt = str(beat.get("model_text") or beat.get("tts_text") or beat.get("text") or "")
-    compiled = _bhc.compile_for_breeze(raw_txt, lang=lang, use_homophones=True, heal_commas=True)
-    tts_txt = compiled["tts_text"]
+    is_polyglot = _polyglot_seedvc.is_polyglot_seedvc_lang(lang)
+    if is_polyglot:
+        # Preserve native script & punctuation (avoid applying Chinese CJK punctuation rewrites to Japanese Kanji, etc.)
+        tts_txt = _polyglot_seedvc.sanitize_foreign_text(raw_txt)
+        compiled = {"tts_text": tts_txt, "applied_rules": [], "has_brand_dr_mie": False}
+    else:
+        compiled = _bhc.compile_for_breeze(raw_txt, lang=lang, use_homophones=True, heal_commas=True)
+        tts_txt = compiled["tts_text"]
 
     ref_wav = _resolve_anchor_file(beat.get("reference") or job.get("reference"), runtime_root)
     ref_txt = str(beat.get("prompt_text") if beat.get("prompt_text") is not None else (job.get("prompt_text") or "")).strip()
@@ -458,7 +465,12 @@ def _resolve_beat_request(beat: dict[str, Any], job: dict[str, Any], runtime_roo
     cfg = float(beat.get("guidance_scale") or rt.get("guidance_scale") or 1.0)
     preset = str(beat.get("sampling_preset") or rt.get("sampling_preset") or "mid").strip().lower()
 
-    if _bhc.is_cantonese_lang(lang):
+    if is_polyglot:
+        mode = "polyglot_seedvc"
+        cfg = float(beat.get("polyglot_cfg_rate") or 0.7)
+        instruction = ""
+        pair = None
+    elif _bhc.is_cantonese_lang(lang):
         mode = "two_turn"
         cfg = 1.0
         instruction = ""
@@ -506,8 +518,9 @@ def synthesize_job_with_backend(
     job: dict[str, Any],
     *,
     runtime_root: Path | None = None,
+    polyglot_client: Any | None = None,
 ) -> dict[str, Any]:
-    """Synthesize all beats in `job` using Breeze TTS 2 fill-to-batch + Wave-0 Best-of-N + Rescue."""
+    """Synthesize all beats in `job` using Breeze TTS 2 (`zh`/`en`/`yue`) + lazy `PolyglotSeedVC` (30+ langs)."""
     import soundfile as sf
 
     t_start = time.perf_counter()
@@ -521,185 +534,217 @@ def synthesize_job_with_backend(
     sr = int(getattr(backend, "sample_rate", _tts_backends.OUTPUT_SAMPLE_RATE))
 
     resolved = [_resolve_beat_request(b, job, runtime_root) for b in beats]
+    owns_polyglot = False
+    active_polyglot = polyglot_client
+    source_engine_by_idx: dict[int, str] = {}
 
-    # Measure anchor F0 reference once per unique reference WAV
-    anchor_stats_cache: dict[str, dict[str, Any]] = {}
-    for r in resolved:
-        rp = r["ref_audio_path"]
-        if rp and rp not in anchor_stats_cache and Path(rp).is_file():
-            try:
-                ax, asr = sf.read(rp, dtype="float32")
-                anchor_stats_cache[rp] = measure_waveform_acoustics(ax, int(asr))
-            except Exception:
-                anchor_stats_cache[rp] = {}
+    def _get_polyglot_client() -> Any:
+        nonlocal active_polyglot, owns_polyglot
+        if active_polyglot is None:
+            active_polyglot = _polyglot_seedvc.PolyglotSeedVCClient(runtime_root=runtime_root)
+            owns_polyglot = True
+        return active_polyglot
 
-    # Group beats by compatible Breeze synthesis signature so fill-to-batch packs them densely
-    groups: dict[tuple[Any, ...], list[int]] = {}
-    for idx, r in enumerate(resolved):
-        pair_key = tuple((p["wav"], p["text"]) for p in r["two_turn_anchor_pair"]) if r["two_turn_anchor_pair"] else ()
-        gkey = (r["synthesis_mode"], r["preset"], r["guidance_scale"], r["instruction"], r["ref_audio_path"], r["ref_text"], pair_key)
-        groups.setdefault(gkey, []).append(idx)
-
-    # Wave-0 generation: duplicate each item `wave0_n` times inside the SAME batch!
-    candidates_by_idx: dict[int, list[np.ndarray]] = {i: [] for i in range(len(resolved))}
-    for gkey, idxs in groups.items():
-        mode, preset, cfg, ins, ref_w, ref_t, _ = gkey
-        reqs_expanded: list[dict[str, Any]] = []
-        owner_map: list[int] = []
+    def _build_group_reqs(idxs: list[int], n_cand: int, id_prefix: str) -> tuple[list[dict[str, Any]], list[int]]:
+        reqs: list[dict[str, Any]] = []
+        owners: list[int] = []
         for idx in idxs:
             r = resolved[idx]
-            for c_i in range(wave0_n):
-                reqs_expanded.append({
-                    "id": f"b{idx}_c{c_i}",
-                    "lang": r["lang"],
-                    "tts_text": r["tts_text"],
-                    "synthesis_mode": mode,
-                    "ref_audio_path": ref_w,
-                    "ref_text": ref_t,
-                    "two_turn_anchor_pair": r["two_turn_anchor_pair"],
-                    "guidance_scale": cfg,
-                    "instruction": ins,
-                })
-                owner_map.append(idx)
-        wavs = backend.generate_batch_requests(
-            reqs_expanded,
-            preset=preset,
-            seed=seed_base,
-            max_new_tokens=int(rt_global.get("max_new_tokens", 1100)),
-        )
-        for o_idx, wav in zip(owner_map, wavs):
-            candidates_by_idx[o_idx].append(np.asarray(wav, dtype=np.float32).reshape(-1))
-
-    # Sequential 4D/6D scoring across beat order + collect rescue list for beats failing limits
-    spk_by_idx: dict[int, str] = {}
-    prev_idx_by_idx: dict[int, int | None] = {}
-    last_idx_by_spk: dict[str, int] = {}
-    chosen: dict[int, tuple[float, np.ndarray, dict[str, Any], list[str]]] = {}
-    rescue_idxs: list[int] = []
-
-    for idx, r in enumerate(resolved):
-        spk = str(r["beat"].get("speaker") or r["ref_audio_path"] or "default")
-        spk_by_idx[idx] = spk
-        prev_idx = last_idx_by_spk.get(spk)
-        prev_idx_by_idx[idx] = prev_idx
-        prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
-        anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
-        anc_f0 = anc_stats.get("f0_med") if anc_stats else None
-        limits = resolve_f0_guard_limits(anc_f0, r["rt"])
-        units = estimate_spoken_units(r["tts_text"])
-
-        best_tuple = None
-        for wav in candidates_by_idx[idx]:
-            trimmed = trim_waveform_breath_edges(wav, sr) if bool(r["rt"].get("trim_preroll_breath", True)) else wav
-            ac = measure_waveform_acoustics(trimmed, sr, spoken_units=units)
-            pen, reasons = score_f0_guard(
-                ac,
-                anc_f0,
-                limits,
-                prev_stats=prev_stats,
-                anchor_stats=anc_stats,
+            anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or {}
+            gender = _polyglot_seedvc.infer_anchor_gender(
+                r["ref_audio_path"],
+                str(r["beat"].get("speaker") or ""),
+                anc_stats.get("f0_med"),
             )
-            if best_tuple is None or pen < best_tuple[0]:
-                best_tuple = (pen, trimmed, ac, reasons)
-        assert best_tuple is not None
-        chosen[idx] = best_tuple
-        last_idx_by_spk[spk] = idx
-        if best_tuple[0] > 0.0 and int(limits["max_retries"]) > 0:
-            rescue_idxs.append(idx)
+            for c_i in range(n_cand):
+                reqs.append({
+                    "id": f"{id_prefix}{idx}_c{c_i}",
+                    "lang": r["lang"],
+                    "speaker": r["beat"].get("speaker"),
+                    "gender": gender,
+                    "tts_text": r["tts_text"],
+                    "synthesis_mode": r["synthesis_mode"],
+                    "ref_audio_path": r["ref_audio_path"],
+                    "ref_text": r["ref_text"],
+                    "two_turn_anchor_pair": r["two_turn_anchor_pair"],
+                    "guidance_scale": r["guidance_scale"],
+                    "instruction": r["instruction"],
+                })
+                owners.append(idx)
+        return reqs, owners
 
-    # Single targeted Rescue micro-batch (N=2 orthogonal seed) ONLY for failed beats
-    if rescue_idxs:
-        r_groups: dict[tuple[Any, ...], list[int]] = {}
-        for idx in rescue_idxs:
-            r = resolved[idx]
+    try:
+        # Measure anchor F0 reference once per unique reference WAV
+        anchor_stats_cache: dict[str, dict[str, Any]] = {}
+        for r in resolved:
+            rp = r["ref_audio_path"]
+            if rp and rp not in anchor_stats_cache and Path(rp).is_file():
+                try:
+                    ax, asr = sf.read(rp, dtype="float32")
+                    anchor_stats_cache[rp] = measure_waveform_acoustics(ax, int(asr))
+                except Exception:
+                    anchor_stats_cache[rp] = {}
+
+        # Group beats by compatible synthesis signature so fill-to-batch packs them densely
+        groups: dict[tuple[Any, ...], list[int]] = {}
+        for idx, r in enumerate(resolved):
             pair_key = tuple((p["wav"], p["text"]) for p in r["two_turn_anchor_pair"]) if r["two_turn_anchor_pair"] else ()
             gkey = (r["synthesis_mode"], r["preset"], r["guidance_scale"], r["instruction"], r["ref_audio_path"], r["ref_text"], pair_key)
-            r_groups.setdefault(gkey, []).append(idx)
-        rescue_candidates_by_idx: dict[int, list[np.ndarray]] = {}
-        for gkey, idxs in r_groups.items():
-            mode, preset, cfg, ins, ref_w, ref_t, _ = gkey
-            r_reqs: list[dict[str, Any]] = []
-            r_owners: list[int] = []
-            for idx in idxs:
-                for c_i in range(2):
-                    r_reqs.append({
-                        "id": f"res{idx}_c{c_i}",
-                        "lang": resolved[idx]["lang"],
-                        "tts_text": resolved[idx]["tts_text"],
-                        "synthesis_mode": mode,
-                        "ref_audio_path": ref_w,
-                        "ref_text": ref_t,
-                        "two_turn_anchor_pair": resolved[idx]["two_turn_anchor_pair"],
-                        "guidance_scale": cfg,
-                        "instruction": ins,
-                    })
-                    r_owners.append(idx)
-            r_wavs = backend.generate_batch_requests(
-                r_reqs,
-                preset=preset,
-                seed=seed_base + 10007,
-                max_new_tokens=int(rt_global.get("max_new_tokens", 1100)),
-            )
-            for o_idx, wav in zip(r_owners, r_wavs):
-                rescue_candidates_by_idx.setdefault(o_idx, []).append(np.asarray(wav, dtype=np.float32).reshape(-1))
-        for o_idx in sorted(rescue_candidates_by_idx.keys()):
-            r = resolved[o_idx]
-            prev_idx = prev_idx_by_idx.get(o_idx)
+            groups.setdefault(gkey, []).append(idx)
+
+        # Wave-0 generation: duplicate each item `wave0_n` times inside the SAME batch!
+        candidates_by_idx: dict[int, list[np.ndarray]] = {i: [] for i in range(len(resolved))}
+        for gkey, idxs in groups.items():
+            mode, preset, _cfg, _ins, _ref_w, _ref_t, _ = gkey
+            reqs_expanded, owner_map = _build_group_reqs(idxs, wave0_n, "b")
+            if mode == "polyglot_seedvc":
+                wavs, metas = _get_polyglot_client().synthesize_batch(reqs_expanded, seed=seed_base)
+                for o_idx, meta in zip(owner_map, metas):
+                    if isinstance(meta, dict) and meta.get("source_engine"):
+                        source_engine_by_idx[o_idx] = str(meta["source_engine"])
+            else:
+                wavs = backend.generate_batch_requests(
+                    reqs_expanded,
+                    preset=preset,
+                    seed=seed_base,
+                    max_new_tokens=int(rt_global.get("max_new_tokens", 1100)),
+                )
+            for o_idx, wav in zip(owner_map, wavs):
+                candidates_by_idx[o_idx].append(np.asarray(wav, dtype=np.float32).reshape(-1))
+
+        # Sequential 4D/6D scoring across beat order + collect rescue list for beats failing limits
+        spk_by_idx: dict[int, str] = {}
+        prev_idx_by_idx: dict[int, int | None] = {}
+        last_idx_by_spk: dict[str, int] = {}
+        chosen: dict[int, tuple[float, np.ndarray, dict[str, Any], list[str]]] = {}
+        rescue_idxs: list[int] = []
+
+        for idx, r in enumerate(resolved):
+            spk = str(r["beat"].get("speaker") or r["ref_audio_path"] or "default")
+            spk_by_idx[idx] = spk
+            prev_idx = last_idx_by_spk.get(spk)
+            prev_idx_by_idx[idx] = prev_idx
             prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
             anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
             anc_f0 = anc_stats.get("f0_med") if anc_stats else None
             limits = resolve_f0_guard_limits(anc_f0, r["rt"])
+            if r["synthesis_mode"] == "polyglot_seedvc":
+                # Keep full 4D F0/tilt/timbre/clipping/noise guard; disable CJK/Latin `voiced_cps` heuristic on non-Latin scripts
+                limits["pace_guard"] = 0
             units = estimate_spoken_units(r["tts_text"])
-            best_tuple = chosen[o_idx]
-            for wav in rescue_candidates_by_idx[o_idx]:
+
+            best_tuple = None
+            for wav in candidates_by_idx[idx]:
                 trimmed = trim_waveform_breath_edges(wav, sr) if bool(r["rt"].get("trim_preroll_breath", True)) else wav
                 ac = measure_waveform_acoustics(trimmed, sr, spoken_units=units)
-                pen, reasons = score_f0_guard(ac, anc_f0, limits, prev_stats=prev_stats, anchor_stats=anc_stats)
-                if pen < best_tuple[0]:
+                pen, reasons = score_f0_guard(
+                    ac,
+                    anc_f0,
+                    limits,
+                    prev_stats=prev_stats,
+                    anchor_stats=anc_stats,
+                )
+                if best_tuple is None or pen < best_tuple[0]:
                     best_tuple = (pen, trimmed, ac, reasons)
-            chosen[o_idx] = best_tuple
+            assert best_tuple is not None
+            chosen[idx] = best_tuple
+            last_idx_by_spk[spk] = idx
+            if best_tuple[0] > 0.0 and int(limits["max_retries"]) > 0:
+                rescue_idxs.append(idx)
 
-    # Write final 48 kHz PCM_16 WAVs
-    outputs: list[str] = []
-    beat_events: list[dict[str, Any]] = []
-    total_dur_s = 0.0
-    for idx, r in enumerate(resolved):
-        pen, wav, ac, reasons = chosen[idx]
-        out_p = Path(str(r["beat"]["output"]))
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(out_p), np.clip(wav, -1.0, 1.0), sr, subtype="PCM_16")
-        dur_s = float(wav.size) / float(sr)
-        total_dur_s += dur_s
-        outputs.append(str(out_p))
-        beat_events.append({
-            "key": str(r["beat"].get("key") or r["beat"].get("id") or f"b{idx}"),
-            "duration_seconds": round(dur_s, 3),
+        # Single targeted Rescue micro-batch (N=2 orthogonal seed) ONLY for failed beats
+        if rescue_idxs:
+            r_groups: dict[tuple[Any, ...], list[int]] = {}
+            for idx in rescue_idxs:
+                r = resolved[idx]
+                pair_key = tuple((p["wav"], p["text"]) for p in r["two_turn_anchor_pair"]) if r["two_turn_anchor_pair"] else ()
+                gkey = (r["synthesis_mode"], r["preset"], r["guidance_scale"], r["instruction"], r["ref_audio_path"], r["ref_text"], pair_key)
+                r_groups.setdefault(gkey, []).append(idx)
+            rescue_candidates_by_idx: dict[int, list[np.ndarray]] = {}
+            for gkey, idxs in r_groups.items():
+                mode, preset, _cfg, _ins, _ref_w, _ref_t, _ = gkey
+                r_reqs, r_owners = _build_group_reqs(idxs, 2, "res")
+                if mode == "polyglot_seedvc":
+                    r_wavs, r_metas = _get_polyglot_client().synthesize_batch(r_reqs, seed=seed_base + 10007)
+                    for o_idx, meta in zip(r_owners, r_metas):
+                        if isinstance(meta, dict) and meta.get("source_engine"):
+                            source_engine_by_idx[o_idx] = str(meta["source_engine"])
+                else:
+                    r_wavs = backend.generate_batch_requests(
+                        r_reqs,
+                        preset=preset,
+                        seed=seed_base + 10007,
+                        max_new_tokens=int(rt_global.get("max_new_tokens", 1100)),
+                    )
+                for o_idx, wav in zip(r_owners, r_wavs):
+                    rescue_candidates_by_idx.setdefault(o_idx, []).append(np.asarray(wav, dtype=np.float32).reshape(-1))
+            for o_idx in sorted(rescue_candidates_by_idx.keys()):
+                r = resolved[o_idx]
+                prev_idx = prev_idx_by_idx.get(o_idx)
+                prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
+                anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
+                anc_f0 = anc_stats.get("f0_med") if anc_stats else None
+                limits = resolve_f0_guard_limits(anc_f0, r["rt"])
+                if r["synthesis_mode"] == "polyglot_seedvc":
+                    limits["pace_guard"] = 0
+                units = estimate_spoken_units(r["tts_text"])
+                best_tuple = chosen[o_idx]
+                for wav in rescue_candidates_by_idx[o_idx]:
+                    trimmed = trim_waveform_breath_edges(wav, sr) if bool(r["rt"].get("trim_preroll_breath", True)) else wav
+                    ac = measure_waveform_acoustics(trimmed, sr, spoken_units=units)
+                    pen, reasons = score_f0_guard(ac, anc_f0, limits, prev_stats=prev_stats, anchor_stats=anc_stats)
+                    if pen < best_tuple[0]:
+                        best_tuple = (pen, trimmed, ac, reasons)
+                chosen[o_idx] = best_tuple
+
+        # Write final 48 kHz PCM_16 WAVs
+        outputs: list[str] = []
+        beat_events: list[dict[str, Any]] = []
+        total_dur_s = 0.0
+        for idx, r in enumerate(resolved):
+            pen, wav, ac, reasons = chosen[idx]
+            out_p = Path(str(r["beat"]["output"]))
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(out_p), np.clip(wav, -1.0, 1.0), sr, subtype="PCM_16")
+            dur_s = float(wav.size) / float(sr)
+            total_dur_s += dur_s
+            outputs.append(str(out_p))
+            evt: dict[str, Any] = {
+                "key": str(r["beat"].get("key") or r["beat"].get("id") or f"b{idx}"),
+                "lang": r["lang"],
+                "duration_seconds": round(dur_s, 3),
+                "sample_rate": sr,
+                "synthesis_mode": r["synthesis_mode"],
+                "preset": r["preset"],
+                "tts_text": r["tts_text"],
+                "applied_rules": r["applied_rules"],
+                "penalty": pen,
+                "guard_reasons": reasons,
+                "f0_med": ac.get("f0_med"),
+                "intra_f0_span_st": ac.get("intra_f0_span_st"),
+                "voiced_cps": ac.get("voiced_cps"),
+                "output": str(out_p),
+            }
+            if idx in source_engine_by_idx:
+                evt["polyglot_source_engine"] = source_engine_by_idx[idx]
+            beat_events.append(evt)
+
+        wall_s = round(time.perf_counter() - t_start, 3)
+        return {
+            "ok": True,
+            "tts_backend": "breeze_tts_2",
+            "voice_engine": "3.0.0",
             "sample_rate": sr,
-            "synthesis_mode": r["synthesis_mode"],
-            "preset": r["preset"],
-            "tts_text": r["tts_text"],
-            "applied_rules": r["applied_rules"],
-            "penalty": pen,
-            "guard_reasons": reasons,
-            "f0_med": ac.get("f0_med"),
-            "intra_f0_span_st": ac.get("intra_f0_span_st"),
-            "voiced_cps": ac.get("voiced_cps"),
-            "output": str(out_p),
-        })
-
-    wall_s = round(time.perf_counter() - t_start, 3)
-    return {
-        "ok": True,
-        "tts_backend": "breeze_tts_2",
-        "voice_engine": "3.0.0",
-        "sample_rate": sr,
-        "outputs": outputs,
-        "beats": beat_events,
-        "total_audio_seconds": round(total_dur_s, 3),
-        "wall_seconds": wall_s,
-        "rtf": round(wall_s / max(total_dur_s, 1e-6), 4),
-        "rescued_beats": len(rescue_idxs),
-    }
+            "outputs": outputs,
+            "beats": beat_events,
+            "total_audio_seconds": round(total_dur_s, 3),
+            "wall_seconds": wall_s,
+            "rtf": round(wall_s / max(total_dur_s, 1e-6), 4),
+            "rescued_beats": len(rescue_idxs),
+        }
+    finally:
+        if owns_polyglot and active_polyglot is not None:
+            active_polyglot.close()
 
 
 def _run_daemon_worker_loop(model_root: str, device: str, max_batch_size: int) -> None:
@@ -714,11 +759,13 @@ def _run_daemon_worker_loop(model_root: str, device: str, max_batch_size: int) -
         attn_implementation="sdpa",
         max_batch_size=max_batch_size,
     )
+    polyglot_client = _polyglot_seedvc.PolyglotSeedVCClient(runtime_root=runtime_root, device=device)
     send({
         "event": "ready",
         "pid": os.getpid(),
         "tts_backend": "breeze_tts_2",
         "voice_engine": "3.0.0",
+        "polyglot_seedvc_ready": _polyglot_seedvc.is_polyglot_runtime_ready(runtime_root),
         "max_streams": 1,
         "max_batch_size": backend.max_batch_size,
         "sample_rate": backend.sample_rate,
@@ -747,17 +794,24 @@ def _run_daemon_worker_loop(model_root: str, device: str, max_batch_size: int) -
                     "pid": os.getpid(),
                     "tts_backend": "breeze_tts_2",
                     "voice_engine": "3.0.0",
+                    "polyglot_seedvc_ready": _polyglot_seedvc.is_polyglot_runtime_ready(runtime_root),
                     "max_streams": 1,
                     "max_batch_size": backend.max_batch_size,
                 })
                 continue
             if cmd == "clear_cache":
                 backend.clear_cache()
+                polyglot_client.unload()
                 send({"event": "cleared", "req_id": req_id})
                 continue
             if cmd == "synthesize":
                 try:
-                    receipt = synthesize_job_with_backend(backend, req.get("job") or {}, runtime_root=runtime_root)
+                    receipt = synthesize_job_with_backend(
+                        backend,
+                        req.get("job") or {},
+                        runtime_root=runtime_root,
+                        polyglot_client=polyglot_client,
+                    )
                     send({"event": "done", "req_id": req_id, "receipt": receipt})
                 except Exception as exc:
                     import traceback
@@ -769,6 +823,7 @@ def _run_daemon_worker_loop(model_root: str, device: str, max_batch_size: int) -
             else:
                 send({"event": "error", "req_id": req_id, "error": f"unknown_cmd: {cmd}"})
     finally:
+        polyglot_client.close()
         backend.close()
 
 

@@ -14,6 +14,7 @@ from media_backend import expand
 from audio_baseline import is_audio_container, level_beat, normalize
 from narration_splice import join
 import one_take_continuity as _otc
+import polyglot_seedvc as _polyglot_seedvc
 from narration_text_guard import validate_narration_beats
 
 
@@ -897,6 +898,8 @@ def synthesize(
                     "settings": s_eff_settings,
                     "voice_engine_series": "3.0",
                 }
+                if _polyglot_seedvc.is_polyglot_seedvc_lang(s_lang):
+                    s_cache_in["polyglot_backend"] = "seedvc_v1"
                 if (
                     s_brand_rule is not None
                     and not (isinstance(s_eff_settings.get("runtime_profile"), dict) and s_eff_settings["runtime_profile"].get("two_turn_anchor_pair"))
@@ -1046,6 +1049,8 @@ def synthesize(
             "settings": eff_settings,
             "voice_engine_series": "3.0",
         }
+        if _polyglot_seedvc.is_polyglot_seedvc_lang(b_lang):
+            cache_input["polyglot_backend"] = "seedvc_v1"
         if (
             b_brand_rule is not None
             and not (isinstance(eff_settings.get("runtime_profile"), dict) and eff_settings["runtime_profile"].get("two_turn_anchor_pair"))
