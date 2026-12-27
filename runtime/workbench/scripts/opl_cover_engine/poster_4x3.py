@@ -1061,12 +1061,23 @@ def _prepare_headline_and_subtitle(
         sub = raw_full
 
     # If the headline itself is long and contains a colon separator, split cleanly into main + subtitle
-    # instead of slicing mid-phrase (preserves short series prefixes like `差旅脱口秀04：五星酒店曾摆金痰盂`).
+    # instead of slicing mid-phrase. Never promote a bare series-index prefix (e.g. `欧亚神话03`, `差旅脱口秀04`)
+    # into the main headline!
     m_colon = re.search(r"[：:]", hook)
-    if m_colon is not None and len(hook) > 18:
+    if m_colon is not None:
         left = hook[: m_colon.start()].strip(_TRAILING_DANGLING_PUNCT)
         right = hook[m_colon.end() :].strip(_TRAILING_DANGLING_PUNCT)
-        if left and right and len(left) >= 6:
+        is_series_prefix = bool(
+            left
+            and right
+            and len(right) >= 4
+            and re.fullmatch(r"[\u4e00-\u9fffA-Za-z·]{2,10}\s*(?:第?\s*\d{1,3}\s*[集期话]?)", left)
+        )
+        if is_series_prefix:
+            hook = right
+            if not sub or sub == raw_xhs or sub == raw_full:
+                sub = left
+        elif len(hook) > 18 and left and right and len(left) >= 6:
             hook = left
             if not sub or sub == raw_xhs or sub == raw_full:
                 sub = right
