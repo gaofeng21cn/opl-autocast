@@ -65,6 +65,8 @@ export type PuppetExpressionOverlaySpec = {
   browY?: number;
   eyeSpan?: number;
   browWidth?: number;
+  browMaskWidth?: number;
+  browMaskHeight?: number;
   skinColor?: string;
   maskBrows?: boolean;
 };
@@ -868,6 +870,8 @@ function drawMoodExpressionOverlay(
   let browY: number;
   let eyeSpan: number;
   let browW: number;
+  let browMaskW: number;
+  let browMaskH: number;
   let skinColor: string;
   if (expr) {
     const toLocalX = (v: number | undefined, fallbackNorm: number) => {
@@ -886,6 +890,8 @@ function drawMoodExpressionOverlay(
     browY = expr.browY !== undefined ? toLocalY(expr.browY, 0.48) : eyeY - headPartRect.h * 0.068;
     eyeSpan = toSpan(expr.eyeSpan, headPartRect.w * 0.115);
     browW = toSpan(expr.browWidth, headPartRect.w * 0.088);
+    browMaskW = expr.browMaskWidth !== undefined ? toSpan(expr.browMaskWidth, browW * 1.65) : browW * 1.55;
+    browMaskH = expr.browMaskHeight ?? 26;
     skinColor = expr.skinColor ?? baseSpec.skinColor;
   } else {
     const spec = resolveMouthOverlay(rig, headPartRect);
@@ -894,6 +900,8 @@ function drawMoodExpressionOverlay(
     browY = eyeY - headPartRect.h * 0.068;
     eyeSpan = headPartRect.w * 0.115;
     browW = headPartRect.w * 0.088;
+    browMaskW = browW * 1.55;
+    browMaskH = 26;
     skinColor = spec.skinColor;
   }
   const ink = "#3a251a";
@@ -907,8 +915,8 @@ function drawMoodExpressionOverlay(
   g.lineJoin = "round";
 
   if (expr && (expr.maskBrows ?? true)) {
-    const maskW = browW * 1.38;
-    const maskH = 24;
+    const maskW = browMaskW;
+    const maskH = browMaskH;
     g.fillStyle = skinColor;
     for (const bx of [-eyeSpan, eyeSpan]) {
       const mx = bx - maskW * 0.5;

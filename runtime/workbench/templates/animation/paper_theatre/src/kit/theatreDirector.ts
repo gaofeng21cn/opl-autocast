@@ -2743,34 +2743,35 @@ export function drawNarrativePointCard(
 
     if (!c.clean) {
       const topLabel = (opts.subnote ?? "本回看点").trim().slice(0, 28);
-      const topFit = fitCanvasFontSize(g, topLabel, 18, w - 56, { minSize: 12.5, weight: 760 });
+      const topFit = fitCanvasFontSize(g, topLabel, 18, w - 64, { minSize: 12, weight: 760 });
       c.stage.text(topLabel, 0, -h * 0.5 + 33, topFit.size, "#fff4dd", { weight: 760 });
 
       const lines = splitScrollTitleLines(opts.headline.slice(0, 24));
       if (lines.length === 1) {
         const f = fitCanvasFontSize(g, lines[0], 34, w - 68, { minSize: 24, weight: 820 });
-        c.stage.text(lines[0], 0, 2, f.size, "#2a1f16", { weight: 820 });
+        c.stage.text(lines[0], 0, 10, f.size, "#2a1f16", { weight: 820 });
       } else {
         const f0 = fitCanvasFontSize(g, lines[0], 30, w - 64, { minSize: 22, weight: 820 });
         const f1 = fitCanvasFontSize(g, lines[1], 30, w - 64, { minSize: 22, weight: 820 });
         const sz = Math.min(f0.size, f1.size);
-        c.stage.text(lines[0], 0, -18, sz, "#2a1f16", { weight: 820 });
-        c.stage.text(lines[1], 0, 24, sz, "#2a1f16", { weight: 820 });
+        c.stage.text(lines[0], 0, -10, sz, "#2a1f16", { weight: 820 });
+        c.stage.text(lines[1], 0, 32, sz, "#2a1f16", { weight: 820 });
       }
 
       if (opts.stampText) {
         const lbl = opts.stampText.trim().slice(0, 6);
         const sw = Math.max(76, lbl.length * 22 + 24);
         g.save();
-        g.translate(-w * 0.5 + sw * 0.5 + 22, -h * 0.5 + 62);
-        g.rotate(-0.14);
-        roundRectPath(g, -sw * 0.5, -20, sw, 40, 6);
+        // Place seal strictly on the cream card body below the colored header band (y > -h/2 + 50)
+        g.translate(-w * 0.5 + sw * 0.5 + 22, -h * 0.5 + 78);
+        g.rotate(-0.12);
+        roundRectPath(g, -sw * 0.5, -18, sw, 36, 6);
         g.fillStyle = "rgba(196, 63, 49, 0.94)";
         g.fill();
         g.strokeStyle = "#fff1dc";
         g.lineWidth = 2.2;
         g.stroke();
-        c.stage.text(lbl, 0, 2, 20, "#fff7e8", { weight: 820 });
+        c.stage.text(lbl, 0, 1, 19, "#fff7e8", { weight: 820 });
         g.restore();
       }
       c.stage.text("剧场笔记 · 核心悬念", 0, h * 0.5 - 28, 17, "#6b4d34", { weight: 650 });

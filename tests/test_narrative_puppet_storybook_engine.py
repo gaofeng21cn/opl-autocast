@@ -831,6 +831,63 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
                         sc_after["cues"],
                     )
 
+    def test_enrich_bilingual_cue_lang_badges_and_complete_comic_clauses(self) -> None:
+        # 1. Pure SRT-parsed bilingual cues missing langBadge get restored from narration + script fallback
+        cues = [
+            {"start": 0.0, "end": 3.0, "text": "西班牙语盐与薪水同根", "subtext": "Sin sal no hay salario justo en este mercado."},
+            {"start": 3.0, "end": 6.0, "text": "英语靠谱伙伴", "subtext": "A dependable partner is worth his salt."},
+            {"start": 6.0, "end": 9.0, "text": "希腊语问候", "subtext": "Ψωμί και αλάτι στο παζάρι."},
+            {"start": 9.0, "end": 12.0, "text": "俄语面包与盐", "subtext": "Хлеб и соль на рынке."},
+            {"start": 12.0, "end": 15.0, "text": "印地语早市", "subtext": "नमक और रोटी।"},
+            {"start": 15.0, "end": 18.0, "text": "普通中文句子"},
+        ]
+        nar_doc = {
+            "language": "zh",
+            "beats": [
+                {
+                    "id": "B01",
+                    "segments": [
+                        {"lang": "zh", "text": "西班牙语盐与薪水同根"},
+                        {"lang": "es", "text": "Sin sal no hay salario justo en este mercado.", "subtext": "Sin sal no hay salario justo en este mercado."},
+                        {"lang": "el", "text": "Ψωμί και αλάτι στο παζάρι.", "subtext": "Ψωμί και αλάτι στο παζάρι."},
+                    ],
+                }
+            ],
+        }
+        changed = autocast_v2_rebuilder.enrich_bilingual_cue_lang_badges(cues, nar_doc)
+        self.assertTrue(changed)
+        for idx in range(5):
+            self.assertTrue(cues[idx].get("langBadge"), f"cue {idx} missing langBadge: {cues[idx]}")
+            self.assertTrue(cues[idx].get("lang"), f"cue {idx} missing lang: {cues[idx]}")
+        self.assertEqual(cues[0]["lang"], "es")
+        self.assertEqual(cues[1]["lang"], "en")
+        self.assertEqual(cues[2]["lang"], "el")
+        self.assertEqual(cues[3]["lang"], "ru")
+        self.assertEqual(cues[4]["lang"], "hi")
+        self.assertNotIn("langBadge", cues[5])
+
+        # Verify zero missing_cue_lang_badge under chinese_prosody_lexicon audit
+        import chinese_prosody_lexicon as _cpl
+        errs = _cpl.audit_subtitle_typography_v2(nar_doc, cues=cues)
+        self.assertFalse(any(e.get("code") == "missing_cue_lang_badge" for e in errs), errs)
+
+        # 2. Incomplete or overlong comic clause stems must never be emitted with allow_prefix_slice=False
+        for bad_raw in ("发现这根本不是", "自己锁死在旧", "自己锁死在旧规矩里出不去", "这话写得那叫一个", "全写着同一条神圣"):
+            out = autocast_v2_rebuilder._extract_clean_short_phrase(bad_raw, 10, "", min_chars=3, allow_prefix_slice=False)
+            self.assertEqual(out, "", f"incomplete/overlong clause should be skipped: {bad_raw} -> {out}")
+        self.assertEqual(
+            autocast_v2_rebuilder._extract_clean_short_phrase("这话写得那叫一个离谱", 10, "", min_chars=3, allow_prefix_slice=False),
+            "这话写得那叫一个离谱",
+        )
+        self.assertEqual(
+            autocast_v2_rebuilder._extract_clean_short_phrase("求婚钻戒预算", 10, "", min_chars=3, allow_prefix_slice=False),
+            "求婚钻戒预算",
+        )
+        self.assertEqual(
+            autocast_v2_rebuilder._extract_clean_short_phrase("自己锁死在旧规矩里", 10, "", min_chars=3, allow_prefix_slice=False),
+            "自己锁死在旧规矩里",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
