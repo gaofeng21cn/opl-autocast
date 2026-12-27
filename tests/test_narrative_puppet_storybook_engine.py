@@ -1078,6 +1078,115 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             ap_v = anti_ppt_gate.audit_project_anti_ppt(ep_dir)
             self.assertTrue(ap_v["ok"], ap_v)
 
+    def test_native_layer_pair_diff_preserves_multi_subject_and_props(self) -> None:
+        if importlib.util.find_spec("PIL") is None or importlib.util.find_spec("numpy") is None or importlib.util.find_spec("scipy") is None:
+            self.skipTest("PIL/numpy/scipy unavailable in this python")
+        import numpy as np
+        from PIL import Image, ImageDraw
+        import narrative_plate_studio
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rng = np.random.default_rng(7)
+            bg_arr = np.full((360, 640, 3), (45, 72, 92), dtype=np.uint8)
+            bg_noise = np.clip(bg_arr.astype(np.int16) + rng.integers(-3, 4, bg_arr.shape), 0, 255).astype(np.uint8)
+            orig_arr = bg_arr.copy()
+            orig_im = Image.fromarray(orig_arr, mode="RGB")
+            d = ImageDraw.Draw(orig_im)
+            # Two spatially separated removed elements: main character + secondary prop/companion
+            d.rectangle([120, 110, 220, 310], fill=(215, 165, 95))
+            d.rectangle([420, 170, 500, 300], fill=(195, 75, 65))
+            orig_p = base / "scene.png"
+            bg_p = base / "scene_bg_clean.png"
+            orig_im.save(orig_p)
+            Image.fromarray(bg_noise, mode="RGB").save(bg_p)
+
+            out_dir = base / "out"
+            with patch.object(narrative_plate_studio, "_extract_vision_masks", return_value=(None, [])):
+                res = narrative_plate_studio.decompose_parallax_plate(
+                    orig_p, out_dir, "scene", bg_clean_path=bg_p, method="native_layer_pair"
+                )
+            self.assertEqual(res["method"], "native_layer_pair")
+            fg = np.asarray(Image.open(res["fg"]).convert("RGBA"))
+            self.assertGreater(int(fg[210, 170, 3]), 180, "main subject must remain opaque in _fg")
+            self.assertGreater(int(fg[235, 460, 3]), 180, "secondary prop/companion must remain opaque in _fg")
+            self.assertEqual(int(fg[15, 15, 3]), 0, "unchanged top-left background corner must be transparent")
+            self.assertEqual(int(fg[15, 620, 3]), 0, "unchanged top-right background corner must be transparent")
+
+            mid = np.asarray(Image.open(res["mid"]).convert("RGBA"))
+            # At mid-band height inside removed prop box, mid must reflect clean bg color (blue-teal), not red prop
+            mid_r, mid_g, mid_b = int(mid[260, 460, 0]), int(mid[260, 460, 1]), int(mid[260, 460, 2])
+            self.assertLess(mid_r, 85, f"mid layer leaked red foreground pixel: {(mid_r, mid_g, mid_b)}")
+            self.assertGreater(mid_b, mid_r, f"mid layer should match clean bg palette: {(mid_r, mid_g, mid_b)}")
+
+    def test_rebuild_auto_activates_narrative_mode_from_director_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            lines = [
+                "呢期茶楼讲古讲长辈安全用药。",
+                "控释片记住唔好随便掰开食。",
+                "浓茶同柚子都要留意间距。",
+                "有疑问记低带去正规门诊问。",
+            ]
+            # 1) Cantonese Tier 2 style episode: no format_mode in narration.json, language="yue"
+            ep_yue = _seed_narrative_episode(
+                base,
+                format_mode="standard",
+                series_id="cantonese_elder_care_s02",
+                title="长辈安全食药茶楼篇",
+                lines=lines,
+            )
+            nar_p = ep_yue / "preproduction/narration.json"
+            nar_doc = json.loads(nar_p.read_text(encoding="utf-8"))
+            nar_doc.pop("format_mode", None)
+            nar_doc["language"] = "yue"
+            nar_p.write_text(json.dumps(nar_doc, ensure_ascii=False), encoding="utf-8")
+            (ep_yue / "preproduction/narrative_director.json").write_text(
+                json.dumps({
+                    "schema": "opl.narrative_director.v1",
+                    "shots": [
+                        {"shot_id": "S01", "beat_id": "B01", "role": "opener", "heading": "茶楼开讲"},
+                        {"shot_id": "S02", "beat_id": "B02", "role": "puppet_skit", "heading": "控释片勿掰"},
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            has_esbuild = any(p.is_file() for p in autocast_v2_rebuilder.SHARED_ESBUILD_CANDIDATES)
+            with patch.object(autocast_v2_rebuilder, "get_opl_assets_catalog", return_value=[]):
+                res_yue = autocast_v2_rebuilder.rebuild_episode_v2(ep_yue, compile_bundle=has_esbuild)
+            self.assertTrue(res_yue["ok"])
+            sb_yue = json.loads((ep_yue / "preproduction/storyboard.json").read_text(encoding="utf-8"))
+            self.assertEqual(sb_yue.get("format_mode"), "cantonese_storyteller")
+
+            # 2) s107 narrative_chapter mode directly supported in NARRATIVE_STORYTELLER_MODES
+            ep_ch = _seed_narrative_episode(
+                base,
+                format_mode="narrative_chapter",
+                series_id="drmie_everyday_physiology_lab_v3_s107",
+                title="温水浴与入睡节奏",
+                lines=[
+                    "睡前温水泡脚为何更易入睡。",
+                    "核心体温下降会给出睡眠信号。",
+                    "水温适中避免太烫引起清醒。",
+                    "保持规律作息比熬夜补觉管用。",
+                ],
+            )
+            (ep_ch / "preproduction/narrative_director.json").write_text(
+                json.dumps({
+                    "schema": "opl.narrative_director.v1",
+                    "shots": [
+                        {"shot_id": "S01", "beat_id": "B01", "role": "opener", "heading": "温浴与体温"},
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            with patch.object(autocast_v2_rebuilder, "get_opl_assets_catalog", return_value=[]):
+                res_ch = autocast_v2_rebuilder.rebuild_episode_v2(ep_ch, compile_bundle=has_esbuild)
+            self.assertTrue(res_ch["ok"])
+            sb_ch = json.loads((ep_ch / "preproduction/storyboard.json").read_text(encoding="utf-8"))
+            self.assertEqual(sb_ch.get("format_mode"), "narrative_chapter")
+            self.assertEqual(sb_ch.get("director_plan_ref"), "preproduction/narrative_director.json")
+
 
 if __name__ == "__main__":
     unittest.main()

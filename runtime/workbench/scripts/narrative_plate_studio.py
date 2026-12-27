@@ -326,6 +326,53 @@ def _fallback_salience_masks(rgb_arr: np.ndarray) -> tuple[np.ndarray, np.ndarra
     return fg_mask, mid_band
 
 
+def _extract_bg_diff_fg_mask(
+    rgb_arr: np.ndarray,
+    bg_arr: np.ndarray,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Extract foreground alpha from `|orig - bg_clean|` using hysteresis connected components.
+
+    Recovers secondary characters, animals, mic stands, tables, and held props removed in
+    `bg_clean` even when Apple Vision misses or drops them as non-primary instances.
+    """
+    h, w, _ = rgb_arr.shape
+    diff_l2 = np.sqrt(np.mean((rgb_arr.astype(np.float32) - bg_arr.astype(np.float32)) ** 2, axis=2))
+    diff_s = ndi.gaussian_filter(diff_l2, sigma=1.0)
+    bg_noise = float(np.percentile(diff_s, 65))
+    hi_thr = max(22.0, bg_noise * 3.0 + 10.0)
+    lo_thr = max(13.0, bg_noise * 2.1 + 5.5)
+
+    seed = diff_s > hi_thr
+    seed_ratio = float(seed.mean())
+    if seed_ratio < 0.010 or seed_ratio > 0.62:
+        return None, None
+
+    cand = diff_s > lo_thr
+    labeled, num = ndi.label(cand)
+    if num <= 0:
+        return None, None
+
+    min_area = max(60, int(0.00018 * h * w))
+    areas = np.bincount(labeled.ravel(), minlength=num + 1)
+    seed_labels = np.unique(labeled[seed])
+    keep_lut = np.zeros(num + 1, dtype=bool)
+    keep_lut[seed_labels] = True
+    keep_lut &= areas >= min_area
+    keep_lut[0] = False
+    kept_bool = keep_lut[labeled]
+
+    kept_ratio = float(kept_bool.mean())
+    if kept_ratio < 0.015 or kept_ratio > 0.72:
+        return None, None
+
+    diff_bool = ndi.binary_fill_holes(kept_bool)
+    soft = np.clip((diff_s - lo_thr * 0.75) / max(8.0, hi_thr - lo_thr * 0.75), 0.0, 1.0)
+    core = ndi.binary_erosion(diff_bool, iterations=1)
+    support = ndi.binary_dilation(diff_bool, iterations=2)
+    diff_alpha = np.where(core, 1.0, np.where(support, soft, 0.0)).astype(np.float32)
+    return diff_alpha, diff_bool
+
+
 def decompose_parallax_plate(
     input_path: Path,
     out_dir: Path,
@@ -409,18 +456,33 @@ def decompose_parallax_plate(
         bg_im = Image.open(bg_clean_path).convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
         bg_arr = np.asarray(bg_im, dtype=np.uint8)
         used_method = "native_layer_pair"
-        # Tighten foreground alpha slightly and disable bright cream rim so silhouettes blend seamlessly with zero halo
-        fg_tight = ndi.binary_erosion(fg_mask > 0.42, iterations=1).astype(np.float32) * fg_mask
-        fg_im = _apply_papercut_rgba(rgb_arr, fg_tight, rim_highlight=False)
-        if has_distinct_mid_inst:
-            # Erode midground around a 4px dilated foreground mask so zero FG edge pixels leak into mid
-            mid_clean = mid_mask * (~ndi.binary_dilation(fg_mask > 0.35, iterations=4)).astype(np.float32)
-            mid_im = _apply_papercut_rgba(rgb_arr, mid_clean, rim_highlight=False)
-        else:
-            # Slice environment midground band from the CLEAN background plate (zero ghost boat/lantern pixels!)
+        diff_alpha, diff_bool = _extract_bg_diff_fg_mask(rgb_arr, bg_arr)
+        if diff_alpha is not None and diff_bool is not None:
+            if used_vision and all_mask is not None:
+                vision_in_removed = all_mask * ndi.binary_dilation(diff_bool, iterations=6).astype(np.float32)
+                fg_final = np.maximum(diff_alpha, vision_in_removed)
+            else:
+                fg_final = diff_alpha
+            fg_mask = fg_final
+            fg_im = _apply_papercut_rgba(rgb_arr, fg_final, rim_highlight=False)
+            # Slice environment midground band strictly from the CLEAN background plate (zero ghost pixels)
             yy_bg = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
             mid_band = np.broadcast_to(np.clip((yy_bg - 0.42) / 0.14, 0.0, 1.0), (h, w)).copy()
+            mid_mask = mid_band
             mid_im = _apply_papercut_rgba(bg_arr, mid_band, rim_highlight=False)
+        else:
+            # Tighten foreground alpha slightly and disable bright cream rim so silhouettes blend seamlessly with zero halo
+            fg_tight = ndi.binary_erosion(fg_mask > 0.42, iterations=1).astype(np.float32) * fg_mask
+            fg_im = _apply_papercut_rgba(rgb_arr, fg_tight, rim_highlight=False)
+            if has_distinct_mid_inst:
+                # Erode midground around a 4px dilated foreground mask so zero FG edge pixels leak into mid
+                mid_clean = mid_mask * (~ndi.binary_dilation(fg_mask > 0.35, iterations=4)).astype(np.float32)
+                mid_im = _apply_papercut_rgba(rgb_arr, mid_clean, rim_highlight=False)
+            else:
+                # Slice environment midground band from the CLEAN background plate (zero ghost boat/lantern pixels!)
+                yy_bg = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+                mid_band = np.broadcast_to(np.clip((yy_bg - 0.42) / 0.14, 0.0, 1.0), (h, w)).copy()
+                mid_im = _apply_papercut_rgba(bg_arr, mid_band, rim_highlight=False)
     else:
         hole_bool = (fg_mask > 0.30)
         if used_vision and all_mask is not None and float((all_mask > 0.30).mean()) <= 0.65:

@@ -1222,6 +1222,7 @@ NARRATIVE_STORYTELLER_MODES = frozenset({
     "cantonese_storyteller",
     "solo_polyglot_storyteller",
     "solo_fieldwork_flaneur",
+    "narrative_chapter",
 })
 NARRATIVE_STANDUP_MODES = frozenset({"solo_standup", "solo_standup_social"})
 
@@ -4057,6 +4058,22 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
     series_slug = str(proj_doc.get("series_id") or (pdir.parents[1].name if pdir.name == "v1" or pdir.name.startswith("papercut_") else pdir.parent.name))
     ep_title = str(nar_doc.get("title") or proj_doc.get("title") or ep_slug.replace("_", " "))
     format_mode = resolve_format_mode(nar_doc, proj_doc, series_slug)
+    nd_p = pdir / "preproduction/narrative_director.json"
+    if nd_p.is_file() and format_mode not in (NARRATIVE_STORYTELLER_MODES | NARRATIVE_STANDUP_MODES):
+        try:
+            nd_raw = json.loads(nd_p.read_text(encoding="utf-8"))
+        except Exception:
+            nd_raw = {}
+        nd_fmt = str(nd_raw.get("format_mode") or "").strip() if isinstance(nd_raw, dict) else ""
+        if nd_fmt in (NARRATIVE_STORYTELLER_MODES | NARRATIVE_STANDUP_MODES):
+            format_mode = nd_fmt
+        elif (
+            str(nar_doc.get("language") or "").strip().lower() in ("yue", "zh-yue", "cantonese")
+            or "cantonese" in series_slug.lower()
+        ):
+            format_mode = "cantonese_storyteller"
+        else:
+            format_mode = "solo_storyteller"
     is_narrative_mode = format_mode in (NARRATIVE_STORYTELLER_MODES | NARRATIVE_STANDUP_MODES)
 
     raw_refs = nar_doc.get("references") if isinstance(nar_doc.get("references"), list) else []
