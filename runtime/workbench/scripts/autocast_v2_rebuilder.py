@@ -1526,7 +1526,135 @@ def _insert_balanced_zh_break(title: str) -> str:
     return f"{clean[:cut]}\n{clean[cut:]}"
 
 
-_DANGLING_TAIL_CHARS = set("的了把被在将与和而到向从着过给让对过于之也又都就才却但可")
+_DANGLING_TAIL_CHARS = set("的了把被在将与和而到向从着过给让对过于之也又都就才却但可旧新这那此某")
+_INCOMPLETE_COMIC_TAIL_RE = re.compile(
+    r"(?:不是|没有|根本|从来|一个|一条|一种|那叫|依然是|其实就是|原来是|发现|以为|觉得|"
+    r"搞得|锁死在|全写着|神圣|同一条|这根本|还在|正在|已经|几乎|简直|非常|特别|十分|相当|"
+    r"叫做|因为|所以|如果|虽然|但是|然而|不过|其实|可能|或许|应该|必须|居然|竟然|仿佛|似乎|"
+    r"以及|关于|对于|通过|为了|按照|根据|变成|成为|只有|只要|还是|或者|不是靠|靠|把|被|用)$"
+)
+
+
+def _norm_match_key(s: str) -> str:
+    return re.sub(r"[\W_]+", "", (s or "").lower(), flags=re.UNICODE)
+
+
+def _infer_foreign_lang_code(subtext: str) -> str:
+    txt = str(subtext or "").strip()
+    if not txt:
+        return ""
+    if re.search(r"[\u0400-\u04ff]", txt):
+        return "ru"
+    if re.search(r"[\u0370-\u03ff\u1f00-\u1fff]", txt):
+        return "el"
+    if re.search(r"[\u0900-\u097f]", txt):
+        return "hi"
+    if re.search(r"[\u0600-\u06ff]", txt):
+        return "ar"
+    if re.search(r"[\u3040-\u30ff]", txt):
+        return "ja"
+    if re.search(r"[\uac00-\ud7af]", txt):
+        return "ko"
+    if re.search(r"[\u0e00-\u0e7f]", txt):
+        return "th"
+    low = f" {txt.lower()} "
+    if any(ch in txt for ch in ("ñ", "¿", "¡")) or any(w in low for w in (" sin ", " hay ", " en este ", " el ", " la ", " los ", " las ", " mercado", " salario", " pero ", " porque ")):
+        return "es"
+    if any(ch in txt for ch in ("ã", "õ", "ç")) and any(w in low for w in (" não ", " com ", " para ", " dos ", " das ", " uma ")):
+        return "pt"
+    if any(w in low for w in (" le ", " la ", " les ", " des ", " avec ", " dans ", " est ", " une ", " marché", " pour ")):
+        return "fr"
+    if any(ch in txt for ch in ("ß",)) or any(w in low for w in (" und ", " der ", " die ", " das ", " ist ", " nicht ", " mit ")):
+        return "de"
+    if any(w in low for w in (" della ", " degli ", " il ", " che ", " non ", " sono ", " banco", " mercato ")):
+        return "it"
+    if re.search(r"[a-zA-Z]{2,}", txt):
+        return "en"
+    return ""
+
+
+def enrich_bilingual_cue_lang_badges(cues: list[dict[str, Any]], nar_doc: dict[str, Any]) -> bool:
+    """Restore missing `lang` / `langBadge` Micro-Badge v2 metadata on bilingual `subtext` cues.
+
+    First matches against `nar_doc['beats']` (`segments`, `bilingual_cues`, `cues_spec`), then falls
+    back to lightweight script/lexicon detection via `chinese_prosody_lexicon.resolve_language_badge`.
+    """
+    if not cues:
+        return False
+    import chinese_prosody_lexicon as _cpl
+
+    default_lang = str((nar_doc or {}).get("language") or "zh").strip().lower()
+    entries: list[tuple[str, set[str], str, str]] = []
+
+    def _register(unit: dict[str, Any], parent_lang: str) -> None:
+        u_lang = str(unit.get("lang") or parent_lang or "").strip().lower()
+        if not u_lang or u_lang.startswith(("zh", "yue", "cmn")):
+            return
+        badge = str(unit.get("lang_badge") or unit.get("langBadge") or _cpl.resolve_language_badge(u_lang, default_lang) or "").strip()
+        if not badge:
+            return
+        for fld in ("subtext", "text", "tts_text", "caption_text"):
+            raw = str(unit.get(fld) or "").strip()
+            nk = _norm_match_key(raw)
+            if len(nk) >= 3:
+                toks = set(re.findall(r"[a-z\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u0600-\u06ff\u0900-\u097f]{3,}", raw.lower()))
+                entries.append((nk, toks, u_lang, badge))
+
+    for beat in (nar_doc or {}).get("beats") or []:
+        if not isinstance(beat, dict):
+            continue
+        b_lang = str(beat.get("lang") or default_lang).strip().lower()
+        _register(beat, b_lang)
+        for seg in beat.get("segments") or []:
+            if isinstance(seg, dict):
+                _register(seg, b_lang)
+        for bk in ("bilingual_cues", "cues_spec"):
+            for bc in beat.get(bk) or []:
+                if isinstance(bc, dict):
+                    _register(bc, b_lang)
+
+    changed = False
+    for q in cues:
+        if not isinstance(q, dict):
+            continue
+        sub = str(q.get("subtext") or "").strip()
+        if not sub:
+            continue
+        cur_badge = str(q.get("langBadge") or "").strip()
+        cur_lang = str(q.get("lang") or "").strip().lower()
+        if cur_badge and cur_lang:
+            continue
+        sub_nk = _norm_match_key(sub)
+        sub_toks = set(re.findall(r"[a-z\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u0600-\u06ff\u0900-\u097f]{3,}", sub.lower()))
+        best_lang = cur_lang
+        best_badge = cur_badge
+        best_score = 0.0
+        if not best_badge and sub_nk:
+            for e_nk, e_toks, e_lang, e_badge in entries:
+                if e_nk == sub_nk:
+                    best_lang, best_badge, best_score = e_lang, e_badge, 100.0
+                    break
+                if len(e_nk) >= 6 and len(sub_nk) >= 6 and (e_nk in sub_nk or sub_nk in e_nk):
+                    sc = min(len(e_nk), len(sub_nk)) / max(1, max(len(e_nk), len(sub_nk))) + 1.0
+                    if sc > best_score:
+                        best_lang, best_badge, best_score = e_lang, e_badge, sc
+                elif sub_toks and e_toks:
+                    ov = len(sub_toks & e_toks)
+                    if ov >= 2:
+                        sc = ov / max(1, min(len(sub_toks), len(e_toks)))
+                        if sc > best_score:
+                            best_lang, best_badge, best_score = e_lang, e_badge, sc
+        if not best_lang:
+            best_lang = _infer_foreign_lang_code(sub)
+        if not best_badge and best_lang:
+            best_badge = str(_cpl.resolve_language_badge(best_lang, default_lang) or "").strip()
+        if best_lang and q.get("lang") != best_lang:
+            q["lang"] = best_lang
+            changed = True
+        if best_badge and q.get("langBadge") != best_badge:
+            q["langBadge"] = best_badge
+            changed = True
+    return changed
 
 
 def _extract_clean_short_phrase(
@@ -1536,6 +1664,7 @@ def _extract_clean_short_phrase(
     *,
     min_chars: int = 4,
     extra_candidates: list[str] | None = None,
+    allow_prefix_slice: bool = True,
 ) -> str:
     """Extract a complete grammatical short phrase without mid-word slicing or dangling particles."""
     def _clean_text(s: str) -> str:
@@ -1552,7 +1681,11 @@ def _extract_clean_short_phrase(
             trimmed = s
             while len(trimmed) > min_chars and trimmed[-1] in _DANGLING_TAIL_CHARS:
                 trimmed = trimmed[:-1]
+            if _INCOMPLETE_COMIC_TAIL_RE.search(trimmed):
+                return ""
             return trimmed if len(trimmed) >= min_chars else ""
+        if not allow_prefix_slice:
+            return ""
         if jieba is not None:
             toks = [tok for tok in jieba.lcut(s, HMM=False) if tok]
             acc = ""
@@ -1562,6 +1695,8 @@ def _extract_clean_short_phrase(
                 acc += tok
             while len(acc) > 0 and acc[-1] in _DANGLING_TAIL_CHARS:
                 acc = acc[:-1]
+            if _INCOMPLETE_COMIC_TAIL_RE.search(acc):
+                return ""
             return acc if len(acc) >= min_chars else ""
         # Without jieba, do not hard-slice mid-word; return empty to fall through cleanly.
         return ""
@@ -1581,19 +1716,24 @@ def _extract_clean_short_phrase(
                 continue
             clauses.append(sc)
             if min_chars <= len(sc) <= max_chars and not _NARRATIVE_FILLER_TAG_RE.search(sc):
+                if not allow_prefix_slice:
+                    if sc[-1] in _DANGLING_TAIL_CHARS or _INCOMPLETE_COMIC_TAIL_RE.search(sc):
+                        continue
+                    return sc
                 trimmed = sc
                 while len(trimmed) > min_chars and trimmed[-1] in _DANGLING_TAIL_CHARS:
                     trimmed = trimmed[:-1]
-                if min_chars <= len(trimmed) <= max_chars:
+                if min_chars <= len(trimmed) <= max_chars and not _INCOMPLETE_COMIC_TAIL_RE.search(trimmed):
                     return trimmed
 
-    # Second pass: word-boundary prefix on non-filler clauses
-    for sc in clauses:
-        if _NARRATIVE_FILLER_TAG_RE.search(sc):
-            continue
-        fitted = _fit_word_boundary(sc)
-        if fitted:
-            return fitted
+    # Second pass: word-boundary prefix on non-filler clauses (disabled when allow_prefix_slice=False)
+    if allow_prefix_slice:
+        for sc in clauses:
+            if _NARRATIVE_FILLER_TAG_RE.search(sc):
+                continue
+            fitted = _fit_word_boundary(sc)
+            if fitted:
+                return fitted
 
     return fallback
 
@@ -1865,39 +2005,44 @@ def _build_narrative_episode_shots(
             score_changed = True
             c0 = cast[0]
             c1 = cast[1] if len(cast) > 1 else cast[0]
-            # Extract up to 3 distinct short phrases from the current shot's clauses for comic panels
+            # Extract up to 3 complete (never prefix-truncated!) short phrases (3–10 chars) for comic panels
             fallback_p_titles = (
-                ["起笔入局", metric_val[:8] if metric_val else "陡生波澜", "落子破题"]
+                ["起笔入局", metric_val[:10] if metric_val else "局势转折", "真相浮现"]
                 if is_storyteller
-                else ["日常开场", metric_val[:8] if metric_val else "反差翻车", "真相拆解"]
+                else ["日常开场", metric_val[:10] if metric_val else "反差翻车", "真相拆解"]
             )
             clause_cands: list[str] = []
             _lead_particle_re = re.compile(r"^[的了着把被在而却但也又就才让给这那]+(?=.{3,})")
-            for raw_seg in _split_clauses_preserving_quotes(shot_txt, "。！？；：，"):
-                seg_clean = _lead_particle_re.sub("", _extract_clean_short_phrase(raw_seg, 8, "", min_chars=3)).strip()
-                if len(seg_clean) >= 3 and seg_clean not in clause_cands:
-                    clause_cands.append(seg_clean)
+
+            def _collect_complete_comic_clauses(text_src: str) -> None:
+                for raw_seg in _split_clauses_preserving_quotes(text_src, "。！？；：，"):
+                    seg_clean = _lead_particle_re.sub(
+                        "",
+                        _extract_clean_short_phrase(raw_seg, 10, "", min_chars=3, allow_prefix_slice=False),
+                    ).strip()
+                    if (
+                        3 <= len(seg_clean) <= 10
+                        and not _INCOMPLETE_COMIC_TAIL_RE.search(seg_clean)
+                        and seg_clean not in clause_cands
+                    ):
+                        clause_cands.append(seg_clean)
+
+            _collect_complete_comic_clauses(shot_txt)
             if len(clause_cands) < 3:
                 neighbor_txt = "。".join(
                     str(q.get("text") or "")
                     for q in cues
-                    if float(q["end"]) > s0 - 4.5 and float(q["start"]) < s1 + 4.5
+                    if float(q["end"]) > s0 - 6.0 and float(q["start"]) < s1 + 6.0
                 )
-                for raw_seg in _split_clauses_preserving_quotes(neighbor_txt, "。！？；：，"):
-                    seg_clean = _lead_particle_re.sub("", _extract_clean_short_phrase(raw_seg, 8, "", min_chars=3)).strip()
-                    if len(seg_clean) >= 3 and seg_clean not in clause_cands:
-                        clause_cands.append(seg_clean)
-                    if len(clause_cands) >= 3:
-                        break
+                _collect_complete_comic_clauses(neighbor_txt)
             if len(clause_cands) < 3:
-                act_short = _lead_particle_re.sub("", _extract_clean_short_phrase(act["title"], 8, "", min_chars=3)).strip()
-                if len(act_short) >= 3 and act_short not in clause_cands:
-                    clause_cands.append(act_short)
-            if metric_val and metric_val[:8] not in clause_cands:
+                for extra_txt in (heading, act["title"]):
+                    _collect_complete_comic_clauses(extra_txt)
+            if metric_val and len(metric_val) <= 10 and metric_val not in clause_cands:
                 if len(clause_cands) >= 2:
-                    clause_cands[1] = metric_val[:8]
+                    clause_cands[1] = metric_val
                 else:
-                    clause_cands.append(metric_val[:8])
+                    clause_cands.append(metric_val)
             p_titles: list[str] = []
             for pi in range(3):
                 if pi < len(clause_cands) and clause_cands[pi] not in p_titles:
@@ -3622,6 +3767,27 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
                     rdoc = json.loads(rp.read_text(encoding="utf-8"))
                     rdoc["score_sha256"] = sha256_file(score_p)
                     atomic_write_json(rp, rdoc)
+    if enrich_bilingual_cue_lang_badges(cues, nar_doc):
+        score_doc["cues"] = cues
+        atomic_write_json(score_p, score_doc)
+        cap_p = pdir / "captions.json"
+        if cap_p.is_file():
+            try:
+                cap_doc = json.loads(cap_p.read_text(encoding="utf-8"))
+                if isinstance(cap_doc, dict) and "cues" in cap_doc:
+                    cap_doc["cues"] = cues
+                    atomic_write_json(cap_p, cap_doc)
+                elif isinstance(cap_doc, list):
+                    atomic_write_json(cap_p, cues)
+            except Exception:
+                atomic_write_json(cap_p, {"cues": cues})
+        for rec_rel in ("audio/mix-receipt.json", "audio/timing-receipt.json"):
+            rp = pdir / rec_rel
+            if rp.is_file():
+                rdoc = json.loads(rp.read_text(encoding="utf-8"))
+                rdoc["score_sha256"] = sha256_file(score_p)
+                atomic_write_json(rp, rdoc)
+
     if norm_refs and score_doc.get("references") != norm_refs:
         score_doc["references"] = norm_refs
         atomic_write_json(score_p, score_doc)

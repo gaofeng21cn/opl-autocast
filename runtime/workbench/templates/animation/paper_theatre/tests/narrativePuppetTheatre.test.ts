@@ -394,7 +394,7 @@ test("puppetRig expressionOverlay keeps mouthVisemes active while calibrating dr
   );
   const mock = makeMockCtx();
   mod.drawPuppetRig(mock.stage, 0.5, {
-    rig: { ...rig, expressionOverlay: { ...rig.expressionOverlay, maskBrows: true } },
+    rig: { ...rig, expressionOverlay: { ...rig.expressionOverlay, maskBrows: true, browMaskWidth: 96, browMaskHeight: 26 } },
     beats: [{ at: 0, mood: "shock", gesture: "gavel_strike" }],
     x: 300,
     y: 520,
@@ -403,7 +403,7 @@ test("puppetRig expressionOverlay keeps mouthVisemes active while calibrating dr
     suppressInlineMoodFx: true,
   });
   assert.ok(mock.calls.length > 0);
-  // Ensure drawNarrativePointCard preserves >16-char subnotes without hard slice(0, 16)
+  // Ensure drawNarrativePointCard preserves >16-char subnotes and places seal below header band
   const tdMod = await bundleKitEntry("src/kit/theatreDirector.ts");
   if (tdMod) {
     const cardMock = makeMockCtx();
@@ -418,9 +418,10 @@ test("puppetRig expressionOverlay keeps mouthVisemes active while calibrating dr
         actingProfiles: {},
         clean: false,
       },
-      { headline: "完整标题测试", subnote: "第一回 · 威尼斯泻湖上没有围墙的孤岛" },
+      { headline: "完整标题测试", subnote: "第一回 · 威尼斯泻湖上没有围墙的孤岛", stampText: "蹊跷" },
     );
     assert.ok(cardMock.texts.some((s) => s.includes("威尼斯泻湖上没有围墙的孤岛")), cardMock.texts.join("|"));
+    assert.ok(cardMock.texts.includes("蹊跷"));
   }
 });
 
