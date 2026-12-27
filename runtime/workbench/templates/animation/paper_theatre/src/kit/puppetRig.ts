@@ -66,6 +66,7 @@ export type PuppetExpressionOverlaySpec = {
   eyeSpan?: number;
   browWidth?: number;
   skinColor?: string;
+  maskBrows?: boolean;
 };
 
 export type PuppetMouthOverlaySpec = {
@@ -858,6 +859,7 @@ function drawMoodExpressionOverlay(
   headPartRect: PuppetPartRect | undefined,
   mood: PuppetMood,
   headScale: number,
+  suppressInlineFx = false,
 ) {
   if (!headPartRect || !DRAMATIC_OVERLAY_MOODS.includes(mood)) return;
   const expr = rig.expressionOverlay;
@@ -904,8 +906,27 @@ function drawMoodExpressionOverlay(
   g.lineCap = "round";
   g.lineJoin = "round";
 
+  if (expr && (expr.maskBrows ?? true)) {
+    const maskW = browW * 1.38;
+    const maskH = 24;
+    g.fillStyle = skinColor;
+    for (const bx of [-eyeSpan, eyeSpan]) {
+      const mx = bx - maskW * 0.5;
+      const my = browY - maskH * 0.5;
+      const rr = Math.min(7, maskH * 0.5);
+      g.beginPath();
+      g.moveTo(mx + rr, my);
+      g.arcTo(mx + maskW, my, mx + maskW, my + maskH, rr);
+      g.arcTo(mx + maskW, my + maskH, mx, my + maskH, rr);
+      g.arcTo(mx, my + maskH, mx, my, rr);
+      g.arcTo(mx, my, mx + maskW, my, rr);
+      g.closePath();
+      g.fill();
+    }
+  }
+
   if (mood === "shock") {
-    // Raised startled papercut eyebrows + crisp vermilion shock rays beside brow
+    // Raised startled papercut eyebrows + optional vermilion shock rays beside brow
     g.strokeStyle = ink;
     g.lineWidth = Math.max(4.5, headPartRect.w * 0.017);
     g.beginPath();
@@ -917,23 +938,25 @@ function drawMoodExpressionOverlay(
     g.quadraticCurveTo(eyeSpan, browY - 29, eyeSpan + browW * 0.55, browY - 12);
     g.stroke();
 
-    // Cream backing halo ticks tucked cleanly near temple edge
-    const haloX = eyeSpan + browW * 0.52;
-    const haloY = browY - 12;
-    for (let i = 0; i < 3; i++) {
-      const ang = -0.68 + i * 0.4;
-      g.strokeStyle = "#f7ebd1";
-      g.lineWidth = 5.5;
-      g.beginPath();
-      g.moveTo(haloX + Math.cos(ang) * 7, haloY + Math.sin(ang) * 7);
-      g.lineTo(haloX + Math.cos(ang) * 18, haloY + Math.sin(ang) * 18);
-      g.stroke();
-      g.strokeStyle = "#c94635";
-      g.lineWidth = 2.8;
-      g.beginPath();
-      g.moveTo(haloX + Math.cos(ang) * 7, haloY + Math.sin(ang) * 7);
-      g.lineTo(haloX + Math.cos(ang) * 17, haloY + Math.sin(ang) * 17);
-      g.stroke();
+    if (!suppressInlineFx) {
+      // Cream backing halo ticks tucked cleanly near temple edge
+      const haloX = eyeSpan + browW * 0.52;
+      const haloY = browY - 12;
+      for (let i = 0; i < 3; i++) {
+        const ang = -0.68 + i * 0.4;
+        g.strokeStyle = "#f7ebd1";
+        g.lineWidth = 5.5;
+        g.beginPath();
+        g.moveTo(haloX + Math.cos(ang) * 7, haloY + Math.sin(ang) * 7);
+        g.lineTo(haloX + Math.cos(ang) * 18, haloY + Math.sin(ang) * 18);
+        g.stroke();
+        g.strokeStyle = "#c94635";
+        g.lineWidth = 2.8;
+        g.beginPath();
+        g.moveTo(haloX + Math.cos(ang) * 7, haloY + Math.sin(ang) * 7);
+        g.lineTo(haloX + Math.cos(ang) * 17, haloY + Math.sin(ang) * 17);
+        g.stroke();
+      }
     }
   } else if (mood === "deadpan") {
     // Heavy flat deadpan half-lid cardstock bars + level brows (classic dry stand-up eye roll)
@@ -982,27 +1005,29 @@ function drawMoodExpressionOverlay(
     g.lineTo(eyeSpan + browW * 0.55, browY + 5);
     g.stroke();
 
-    const sx = eyeSpan + browW * 0.62;
-    const sy = browY - 4;
-    g.save();
-    g.translate(sx, sy);
-    g.rotate(0.2);
-    g.scale(0.72, 0.72);
-    g.fillStyle = "#f7f3ea";
-    g.beginPath();
-    g.moveTo(0, -16);
-    g.quadraticCurveTo(13, 4, 0, 16);
-    g.quadraticCurveTo(-13, 4, 0, -16);
-    g.closePath();
-    g.fill();
-    g.fillStyle = "#6ca8c7";
-    g.beginPath();
-    g.moveTo(0, -12);
-    g.quadraticCurveTo(9, 4, 0, 12);
-    g.quadraticCurveTo(-9, 4, 0, -12);
-    g.closePath();
-    g.fill();
-    g.restore();
+    if (!suppressInlineFx) {
+      const sx = eyeSpan + browW * 0.62;
+      const sy = browY - 4;
+      g.save();
+      g.translate(sx, sy);
+      g.rotate(0.2);
+      g.scale(0.72, 0.72);
+      g.fillStyle = "#f7f3ea";
+      g.beginPath();
+      g.moveTo(0, -16);
+      g.quadraticCurveTo(13, 4, 0, 16);
+      g.quadraticCurveTo(-13, 4, 0, -16);
+      g.closePath();
+      g.fill();
+      g.fillStyle = "#6ca8c7";
+      g.beginPath();
+      g.moveTo(0, -12);
+      g.quadraticCurveTo(9, 4, 0, 12);
+      g.quadraticCurveTo(-9, 4, 0, -12);
+      g.closePath();
+      g.fill();
+      g.restore();
+    }
   }
 
   g.restore();
@@ -1040,6 +1065,7 @@ export function drawPuppetRig(
     quantizeFps?: number;
     layerShadow?: PuppetLayerShadow;
     actorId?: string;
+    suppressInlineMoodFx?: boolean;
     context?: Partial<ShotContext>;
   },
 ): PuppetSolvedPose & { x: number; y: number } {
@@ -1165,6 +1191,7 @@ export function drawPuppetRig(
         chosenHeadRect,
         solved.expressionOverlayMood,
         j.head.scale ?? 1,
+        Boolean(opts.suppressInlineMoodFx),
       );
     }
     if (solved.drawOverlayViseme && solved.viseme) {

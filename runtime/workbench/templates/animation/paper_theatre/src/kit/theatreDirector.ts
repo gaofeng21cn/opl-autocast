@@ -758,6 +758,7 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
       quantizeFps: 12,
       seed: opts.seed ?? 41,
       layerShadow,
+      suppressInlineMoodFx: Boolean(opts.fxBadge),
       context: c,
     });
 
@@ -1026,6 +1027,7 @@ export function actStagePuppet(c: ShotContext, opts: StagePuppetOptions): void {
     quantizeFps: 12,
     seed: opts.seed ?? 37,
     layerShadow,
+    suppressInlineMoodFx: Boolean(opts.fxBadge),
     context: c,
   });
 
@@ -2740,8 +2742,8 @@ export function drawNarrativePointCard(
     g.stroke();
 
     if (!c.clean) {
-      const topLabel = (opts.subnote ?? "本回看点").trim().slice(0, 16);
-      const topFit = fitCanvasFontSize(g, topLabel, 18, w - 64, { minSize: 14, weight: 760 });
+      const topLabel = (opts.subnote ?? "本回看点").trim().slice(0, 28);
+      const topFit = fitCanvasFontSize(g, topLabel, 18, w - 56, { minSize: 12.5, weight: 760 });
       c.stage.text(topLabel, 0, -h * 0.5 + 33, topFit.size, "#fff4dd", { weight: 760 });
 
       const lines = splitScrollTitleLines(opts.headline.slice(0, 24));

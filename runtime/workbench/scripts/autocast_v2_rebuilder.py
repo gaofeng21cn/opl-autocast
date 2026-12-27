@@ -618,11 +618,33 @@ def curate_and_stage_episode_assets(
             nar_p = project_dir / "preproduction/narration.json"
             eff_nar = json.loads(nar_p.read_text(encoding="utf-8")) if nar_p.is_file() else {"title": project_dir.name, "beats": [{"text": episode_context_text}]}
         plan = audit_episode_fitness.plan_episode_bespoke_assets(get_opl_catalog_doc(), eff_nar)
-        for q_item in plan["fitness_audit"]["qualified_assets"]:
-            qid = str(q_item["asset_id"])
-            if qid not in qualified_opl_ids:
-                qualified_opl_ids.add(qid)
-                ordered_qualified_opl.append(qid)
+        if is_narrative_quarantine:
+            proj_p_nm = project_dir / "project.json"
+            proj_m_nm = json.loads(proj_p_nm.read_text(encoding="utf-8")) if proj_p_nm.is_file() else {}
+            nm_sid = str((eff_nar or {}).get("series_id") or proj_m_nm.get("series_id") or project_dir.parent.name)
+            nm_eid = str((eff_nar or {}).get("episode_id") or proj_m_nm.get("episode_id") or project_dir.name)
+            nm_title = str((eff_nar or {}).get("title") or proj_m_nm.get("title") or "")
+            nm_core_tokens = _tokenize_keywords(f"{nm_title} {nm_sid} {nm_eid}") - _NARRATIVE_QUARANTINE_STOPWORDS
+            for q_item in plan["fitness_audit"]["qualified_assets"]:
+                qid = str(q_item["asset_id"])
+                row_q = get_opl_asset_meta(qid) or {}
+                akind = str(q_item.get("asset_kind") or row_q.get("asset_kind") or "")
+                if akind != "atomic_cutout" or row_q.get("reuse_policy") == "exact_source_episode_only":
+                    continue
+                t_obj = row_q.get("title") or {}
+                t_str = " ".join(str(v) for v in t_obj.values()) if isinstance(t_obj, dict) else str(t_obj)
+                asset_tokens = _tokenize_keywords(f"{qid.replace('_', ' ')} {t_str} {' '.join(str(x) for x in (row_q.get('tags') or []))}") - _NARRATIVE_QUARANTINE_STOPWORDS
+                if len(nm_core_tokens & asset_tokens) >= 2 and qid not in qualified_opl_ids:
+                    qualified_opl_ids.add(qid)
+                    ordered_qualified_opl.append(qid)
+                    if len(ordered_qualified_opl) >= 2:
+                        break
+        else:
+            for q_item in plan["fitness_audit"]["qualified_assets"]:
+                qid = str(q_item["asset_id"])
+                if qid not in qualified_opl_ids:
+                    qualified_opl_ids.add(qid)
+                    ordered_qualified_opl.append(qid)
         # Auto-complete 1:1 morph_pair partners whenever either state qualifies (skip under narrative quarantine)
         if not is_narrative_quarantine:
             for mp in get_opl_morph_pairs():
@@ -689,6 +711,12 @@ def curate_and_stage_episode_assets(
             changed = True
             continue
         if not is_medical and not is_puppet:
+            if is_narrative_quarantine and aid not in qualified_opl_ids:
+                (project_dir / rel_p).unlink(missing_ok=True)
+                (project_dir / "qa/asset-reviews" / f"{aid}.json").unlink(missing_ok=True)
+                pruned_platters.append(aid)
+                changed = True
+                continue
             if force_nonmed_narrative_purge and aid not in qualified_opl_ids:
                 (project_dir / rel_p).unlink(missing_ok=True)
                 (project_dir / "qa/asset-reviews" / f"{aid}.json").unlink(missing_ok=True)
@@ -1146,7 +1174,7 @@ NARRATIVE_STANDUP_MODES = frozenset({"solo_standup", "solo_standup_social"})
 
 _NARRATIVE_FILLER_TAG_RE = re.compile(
     r"(?:我是\s*Dr\.?\s*咩|醒木一拍|各位好|大家好|欢迎回到|欢迎来到|今天咱们聊聊|"
-    r"咱们先把时间拨回|啥也没吃|听着是不是|先问大家|"
+    r"咱们先把时间拨回|啥也没吃|听着是不是|先问大家|剧场实证推演|"
     r"更诡异的线索|先别急着|你是不是|怎么老百姓|有没有在安静|哭着哀求|让我生在|"
     r"且听下回|咱们今天|今天咱们|话说回|纯粹咽了一口|在座各位作为|先问大家一个)"
 )
@@ -1190,6 +1218,14 @@ def _pick_narrative_backdrop_and_cast(
                     {"id": "marketer_m", "archetype": "merchant_trader", "variant": "a", "facing": "left", "mood": "smug", "action": "hold_prop", "prop": "briefcase", "label": "规则制定者"},
                 ],
             )
+        if any(k in text_blob for k in ("玻璃", "白瓷", "瓷器", "窑", "茶树", "纺纱", "橡胶", "丝车", "齿轮", "工坊", "工匠", "配方", "偷师", "水钟", "日晷", "钟表", "下水道", "引水渠", "机械")):
+            return (
+                "artisan_workshop_guild",
+                [
+                    {"id": "artisan_a", "archetype": "craftsman_artisan", "variant": "a", "facing": "right", "mood": "neutral", "action": "work_lever", "prop": "map_scroll", "label": "匠人学徒"},
+                    {"id": "spy_b", "archetype": "traveler_explorer", "variant": "a", "facing": "left", "mood": "smug", "action": "hold_prop", "prop": "spyglass", "label": "跨国探访"},
+                ],
+            )
         if any(k in text_blob for k in ("贵族", "凡尔赛", "宫廷", "香水", "庄园", "隐士", "菠萝", "松糕鞋", "维多利亚", "木乃伊", "晚宴", "叉子", "贵妇", "绅士", "国王", "皇帝")):
             return (
                 "european_palace_court",
@@ -1220,14 +1256,6 @@ def _pick_narrative_backdrop_and_cast(
                 [
                     {"id": "traveler_a", "archetype": "traveler_explorer", "variant": "a", "facing": "right", "mood": "shocked", "action": "hold_prop", "prop": "suitcase", "label": "远行旅人"},
                     {"id": "clerk_b", "archetype": "customs_clerk", "variant": "a", "facing": "left", "mood": "neutral", "action": "point", "prop": "map_scroll", "label": "站务关吏"},
-                ],
-            )
-        if any(k in text_blob for k in ("玻璃", "白瓷", "瓷器", "窑", "茶树", "纺纱", "橡胶", "丝车", "齿轮", "工坊", "工匠", "配方", "偷师", "水钟", "日晷", "钟表", "下水道", "引水渠", "机械")):
-            return (
-                "artisan_workshop_guild",
-                [
-                    {"id": "artisan_a", "archetype": "craftsman_artisan", "variant": "a", "facing": "right", "mood": "neutral", "action": "work_lever", "prop": "map_scroll", "label": "匠人学徒"},
-                    {"id": "spy_b", "archetype": "traveler_explorer", "variant": "a", "facing": "left", "mood": "smug", "action": "hold_prop", "prop": "spyglass", "label": "跨国探访"},
                 ],
             )
         if format_mode in NARRATIVE_STANDUP_MODES:
@@ -1389,6 +1417,8 @@ def extract_narrative_stage_copy(
     shot_title: str,
     shot_text: str,
     used_tags: set[str],
+    *,
+    fallback_title: str = "",
 ) -> tuple[str, str, str]:
     """Return `(clean_heading, metric_value, metric_label)` stripping conversational filler tags."""
     h_raw = _strip_annotations_and_meta(shot_title or shot_text)
@@ -1401,7 +1431,9 @@ def extract_narrative_stage_copy(
             if cand and not _NARRATIVE_FILLER_TAG_RE.search(cand):
                 h_clean = cand
                 break
-    heading = h_clean or "剧场实证推演"
+    if not h_clean or _NARRATIVE_FILLER_TAG_RE.search(h_clean):
+        h_clean = _extract_clean_short_phrase(shot_text, 16, "", min_chars=4)
+    heading = h_clean or (fallback_title.strip() or "核心看点")
 
     metric_val = ""
     metric_lbl = ""
@@ -1632,7 +1664,12 @@ def _build_narrative_episode_shots(
             if float(q["end"]) > s0 + 0.1 and float(q["start"]) < s1 - 0.1
         )
         raw_heading = str(sh.get("title") or ep_title)
-        heading, metric_val, metric_lbl = extract_narrative_stage_copy(raw_heading, shot_txt, used_tags)
+        heading, metric_val, metric_lbl = extract_narrative_stage_copy(
+            raw_heading,
+            shot_txt,
+            used_tags,
+            fallback_title=act["title"] or ep_short_title,
+        )
         if heading in used_headings:
             heading = f"{act['chapter_label']} · {_extract_clean_short_phrase(heading, 14, heading)}"
         used_headings.add(heading)
@@ -1715,7 +1752,7 @@ def _build_narrative_episode_shots(
             role = "chapter_interlude"
             blocking = "storyteller_desk"
             mech = "drawChapterScrollInterlude"
-            stage_heading = f"{act['chapter_label']} · {ep_short_title}"
+            stage_heading = f"{act['chapter_label']} · {act['title']}"
             cam_mode = "impact_shake"
             cam_expr = 'cameraImpactShake({ x: 640, y: 302 }, { impactAt: 0.25, zoom: 1.05, amplitudePx: 8, duration: 0.26 })'
             silent_read = "章回篆印卷轴随翻页声展开，说书人轻摇折扇引出下一幕木偶故事。"
@@ -1835,10 +1872,27 @@ def _build_narrative_episode_shots(
                 else ["日常开场", metric_val[:8] if metric_val else "反差翻车", "真相拆解"]
             )
             clause_cands: list[str] = []
+            _lead_particle_re = re.compile(r"^[的了着把被在而却但也又就才让给这那]+(?=.{3,})")
             for raw_seg in _split_clauses_preserving_quotes(shot_txt, "。！？；：，"):
-                seg_clean = _extract_clean_short_phrase(raw_seg, 8, "", min_chars=3)
-                if seg_clean and seg_clean not in clause_cands:
+                seg_clean = _lead_particle_re.sub("", _extract_clean_short_phrase(raw_seg, 8, "", min_chars=3)).strip()
+                if len(seg_clean) >= 3 and seg_clean not in clause_cands:
                     clause_cands.append(seg_clean)
+            if len(clause_cands) < 3:
+                neighbor_txt = "。".join(
+                    str(q.get("text") or "")
+                    for q in cues
+                    if float(q["end"]) > s0 - 4.5 and float(q["start"]) < s1 + 4.5
+                )
+                for raw_seg in _split_clauses_preserving_quotes(neighbor_txt, "。！？；：，"):
+                    seg_clean = _lead_particle_re.sub("", _extract_clean_short_phrase(raw_seg, 8, "", min_chars=3)).strip()
+                    if len(seg_clean) >= 3 and seg_clean not in clause_cands:
+                        clause_cands.append(seg_clean)
+                    if len(clause_cands) >= 3:
+                        break
+            if len(clause_cands) < 3:
+                act_short = _lead_particle_re.sub("", _extract_clean_short_phrase(act["title"], 8, "", min_chars=3)).strip()
+                if len(act_short) >= 3 and act_short not in clause_cands:
+                    clause_cands.append(act_short)
             if metric_val and metric_val[:8] not in clause_cands:
                 if len(clause_cands) >= 2:
                     clause_cands[1] = metric_val[:8]

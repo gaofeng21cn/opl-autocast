@@ -691,7 +691,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             ("solo_storyteller", "交易所国债泡沫破产与把埃菲尔铁塔卖两次的骗局", "stock_exchange_hall"),
             ("solo_polyglot_storyteller", "老码头集市海关走私与菜单酒馆千年行话词根", "harbor_bazaar"),
             ("solo_fieldwork_flaneur", "百年中央车站站台护照边境与城市街头走读", "railway_terminal_platform"),
-            ("solo_storyteller", "穆拉诺玻璃岛窑炉工匠配方与水力丝车跨国偷师", "artisan_workshop_guild"),
+            ("solo_storyteller", "穆拉诺玻璃岛贵族订单与窑炉工匠配方跨国偷师", "artisan_workshop_guild"),
         ]
         for fmt, blob, expected_theme in samples:
             theme, cast = autocast_v2_rebuilder._pick_narrative_backdrop_and_cast(blob, fmt, is_medical=False)
@@ -817,6 +817,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
                 for bad_arch in med_archetypes:
                     self.assertNotIn(bad_arch, ts_src, f"{fmt} leaked {bad_arch}")
                 self.assertNotIn("现场困境", ts_src, f"{fmt} still uses hardcoded comic title")
+                self.assertNotIn("剧场实证推演", ts_src, f"{fmt} leaked placeholder heading")
                 gap_doc = json.loads((ep_dir / "qa/asset_fitness_gap.json").read_text(encoding="utf-8"))
                 self.assertEqual(gap_doc["asset_policy"], "narrative_strict_quarantine")
                 val_rep = validate_paper_theatre_storyboard.validate(ep_dir / "preproduction/storyboard.json")
