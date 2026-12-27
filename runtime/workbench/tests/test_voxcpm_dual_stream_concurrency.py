@@ -646,12 +646,12 @@ class TestVoxCpmDualStreamConcurrency(unittest.TestCase):
             )
             try:
                 snap0 = pool.health_snapshot_nonblocking()
-                self.assertEqual(snap0["streams_per_worker"], 3)
-                self.assertEqual(snap0["streams_max"], 3)
+                self.assertEqual(snap0["streams_per_worker"], 4)
+                self.assertEqual(snap0["streams_max"], 4)
                 self.assertTrue(pool.update_thermal_throttle(79))
                 self.assertEqual(pool.health_snapshot_nonblocking()["streams_max"], 1)
                 self.assertFalse(pool.update_thermal_throttle(74))
-                self.assertEqual(pool.health_snapshot_nonblocking()["streams_max"], 3)
+                self.assertEqual(pool.health_snapshot_nonblocking()["streams_max"], 4)
             finally:
                 pool.shutdown()
 
