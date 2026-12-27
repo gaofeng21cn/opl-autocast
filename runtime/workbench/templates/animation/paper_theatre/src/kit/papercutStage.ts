@@ -2301,67 +2301,103 @@ export function drawEvidenceDossierCard(
     g.stroke();
 
     if (!c.clean) {
+      const citStack = `"Avenir Next",${PAPERCUT_FONT_STACK}`;
       const idxText = item.idxLabel || `[${idx + 1}]`;
-      g.font = `800 15px "Avenir Next",${PAPERCUT_FONT_STACK}`;
+      g.font = `800 15px ${citStack}`;
       g.fillStyle = "#f9e7bc";
       g.textAlign = "center";
       g.textBaseline = "middle";
       g.fillText(idxText, medX, 0.5);
 
       const textLeft = -stripW / 2 + 58;
-      const availW = stripW - 74;
+      const availW = stripW - 84;
       const hasDetail = Boolean(item.detail && item.detail.trim());
+      g.save();
+      roundRectPath(g, -stripW / 2 + 2, -stripH / 2 + 2, stripW - 4, stripH - 4, 10);
+      g.clip();
       g.fillStyle = "#122c27";
       g.textAlign = "left";
       g.textBaseline = "middle";
-      if (!hasDetail) {
-        const oneFit = fitCanvasFontSize(g, item.citation, 16.5, availW, { minSize: 13.5, weight: 760 });
-        if (oneFit.width <= availW + 1) {
-          g.font = `760 ${oneFit.size}px "Avenir Next",${PAPERCUT_FONT_STACK}`;
-          g.fillText(item.citation, textLeft, -1);
-        } else {
-          // Wrap long English/Chinese citations cleanly onto max 2 lines inside strip bounds
-          const wrapSz = 14;
-          g.font = `740 ${wrapSz}px "Avenir Next",${PAPERCUT_FONT_STACK}`;
-          const tokens = item.citation.includes(" ") ? item.citation.split(/\s+/) : Array.from(item.citation);
-          const sep = item.citation.includes(" ") ? " " : "";
-          const lines: string[] = [];
-          let cur = "";
-          for (const tk of tokens) {
-            const cand = cur ? `${cur}${sep}${tk}` : tk;
-            if (g.measureText(cand).width <= availW || !cur) {
-              cur = cand;
-            } else {
-              lines.push(cur);
-              cur = tk;
-              if (lines.length === 1) continue;
+
+      const wrapIntoLines = (src: string, fontStr: string, maxW: number, maxLines: number): { lines: string[]; overflowed: boolean } => {
+        g.font = fontStr;
+        const isSpaceDelimited = src.includes(" ");
+        const tokens = isSpaceDelimited ? src.split(/\s+/) : Array.from(src);
+        const sep = isSpaceDelimited ? " " : "";
+        const out: string[] = [];
+        let cur = "";
+        let overflowed = false;
+        for (let ti = 0; ti < tokens.length; ti++) {
+          const tk = tokens[ti];
+          const cand = cur ? `${cur}${sep}${tk}` : tk;
+          if (g.measureText(cand).width <= maxW || !cur) {
+            cur = cand;
+          } else {
+            out.push(cur);
+            cur = tk;
+            if (out.length >= maxLines) {
+              overflowed = true;
+              cur = "";
               break;
             }
           }
-          if (lines.length < 2 && cur) lines.push(cur);
-          else if (lines.length === 2 && cur && !lines[1].endsWith(cur)) {
-            lines[1] = `${lines[1]} ${cur}`.trim();
+        }
+        if (cur) out.push(cur);
+        if (overflowed || (out.length > 0 && g.measureText(out[out.length - 1]).width > maxW)) {
+          let last = out[out.length - 1] || "";
+          if (overflowed && last && !last.endsWith("…")) {
+            last = `${last}…`;
           }
-          if (lines.length >= 2 && g.measureText(lines[1]).width > availW) {
-            let trimmed = lines[1];
-            while (trimmed.length > 4 && g.measureText(`${trimmed}…`).width > availW) {
-              trimmed = trimmed.slice(0, -1).trimEnd();
+          while (last.length > 4 && g.measureText(last).width > maxW) {
+            last = `${last.replace(/…$/, "").slice(0, -1).trimEnd()}…`;
+          }
+          out[out.length - 1] = last;
+        }
+        return { lines: out.slice(0, maxLines), overflowed };
+      };
+
+      if (!hasDetail) {
+        const oneFit = fitCanvasFontSize(g, item.citation, 16.5, availW, { minSize: 13.5, weight: 760, fontStack: citStack });
+        g.font = `760 ${oneFit.size}px ${citStack}`;
+        const oneMeasuredW = g.measureText(item.citation).width;
+        if (oneFit.fits && oneFit.size >= 14.5 && oneMeasuredW <= availW) {
+          g.fillText(item.citation, textLeft, -1);
+        } else {
+          const maxLines = items.length <= 2 ? 3 : 2;
+          let chosenSize = 12;
+          let chosenLines: string[] = [];
+          for (const sz of [14, 13.5, 13, 12.5, 12]) {
+            const res = wrapIntoLines(item.citation, `740 ${sz}px ${citStack}`, availW, maxLines);
+            chosenSize = sz;
+            chosenLines = res.lines;
+            if (!res.overflowed && res.lines.every((ln) => g.measureText(ln).width <= availW + 0.5)) {
+              break;
             }
-            lines[1] = `${trimmed}…`;
           }
-          g.fillText(lines[0] || "", textLeft, lines.length > 1 ? -10 : -1);
-          if (lines.length > 1) g.fillText(lines[1], textLeft, 10);
+          g.font = `740 ${chosenSize}px ${citStack}`;
+          const lineStep = chosenSize + 4.5;
+          const baseY = -1 - ((chosenLines.length - 1) * lineStep) / 2;
+          chosenLines.forEach((ln, li) => {
+            g.fillText(ln, textLeft, baseY + li * lineStep);
+          });
         }
       } else {
-        const citFit = fitCanvasFontSize(g, item.citation, 16.5, availW, { minSize: 11.5, weight: 760 });
-        g.font = `760 ${citFit.size}px "Avenir Next",${PAPERCUT_FONT_STACK}`;
-        g.fillText(item.citation, textLeft, -10);
+        const citFit = fitCanvasFontSize(g, item.citation, 16.5, availW, { minSize: 11.5, weight: 760, fontStack: citStack });
+        g.font = `760 ${citFit.size}px ${citStack}`;
+        const citDrawn = g.measureText(item.citation).width <= availW
+          ? item.citation
+          : wrapIntoLines(item.citation, `760 ${citFit.size}px ${citStack}`, availW, 1).lines[0] || item.citation;
+        g.fillText(citDrawn, textLeft, -10);
         const detStr = item.detail!.trim();
-        const detFit = fitCanvasFontSize(g, detStr, 13.5, availW, { minSize: 10.5, weight: 620 });
-        g.font = `620 ${detFit.size}px "Avenir Next",${PAPERCUT_FONT_STACK}`;
+        const detFit = fitCanvasFontSize(g, detStr, 13.5, availW, { minSize: 10.5, weight: 620, fontStack: citStack });
+        g.font = `620 ${detFit.size}px ${citStack}`;
         g.fillStyle = "#48615b";
-        g.fillText(detStr, textLeft, 12);
+        const detDrawn = g.measureText(detStr).width <= availW
+          ? detStr
+          : wrapIntoLines(detStr, `620 ${detFit.size}px ${citStack}`, availW, 1).lines[0] || detStr;
+        g.fillText(detDrawn, textLeft, 12);
       }
+      g.restore();
     }
 
     const ruleP = _clamp01((c.t - (enterAt + 0.32)) * 0.72);

@@ -4331,10 +4331,13 @@ export function drawArtifactLedgerBoard(
     sideActor?: StoryPuppetActorSpec;
     propAssetId?: string;
     dark?: boolean;
+    subshotIndex?: number;
+    subshotTotal?: number;
   },
 ): { centerPt: Point; sealPt: Point } {
   const variant = opts.variant ?? "ledger";
   const hasSide = Boolean(opts.sideActor || (opts.propAssetId && c.stage.images[opts.propAssetId]));
+  const subIdx = opts.subshotIndex ?? 0;
   const cx = opts.cx ?? (hasSide ? 535 : 640);
   const cy = opts.cy ?? 304;
   const w = opts.w ?? (hasSide ? 640 : 780);
@@ -4343,6 +4346,10 @@ export function drawArtifactLedgerBoard(
   const by = Math.max(94, cy - h * 0.5);
   const acc = opts.accent ?? (variant === "decree" ? "#9c6c24" : variant === "bounty" ? "#9b2f24" : "#2e5f5a");
   const rows = opts.rows.slice(0, 6);
+  const dur = Math.max(1.5, c.beat.end - c.beat.start);
+  // Progressive active-row spotlight sweeping across the ledger so rows feel alive rather than static
+  const focusRowIdx = rows.length > 0 ? Math.min(rows.length - 1, Math.floor(clamp((c.t + (subIdx > 0 ? dur * 0.35 : 0)) / Math.max(1.6, dur / Math.max(1, rows.length)), 0, rows.length - 0.01))) : -1;
+  const rowPulse = 0.5 + 0.5 * Math.sin(c.t * 4.2);
 
   const g = c.stage.g;
   const prev = c.stage.tracking;
@@ -4402,20 +4409,31 @@ export function drawArtifactLedgerBoard(
         c.stage.text(opts.subtitle.trim().slice(0, 26), cx, by + 76, 15, "#5c4a38", { weight: 740 });
       }
 
-      // Rows reveal progressively
+      // Rows reveal progressively (already revealed on continuation sub-shots so nothing vanishes and replays)
       const startY = by + (opts.subtitle ? 104 : 84);
       const rowStep = Math.min(44, (h - (startY - by) - 52) / Math.max(1, rows.length));
       rows.forEach((row, idx) => {
-        const at = 0.25 + idx * 0.34;
+        const at = subIdx > 0 ? -1 : 0.25 + idx * 0.34;
         if (c.t < at) return;
-        const u = clamp((c.t - at) / 0.26, 0, 1);
+        const u = subIdx > 0 ? 1 : clamp((c.t - at) / 0.26, 0, 1);
         const ry = startY + idx * rowStep;
+        const isFocused = idx === focusRowIdx;
         g.save();
         g.globalAlpha = u;
-        if (row.highlight) {
+        if (row.highlight || isFocused) {
           roundRectPath(g, bx + 24, ry - rowStep * 0.38, w - 48, rowStep * 0.8, 6);
-          g.fillStyle = "rgba(196, 63, 49, 0.14)";
+          const hiAlpha = isFocused
+            ? (row.highlight ? 0.16 + 0.08 * rowPulse : 0.09 + 0.05 * rowPulse)
+            : 0.12;
+          g.fillStyle = row.highlight
+            ? `rgba(196, 63, 49, ${hiAlpha.toFixed(3)})`
+            : `rgba(46, 95, 90, ${hiAlpha.toFixed(3)})`;
           g.fill();
+          if (isFocused) {
+            g.strokeStyle = row.highlight ? "rgba(181, 49, 38, 0.55)" : "rgba(46, 95, 90, 0.45)";
+            g.lineWidth = 1.6;
+            g.stroke();
+          }
         }
         // Horizontal rule
         g.strokeStyle = variant === "receipt" ? "rgba(120,120,120,0.4)" : "rgba(120,96,68,0.28)";
@@ -4452,7 +4470,7 @@ export function drawArtifactLedgerBoard(
         c.stage.text(opts.footerNote.trim().slice(0, 26), cx, by + h - 26, 14, "#6c5640", { weight: 740 });
       }
       if (opts.stampText) {
-        drawTiltedWaxSeal(c, bx + w - 88, by + h - 54, opts.stampText, opts.sealAt ?? 1.2, "#a32e24");
+        drawTiltedWaxSeal(c, bx + w - 88, by + h - 54, opts.stampText, subIdx > 0 ? 0.0 : (opts.sealAt ?? 1.2), "#a32e24");
       }
     }
 
@@ -4498,6 +4516,8 @@ export function drawIllustratedStoryStage(
     actors?: readonly StoryPuppetActorSpec[];
     atmosphere?: "dust" | "snow" | "mist" | "sparks" | "none";
     dark?: boolean;
+    subshotIndex?: number;
+    subshotTotal?: number;
   },
 ): { centerPt: Point; leftPt: Point; rightPt: Point } {
   const cx = opts.cx ?? 640;
@@ -4506,10 +4526,13 @@ export function drawIllustratedStoryStage(
   const h = opts.h ?? 388;
   const bx = cx - w * 0.5;
   const by = Math.max(90, cy - h * 0.5);
+  const subIdx = Math.max(0, opts.subshotIndex ?? 0);
+  const subTot = Math.max(1, opts.subshotTotal ?? 1);
   const dur = Math.max(1.5, c.beat.end - c.beat.start);
-  const u = clamp(c.t / dur, 0, 1);
+  const localU = clamp(c.t / dur, 0, 1);
+  const u = (subIdx + localU) / subTot;
   const z0 = opts.zoomFrom ?? 1.03;
-  const z1 = opts.zoomTo ?? 1.11;
+  const z1 = opts.zoomTo ?? (subTot > 1 ? 1.15 : 1.11);
   const sc = mix(z0, z1, u);
   const panX = mix(opts.panFrom?.x ?? -14, opts.panTo?.x ?? 14, u);
   const panY = mix(opts.panFrom?.y ?? 6, opts.panTo?.y ?? -6, u);
@@ -4555,10 +4578,13 @@ export function drawIllustratedStoryStage(
       });
     }
     if (opts.callouts && opts.callouts.length > 0) {
-      drawVectorCalloutPins(c, bx, by, w, h, opts.callouts);
+      const adjCallouts = subIdx > 0
+        ? opts.callouts.map((co) => ({ ...co, at: 0.0 }))
+        : opts.callouts;
+      drawVectorCalloutPins(c, bx, by, w, h, adjCallouts);
     }
     if (opts.stampText) {
-      drawTiltedWaxSeal(c, bx + 84, by + 56, opts.stampText, opts.stampAt ?? 0.65);
+      drawTiltedWaxSeal(c, bx + 84, by + 56, opts.stampText, subIdx > 0 ? 0.0 : (opts.stampAt ?? 0.65));
     }
     if (!c.clean && opts.evidenceMetric) {
       const mTxt = opts.evidenceMetric.trim().slice(0, 14);
@@ -4614,6 +4640,8 @@ export function drawParallaxDioramaStage(
     stampText?: string;
     stampAt?: number;
     dark?: boolean;
+    subshotIndex?: number;
+    subshotTotal?: number;
   },
 ): { centerPt: Point; leftPt: Point; rightPt: Point } {
   const cx = opts.cx ?? 640;
@@ -4622,13 +4650,16 @@ export function drawParallaxDioramaStage(
   const h = opts.h ?? 388;
   const bx = cx - w * 0.5;
   const by = Math.max(90, cy - h * 0.5);
+  const subIdx = Math.max(0, opts.subshotIndex ?? 0);
+  const subTot = Math.max(1, opts.subshotTotal ?? 1);
   const dur = Math.max(1.5, c.beat.end - c.beat.start);
-  const u = clamp(c.t / dur, 0, 1);
-  // Smooth ease-in-out sway combined with forward dolly zoom
+  const localU = clamp(c.t / dur, 0, 1);
+  const u = (subIdx + localU) / subTot;
+  // Smooth ease-in-out sway combined with forward dolly zoom (continuous across sub-shots)
   const easeU = 0.5 - 0.5 * Math.cos(u * Math.PI);
   const driftX = opts.driftX ?? 34;
   const driftY = opts.driftY ?? 8;
-  const zSpan = opts.zoomSpan ?? 0.08;
+  const zSpan = opts.zoomSpan ?? (subTot > 1 ? 0.12 : 0.08);
   const dxBase = mix(-driftX, driftX, easeU);
   const dyBase = mix(driftY, -driftY, easeU);
 
@@ -4710,10 +4741,13 @@ export function drawParallaxDioramaStage(
     g.restore();
 
     if (opts.callouts && opts.callouts.length > 0) {
-      drawVectorCalloutPins(c, bx, by, w, h, opts.callouts);
+      const adjCallouts = subIdx > 0
+        ? opts.callouts.map((co) => ({ ...co, at: 0.0 }))
+        : opts.callouts;
+      drawVectorCalloutPins(c, bx, by, w, h, adjCallouts);
     }
     if (opts.stampText) {
-      drawTiltedWaxSeal(c, bx + 86, by + 56, opts.stampText, opts.stampAt ?? 0.7);
+      drawTiltedWaxSeal(c, bx + 86, by + 56, opts.stampText, subIdx > 0 ? 0.0 : (opts.stampAt ?? 0.7));
     }
   } finally {
     c.stage.tracking = prev;

@@ -62,9 +62,23 @@ definitions:
       capabilities:
         reference_voice: true
         chinese: true
-        cantonese: true
+        cantonese: false
         english: true
         style_instruction: true
         sample_rate_hz: 48000
         pronunciation_control: deterministic_homophone_compiler_and_two_turn_brand_anchor
       implementation_docs: backends/breeze_tts_2/README.md
+    voxcpm_2:
+      label: VoxCPM2 Cantonese Sidecar
+      provider: local
+      kind: voxcpm_2
+      protocol: breeze_tts_2_daemon_http
+      selection: language_profile
+      role: cantonese_and_audition_sidecar
+      models: [VoxCPM2]
+      capabilities:
+        reference_voice: true
+        cantonese: true
+        sample_rate_hz: 48000
+        inference_timesteps: 25
+        cfg_value: 2.0

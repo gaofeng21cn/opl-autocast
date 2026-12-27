@@ -1050,6 +1050,28 @@ def validate_narration_beats(
             })
 
         # 2c-3. Block cross-cue word splits & non-verbatim paraphrasing inside beat/segment `cues`
+        if b_is_yue:
+            yue_colloq_re = re.compile(
+                r"[唔嘅啲佢喺咗嚟嘢哋睇咁乜冇咪仲俾攞搵拗喎㗎嘞嗰]|定系|点解|点样|净系|千祈|屋企|返到|靓仔|稳阵|同埋|系咪|我地|哩啲|超晒标|融晒|糊晒|舒服晒|死晒|松晒|去晒"
+            )
+            cs_list = beat.get("cues_spec") if isinstance(beat.get("cues_spec"), list) and beat.get("cues_spec") else beat.get("cues")
+            if not isinstance(cs_list, list) or not cs_list:
+                if _os.environ.get("OPL_ALLOW_LEGACY_YUE_NO_CUES_SPEC", "0") != "1":
+                    errors.append({
+                        "beat": bid,
+                        "code": "yue_mandarin_cues_spec_required",
+                        "message": f"{bid} 粤语口播集必须提供规范普通话书面字幕 cues_spec/cues（严禁直接把粤语口语输出到字幕）",
+                    })
+            else:
+                cs_joined = " ".join(str(x.get("text") if isinstance(x, dict) else x) for x in cs_list)
+                cs_hits = sorted(set(yue_colloq_re.findall(cs_joined)))
+                if cs_hits:
+                    errors.append({
+                        "beat": bid,
+                        "code": "yue_colloquial_in_mandarin_cues",
+                        "snippet": cs_joined[:72],
+                        "message": f"{bid} 粤语集的普通话字幕 cues_spec/cues 混入粤语口语字: {cs_hits}",
+                    })
         if isinstance(beat.get("cues"), list) and beat["cues"]:
             cue_strs = [str(c) for c in beat["cues"]]
             if not b_is_yue and not bool(beat.get("allow_non_verbatim_cues")) and not is_zh_cues_verbatim(raw_text, cue_strs):

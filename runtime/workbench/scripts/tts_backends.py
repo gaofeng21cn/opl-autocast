@@ -152,14 +152,15 @@ def resolve_effective_tts_backend(
     device: str = "cuda",
     probe: dict[str, Any] | None = None,
 ) -> tuple[str, str, str | None]:
-    """Strictly enforce `breeze_tts_2` as the sole production backend (zero legacy fallback)."""
+    """Route Mandarin/English to `breeze_tts_2` and allow `voxcpm_2` strictly for Cantonese (`yue`) / audition sidecar."""
     _ = (device, probe)
     req = str(requested or DEFAULT_TTS_BACKEND).strip().lower()
     if req in ("", "auto", "breeze", "breeze_tts_2", "breeze-tts-2"):
         return ("breeze_tts_2", "breeze_tts_2", None)
+    if req in ("voxcpm_2", "voxcpm2", "voxcpm"):
+        return ("voxcpm_2", "voxcpm_2", None)
     raise ValueError(
-        f"Unsupported legacy TTS backend {req!r}: Breeze TTS 2 ('breeze_tts_2', voice_engine=3.0.0) "
-        "is the sole production backend."
+        f"Unsupported TTS backend {req!r}: use 'breeze_tts_2' (Mandarin/English) or 'voxcpm_2' (Cantonese/audition sidecar)."
     )
 
 

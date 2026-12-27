@@ -529,6 +529,40 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
                 "message": f"Only {len(mechanisms_used)} physical paper mechanisms used ({sorted(mechanisms_used)}); require >= {min_mechs}.",
             })
 
+    # 2b. Narrative Pacing Gate: prevent long static opener scrolls & stagnant Act 1 holds
+    ep_duration = float(score.get("duration") or 0.0)
+    if is_narrative_format and enforce_papercut_ts_rules and ep_duration >= 90.0 and score_shots:
+        overlong_scrolls = []
+        act1_mechs: set[str] = set()
+        stagnant_shots = []
+        for s_item in score_shots:
+            s_id = str(s_item.get("id") or "")
+            s_start = float(s_item.get("start") or 0.0)
+            s_end = float(s_item.get("end") or s_start)
+            s_dur = max(0.0, s_end - s_start)
+            sb_row = sb_shots_by_id.get(s_id) or {}
+            s_mech = str(sb_row.get("visual_mechanism") or "").split(":", 1)[0]
+            if s_start < 60.0 and s_mech:
+                act1_mechs.add(s_mech)
+            if s_mech == "drawChapterScrollInterlude" and s_dur > 7.5:
+                overlong_scrolls.append(f"{s_id}={s_dur:.1f}s")
+            if (
+                s_dur > 16.0
+                and s_item.get("subshot_index") is None
+                and s_mech not in ("drawStoryPuppetTheatreStage", "drawComicPanelStrip")
+            ):
+                stagnant_shots.append(f"{s_id}({s_mech})={s_dur:.1f}s")
+        if overlong_scrolls:
+            violations.append({
+                "code": "opener_scroll_overlong",
+                "message": f"Chapter scroll interlude exceeded 7.5s cap: {overlong_scrolls[:4]}. Split beat into opener (<=5.5s) + visual storytelling shots.",
+            })
+        if len(act1_mechs) < 3 or stagnant_shots:
+            violations.append({
+                "code": "act1_visual_stagnation",
+                "message": f"Narrative pacing stalled (first_60s_mechs={len(act1_mechs)} {sorted(act1_mechs)}, stagnant_gt_16s={stagnant_shots[:4]}).",
+            })
+
     # 3. Host Blocking Diversity Check (via storyboard recipes; format-aware for storyteller/stand-up)
     if sb_shots_by_id and enforce_papercut_ts_rules:
         scoped_score_shots = (

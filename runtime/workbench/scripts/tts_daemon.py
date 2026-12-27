@@ -47,6 +47,7 @@ APP = FastAPI(title="OPL Breeze TTS 2 Daemon", version="3.0.0")
 _MANIFEST_CACHE: dict[str, Any] = {"sig": None, "files": {}, "anchors": {}, "digest": ""}
 _SYNC_FILES = (
     "tts_worker.py",
+    "voxcpm_sidecar.py",
     "tts_daemon.py",
     "tts_backends.py",
     "polyglot_seedvc.py",
@@ -318,8 +319,29 @@ class BreezeWorkerPool:
         self._stop = threading.Event()
         self._telemetry_cache = _query_gpu_telemetry(set(), device=self.device)
         self._atomic_state: tuple[int, int, int, int] = (0, 0, 0, self.max_workers)
+        self._active_backend: str = "breeze_tts_2"
         self._wd = threading.Thread(target=self._watchdog_loop, daemon=True, name="breeze-watchdog")
         self._wd.start()
+
+    def _resolve_voxcpm_sidecar_paths(self) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path] | None:
+        env_root = os.environ.get("OPL_VOXCPM_ROOT", "").strip()
+        cands = [
+            pathlib.Path(env_root).expanduser() if env_root else None,
+            pathlib.Path.home() / "ai/voxcpm-remote.retired-20261227",
+            pathlib.Path.home() / "ai/voxcpm-remote",
+            pathlib.Path.home() / "ai/voxcpm-test",
+        ]
+        sidecar_py = self.runtime_root / "voxcpm_sidecar.py"
+        if not sidecar_py.is_file():
+            sidecar_py = SCRIPT_DIR / "voxcpm_sidecar.py"
+        for root in cands:
+            if root is None:
+                continue
+            vpy = pathlib.Path(os.path.abspath(str(root / ".venv/bin/python")))
+            mroot = root / "models/VoxCPM2"
+            if vpy.is_file() and mroot.is_dir() and sidecar_py.is_file():
+                return vpy, mroot, sidecar_py
+        return None
 
     def _effective_max_workers(self) -> int:
         return 1 if self._thermal_throttled else self.max_workers
@@ -333,18 +355,32 @@ class BreezeWorkerPool:
             self._effective_max_workers(),
         )
 
-    def _spawn_locked(self, manifest_sha256: str) -> WorkerSlot:
+    def _spawn_locked(self, manifest_sha256: str, *, backend: str = "breeze_tts_2") -> WorkerSlot:
         sid = self._next_id
         self._next_id += 1
-        cmd = [
-            os.path.abspath(str(self.venv_py)),
-            "-u",
-            os.path.abspath(str(self.worker_py)),
-            "--daemon-worker",
-            "--model-root", str(self.model_root),
-            "--device", self.device,
-            "--max-batch-size", str(self.max_batch_size),
-        ]
+        if backend == "voxcpm_2":
+            vp = self._resolve_voxcpm_sidecar_paths()
+            if vp is None:
+                raise RuntimeError("VoxCPM2 sidecar runtime not found (expected ~/ai/voxcpm-remote.retired-20261227/{.venv,models/VoxCPM2} and voxcpm_sidecar.py)")
+            vpy, mroot, sidecar_py = vp
+            cmd = [
+                os.path.abspath(str(vpy)),
+                "-u",
+                os.path.abspath(str(sidecar_py)),
+                "--daemon-worker",
+                "--model-root", str(mroot),
+                "--device", self.device,
+            ]
+        else:
+            cmd = [
+                os.path.abspath(str(self.venv_py)),
+                "-u",
+                os.path.abspath(str(self.worker_py)),
+                "--daemon-worker",
+                "--model-root", str(self.model_root),
+                "--device", self.device,
+                "--max-batch-size", str(self.max_batch_size),
+            ]
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -354,7 +390,9 @@ class BreezeWorkerPool:
             bufsize=1,
             start_new_session=True,
         )
-        return WorkerSlot(sid, proc, manifest_sha256)
+        slot = WorkerSlot(sid, proc, manifest_sha256)
+        slot.backend = backend  # type: ignore[attr-defined]
+        return slot
 
     def _wait_ready(self, slot: WorkerSlot, timeout: float = 180.0) -> None:
         deadline = time.monotonic() + timeout
@@ -378,40 +416,57 @@ class BreezeWorkerPool:
                 return
         raise TimeoutError(f"Breeze worker slot {slot.slot_id} ready timeout")
 
-    def acquire_slot(self, wait_timeout: float) -> tuple[WorkerSlot, bool]:
+    def acquire_slot(self, wait_timeout: float, *, backend: str = "breeze_tts_2") -> tuple[WorkerSlot, bool]:
+        req_backend = "voxcpm_2" if str(backend or "").strip().lower() in ("voxcpm_2", "voxcpm2", "voxcpm") else "breeze_tts_2"
         deadline = time.monotonic() + max(0.05, wait_timeout)
         _, _, live_sha = _compute_runtime_manifest(self.runtime_root)
         stale: list[WorkerSlot] = []
         chosen: WorkerSlot | None = None
         spawned: WorkerSlot | None = None
+        swapped_out: list[WorkerSlot] = []
         with self._cond:
             while True:
                 self._slots = [s for s in self._slots if s.alive()]
                 keep = []
                 for s in self._slots:
-                    if s.manifest_sha256 and s.manifest_sha256 != live_sha:
+                    s_be = getattr(s, "backend", "breeze_tts_2")
+                    if (s.manifest_sha256 and s.manifest_sha256 != live_sha) or (s_be != req_backend):
                         if s.inflight == 0 and not s.initializing:
-                            stale.append(s)
+                            if s_be != req_backend:
+                                swapped_out.append(s)
+                            else:
+                                stale.append(s)
                             continue
                         s.draining = True
                     keep.append(s)
                 self._slots = keep
                 self._publish_state_locked()
 
-                idle_cands = [s for s in self._slots if not s.initializing and not s.draining and s.inflight == 0]
-                if idle_cands:
-                    chosen = idle_cands[0]
-                    chosen.inflight = 1
-                    self._last_activity = time.monotonic()
-                    self._publish_state_locked()
-                    break
-                if len(self._slots) < self._effective_max_workers():
-                    spawned = self._spawn_locked(live_sha)
-                    spawned.initializing = True
-                    spawned.inflight = 1
-                    self._slots.append(spawned)
-                    self._last_activity = time.monotonic()
-                    self._publish_state_locked()
+                # Never co-load breeze_tts_2 and voxcpm_2 simultaneously (mutually exclusive VRAM safety)
+                other_busy = any(getattr(s, "backend", "breeze_tts_2") != req_backend for s in self._slots)
+                if not other_busy:
+                    idle_cands = [s for s in self._slots if not s.initializing and not s.draining and s.inflight == 0 and getattr(s, "backend", "breeze_tts_2") == req_backend]
+                    if idle_cands:
+                        chosen = idle_cands[0]
+                        chosen.inflight = 1
+                        self._active_backend = req_backend
+                        self._last_activity = time.monotonic()
+                        self._publish_state_locked()
+                        break
+                    if len(self._slots) < self._effective_max_workers():
+                        if swapped_out:
+                            # Release mutex temporarily so swapped-out worker frees VRAM BEFORE spawning new backend
+                            pass
+                        else:
+                            spawned = self._spawn_locked(live_sha, backend=req_backend)
+                            spawned.initializing = True
+                            spawned.inflight = 1
+                            self._active_backend = req_backend
+                            self._slots.append(spawned)
+                            self._last_activity = time.monotonic()
+                            self._publish_state_locked()
+                            break
+                if swapped_out:
                     break
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -420,6 +475,11 @@ class BreezeWorkerPool:
 
         for s in stale:
             s.terminate(grace_sec=1.0)
+        if swapped_out and chosen is None and spawned is None:
+            for s in swapped_out:
+                s.terminate(grace_sec=3.0)
+            time.sleep(0.6)
+            return self.acquire_slot(max(1.0, deadline - time.monotonic()), backend=req_backend)
         if chosen is not None:
             return chosen, False
         assert spawned is not None
@@ -530,10 +590,12 @@ class BreezeWorkerPool:
             "ok": True,
             "status": "ok",
             "engine": "breeze_tts_2",
-            "tts_backend": "breeze_tts_2",
+            "tts_backend": self._active_backend,
+            "active_backend": self._active_backend,
             "voice_engine": "3.0.0",
             "device": self.device,
             "runtime_root": str(self.runtime_root),
+            "voxcpm_2_ready": self._resolve_voxcpm_sidecar_paths() is not None,
             "polyglot_seedvc_ready": _polyglot_seedvc.is_polyglot_runtime_ready(self.runtime_root),
             "sub_engines": _load_worker_sub_engines(self.runtime_root),
             "workers_loaded": loaded,
@@ -612,9 +674,14 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
 
     with POOL._lock:
         POOL._active_run_dirs[str(run_dir)] = POOL._active_run_dirs.get(str(run_dir), 0) + 1
+    req_backend = str(job.get("tts_backend") or (job.get("runtime_profile") or {}).get("tts_backend") or "breeze_tts_2").strip().lower()
+    if req_backend in ("voxcpm2", "voxcpm"):
+        req_backend = "voxcpm_2"
+    elif req_backend not in ("voxcpm_2",):
+        req_backend = "breeze_tts_2"
     try:
         eff_wait = float(queue_wait_sec) if float(queue_wait_sec) > 0.0 else 3600.0
-        slot, spawned = POOL.acquire_slot(wait_timeout=eff_wait)
+        slot, spawned = POOL.acquire_slot(wait_timeout=eff_wait, backend=req_backend)
     except TimeoutError as exc:
         with POOL._lock:
             POOL._active_run_dirs.pop(str(run_dir), None)

@@ -819,6 +819,7 @@ def _probe_remote_gpu_and_runtime(
 
 RUNTIME_SYNC_MODULES: tuple[str, ...] = (
     "tts_worker.py",
+    "voxcpm_sidecar.py",
     "tts_daemon.py",
     "tts_backends.py",
     "polyglot_seedvc.py",
