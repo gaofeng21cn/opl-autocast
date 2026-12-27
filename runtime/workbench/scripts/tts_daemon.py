@@ -159,12 +159,19 @@ def _query_mps_telemetry() -> dict[str, Any]:
     }
 
 
+def _resolve_nvidia_smi() -> str:
+    for cand in ("/usr/lib/wsl/lib/nvidia-smi", "/usr/local/bin/nvidia-smi", "/usr/bin/nvidia-smi"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return "nvidia-smi"
+
+
 def _query_gpu_telemetry(owned_pids: set[int], *, device: str = "cuda") -> dict[str, Any]:
     if str(device).lower() == "mps":
         return _query_mps_telemetry()
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+            [_resolve_nvidia_smi(), "--query-gpu=name,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
             text=True, timeout=3.0,
         ).strip().splitlines()[0]
         parts = [p.strip() for p in out.split(",")]
