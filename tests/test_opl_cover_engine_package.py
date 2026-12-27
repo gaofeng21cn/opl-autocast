@@ -54,6 +54,9 @@ class OplCoverEnginePackageTests(unittest.TestCase):
     def test_cutout_selector_semantic_ranking_and_anatomical_guard(self) -> None:
         self.assertTrue(oce.anatomical_domain_conflict("前列腺增生 bph", "uterus ovary endometrial"))
         self.assertFalse(oce.anatomical_domain_conflict("甲状腺结节", "thyroid butterfly nodule"))
+        self.assertTrue(oce.anatomical_domain_conflict("乳腺结节定期随访", "thyroid nodule neck 甲状腺 结节"))
+        self.assertTrue(oce.anatomical_domain_conflict("II期结肠癌术后ctDNA", "neck_post_thyroidectomy thyroid"))
+        self.assertFalse(oce.anatomical_domain_conflict("甲状腺结节和乳腺结节一起查", "thyroid nodule"))
         with tempfile.TemporaryDirectory() as td:
             p1 = _make_cutout(Path(td) / "a.png", (180, 60, 60, 255), variant=0)
             p2 = _make_cutout(Path(td) / "b.png", (40, 120, 160, 255), variant=1)

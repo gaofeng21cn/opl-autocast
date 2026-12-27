@@ -220,6 +220,20 @@ class TestCoverV6P0P2(unittest.TestCase):
         terms = cec.extract_highlight_terms("腰突3条红线：急性期禁练小燕飞")
         self.assertIn("3条", terms)
         self.assertIn("红线", terms)
+        ep_hook, ep_sub = cec.distill_mobile_cover_hook(
+            "欧亚神话03：退入地下古冢的爱尔兰神族",
+            "",
+            max_units=15.0,
+        )
+        self.assertEqual(ep_hook, "退入地下古冢的爱尔兰神族")
+        self.assertNotIn("欧亚神话03", ep_hook)
+        self.assertEqual(ep_sub, "欧亚神话03")
+        ep_keep, _ = cec.distill_mobile_cover_hook(
+            "腰突3条红线：急性期禁练小燕飞",
+            "",
+            max_units=15.0,
+        )
+        self.assertEqual(ep_keep, "腰突3条红线：急性期禁练小燕飞")
 
     def test_wrap_subtitle_lossless_eliminates_two_char_orphan_tail(self) -> None:
         im = cec.Image.new("RGBA", (1200, 200), (0, 0, 0, 0))

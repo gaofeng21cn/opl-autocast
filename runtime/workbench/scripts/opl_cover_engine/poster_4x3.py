@@ -465,6 +465,22 @@ def distill_mobile_cover_hook(
     """Condense verbose >16-unit titles into a punchy mobile cover hook, preferring question/exclamation hooks."""
     hook = _normalize_cjk_spacing(headline)
     sub = _normalize_cjk_spacing(subtitle)
+    orig_hook = hook
+    # 0. Strip bare series-index prefix (e.g. "欧亚神话03：退入地下古冢的爱尔兰神族" / "医学史第05期：...")
+    # so the cover headline keeps the informative content instead of a bare episode label.
+    m_ep = re.match(
+        r"^([\u4e00-\u9fffA-Za-z·]{2,10}\s*(?:第?\s*\d{1,3}\s*[集期话]?))\s*[：:｜|]\s*(.+)$",
+        hook,
+    )
+    if m_ep:
+        prefix_tag = m_ep.group(1).strip()
+        rest_title = m_ep.group(2).strip(_TRAILING_DANGLING_PUNCT)
+        if rest_title and _display_units(rest_title) >= 4.0:
+            hook = rest_title
+            if not sub or sub == orig_hook:
+                sub = prefix_tag
+            if _display_units(hook) <= max_units:
+                return _close_unbalanced_brackets(hook), _close_unbalanced_brackets(sub)
     if _display_units(hook) <= max_units:
         return hook, sub
     # 1. If a comma/colon/pipe separates a neutral topic prefix from a punchy question/exclamation, promote the question!
