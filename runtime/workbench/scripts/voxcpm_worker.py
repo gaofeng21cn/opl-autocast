@@ -1235,7 +1235,8 @@ def synthesize_job_with_model(
 
     cb_backend = backend.backend_id in ("nano_vllm", "vllm_omni")
     wave0_env_raw = os.environ.get("OPL_NANOVLLM_WAVE0_WIDTH", "").strip()
-    adaptive_wave0 = os.environ.get("OPL_NANOVLLM_ADAPTIVE_WAVE0", "1").strip() != "0"
+    # Default off: 2-stream 25-step audit showed wave0_width=1 degrades max_adj_jump_st (2.40 -> 4.03); opt in explicitly only.
+    adaptive_wave0 = os.environ.get("OPL_NANOVLLM_ADAPTIVE_WAVE0", "0").strip().lower() in ("1", "true", "yes", "on")
     wave0_width_cfg = max(1, int(wave0_env_raw or "2")) if cb_backend else 1
     microbatch_cap = (
         max(1, int(os.environ.get("OPL_NANOVLLM_BEAT_MICROBATCH", "4") or 4))

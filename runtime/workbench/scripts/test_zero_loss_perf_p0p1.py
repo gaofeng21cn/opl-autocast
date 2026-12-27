@@ -72,7 +72,7 @@ class ZeroLossPerfTests(unittest.TestCase):
                     out.append((wav, {"_wav_f32": wav, "_sr": 24000}))
                 return out
 
-        def _synth(live_streams: int, seed_base: int):
+        def _synth(live_streams: int, seed_base: int, adaptive_env: str | None = "1"):
             with tempfile.TemporaryDirectory() as td:
                 ref_p = Path(td) / "ref.wav"
                 ref_p.write_bytes(b"RIFF")
@@ -85,8 +85,13 @@ class ZeroLossPerfTests(unittest.TestCase):
                     "runtime_profile": {"f0_guard": True, "f0_max_retries": 3},
                     "beats": [{"id": "B01", "text": "测试句子保持完全一致。", "output": str(out_p), "seed": seed_base}],
                 }
+                env_patch = {"OPL_NANOVLLM_WAVE0_WIDTH": ""}
+                if adaptive_env is None:
+                    env_patch["OPL_NANOVLLM_ADAPTIVE_WAVE0"] = ""
+                else:
+                    env_patch["OPL_NANOVLLM_ADAPTIVE_WAVE0"] = adaptive_env
                 with (
-                    mock.patch.dict(os.environ, {"OPL_NANOVLLM_WAVE0_WIDTH": "", "OPL_NANOVLLM_ADAPTIVE_WAVE0": "1"}, clear=False),
+                    mock.patch.dict(os.environ, env_patch, clear=False),
                     mock.patch.object(vw, "_lru_get_prompt_bundle", return_value=({"prompt_cache": {"mode": "reference"}, "ref_only_prompt_cache": {"mode": "reference"}, "ref_f0_med": 180.0, "prompt_anchor_stats": None}, True)),
                     mock.patch.object(vw, "measure_waveform_acoustics", return_value={"f0_med": 180.0, "voiced_frames": 40, "intra_f0_span_st": 0.0}),
                     mock.patch.object(vw, "score_f0_guard", return_value=(0.0, [])),
@@ -102,8 +107,14 @@ class ZeroLossPerfTests(unittest.TestCase):
                         )
                 return res, fb.batch_sizes
 
-        r_single, bs_single = _synth(1, 100)
-        r_multi, bs_multi = _synth(3, 100)
+        # Default (unset OPL_NANOVLLM_ADAPTIVE_WAVE0) must keep safe wave0_width=2 even on multi-stream.
+        r_default_multi, bs_default_multi = _synth(3, 100, adaptive_env=None)
+        self.assertEqual(bs_default_multi, [2])
+        self.assertEqual(r_default_multi["beats"][0]["wave0_width"], 2)
+
+        # Explicit opt-in enables adaptive wave0_width=1 only when live_streams >= 2.
+        r_single, bs_single = _synth(1, 100, adaptive_env="1")
+        r_multi, bs_multi = _synth(3, 100, adaptive_env="1")
         self.assertEqual(bs_single, [2])
         self.assertEqual(bs_multi, [1])
         self.assertEqual(r_single["beats"][0]["wave0_width"], 2)
