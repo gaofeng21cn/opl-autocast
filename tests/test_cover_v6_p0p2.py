@@ -234,6 +234,15 @@ class TestCoverV6P0P2(unittest.TestCase):
             max_units=15.0,
         )
         self.assertEqual(ep_keep, "腰突3条红线：急性期禁练小燕飞")
+        prep_h, prep_s = cec._prepare_headline_and_subtitle(
+            xhs_title="欧亚神话03：退入地下古冢的爱尔兰神族",
+            full_title="退入地下仙丘的达南神族：爱尔兰精灵传说里的新石器巨石古墓记忆",
+            subtitle_text="退入地下仙丘的达南神族：爱尔兰精灵传说里的新石器巨石古墓记忆",
+            episode_id="03_tuatha_de_danann_sidhe_newgrange_megaliths_en",
+        )
+        self.assertEqual(prep_h, "退入地下古冢的爱尔兰神族")
+        self.assertNotIn("欧亚神话03", prep_h)
+        self.assertTrue(prep_s)
 
     def test_wrap_subtitle_lossless_eliminates_two_char_orphan_tail(self) -> None:
         im = cec.Image.new("RGBA", (1200, 200), (0, 0, 0, 0))
