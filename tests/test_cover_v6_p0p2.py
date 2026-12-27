@@ -279,6 +279,50 @@ class TestCoverV6P0P2(unittest.TestCase):
         self.assertTrue(ok, lines)
         self.assertEqual(lines, ["乳腺结节", "定期随访"])
 
+    def test_horizontal_long_subtitle_wraps_two_lines_and_empty_sub_centers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            c1 = Path(td) / "c1.png"
+            im = cec.Image.new("RGBA", (300, 300), (0, 0, 0, 0))
+            cec.ImageDraw.Draw(im).ellipse((30, 30, 270, 270), fill=(190, 90, 60, 255))
+            im.save(c1)
+            out_long = Path(td) / "long.jpg"
+            res_long = cec.compose_episode_cover(
+                series_id="polyglot_terminal_s01",
+                episode_id="05_mayday_radio",
+                series_title="站台与航站楼语言史",
+                ep_num=5,
+                xhs_title="求救口令为何喊Mayday",
+                full_title="飞机遇险求救口令为什么跟五月劳动节同名？1923伦敦克罗伊登机场报务员与一句法语谐音的百年护航",
+                subtitle_text="飞机遇险求救口令为什么跟五月劳动节同名？1923伦敦克罗伊登机场报务员与一句法语谐音的百年护航",
+                out_jpg=out_long,
+                domain_pack="humanities",
+                account_signature="旅行人类学家",
+                cutout_paths=[c1],
+                layout_override=3,
+                palette_override=7,
+            )
+            self.assertTrue(res_long["layout_qa"]["ok"], res_long["layout_qa"])
+            self.assertEqual(len(res_long["subtitle"]), 2, res_long["subtitle"])
+
+            out_empty = Path(td) / "empty.jpg"
+            res_empty = cec.compose_episode_cover(
+                series_id="palpitations_s01",
+                episode_id="03_holter_24h",
+                series_title="心悸早搏与动态心电图",
+                ep_num=3,
+                xhs_title="查出几千次早搏就要吃药消融吗",
+                full_title="03_holter_24h_burden_and_ablation_boundary",
+                subtitle_text="03_holter_24h_burden_and_ablation_boundary",
+                out_jpg=out_empty,
+                domain_pack="medical",
+                account_signature="Dr. Mie 灭灭医生",
+                cutout_paths=[c1],
+                layout_override=3,
+                palette_override=7,
+            )
+            self.assertTrue(res_empty["layout_qa"]["ok"], res_empty["layout_qa"])
+            self.assertEqual(res_empty["subtitle"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
