@@ -3871,6 +3871,7 @@ export function drawStoryMapRoute(
     h?: number;
     title?: string;
     subtitle?: string;
+    mapAssetId?: string;
     nodes: readonly StoryMapRouteNode[];
     travelerKind?: "ship" | "carriage" | "courier" | "compass";
     dark?: boolean;
@@ -3907,68 +3908,79 @@ export function drawStoryMapRoute(
     g.stroke();
     g.restore();
 
-    // Parchment sea & land base
+    // Parchment sea & land base (uses curated text-free illustrated map plate when staged, Fail-Open procedural fallback)
     g.save();
     roundRectPath(g, bx, by, w, h, 12);
     g.clip();
-    const bg = g.createLinearGradient(bx, by, bx, by + h);
-    bg.addColorStop(0, "#eadab7");
-    bg.addColorStop(1, "#d8c195");
-    g.fillStyle = bg;
-    g.fillRect(bx, by, w, h);
+    const mapIm = opts.mapAssetId ? c.stage.images[opts.mapAssetId] : undefined;
+    if (mapIm) {
+      drawImageCoverRect(g, mapIm, bx, by, w, h, 1.03 + progress * 0.04, mix(-8, 8, progress), 0);
+      // Soft warm vignette keeps dashed routes, wax pins & labels high-contrast over vintage parchment art
+      const mv = g.createRadialGradient(cx, cy, Math.min(w, h) * 0.25, cx, cy, Math.max(w, h) * 0.72);
+      mv.addColorStop(0, "rgba(28, 18, 10, 0.06)");
+      mv.addColorStop(1, "rgba(28, 18, 10, 0.22)");
+      g.fillStyle = mv;
+      g.fillRect(bx, by, w, h);
+    } else {
+      const bg = g.createLinearGradient(bx, by, bx, by + h);
+      bg.addColorStop(0, "#eadab7");
+      bg.addColorStop(1, "#d8c195");
+      g.fillStyle = bg;
+      g.fillRect(bx, by, w, h);
 
-    // Decorative layered parchment landmasses + subtle ridge silhouettes
-    g.fillStyle = "rgba(130, 108, 72, 0.22)";
-    g.strokeStyle = "rgba(104, 82, 50, 0.36)";
-    g.lineWidth = 2;
-    g.beginPath();
-    g.moveTo(bx + 20, by + h * 0.42);
-    g.quadraticCurveTo(bx + w * 0.16, by + h * 0.24, bx + w * 0.34, by + h * 0.36);
-    g.quadraticCurveTo(bx + w * 0.42, by + h * 0.52, bx + w * 0.38, by + h * 0.78);
-    g.quadraticCurveTo(bx + w * 0.20, by + h * 0.90, bx + 20, by + h * 0.80);
-    g.closePath();
-    g.fill();
-    g.stroke();
-    g.beginPath();
-    g.moveTo(bx + w * 0.54, by + h * 0.18);
-    g.quadraticCurveTo(bx + w * 0.78, by + h * 0.10, bx + w - 26, by + h * 0.34);
-    g.quadraticCurveTo(bx + w - 20, by + h * 0.70, bx + w * 0.74, by + h * 0.78);
-    g.quadraticCurveTo(bx + w * 0.50, by + h * 0.62, bx + w * 0.54, by + h * 0.18);
-    g.closePath();
-    g.fill();
-    g.stroke();
-    // Stylized mountain ridge triangles near center crossing
-    g.fillStyle = "rgba(110, 88, 56, 0.28)";
-    for (const [mx, my, mh] of [[0.46, 0.36, 26], [0.51, 0.31, 34], [0.56, 0.37, 24]]) {
-      const pxm = bx + w * mx;
-      const pym = by + h * my;
+      // Decorative layered parchment landmasses + subtle ridge silhouettes
+      g.fillStyle = "rgba(130, 108, 72, 0.22)";
+      g.strokeStyle = "rgba(104, 82, 50, 0.36)";
+      g.lineWidth = 2;
       g.beginPath();
-      g.moveTo(pxm - 18, pym + mh * 0.5);
-      g.lineTo(pxm, pym - mh * 0.5);
-      g.lineTo(pxm + 18, pym + mh * 0.5);
+      g.moveTo(bx + 20, by + h * 0.42);
+      g.quadraticCurveTo(bx + w * 0.16, by + h * 0.24, bx + w * 0.34, by + h * 0.36);
+      g.quadraticCurveTo(bx + w * 0.42, by + h * 0.52, bx + w * 0.38, by + h * 0.78);
+      g.quadraticCurveTo(bx + w * 0.20, by + h * 0.90, bx + 20, by + h * 0.80);
       g.closePath();
       g.fill();
-    }
+      g.stroke();
+      g.beginPath();
+      g.moveTo(bx + w * 0.54, by + h * 0.18);
+      g.quadraticCurveTo(bx + w * 0.78, by + h * 0.10, bx + w - 26, by + h * 0.34);
+      g.quadraticCurveTo(bx + w - 20, by + h * 0.70, bx + w * 0.74, by + h * 0.78);
+      g.quadraticCurveTo(bx + w * 0.50, by + h * 0.62, bx + w * 0.54, by + h * 0.18);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      // Stylized mountain ridge triangles near center crossing
+      g.fillStyle = "rgba(110, 88, 56, 0.28)";
+      for (const [mx, my, mh] of [[0.46, 0.36, 26], [0.51, 0.31, 34], [0.56, 0.37, 24]]) {
+        const pxm = bx + w * mx;
+        const pym = by + h * my;
+        g.beginPath();
+        g.moveTo(pxm - 18, pym + mh * 0.5);
+        g.lineTo(pxm, pym - mh * 0.5);
+        g.lineTo(pxm + 18, pym + mh * 0.5);
+        g.closePath();
+        g.fill();
+      }
 
-    // Latitude / longitude dashed lines
-    g.strokeStyle = "rgba(112, 84, 52, 0.22)";
-    g.lineWidth = 1.2;
-    g.setLineDash([6, 8]);
-    for (let i = 1; i <= 4; i++) {
-      const gx = bx + (w * i) / 5;
-      g.beginPath();
-      g.moveTo(gx, by);
-      g.lineTo(gx, by + h);
-      g.stroke();
+      // Latitude / longitude dashed lines
+      g.strokeStyle = "rgba(112, 84, 52, 0.22)";
+      g.lineWidth = 1.2;
+      g.setLineDash([6, 8]);
+      for (let i = 1; i <= 4; i++) {
+        const gx = bx + (w * i) / 5;
+        g.beginPath();
+        g.moveTo(gx, by);
+        g.lineTo(gx, by + h);
+        g.stroke();
+      }
+      for (let j = 1; j <= 2; j++) {
+        const gy = by + (h * j) / 3;
+        g.beginPath();
+        g.moveTo(bx, gy);
+        g.lineTo(bx + w, gy);
+        g.stroke();
+      }
+      g.setLineDash([]);
     }
-    for (let j = 1; j <= 2; j++) {
-      const gy = by + (h * j) / 3;
-      g.beginPath();
-      g.moveTo(bx, gy);
-      g.lineTo(bx + w, gy);
-      g.stroke();
-    }
-    g.setLineDash([]);
 
     // Corner compass rose
     const rx = bx + w - 58;
@@ -4076,10 +4088,12 @@ export function drawStoryMapRoute(
       }
     });
 
-    // Traveling papercut marker
+    // Traveling papercut marker (parks cleanly offset above-right at arrival so final wax pin stays 100% visible)
     const tk = opts.travelerKind ?? "ship";
+    const arrivedOffX = progress >= 0.98 ? 18 : 0;
+    const arrivedOffY = progress >= 0.98 ? -22 : -10;
     g.save();
-    g.translate(travelerPos.x, travelerPos.y - 10 + Math.sin(c.t * 6) * 2.5);
+    g.translate(travelerPos.x + arrivedOffX, travelerPos.y + arrivedOffY + Math.sin(c.t * 6) * 2.5);
     g.fillStyle = "#3f2419";
     g.strokeStyle = "#f9edd4";
     g.lineWidth = 2;

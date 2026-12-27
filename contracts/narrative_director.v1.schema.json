@@ -98,6 +98,8 @@
           "stage_heading": { "type": "string" },
           "backdrop_theme": { "type": "string" },
           "host_blocking": { "type": "string" },
+          "map_asset_id": { "type": "string" },
+          "map_plate_id": { "type": "string" },
           "stamp_text": { "type": "string" },
           "evidence_metric": { "type": "string" },
           "metric_label": { "type": "string" },

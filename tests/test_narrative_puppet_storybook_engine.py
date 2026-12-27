@@ -934,6 +934,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
                 },
                 "visual_plates": [
                     {"plate_id": "pl_hero", "kind": "story_plate", "prompt_en": "venetian glass furnace diorama"},
+                    {"plate_id": "pl_map", "kind": "story_plate", "prompt_en": "vintage parchment route map diorama"},
                     {"plate_id": "pl_trip", "kind": "comic_triptych", "prompt_en": "three panel escape story"},
                     {"plate_id": "pl_dio", "kind": "parallax_diorama", "prompt_en": "moonlit lagoon escape boat diorama"},
                 ],
@@ -966,6 +967,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
                         "shot_id": "S05",
                         "role": "map_route",
                         "map_title": "密逃路线",
+                        "map_asset_id": "pl_map",
                         "nodes": [
                             {"id": "n1", "label": "玻璃岛", "xRatio": 0.2, "yRatio": 0.62, "year": "1665"},
                             {"id": "n2", "label": "巴黎", "xRatio": 0.8, "yRatio": 0.42, "year": "1666"},
@@ -1013,6 +1015,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             rng = np.random.default_rng(42)
             hero = Image.fromarray(rng.integers(30, 220, (480, 640, 3), dtype=np.uint8), mode="RGB")
             hero.save(raw_dir / "pl_hero.png")
+            hero.save(raw_dir / "pl_map.png")
             # Triptych with crisp gutters (1260x420 -> each sliced panel > 380x390)
             trip = Image.new("RGB", (1260, 420), (255, 255, 255))
             d_t = ImageDraw.Draw(trip)
@@ -1036,9 +1039,15 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             Image.new("RGB", (640, 480), (0, 0, 0)).save(bad_p)
             self.assertFalse(narrative_plate_studio._qa_check_plate_image(bad_p, is_rgba_cutout=False)["ok"])
 
-            # Verify comic orphan classifier stripped
-            ddoc = narrative_director.load_and_validate_director_plan(ep_dir, json.loads((ep_dir / "score.json").read_text(encoding="utf-8"))["shots"], is_medical=False)
+            # Verify comic orphan classifier stripped & audio-decoupled subshot/beat inheritance works
+            base_shots = json.loads((ep_dir / "score.json").read_text(encoding="utf-8"))["shots"]
+            ddoc = narrative_director.load_and_validate_director_plan(ep_dir, base_shots, is_medical=False)
             self.assertEqual(ddoc["shots_by_id"]["S06"]["panels"][0]["title"], "暗夜登船")
+            sub_shots = [{"id": "S05a", "beat_id": "B05"}, {"id": "S05b", "beat_id": "B05"}]
+            ddoc_sub = narrative_director.load_and_validate_director_plan(ep_dir, sub_shots, is_medical=False)
+            self.assertEqual(ddoc_sub["shots_by_id"]["S05a"]["role"], "map_route")
+            self.assertEqual(ddoc_sub["shots_by_id"]["S05a"]["inherited_from"], "S05")
+            self.assertEqual(ddoc_sub["shots_by_id"]["S05b"]["map_asset_id"], "pl_map")
 
             # Rebuild must preserve story_plate assets despite narrative_strict_quarantine & pass all gates
             has_esbuild = any(p.is_file() for p in autocast_v2_rebuilder.SHARED_ESBUILD_CANDIDATES)
@@ -1059,8 +1068,10 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             am_after = json.loads((ep_dir / "asset_manifest.json").read_text(encoding="utf-8"))
             ids_after = {a["asset_id"] for a in am_after["assets"]}
             self.assertIn("pl_hero", ids_after)
+            self.assertIn("pl_map", ids_after)
             self.assertIn("pl_dio_bg", ids_after)
             self.assertIn("pl_trip_p1", ids_after)
+            self.assertIn('"mapAssetId": "pl_map"', ts_src)
 
             sb_v = validate_paper_theatre_storyboard.validate(ep_dir / "preproduction/storyboard.json")
             self.assertEqual(sb_v.get("status"), "passed", sb_v)

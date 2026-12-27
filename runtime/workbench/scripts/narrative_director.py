@@ -260,6 +260,18 @@ def load_and_validate_director_plan(
 
     warnings: list[str] = []
     valid_shot_ids = {str(s.get("id") or "") for s in score_shots if s.get("id")}
+    beat_to_shot_ids: dict[str, list[str]] = {}
+    subshot_parent: dict[str, str] = {}
+    for s in score_shots:
+        sc_sid = str(s.get("id") or "").strip()
+        if not sc_sid:
+            continue
+        bid = str(s.get("beat_id") or "").strip()
+        if bid:
+            beat_to_shot_ids.setdefault(bid, []).append(sc_sid)
+        m_sub = re.match(r"^(S\d+)[a-z]$", sc_sid)
+        if m_sub:
+            subshot_parent[sc_sid] = m_sub.group(1)
     cast_map: dict[str, dict[str, Any]] = {}
     if isinstance(raw.get("cast"), dict):
         for cid, cspec in raw["cast"].items():
@@ -285,11 +297,19 @@ def load_and_validate_director_plan(
         })
 
     shots_by_id: dict[str, dict[str, Any]] = {}
+    raw_by_stem: dict[str, dict[str, Any]] = {}
+    raw_by_beat: dict[str, dict[str, Any]] = {}
     for idx, sh in enumerate(raw.get("shots") or []):
         if not isinstance(sh, dict):
             continue
         sid = str(sh.get("shot_id") or "").strip()
-        if not sid or (valid_shot_ids and sid not in valid_shot_ids):
+        bid_raw = str(sh.get("beat_id") or "").strip()
+        is_exact = bool(sid and (not valid_shot_ids or sid in valid_shot_ids))
+        is_parent_or_beat = bool(
+            (sid and any(parent == sid for parent in subshot_parent.values()))
+            or (bid_raw and bid_raw in beat_to_shot_ids)
+        )
+        if not is_exact and not is_parent_or_beat:
             if sid:
                 warnings.append(f"unmatched_shot_id:{sid}")
             continue
@@ -434,7 +454,24 @@ def load_and_validate_director_plan(
                 if isinstance(f, dict)
             ]
 
-        shots_by_id[sid] = entry
+        if sid:
+            raw_by_stem[sid] = entry
+        if bid_raw:
+            raw_by_beat[bid_raw] = entry
+        if is_exact and sid:
+            shots_by_id[sid] = entry
+
+    # Audio-decoupling fallback: map beat_id bindings & inherit parent shot directives for subdivided subshots (e.g. S03a/S03b -> S03)
+    for sc_sh in score_shots:
+        sc_sid = str(sc_sh.get("id") or "").strip()
+        if not sc_sid or sc_sid in shots_by_id:
+            continue
+        sc_bid = str(sc_sh.get("beat_id") or "").strip()
+        if sc_bid and sc_bid in raw_by_beat:
+            shots_by_id[sc_sid] = {**raw_by_beat[sc_bid], "shot_id": sc_sid, "inherited_from": f"beat:{sc_bid}"}
+        elif sc_sid in subshot_parent and subshot_parent[sc_sid] in raw_by_stem:
+            p_sid = subshot_parent[sc_sid]
+            shots_by_id[sc_sid] = {**raw_by_stem[p_sid], "shot_id": sc_sid, "inherited_from": p_sid}
 
     return {
         "schema": str(raw.get("schema") or "opl.narrative_director.v1"),
