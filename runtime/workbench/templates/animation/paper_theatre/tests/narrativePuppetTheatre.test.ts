@@ -577,6 +577,7 @@ test("theatreDirector Phase A/B/C narrative primitives render cleanly with cover
 
   const mapOut = td.drawStoryMapRoute(c, {
     title: "玻璃匠逃亡路线",
+    mapAssetId: "plate_demo",
     nodes: [
       { id: "m1", label: "穆拉诺", xRatio: 0.2, yRatio: 0.6, year: "1665" },
       { id: "m2", label: "阿尔卑斯", xRatio: 0.5, yRatio: 0.35 },
@@ -585,6 +586,15 @@ test("theatreDirector Phase A/B/C narrative primitives render cleanly with cover
     travelerKind: "ship",
   });
   assert.equal(mapOut.nodePts.length, 3);
+  // Fail-Open when map plate is missing
+  td.drawStoryMapRoute(c, {
+    title: "无底图降级",
+    mapAssetId: "missing_map_plate",
+    nodes: [
+      { id: "a", label: "起点", xRatio: 0.2, yRatio: 0.5 },
+      { id: "b", label: "终点", xRatio: 0.8, yRatio: 0.5 },
+    ],
+  });
 
   td.drawSplitContrastStage(c, {
     left: { header: "官方话术", caption: "祖传手工", badge: "包装", backdropTheme: "european_palace_court", assetId: "plate_demo" },

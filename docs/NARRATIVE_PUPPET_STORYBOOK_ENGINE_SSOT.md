@@ -91,7 +91,10 @@
    - 确定性 `resolveStoryPuppetBeatState` 支持镜内 `beats[]` 累积切换情绪、动作、道具、朝向、位移与短对白气泡（`speech | shout | thought | whisper`，`c.clean === true` 自动隐藏）。
    - 模块配件覆写（`coatColor`、`hatOverride`、`facialHair`、`eyewear`、`cape`）与 6 类叙事道具（`scroll_edict | money_bag | mirror_hand | gavel_small | letter_sealed | lantern`）。
 3. **`theatreDirector.ts` 新增 3 个高叙事原语**：
-   - `drawStoryMapRoute`（复古羊皮纸路线/迁徙/演化地图）、`drawSplitContrastStage`（左右分屏手撕纸缝打脸对照台）、`drawArtifactLedgerBoard`（账本/悬赏令/敕令/小票物证板）。
+   - `drawStoryMapRoute`（复古羊皮纸路线/迁徙/演化地图，支持可选 `mapAssetId` 无字复古羊皮纸底图并在终点停靠旅者图标避让火漆圆点）、`drawSplitContrastStage`（左右分屏手撕纸缝打脸对照台）、`drawArtifactLedgerBoard`（账本/悬赏令/敕令/小票物证板）。
+4. **预生产先行 / 音频解耦（Preproduction-Only）流水线**：
+   - 在配音引擎（如 Breeze-TTS-2 或粤语新音色）迭代定型前，可先行落盘 `preproduction/narrative_director.json` 与经 `qa-and-stage --strict-ocr` 校验的 `assets/story_plates/*.webp` 资产包，暂缓合成片；
+   - `narrative_director.py` 支持 `shot_id` 精确匹配、`beat_id` 匹配，以及未来语速变化触发 `normalize_visual_shots` 将 `S03` 拆分为 `S03a`/`S03b` 时自动继承 `S03` 导演设定，实现零重绘一键换声重编成片。
 
 ### Layer 6（Phase B）：无字一致性剪纸插画与连环画图板通道
 

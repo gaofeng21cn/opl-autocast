@@ -2070,6 +2070,9 @@ def _build_narrative_episode_shots(
                     "travelerKind": str(d_shot.get("traveler_kind") or "ship"),
                     "dark": True,
                 }
+                map_aid = str(d_shot.get("map_asset_id") or d_shot.get("map_plate_id") or "").strip()
+                if map_aid and map_aid in staged_set:
+                    map_opts["mapAssetId"] = map_aid
                 if d_shot.get("subtitle"):
                     map_opts["subtitle"] = str(d_shot["subtitle"])
                 body_ts = f"drawStoryMapRoute(c, {json.dumps(map_opts, ensure_ascii=False)});"
