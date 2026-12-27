@@ -2230,25 +2230,28 @@ def _render_cover_canvas(
             continue
         h_step = int(h_sz * (1.26 if is_horizontal else 1.32))
         h_total = len(h_lines) * h_step
-        accent_gap = (22 if is_horizontal else 48) if has_sub else 0
+        accent_gap = (18 if is_horizontal else 48) if has_sub else 0
         if not has_sub:
             if h_total <= avail_h:
                 best_layout = (f_head, h_lines, h_sz, None, [], 0)
                 break
             continue
-        for s_sz in range(sub_start_sz, 21, -2):
+        eff_max_sub_lines = 2 if (is_horizontal and len(h_lines) == 1) else max_sub_lines
+        sub_min_sz = 25 if is_horizontal else 21
+        prefer_single_sub = is_horizontal and _display_units(sub_clean) <= 26.0
+        for s_sz in range(sub_start_sz, sub_min_sz, -2):
             f_sub = _load_font(s_sz, serif=False, weight="medium")
             s_lines, s_ok = _wrap_text_lines_balanced(
                 draw,
                 sub_clean,
                 f_sub,
                 max_text_w,
-                max_lines=max_sub_lines,
-                prefer_single=is_horizontal,
+                max_lines=eff_max_sub_lines,
+                prefer_single=prefer_single_sub,
             )
             if not s_ok:
                 continue
-            s_step = int(s_sz * 1.44)
+            s_step = int(s_sz * (1.36 if (is_horizontal and len(s_lines) > 1) else 1.44))
             s_total = len(s_lines) * s_step
             if h_total + accent_gap + s_total <= avail_h:
                 best_layout = (f_head, h_lines, h_sz, f_sub, s_lines, s_sz)
@@ -2272,11 +2275,12 @@ def _render_cover_canvas(
                 continue
             h_step = int(h_sz * (1.24 if is_horizontal else 1.30))
             h_total = len(h_lines) * h_step
-            accent_gap = 20 if is_horizontal else 44
-            s_sz = 23 if is_horizontal else 25
+            accent_gap = 18 if is_horizontal else 44
+            eff_max_sub_lines = 2 if (is_horizontal and len(h_lines) == 1) else max_sub_lines
+            s_sz = 24 if (is_horizontal and eff_max_sub_lines > 1) else (23 if is_horizontal else 25)
             f_sub = _load_font(s_sz, serif=False, weight="medium")
-            s_lines = _graceful_clause_ellipsis(draw, sub_clean, f_sub, max_text_w, max_sub_lines) if has_sub else []
-            s_step = int(s_sz * 1.42)
+            s_lines = _graceful_clause_ellipsis(draw, sub_clean, f_sub, max_text_w, eff_max_sub_lines) if has_sub else []
+            s_step = int(s_sz * (1.34 if (is_horizontal and len(s_lines) > 1) else 1.42))
             s_total = len(s_lines) * s_step
             if h_total + (accent_gap if s_lines else 0) + s_total <= avail_h:
                 best_layout = (f_head, h_lines, h_sz, f_sub if s_lines else None, s_lines, s_sz if s_lines else 0)
@@ -2286,12 +2290,17 @@ def _render_cover_canvas(
         raise ValueError(f"cover_text_cannot_fit_zone:lm={lm}:hook={hook_raw!r}:sub={sub_clean!r}")
 
     f_head, h_lines, h_sz, f_sub, sub_lines, s_sz = best_layout
-    cur_y = head_start_y
     h_step = int(h_sz * (1.26 if is_horizontal else 1.32))
+    h_total = len(h_lines) * h_step
+    if is_horizontal and not sub_lines:
+        extra_h = max(0, avail_h - h_total)
+        cur_y = head_start_y + int(extra_h * 0.36)
+    else:
+        cur_y = head_start_y
     head_boxes: list[tuple[int, int, int, int]] = []
     head_sample_bg = _sample_region_median_rgb(
         bg_snapshot,
-        (text_x, head_start_y, text_x + min(420, max_text_w), min(H - 20, head_start_y + h_step)),
+        (text_x, cur_y, text_x + min(420, max_text_w), min(H - 20, cur_y + h_step)),
     )
     hi_rgb = ensure_wcag_accent_color(
         acc_hex,
@@ -2326,6 +2335,8 @@ def _render_cover_canvas(
     elif not is_horizontal:
         cur_y += 18
         draw.rounded_rectangle((text_x, cur_y, text_x + 116, cur_y + 6), radius=3, fill=_hex_rgba(acc_hex, 238))
+    elif cur_y + 18 <= bottom_limit_y:
+        draw.rounded_rectangle((text_x, cur_y + 10, text_x + 96, cur_y + 15), radius=2, fill=_hex_rgba(acc_hex, 238))
 
     sub_boxes: list[tuple[int, int, int, int]] = []
     if sub_lines and f_sub is not None:
