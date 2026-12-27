@@ -382,7 +382,7 @@ def _locate_brand_word_spans(
     # Fallback: match `expected_asr_regex` against concatenated word stream so glued tokens
     # like `Dr.Me`, `Me咱`, or `M`+`e,` still resolve exact Whisper timestamps.
     if syl_idx is None:
-        raw_exp = str(rule.get("expected_asr_regex") or r"(?i)(?:dr\.?|doctor|doc\.?)\s*[-·]?\s*(?:me+|mie|mia|咩|咪|米)")
+        raw_exp = str(rule.get("expected_asr_regex") or r"(?i)(?:dr\.?|doctor|doc\.?)\s*[-·]?\s*(?:mie|咩|me(?![a-z]))")
         spans_char: list[tuple[int, int, int]] = []
         joined = ""
         for idx, tok in enumerate(cleaned):
@@ -451,7 +451,7 @@ def evaluate_brand_take(
             words.extend(seg["words"])
 
     expected_re = re.compile(
-        str(rule.get("expected_asr_regex") or r"(?i)(?:dr\.?|doctor|doc\.?)\s*[-·]?\s*(?:me+|mie|mia|咩|咪|米)")
+        str(rule.get("expected_asr_regex") or r"(?i)(?:dr\.?|doctor|doc\.?)\s*[-·]?\s*(?:mie|咩|me(?![a-z]))")
     )
     max_doc_dur = float(rule.get("max_doctor_dur_sec", 0.45))
     min_delta_st = float(rule.get("min_delta_st", 0.0))

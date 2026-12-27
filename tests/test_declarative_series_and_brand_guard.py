@@ -194,5 +194,33 @@ class TestDeclarativeSeriesAndBrandGuard(unittest.TestCase):
                 os.environ["OPL_BRAND_RULES_JSON"] = prev
 
 
+
+    def test_zero_config_builtin_dr_cjk_arpabet_yue_and_daokete_anti_regression(self) -> None:
+        import brand_rules as br
+        prev = os.environ.get("OPL_BRAND_RULES_JSON")
+        os.environ["OPL_BRAND_RULES_JSON"] = json.dumps({"brand_terms": ["Dr.云"]}, ensure_ascii=False)
+        try:
+            br._cached_rules.cache_clear()
+            # 1. Zero-config Mandarin: Dr.云 -> {D AA1 K T ER0} {yun2} without needing tts_pronunciations
+            self.assertEqual(rn.voxcpm_text("大家好，我是Dr.云，你好", lang="zh"), "大家好，我是 {D AA1 K T ER0} {yun2}，你好")
+            # 2. Zero-config Cantonese: Dr.云 -> 云医生
+            self.assertEqual(rn.voxcpm_text("大家好，我系Dr.云", lang="yue"), "大家好，我系云医生")
+            # 3. Account handle Dr.云Pro stays untouched by Dr.云 rule
+            self.assertEqual(br.apply_tts_brand_pronunciations("欢迎来到Dr.云Pro", lang="zh"), "欢迎来到Dr.云Pro")
+            # 4. Built-in anti-regression blocks 刀客特云 in editorial text or tts_text
+            bad_rep = ntg.validate_narration_beats(
+                [{"id": "B01", "text": "大家好，我是刀客特云。", "tts_text": "大家好，我是刀客特<云|YUN2>。"}],
+                normalize=False,
+                language="zh",
+            )
+            self.assertIn("forbidden_cjk_dr_transliteration", [e["code"] for e in bad_rep["errors"]])
+        finally:
+            br._cached_rules.cache_clear()
+            if prev is None:
+                os.environ.pop("OPL_BRAND_RULES_JSON", None)
+            else:
+                os.environ["OPL_BRAND_RULES_JSON"] = prev
+
+
 if __name__ == "__main__":
     unittest.main()
