@@ -40,6 +40,43 @@ class TestRebuilderBalancedHeading(unittest.TestCase):
         res = av2._extract_clean_short_phrase(long_clause, 16, "核心看点")
         self.assertFalse(apg._has_unbalanced_quotes(res), f"unbalanced sliced heading: {res!r}")
 
+    def test_pick_complete_scroll_subtitle_rejects_unbalanced_candidate(self) -> None:
+        res = av2._pick_complete_scroll_subtitle("说不清话的）。邻国居民的古称由来。", "邻国居民的古称由来")
+        self.assertFalse(apg._has_unbalanced_quotes(res), f"unbalanced scroll subtitle: {res!r}")
+        self.assertNotEqual(res, "说不清话的）")
+
+    def test_extract_heading_from_sources_rejects_unbalanced_prop_fallback(self) -> None:
+        res = av2._extract_heading_from_sources(
+            title_sources=[],
+            cue_sources=[],
+            prop_fallbacks=["说不清话的）", "古斯拉夫词源对照碑"],
+            ep_title="邻国外号人类学",
+            ep_slug="02_niemcy",
+            is_pure_en=False,
+            used_headings=set(),
+        )
+        self.assertFalse(apg._has_unbalanced_quotes(res), f"unbalanced extracted heading: {res!r}")
+        self.assertEqual(res, "古斯拉夫词源对照碑")
+
+    def test_extract_heading_from_sources_rejects_unbalanced_comma_split(self) -> None:
+        res = av2._extract_heading_from_sources(
+            title_sources=["前缀说明（未闭合"],
+            cue_sources=[],
+            prop_fallbacks=["完整标题兜底方案"],
+            ep_title="完整标题兜底方案",
+            ep_slug="02_niemcy",
+            is_pure_en=False,
+            used_headings=set(),
+        )
+        self.assertFalse(apg._has_unbalanced_quotes(res), f"unbalanced extracted heading: {res!r}")
+        self.assertEqual(res, "完整标题兜底方案")
+
+    def test_strip_unbalanced_delimiters_preserves_paired_and_apostrophes(self) -> None:
+        self.assertEqual(av2._strip_unbalanced_delimiters("说不清话的）"), "说不清话的")
+        self.assertEqual(av2._strip_unbalanced_delimiters("（未闭合的词源（德国）"), "未闭合的词源（德国）")
+        self.assertEqual(av2._strip_unbalanced_delimiters("don't break (paired)"), "don't break (paired)")
+        self.assertFalse(apg._has_unbalanced_quotes(av2._strip_unbalanced_delimiters('“半边引号(说明')))
+
 
 if __name__ == "__main__":
     unittest.main()
