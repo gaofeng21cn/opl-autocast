@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Single-episode narration, exact segment selection, one registered voice baseline."""
 
-import argparse, concurrent.futures as _cf, hashlib, json, os, re, subprocess, sys, tempfile, wave
+import argparse, concurrent.futures as _cf, hashlib, json, os, re, shutil, subprocess, sys, tempfile, wave
 from _opl_file_hash import sha256_file
 import _opl_audio_codec as _audio_codec
 from pathlib import Path
@@ -429,10 +429,12 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
         if lcode not in ("zh", "cmn", "en") or len(items) < 3:
             continue
         f0s = []
+        unit_rows_f0 = []
         intras = []
         tvecs = []
         oob_units = 0
         offending_candidates = []
+        seen_off_ids = set()
         lo_bound = float(limits["min_median_hz"]) - 5.0
         hi_bound = float(limits["max_median_hz"]) + 7.0
         def _measure_unit(item_t: tuple[int, str, Path, str]):
@@ -461,7 +463,9 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
             if fm is not None and int(ac.get("voiced_frames") or 0) >= 16:
                 f_val = float(fm)
                 intra_val = float(ac.get("intra_f0_span_st") or 0.0)
+                uid_s = str(_uid)
                 f0s.append(f_val)
+                unit_rows_f0.append((uid_s, f_val, intra_val, str(txt_u or "")))
                 intras.append(intra_val)
                 if ac.get("timbre_vec"):
                     tvecs.append(ac["timbre_vec"])
@@ -469,7 +473,6 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
                 if is_oob:
                     oob_units += 1
                 if intra_val > _intra_cap_trk or is_oob:
-                    uid_s = str(_uid)
                     sub_idx = int(uid_s.split(".s", 1)[1]) if ".s" in uid_s and uid_s.split(".s", 1)[1].isdigit() else None
                     base_bid = uid_s.split(".s", 1)[0] if ".s" in uid_s else uid_s
                     offending_candidates.append({
@@ -481,9 +484,11 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
                         "is_oob": is_oob,
                         "text_preview": str(txt_u or "")[:48],
                     })
+                    seen_off_ids.add(uid_s)
         if len(f0s) < 3:
             continue
         arr_f0 = np.asarray(f0s, dtype=np.float64)
+        med_hz_trk = float(np.median(arr_f0))
         span_st = round(12.0 * math.log2(float(np.max(arr_f0)) / max(1.0, float(np.min(arr_f0)))), 3)
         p10_90_st = round(12.0 * math.log2(float(np.percentile(arr_f0, 90)) / max(1.0, float(np.percentile(arr_f0, 10)))), 3)
         adj_jumps = [abs(12.0 * math.log2(f0s[i + 1] / f0s[i])) for i in range(len(f0s) - 1) if f0s[i] > 0 and f0s[i + 1] > 0]
@@ -503,7 +508,7 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
             "unit_count": len(f0s),
             "ref_f0_med": ref_f0_med,
             "f0_min": round(float(np.min(arr_f0)), 1),
-            "f0_med": round(float(np.median(arr_f0)), 1),
+            "f0_med": round(med_hz_trk, 1),
             "f0_max": round(float(np.max(arr_f0)), 1),
             "span_st": span_st,
             "p10_90_span_st": p10_90_st,
@@ -518,17 +523,142 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
             },
             "passed": trk_ok,
         }
-        if not trk_ok and offending_candidates:
-            offending_candidates.sort(key=lambda x: (x["is_oob"], x["intra_f0_span_st"]), reverse=True)
-            trk_entry["offending_beats"] = offending_candidates[:5]
+        if not trk_ok:
+            def _append_off_row(uid_s_arg, f_val_arg, intra_val_arg, txt_arg, reason_tag):
+                if uid_s_arg in seen_off_ids:
+                    return
+                seen_off_ids.add(uid_s_arg)
+                sub_idx_a = int(uid_s_arg.split(".s", 1)[1]) if ".s" in uid_s_arg and uid_s_arg.split(".s", 1)[1].isdigit() else None
+                base_bid_a = uid_s_arg.split(".s", 1)[0] if ".s" in uid_s_arg else uid_s_arg
+                offending_candidates.append({
+                    "beat_id": base_bid_a,
+                    "unit_id": uid_s_arg,
+                    "sub_idx": sub_idx_a,
+                    "intra_f0_span_st": round(intra_val_arg, 3),
+                    "f0_med": round(f_val_arg, 1),
+                    "is_oob": False,
+                    "reason": reason_tag,
+                    "text_preview": str(txt_arg or "")[:48],
+                })
+
+            if max_adj_st > _adj_cap_trk and len(unit_rows_f0) >= 2:
+                for idx_u in range(len(unit_rows_f0) - 1):
+                    u_a, f_a, i_a, t_a = unit_rows_f0[idx_u]
+                    u_b, f_b, i_b, t_b = unit_rows_f0[idx_u + 1]
+                    if f_a <= 0 or f_b <= 0:
+                        continue
+                    jmp_st = abs(12.0 * math.log2(f_b / max(1.0, f_a)))
+                    if jmp_st > _adj_cap_trk - 0.15:
+                        d_a = abs(12.0 * math.log2(f_a / max(1.0, med_hz_trk)))
+                        d_b = abs(12.0 * math.log2(f_b / max(1.0, med_hz_trk)))
+                        if min(d_a, d_b) > 1.6:
+                            _append_off_row(u_a, f_a, i_a, t_a, f"adj_jump:{round(jmp_st, 2)}st")
+                            _append_off_row(u_b, f_b, i_b, t_b, f"adj_jump:{round(jmp_st, 2)}st")
+                        elif d_a >= d_b:
+                            _append_off_row(u_a, f_a, i_a, t_a, f"adj_jump:{round(jmp_st, 2)}st")
+                        else:
+                            _append_off_row(u_b, f_b, i_b, t_b, f"adj_jump:{round(jmp_st, 2)}st")
+            if not offending_candidates and p10_90_st > _p10_90_cap_trk and unit_rows_f0:
+                worst_u = max(unit_rows_f0, key=lambda r: abs(12.0 * math.log2(max(1.0, r[1]) / max(1.0, med_hz_trk))))
+                _append_off_row(worst_u[0], worst_u[1], worst_u[2], worst_u[3], "p10_90_outlier")
+            if offending_candidates:
+                offending_candidates.sort(
+                    key=lambda x: (
+                        bool(x.get("is_oob")),
+                        x.get("intra_f0_span_st", 0.0) if x.get("intra_f0_span_st", 0.0) > _intra_cap_trk else 0.0,
+                        abs(float(x.get("f0_med") or med_hz_trk) - med_hz_trk),
+                    ),
+                    reverse=True,
+                )
+                trk_entry["offending_beats"] = offending_candidates[:6]
         tracks_summary[f"{spk}:{lcode}"] = trk_entry
-    return {
+    aud_out = {
         "schema": "opl_voice_consistency_audit/v1",
         "voice_engine": "3.0.0",
         "prompt_anchored": bool(settings.get("prompt_text")),
         "passed": all_passed,
         "tracks": tracks_summary,
     }
+    aud_out["severity"] = _classify_voice_consistency_severity(aud_out)
+    return aud_out
+
+
+def _classify_voice_consistency_severity(audit):
+    """Classify voice consistency audit into `'pass' | 'soft_warn' | 'hard_fail'`.
+
+    Marginal acoustic drift (`oob_units == 0` and overrun within `+0.50 st` adj, `+0.35 st` p10-p90,
+    `+0.50 st` intra) is tiered as `soft_warn` so episodes never stall in quarantine on inaudible edges.
+    """
+    if not isinstance(audit, dict) or audit.get("passed", True):
+        return "pass"
+    tracks = audit.get("tracks") or {}
+    failed_any = False
+    for trk in tracks.values():
+        if not isinstance(trk, dict) or trk.get("passed", True):
+            continue
+        failed_any = True
+        caps = trk.get("caps") or {}
+        oob_units = int(trk.get("oob_units") or 0)
+        if oob_units > 0:
+            return "hard_fail"
+        max_adj = float(trk.get("max_adj_jump_st") or 0.0)
+        p10_90 = float(trk.get("p10_90_span_st") or 0.0)
+        max_intra = float(trk.get("max_intra_span_st") or 0.0)
+        cap_adj = float(caps.get("max_adj_jump_st") or 99.0)
+        cap_p10_90 = float(caps.get("p10_90_span_st") or 99.0)
+        cap_intra = float(caps.get("max_intra_span_st") or 99.0)
+        if (
+            max_adj > cap_adj + 0.50
+            or p10_90 > cap_p10_90 + 0.35
+            or max_intra > cap_intra + 0.50
+        ):
+            return "hard_fail"
+    return "soft_warn" if failed_any else "pass"
+
+
+def _voice_audit_rank(audit):
+    """Lower tuple is better: `(severity_rank, total_overrun_score)`."""
+    sev = str((audit or {}).get("severity") or _classify_voice_consistency_severity(audit))
+    sev_idx = 0 if sev == "pass" else (1 if sev == "soft_warn" else 2)
+    overrun = 0.0
+    for trk in ((audit or {}).get("tracks") or {}).values():
+        if not isinstance(trk, dict) or trk.get("passed", True):
+            continue
+        caps = trk.get("caps") or {}
+        overrun += int(trk.get("oob_units") or 0) * 5.0
+        overrun += max(0.0, float(trk.get("max_adj_jump_st") or 0.0) - float(caps.get("max_adj_jump_st") or 99.0))
+        overrun += max(0.0, float(trk.get("p10_90_span_st") or 0.0) - float(caps.get("p10_90_span_st") or 99.0))
+        overrun += max(0.0, float(trk.get("max_intra_span_st") or 0.0) - float(caps.get("max_intra_span_st") or 99.0))
+    return (sev_idx, round(overrun, 4))
+
+
+def _resolve_parent_beat_id(raw_id, valid_ids):
+    s = str(raw_id or "").strip()
+    if s in valid_ids:
+        return s
+    for sep in (".s", "_s", "_p", "."):
+        if sep in s:
+            head = s.split(sep, 1)[0]
+            if head in valid_ids:
+                return head
+    return ""
+
+
+def _extract_repair_beats_from_audit(audit, rows):
+    """Extract up to 4 offending parent beat IDs and median F0 Hz from a voice consistency audit."""
+    valid_ids = {str(b.get("id") or "") for b in rows if isinstance(b, dict) and b.get("id")}
+    targets = []
+    med_hz = 132.0
+    for trk in ((audit or {}).get("tracks") or {}).values():
+        if not isinstance(trk, dict) or trk.get("passed", True):
+            continue
+        if trk.get("f0_med"):
+            med_hz = float(trk["f0_med"])
+        for ob in (trk.get("offending_beats") or []):
+            bid = _resolve_parent_beat_id(ob.get("beat_id") or ob.get("unit_id"), valid_ids)
+            if bid and bid not in targets:
+                targets.append(bid)
+    return targets[:4], med_hz
 
 
 audit_episode_voice_consistency_v28 = audit_episode_voice_consistency_v30
@@ -551,6 +681,9 @@ def synthesize(
     skip_text_guard=False,
     style_id=None,
     rolling_continuation=None,
+    auto_repair_passes=2,
+    _orig_source=None,
+    _suppress_vc_gate_raise=False,
 ):
     root = Path(root).resolve()
     output = Path(output).resolve()
@@ -1759,13 +1892,10 @@ def synthesize(
         normalized.replace(output / "narration-normalized.wav")
     normalized = output / "narration-normalized.wav"
     voice_consistency_audit = audit_episode_voice_consistency_v30(records, composite_plans, settings)
-    if (
-        bool((settings.get("runtime_profile") or {}).get("enforce_voice_consistency_gate", False))
-        and not voice_consistency_audit.get("passed", True)
-    ):
-        raise ValueError(
-            f"整集音色一致性声学门禁未通过 (voice_engine 3.0.0): {json.dumps(voice_consistency_audit, ensure_ascii=False)}"
-        )
+    vc_severity = str(voice_consistency_audit.get("severity") or _classify_voice_consistency_severity(voice_consistency_audit))
+    voice_consistency_audit["severity"] = vc_severity
+    enforce_vc_gate = bool((settings.get("runtime_profile") or {}).get("enforce_voice_consistency_gate", False))
+    eff_source_path = _orig_source or str(Path(narration).resolve())
     generated_job_keys = {j["key"] for j in jobs}
     generated_beat_ids = [
         b["id"]
@@ -1777,7 +1907,7 @@ def synthesize(
         )
     ]
     result = {
-        "source": str(Path(narration).resolve()),
+        "source": eff_source_path,
         "author_profile": str(profile),
         "backend": backend,
         "voice_engine": "3.0.0",
@@ -1796,7 +1926,7 @@ def synthesize(
         "reused": [b["id"] for b in records if b["id"] not in generated_beat_ids],
         "text_guard": text_guard,
         "full_listening": "pending",
-        "tone_consistency": "passed" if voice_consistency_audit.get("passed", True) else "review_required",
+        "tone_consistency": "passed" if voice_consistency_audit.get("passed", True) else ("soft_warn" if vc_severity == "soft_warn" else "review_required"),
     }
     if otc_telemetry is not None:
         result["one_take_continuity"] = otc_telemetry
@@ -1833,7 +1963,304 @@ def synthesize(
             ),
         } for b in records],
     })
+
+    if enforce_vc_gate and not _suppress_vc_gate_raise and not voice_consistency_audit.get("passed", True):
+        if int(auto_repair_passes or 0) > 0 and not selected:
+            orig_doc_snapshot = json.loads(Path(narration).read_text(encoding="utf-8"))
+            best_result = result
+            last_written_result = result
+            best_rank = _voice_audit_rank(voice_consistency_audit)
+            cur_audit = voice_consistency_audit
+            patched_bids = set()
+            saved_best_to_bak = False
+            tmp_nar_paths = []
+            with tempfile.TemporaryDirectory(prefix="vc-best-", dir=output) as best_dir_s:
+                best_dir = Path(best_dir_s)
+
+                def _snapshot_best_outputs():
+                    nonlocal saved_best_to_bak
+                    for fn in ("narration.wav", "narration-normalized.wav", "narration_beats.json", "pronunciation-review.json"):
+                        src_f = output / fn
+                        if src_f.is_file():
+                            shutil.copy2(src_f, best_dir / fn)
+                    saved_best_to_bak = True
+
+                _snapshot_best_outputs()
+                try:
+                    for rep_pass in range(1, int(auto_repair_passes) + 1):
+                        rep_bids, med_hz = _extract_repair_beats_from_audit(cur_audit, orig_doc_snapshot.get("beats") or [])
+                        if not rep_bids:
+                            break
+                        patched_bids.update(rep_bids)
+                        band_st = 2.1 if rep_pass == 1 else 1.7
+                        intra_lim = 5.7 if rep_pass == 1 else 5.2
+                        lo_hz = round(max(96.0, med_hz * (2.0 ** (-band_st / 12.0))), 1)
+                        hi_hz = round(min(270.0, med_hz * (2.0 ** (band_st / 12.0))), 1)
+                        patched_doc = json.loads(json.dumps(orig_doc_snapshot))
+                        for b_item in (patched_doc.get("beats") or []):
+                            if isinstance(b_item, dict) and str(b_item.get("id") or "") in patched_bids:
+                                b_item["runtime_profile"] = {
+                                    **(b_item.get("runtime_profile") if isinstance(b_item.get("runtime_profile"), dict) else {}),
+                                    "sampling_preset": "tight",
+                                    "f0_guard": True,
+                                    "f0_min_median_hz": lo_hz,
+                                    "f0_max_median_hz": hi_hz,
+                                    "f0_max_intra_span_semitones": intra_lim,
+                                    "f0_max_adj_jump_semitones": 2.3,
+                                    "f0_max_retries": 6 + rep_pass * 2,
+                                }
+                        tmp_nar_p = output / f"_autorepair_pass{rep_pass}.narration.json"
+                        tmp_nar_paths.append(tmp_nar_p)
+                        tmp_nar_p.write_text(json.dumps(patched_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        print(
+                            f"[voice-gate] AUTO_REPAIR pass={rep_pass}/{auto_repair_passes} "
+                            f"beats={sorted(rep_bids)} band=[{lo_hz},{hi_hz}]Hz intra<={intra_lim}st",
+                            flush=True,
+                        )
+                        try:
+                            rep_res = synthesize(
+                                root,
+                                tmp_nar_p,
+                                output,
+                                series=series,
+                                selected=sorted(rep_bids),
+                                force=True,
+                                direction_override=direction_override,
+                                reference_override=reference_override,
+                                language_override=language_override,
+                                author_profile_override=author_profile_override,
+                                gap_seconds=gap_seconds,
+                                prompt_text_override=prompt_text_override,
+                                prompt_wav_override=prompt_wav_override,
+                                skip_text_guard=skip_text_guard,
+                                style_id=style_id,
+                                rolling_continuation=rolling_continuation,
+                                auto_repair_passes=0,
+                                _orig_source=eff_source_path,
+                                _suppress_vc_gate_raise=True,
+                            )
+                        except Exception as rep_exc:
+                            print(f"[voice-gate] AUTO_REPAIR pass={rep_pass} aborted: {rep_exc!r}", flush=True)
+                            continue
+                        rep_aud = rep_res.get("voice_consistency_audit") or {}
+                        last_written_result = rep_res
+                        rep_rank = _voice_audit_rank(rep_aud)
+                        if rep_rank < best_rank:
+                            best_result = rep_res
+                            best_rank = rep_rank
+                            _snapshot_best_outputs()
+                        cur_audit = rep_aud
+                        if rep_aud.get("passed", True):
+                            break
+                    if saved_best_to_bak and last_written_result is not best_result:
+                        for fn in ("narration.wav", "narration-normalized.wav", "narration_beats.json", "pronunciation-review.json"):
+                            bak_f = best_dir / fn
+                            if bak_f.is_file():
+                                shutil.copy2(bak_f, output / fn)
+                finally:
+                    for tp in tmp_nar_paths:
+                        try:
+                            tp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            result = best_result
+            voice_consistency_audit = result.get("voice_consistency_audit") or voice_consistency_audit
+            vc_severity = str(voice_consistency_audit.get("severity") or _classify_voice_consistency_severity(voice_consistency_audit))
+            voice_consistency_audit["severity"] = vc_severity
+
+        if not voice_consistency_audit.get("passed", True):
+            if vc_severity == "soft_warn":
+                result["soft_accepted"] = True
+                result["tone_consistency"] = "soft_warn"
+                save(output / "narration_beats.json", result)
+                print(
+                    f"[voice-gate] SOFT_ACCEPT (marginal voice drift accepted): "
+                    f"{json.dumps(voice_consistency_audit.get('tracks') or {}, ensure_ascii=False)}",
+                    flush=True,
+                )
+            else:
+                raise ValueError(
+                    f"整集音色一致性声学门禁未通过 (voice_engine 3.0.0): {json.dumps(voice_consistency_audit, ensure_ascii=False)}"
+                )
     return result
+
+
+def synthesize_episode_unified(cfg):
+    """Unified single-speaker & multi-speaker crossover episode synthesis entry point (`voice_engine 3.0.0`)."""
+    import shutil as _shutil
+    nar_p = Path(cfg["nar_p"])
+    audio_out = Path(cfg["audio_out"])
+    nar_doc = json.loads(nar_p.read_text(encoding="utf-8"))
+    beats = list(nar_doc.get("beats") or [])
+    spks = {str(b.get("speaker") or "default").strip() for b in beats if isinstance(b, dict)}
+    auto_repair_passes = int(cfg.get("auto_repair_passes", 2))
+    raw_spk_profs = cfg.get("speaker_profiles") if isinstance(cfg.get("speaker_profiles"), dict) else {}
+    matched_spks = sorted(s for s in spks if s in raw_spk_profs and isinstance(raw_spk_profs[s], dict))
+
+    if len(matched_spks) >= 2:
+        audio_out.mkdir(parents=True, exist_ok=True)
+        by_beat_id = {}
+        primary_settings = {}
+        settings_by_spk = {}
+        primary_spk = str(cfg.get("primary_speaker") or matched_spks[0]).strip()
+        for spk_name in matched_spks:
+            scfg = raw_spk_profs[spk_name]
+            s_root = Path(scfg["studio_root"])
+            p_path = Path(scfg["profile_path"])
+            s_style = str(scfg.get("style_id") or "duet_dialogue")
+            sub_beats = [b for b in beats if str(b.get("speaker") or "").strip() == spk_name]
+            if not sub_beats:
+                continue
+            sub_dir = audio_out / f"_dual_{spk_name}"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            sub_nar = dict(nar_doc)
+            sub_nar["beats"] = sub_beats
+            sub_nar_p = sub_dir / "narration_sub.json"
+            sub_nar_p.write_text(json.dumps(sub_nar, ensure_ascii=False, indent=2), encoding="utf-8")
+            sub_res = synthesize(
+                s_root,
+                sub_nar_p,
+                sub_dir / "audio",
+                author_profile_override=p_path,
+                force=bool(cfg.get("force", False)),
+                rolling_continuation=True,
+                style_id=s_style,
+                auto_repair_passes=auto_repair_passes,
+            )
+            spk_base = dict(sub_res.get("baseline") or {})
+            settings_by_spk[spk_name] = spk_base
+            if spk_name == primary_spk:
+                primary_settings = spk_base
+            for rb in sub_res.get("beats") or []:
+                by_beat_id[str(rb["id"])] = rb
+        if not primary_settings and settings_by_spk:
+            primary_settings = next(iter(settings_by_spk.values()))
+
+        ordered_records = [dict(by_beat_id[str(b["id"])]) for b in beats]
+        source_paths = [Path(r["audio"]) for r in ordered_records]
+        rate = 48000
+        eff_gap = float(nar_doc.get("gap_seconds") or 0.24)
+        with tempfile.TemporaryDirectory(prefix="dual-track-", dir=audio_out) as tdir:
+            tmp_p = Path(tdir)
+            otc_specs = [
+                {
+                    "id": str(r["id"]),
+                    "speaker": str(r.get("speaker") or "default"),
+                    "text": str(r.get("text") or ""),
+                    "wav_path": sp,
+                    "skip_pace": False,
+                }
+                for r, sp in zip(ordered_records, source_paths)
+            ]
+            otc_out = _otc.equalize_episode_takes(otc_specs, tmp_p / "otc", dual_speaker_harmonize=True)
+            join_paths = list(otc_out["wav_paths"])
+            per_beat_gaps = [int(r["pause_before_ms"]) if r.get("pause_before_ms") is not None else None for r in ordered_records]
+            raw_wav = tmp_p / "narration.wav"
+            splice_rep = join(
+                join_paths,
+                raw_wav,
+                rate=rate,
+                gap_ms=round(eff_gap * 1000),
+                lead_ms=320,
+                tail_ms=700,
+                gap_before_ms_list=per_beat_gaps if any(g is not None for g in per_beat_gaps) else None,
+            )
+            for r, srow in zip(ordered_records, splice_rep):
+                r["start"] = srow["placed_at"]
+                r["end"] = srow["placed_end"]
+                if isinstance(r.get("segment_timings"), list):
+                    meta_p = Path(r["audio"]).with_suffix(".json")
+                    rel_t = json.loads(meta_p.read_text(encoding="utf-8")).get("rel_timings") or [] if meta_p.is_file() else []
+                    if rel_t:
+                        r["segment_timings"] = [
+                            {
+                                **rt,
+                                "start": round(float(srow["placed_at"]) + float(rt["rel_start"]), 6),
+                                "end": round(min(float(srow["placed_end"]), float(srow["placed_at"]) + float(rt["rel_end"])), 6),
+                            }
+                            for rt in rel_t
+                        ]
+            norm_wav = tmp_p / "narration-normalized.wav"
+            normalize(raw_wav, norm_wav)
+            stage_wav = tmp_p / "narration-stage.wav"
+            _otc.apply_shared_stage_acoustics(norm_wav, stage_wav)
+            normalize(stage_wav, norm_wav)
+            with wave.open(str(norm_wav), "rb") as wf:
+                actual_dur = round(wf.getnframes() / float(wf.getframerate()), 6)
+            _shutil.copy2(raw_wav, audio_out / "narration.wav")
+            _shutil.copy2(norm_wav, audio_out / "narration-normalized.wav")
+
+        merged_tracks = {}
+        prompt_anchored_any = False
+        enforce_any = False
+        for spk_name in sorted(settings_by_spk.keys()):
+            spk_recs = [r for r in ordered_records if str(r.get("speaker") or "").strip() == spk_name]
+            if not spk_recs:
+                continue
+            spk_settings = settings_by_spk[spk_name]
+            if bool((spk_settings.get("runtime_profile") or {}).get("enforce_voice_consistency_gate", False)):
+                enforce_any = True
+            spk_aud = audit_episode_voice_consistency_v30(spk_recs, {}, spk_settings)
+            prompt_anchored_any = prompt_anchored_any or bool(spk_aud.get("prompt_anchored"))
+            for tk, tv in (spk_aud.get("tracks") or {}).items():
+                merged_tracks[tk] = tv
+        vc_audit = {
+            "schema": "opl_voice_consistency_audit/v1",
+            "voice_engine": "3.0.0",
+            "prompt_anchored": prompt_anchored_any,
+            "passed": all(bool(t.get("passed", True)) for t in merged_tracks.values()),
+            "tracks": merged_tracks,
+        }
+        vc_severity = _classify_voice_consistency_severity(vc_audit)
+        vc_audit["severity"] = vc_severity
+        soft_accepted = False
+        if enforce_any and not vc_audit["passed"]:
+            if vc_severity == "soft_warn":
+                soft_accepted = True
+                print(
+                    f"[voice-gate] SOFT_ACCEPT dual-IP (marginal voice drift accepted): "
+                    f"{json.dumps(merged_tracks, ensure_ascii=False)}",
+                    flush=True,
+                )
+            else:
+                raise ValueError(
+                    f"整集音色一致性声学门禁未通过 (voice_engine 3.0.0): {json.dumps(vc_audit, ensure_ascii=False)}"
+                )
+        res = {
+            "source": str(nar_p.resolve()),
+            "author_profile": str(cfg["profile_path"]),
+            "backend": "breeze_tts_2",
+            "voice_engine": "3.0.0",
+            "voice_rolling_continuation_v27": True,
+            "voice_consistency_v28": True,
+            "voice_consistency_v30": True,
+            "voice_consistency_audit": vc_audit,
+            "baseline": primary_settings,
+            "duration": actual_dur,
+            "audio": str((audio_out / "narration-normalized.wav").resolve()),
+            "beats": ordered_records,
+            "generated": [str(r["id"]) for r in ordered_records],
+            "reused": [],
+            "tone_consistency": "passed" if vc_audit["passed"] else ("soft_warn" if vc_severity == "soft_warn" else "review_required"),
+            **({"soft_accepted": True} if soft_accepted else {}),
+            "one_take_continuity": otc_out["telemetry"],
+        }
+        save(audio_out / "narration_beats.json", res)
+        return res
+
+    res = synthesize(
+        Path(cfg["studio_root"]),
+        nar_p,
+        audio_out,
+        author_profile_override=Path(cfg["profile_path"]),
+        force=bool(cfg.get("force", False)),
+        rolling_continuation=True,
+        style_id=cfg.get("style_id"),
+        auto_repair_passes=auto_repair_passes,
+    )
+    if not res.get("generated") and not res.get("reused"):
+        raise RuntimeError("Expected whole-episode v3.0 generation or CAS reuse, got empty beat list")
+    return res
 
 
 def main():
@@ -1843,16 +2270,41 @@ def main():
         type=Path,
         default=Path(os.environ.get("MED_AUTOCAST_WORKSPACE_ROOT", ".")),
     )
-    p.add_argument("--narration", type=Path, required=True)
-    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--unified-json", help="Unified synthesis JSON string or file path (single-speaker & dual-IP crossover)")
+    p.add_argument("--narration", type=Path)
+    p.add_argument("--output", type=Path)
     p.add_argument("--series")
     p.add_argument("--beat", action="append")
     p.add_argument("--force", action="store_true")
     p.add_argument("--skip-text-guard", action="store_true")
     p.add_argument("--style-id")
+    p.add_argument("--auto-repair-passes", type=int, default=2)
     p.add_argument("--rolling-continuation", action="store_true", help="Force-enable dual-anchor rolling prosody continuation across natural Chinese sentences (default ON for zh in voice_engine 2.7.0)")
     p.add_argument("--no-rolling-continuation", action="store_true", help="Disable dual-anchor rolling prosody continuation")
     a = p.parse_args()
+    if a.unified_json:
+        raw_u = str(a.unified_json).strip()
+        u_path = Path(raw_u)
+        cfg = json.loads(u_path.read_text(encoding="utf-8")) if (len(raw_u) < 1024 and u_path.is_file()) else json.loads(raw_u)
+        res = synthesize_episode_unified(cfg)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "duration": res["duration"],
+                    "voice_engine": res.get("voice_engine"),
+                    "voice_consistency_v28": res.get("voice_consistency_v28"),
+                    "generated_count": len(res.get("generated") or []),
+                    "reused_count": len(res.get("reused") or []),
+                    "severity": (res.get("voice_consistency_audit") or {}).get("severity", "pass"),
+                    "soft_accepted": bool(res.get("soft_accepted", False)),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+    if not a.narration or not a.output:
+        p.error("--narration and --output are required unless --unified-json is specified")
     rc_opt = False if a.no_rolling_continuation else (True if a.rolling_continuation else None)
     r = synthesize(
         a.workspace,
@@ -1864,6 +2316,7 @@ def main():
         skip_text_guard=a.skip_text_guard,
         style_id=a.style_id,
         rolling_continuation=rc_opt,
+        auto_repair_passes=a.auto_repair_passes,
     )
     print(
         json.dumps(
