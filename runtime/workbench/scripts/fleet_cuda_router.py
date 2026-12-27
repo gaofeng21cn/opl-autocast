@@ -602,6 +602,9 @@ def should_auto_route_fleet_cuda(settings: dict[str, Any]) -> bool:
     cur_port = int(os.environ.get("OPL_LOCAL_TTS_PORT", "18940") or "18940")
     if cur_port != 18940:
         return False
+    m_root = str(settings.get("model_root") or "").strip()
+    if m_root and not Path(m_root).expanduser().is_dir():
+        return False
     return True
 
 
