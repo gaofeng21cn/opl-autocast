@@ -354,3 +354,130 @@ test("theatreDirector narrative primitives and closeup anchor blockings render c
   });
   assert.equal(cleanMock.texts.length, 0, "clean=true must suppress all narrative text, stamps, and metrics");
 });
+
+test("puppetRig expressionOverlay keeps mouthVisemes active while calibrating dramatic mood overlays", async (t) => {
+  const mod = await bundleKitEntry("src/kit/puppetRig.ts");
+  if (!mod) {
+    t.skip("缺少 esbuild，跳过 expressionOverlay 单测");
+    return;
+  }
+  const rig: any = {
+    ...makeSampleHostRig(),
+    parts: {
+      ...makeSampleHostRig().parts,
+      head_talk_soft: { x: 0, y: 0, w: 393, h: 430, pivotX: 0.48, pivotY: 0.88 },
+      head_talk_open: { x: 0, y: 0, w: 393, h: 430, pivotX: 0.48, pivotY: 0.88 },
+    },
+    mouthVisemes: {
+      closed: "head_neutral",
+      softOpen: "head_talk_soft",
+      midOpen: "head_talk_open",
+    },
+    expressionOverlay: {
+      anchorX: 243.4,
+      eyeY: 239.0,
+      browY: 204.0,
+      eyeSpan: 68.0,
+      browWidth: 42.0,
+      skinColor: "#fcbf89",
+    },
+  };
+  const pose = mod.solvePuppetPose(0.5, rig, [{ at: 0, mood: "deadpan", gesture: "shrug", speaking: true }], {
+    spanOrBeat: 6.0,
+    cues: [{ start: 0, end: 4, text: "test speaking" }],
+  });
+  assert.equal(pose.expressionOverlayMood, "deadpan");
+  assert.equal(pose.drawOverlayViseme, false, "mouthVisemes must remain active when only expressionOverlay is set");
+  assert.ok(
+    pose.headPart === "head_talk_soft" || pose.headPart === "head_talk_open" || pose.headPart === "head_neutral",
+    `expected painted viseme head part, got ${pose.headPart}`,
+  );
+  const mock = makeMockCtx();
+  mod.drawPuppetRig(mock.stage, 0.5, {
+    rig,
+    beats: [{ at: 0, mood: "shock", gesture: "gavel_strike" }],
+    x: 300,
+    y: 520,
+    width: 240,
+    spanOrBeat: 6.0,
+  });
+  assert.ok(mock.calls.length > 0);
+});
+
+test("storyPuppets and theatreDirector render all 6 humanities archetypes, 8 new props, and 6 new backdrops", async (t) => {
+  const sp = await bundleKitEntry("src/kit/storyPuppets.ts");
+  const td = await bundleKitEntry("src/kit/theatreDirector.ts");
+  if (!sp || !td) {
+    t.skip("缺少 esbuild，跳过人文原型与底板单测");
+    return;
+  }
+  const humArchetypes = [
+    "merchant_trader",
+    "aristocrat_dandy",
+    "craftsman_artisan",
+    "office_worker",
+    "customs_clerk",
+    "traveler_explorer",
+  ] as const;
+  const humProps = [
+    "ledger_book",
+    "coin_pouch",
+    "suitcase",
+    "spyglass",
+    "coffee_cup",
+    "briefcase",
+    "quill_pen",
+    "map_scroll",
+  ] as const;
+  const humBackdrops = [
+    "harbor_bazaar",
+    "stock_exchange_hall",
+    "european_palace_court",
+    "office_cubicle_floor",
+    "railway_terminal_platform",
+    "artisan_workshop_guild",
+  ] as const;
+
+  const mock = makeMockCtx();
+  const c: any = {
+    stage: mock.stage,
+    t: 0.9,
+    globalTime: 0.9,
+    beat: { id: "S01", title: "Humanities", start: 0, end: 8, events: {} },
+    score: { fps: 24, duration: 8, shots: [], cues: [{ start: 0, end: 4, text: "test" }], sounds: [] },
+    performanceStates: [],
+    actingProfiles: {},
+    clean: false,
+  };
+  for (let i = 0; i < humBackdrops.length; i++) {
+    td.drawStoryPuppetTheatreStage(c, {
+      backdropTheme: humBackdrops[i],
+      actors: [
+        {
+          id: `hum_${i}_a`,
+          archetype: humArchetypes[i],
+          variant: "a",
+          x: 480,
+          y: 460,
+          facing: "right",
+          mood: "neutral",
+          action: "hold_prop",
+          prop: humProps[i],
+        },
+        {
+          id: `hum_${i}_b`,
+          archetype: humArchetypes[i],
+          variant: "b",
+          x: 780,
+          y: 460,
+          facing: "left",
+          mood: "smug",
+          action: "talk",
+          prop: humProps[(i + 6) % humProps.length],
+        },
+      ],
+    });
+  }
+  assert.ok(mock.calls.length > 50);
+  assert.equal(mock.stage.tracking, true);
+});

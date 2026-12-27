@@ -94,10 +94,15 @@ PLACEHOLDER_LEAK_RE = re.compile(
 DUMMY_BADGE_RE = re.compile(
     r"^(?:KEY|STAR|OBS|SEA|PORT|LAYER|TOP|GRID|LOAD|RAW|CAST|TONE|ROOT|BP|MMHG|IN|OUT|GUARD|RISK)$"
 )
-NARRATIVE_STORYTELLER_MODES = frozenset({"solo_storyteller", "cantonese_storyteller"})
+NARRATIVE_STORYTELLER_MODES = frozenset({
+    "solo_storyteller",
+    "cantonese_storyteller",
+    "solo_polyglot_storyteller",
+    "solo_fieldwork_flaneur",
+})
 NARRATIVE_STANDUP_MODES = frozenset({"solo_standup", "solo_standup_social"})
 NARRATIVE_FILLER_TAG_RE = re.compile(
-    r"(?:我是\s*Dr\.?\s*咩|醒木一拍|各位好|大家好|欢迎回到|啥也没吃|听着是不是|先问大家|且听下回)"
+    r"(?:我是\s*Dr\.?\s*咩|醒木一拍|各位好|大家好|欢迎回到|欢迎来到|今天咱们聊聊|咱们先把时间拨回|啥也没吃|听着是不是|先问大家|且听下回)"
 )
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 LETTER_OR_CJK_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]")

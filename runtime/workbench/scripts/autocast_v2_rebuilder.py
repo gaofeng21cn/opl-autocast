@@ -623,15 +623,16 @@ def curate_and_stage_episode_assets(
             if qid not in qualified_opl_ids:
                 qualified_opl_ids.add(qid)
                 ordered_qualified_opl.append(qid)
-        # Auto-complete 1:1 morph_pair partners whenever either state qualifies
-        for mp in get_opl_morph_pairs():
-            fa, ta = str(mp.get("from_asset_id") or ""), str(mp.get("to_asset_id") or "")
-            if fa in qualified_opl_ids and ta and ta not in qualified_opl_ids:
-                qualified_opl_ids.add(ta)
-                ordered_qualified_opl.append(ta)
-            elif ta in qualified_opl_ids and fa and fa not in qualified_opl_ids:
-                qualified_opl_ids.add(fa)
-                ordered_qualified_opl.append(fa)
+        # Auto-complete 1:1 morph_pair partners whenever either state qualifies (skip under narrative quarantine)
+        if not is_narrative_quarantine:
+            for mp in get_opl_morph_pairs():
+                fa, ta = str(mp.get("from_asset_id") or ""), str(mp.get("to_asset_id") or "")
+                if fa in qualified_opl_ids and ta and ta not in qualified_opl_ids:
+                    qualified_opl_ids.add(ta)
+                    ordered_qualified_opl.append(ta)
+                elif ta in qualified_opl_ids and fa and fa not in qualified_opl_ids:
+                    qualified_opl_ids.add(fa)
+                    ordered_qualified_opl.append(fa)
 
     assets_list: list[dict[str, Any]] = []
     existing_ids: set[str] = set()
@@ -650,7 +651,7 @@ def curate_and_stage_episode_assets(
 
     prev_med_cat_ver = ""
     prev_asset_policy = ""
-    if is_medical and (project_dir / "qa/asset_fitness_gap.json").is_file():
+    if (project_dir / "qa/asset_fitness_gap.json").is_file():
         try:
             _prev_gap = json.loads((project_dir / "qa/asset_fitness_gap.json").read_text(encoding="utf-8"))
             prev_med_cat_ver = str(_prev_gap.get("catalog_version") or "")
@@ -662,6 +663,11 @@ def curate_and_stage_episode_assets(
     force_med_purge = is_medical and (
         prev_med_cat_ver != "med-autocast-assets/2.1"
         or (is_narrative_quarantine and prev_asset_policy != "narrative_strict_quarantine")
+    )
+    force_nonmed_narrative_purge = (
+        (not is_medical)
+        and is_narrative_quarantine
+        and prev_asset_policy != "narrative_strict_quarantine"
     )
 
     for a in raw_assets:
@@ -683,6 +689,12 @@ def curate_and_stage_episode_assets(
             changed = True
             continue
         if not is_medical and not is_puppet:
+            if force_nonmed_narrative_purge and aid not in qualified_opl_ids:
+                (project_dir / rel_p).unlink(missing_ok=True)
+                (project_dir / "qa/asset-reviews" / f"{aid}.json").unlink(missing_ok=True)
+                pruned_platters.append(aid)
+                changed = True
+                continue
             cat_meta = get_opl_asset_meta(aid)
             if cat_meta:
                 is_platter = (
@@ -832,9 +844,9 @@ def curate_and_stage_episode_assets(
             if row:
                 _stage_opl_row(row)
 
-        # Clean universal atomic safety floor (strictly >= 2 single-subject atomic cutouts, ZERO composite platters!)
+        # Clean universal atomic safety floor (strictly >= 2 single-subject atomic cutouts, ZERO composite platters; skipped under narrative quarantine)
         fallback_atomics_used: list[str] = []
-        if len(flat_prop_ids) < 2:
+        if not is_narrative_quarantine and len(flat_prop_ids) < 2:
             atomic_cands: list[tuple[float, dict[str, Any]]] = []
             for row in get_opl_assets_catalog():
                 aid = str(row["asset_id"])
@@ -867,6 +879,8 @@ def curate_and_stage_episode_assets(
         plan["staged_flat_props"] = flat_prop_ids
         plan["staged_articulated_rigs"] = staged_rig_ids
         plan["universal_atomic_floor_used"] = fallback_atomics_used
+        plan["asset_policy"] = "narrative_strict_quarantine" if is_narrative_quarantine else "humanities_standard"
+        plan["format_mode"] = format_mode
         atomic_write_json(project_dir / "qa/asset_fitness_gap.json", plan)
     else:
         proj_p = project_dir / "project.json"
@@ -1122,11 +1136,17 @@ def curate_and_stage_episode_assets(
 # ---------------------------------------------------------------------------
 # 1b. Format-Aware Narrative Puppet & Storybook Mode Helpers
 # ---------------------------------------------------------------------------
-NARRATIVE_STORYTELLER_MODES = frozenset({"solo_storyteller", "cantonese_storyteller"})
+NARRATIVE_STORYTELLER_MODES = frozenset({
+    "solo_storyteller",
+    "cantonese_storyteller",
+    "solo_polyglot_storyteller",
+    "solo_fieldwork_flaneur",
+})
 NARRATIVE_STANDUP_MODES = frozenset({"solo_standup", "solo_standup_social"})
 
 _NARRATIVE_FILLER_TAG_RE = re.compile(
-    r"(?:我是\s*Dr\.?\s*咩|醒木一拍|各位好|大家好|欢迎回到|啥也没吃|听着是不是|先问大家|"
+    r"(?:我是\s*Dr\.?\s*咩|醒木一拍|各位好|大家好|欢迎回到|欢迎来到|今天咱们聊聊|"
+    r"咱们先把时间拨回|啥也没吃|听着是不是|先问大家|"
     r"更诡异的线索|先别急着|你是不是|怎么老百姓|有没有在安静|哭着哀求|让我生在|"
     r"且听下回|咱们今天|今天咱们|话说回|纯粹咽了一口|在座各位作为|先问大家一个)"
 )
@@ -1143,15 +1163,97 @@ def resolve_format_mode(nar_doc: dict[str, Any], proj_doc: dict[str, Any], serie
     low = series_slug.lower()
     if "cantonese" in low and "storyteller" in low:
         return "cantonese_storyteller"
-    if "storyteller" in low or "pingshu" in low:
+    if "polyglot" in low and any(k in low for k in ("storyteller", "bazaar", "borderlands", "menu", "terminal")):
+        return "solo_polyglot_storyteller"
+    if "flaneur" in low:
+        return "solo_fieldwork_flaneur"
+    if any(k in low for k in ("storyteller", "pingshu", "fraud_and_heist", "espionage_chronicles", "civilization_duel")):
         return "solo_storyteller"
-    if "standup" in low or "talkshow" in low:
+    if any(k in low for k in ("standup", "talkshow", "absurdities", "awkward_history", "status_tax")):
         return "solo_standup"
     return "standard"
 
 
-def _pick_narrative_backdrop_and_cast(text_blob: str, format_mode: str) -> tuple[str, list[dict[str, Any]]]:
+def _pick_narrative_backdrop_and_cast(
+    text_blob: str,
+    format_mode: str,
+    *,
+    is_medical: bool = True,
+) -> tuple[str, list[dict[str, Any]]]:
     low = text_blob.lower()
+    if not is_medical:
+        if any(k in text_blob for k in ("写字楼", "上班", "加班", "打卡", "工位", "简历", "中产", "钻戒", "营销", "消费", "面子税", "小费", "打工人")) or "kpi" in low:
+            return (
+                "office_cubicle_floor",
+                [
+                    {"id": "worker_o", "archetype": "office_worker", "variant": "a", "facing": "right", "mood": "annoyed", "action": "talk", "prop": "coffee_cup", "label": "打工人"},
+                    {"id": "marketer_m", "archetype": "merchant_trader", "variant": "a", "facing": "left", "mood": "smug", "action": "hold_prop", "prop": "briefcase", "label": "规则制定者"},
+                ],
+            )
+        if any(k in text_blob for k in ("贵族", "凡尔赛", "宫廷", "香水", "庄园", "隐士", "菠萝", "松糕鞋", "维多利亚", "木乃伊", "晚宴", "叉子", "贵妇", "绅士", "国王", "皇帝")):
+            return (
+                "european_palace_court",
+                [
+                    {"id": "dandy_a", "archetype": "aristocrat_dandy", "variant": "a", "facing": "right", "mood": "smug", "action": "argue", "prop": "quill_pen", "label": "体面贵族"},
+                    {"id": "observer_b", "archetype": "traveler_explorer", "variant": "b", "facing": "left", "mood": "shocked", "action": "hold_prop", "prop": "spyglass", "label": "田野观察"},
+                ],
+            )
+        if any(k in text_blob for k in ("泡沫", "交易所", "股票", "国债", "账本", "破产", "银行", "支票", "货币", "骗局", "伪造", "拍卖", "铁塔", "蒙娜丽莎", "骗子", "逼仓", "金融")):
+            return (
+                "stock_exchange_hall",
+                [
+                    {"id": "trader_a", "archetype": "merchant_trader", "variant": "a", "facing": "right", "mood": "smug", "action": "hold_prop", "prop": "ledger_book", "label": "账房东家"},
+                    {"id": "broker_b", "archetype": "pompous_authority", "variant": "a", "facing": "left", "mood": "shocked", "action": "argue", "prop": "coin_pouch", "label": "投机大亨"},
+                ],
+            )
+        if any(k in text_blob for k in ("集市", "巴扎", "码头", "港口", "海关", "走私", "香料", "丝路", "商船", "水手", "菜市场", "咖啡馆", "酒馆", "菜单", "后厨", "点菜", "行话", "词根", "威尼斯")):
+            return (
+                "harbor_bazaar",
+                [
+                    {"id": "merchant_a", "archetype": "merchant_trader", "variant": "b", "facing": "right", "mood": "happy", "action": "talk", "prop": "coin_pouch", "label": "远洋商贾"},
+                    {"id": "customs_b", "archetype": "customs_clerk", "variant": "a", "facing": "left", "mood": "neutral", "action": "hold_prop", "prop": "ledger_book", "label": "海关查验"},
+                ],
+            )
+        if any(k in text_blob for k in ("火车", "车站", "站台", "机场", "航班", "客舱", "民航", "驾驶舱", "黑匣子", "酒店", "痰盂", "壮游", "护照", "边境", "驿站", "关隘", "雪崩", "城市", "街头")):
+            return (
+                "railway_terminal_platform",
+                [
+                    {"id": "traveler_a", "archetype": "traveler_explorer", "variant": "a", "facing": "right", "mood": "shocked", "action": "hold_prop", "prop": "suitcase", "label": "远行旅人"},
+                    {"id": "clerk_b", "archetype": "customs_clerk", "variant": "a", "facing": "left", "mood": "neutral", "action": "point", "prop": "map_scroll", "label": "站务关吏"},
+                ],
+            )
+        if any(k in text_blob for k in ("玻璃", "白瓷", "瓷器", "窑", "茶树", "纺纱", "橡胶", "丝车", "齿轮", "工坊", "工匠", "配方", "偷师", "水钟", "日晷", "钟表", "下水道", "引水渠", "机械")):
+            return (
+                "artisan_workshop_guild",
+                [
+                    {"id": "artisan_a", "archetype": "craftsman_artisan", "variant": "a", "facing": "right", "mood": "neutral", "action": "work_lever", "prop": "map_scroll", "label": "匠人学徒"},
+                    {"id": "spy_b", "archetype": "traveler_explorer", "variant": "a", "facing": "left", "mood": "smug", "action": "hold_prop", "prop": "spyglass", "label": "跨国探访"},
+                ],
+            )
+        if format_mode in NARRATIVE_STANDUP_MODES:
+            return (
+                "office_cubicle_floor",
+                [
+                    {"id": "worker_o", "archetype": "office_worker", "variant": "a", "facing": "right", "mood": "annoyed", "action": "talk", "prop": "coffee_cup", "label": "现代旅人"},
+                    {"id": "dandy_b", "archetype": "aristocrat_dandy", "variant": "b", "facing": "left", "mood": "smug", "action": "argue", "prop": "quill_pen", "label": "历史体面"},
+                ],
+            )
+        if format_mode in ("solo_polyglot_storyteller", "solo_fieldwork_flaneur"):
+            return (
+                "harbor_bazaar",
+                [
+                    {"id": "traveler_a", "archetype": "traveler_explorer", "variant": "a", "facing": "right", "mood": "happy", "action": "talk", "prop": "map_scroll", "label": "田野行者"},
+                    {"id": "merchant_b", "archetype": "merchant_trader", "variant": "a", "facing": "left", "mood": "neutral", "action": "hold_prop", "prop": "coin_pouch", "label": "当地掌柜"},
+                ],
+            )
+        return (
+            "artisan_workshop_guild",
+            [
+                {"id": "traveler_a", "archetype": "traveler_explorer", "variant": "a", "facing": "right", "mood": "neutral", "action": "talk", "prop": "suitcase", "label": "行旅记录"},
+                {"id": "merchant_b", "archetype": "merchant_trader", "variant": "a", "facing": "left", "mood": "shocked", "action": "point", "prop": "ledger_book", "label": "当事掌柜"},
+            ],
+        )
+
     if format_mode == "cantonese_storyteller" or any(k in text_blob for k in ("茶楼", "阿公", "阿婆", "街坊", "粤语", "滚粥", "公园")):
         return (
             "teahouse_parlor",
@@ -1223,6 +1325,8 @@ def plan_narrative_acts(
     cues: list[dict[str, Any]],
     format_mode: str,
     ep_title: str,
+    *,
+    is_medical: bool = True,
 ) -> list[dict[str, Any]]:
     """Partition a solo storyteller/stand-up episode into 2–5 coherent theatrical Acts."""
     n = len(shots)
@@ -1251,7 +1355,7 @@ def plan_narrative_acts(
                 if float(q["end"]) > t0 and float(q["start"]) < t1
             ],
         ])
-        theme, cast = _pick_narrative_backdrop_and_cast(blob, format_mode)
+        theme, cast = _pick_narrative_backdrop_and_cast(blob, format_mode, is_medical=is_medical)
         raw_title = str(act_shots[0].get("title") or ep_title).strip()
         extra_cands = [str(s.get("title") or "") for s in act_shots[1:]] + [
             str(q.get("text") or "")
@@ -1320,6 +1424,18 @@ def _narrative_backdrop_palette(theme: str) -> tuple[str, str, str]:
         return ('drawPapercutRadialBackdrop(c, "#29171a", "#5c2b2f", 640, 300);', "#29171a", "#d9b066")
     if theme == "teahouse_parlor":
         return ('drawPapercutRadialBackdrop(c, "#332217", "#61412a", 640, 300);', "#332217", "#e0b35e")
+    if theme == "harbor_bazaar":
+        return ('drawPapercutRadialBackdrop(c, "#10283a", "#26546b", 640, 300);', "#10283a", "#e0b35e")
+    if theme == "stock_exchange_hall":
+        return ('drawPapercutRadialBackdrop(c, "#142a22", "#2d5242", 640, 300);', "#142a22", "#d9b066")
+    if theme == "european_palace_court":
+        return ('drawPapercutRadialBackdrop(c, "#2e151d", "#5e2836", 640, 300);', "#2e151d", "#e3be72")
+    if theme == "office_cubicle_floor":
+        return ('drawPapercutRadialBackdrop(c, "#1f2c36", "#3d5364", 640, 300);', "#1f2c36", "#d2694f")
+    if theme == "railway_terminal_platform":
+        return ('drawPapercutRadialBackdrop(c, "#17232e", "#344b5e", 640, 300);', "#17232e", "#dfb86c")
+    if theme == "artisan_workshop_guild":
+        return ('drawPapercutRadialBackdrop(c, "#2b1b12", "#583925", 640, 300);', "#2b1b12", "#e29d4f")
     return ('drawPapercutRadialBackdrop(c, "#231d22", "#47373c", 640, 300);', "#231d22", "#d9b066")
 
 
@@ -1712,11 +1828,29 @@ def _build_narrative_episode_shots(
             score_changed = True
             c0 = cast[0]
             c1 = cast[1] if len(cast) > 1 else cast[0]
-            p_titles = [
-                "现场困境",
-                metric_val[:8] if metric_val else "反差冲突",
-                "关键实证",
-            ]
+            # Extract up to 3 distinct short phrases from the current shot's clauses for comic panels
+            fallback_p_titles = (
+                ["起笔入局", metric_val[:8] if metric_val else "陡生波澜", "落子破题"]
+                if is_storyteller
+                else ["日常开场", metric_val[:8] if metric_val else "反差翻车", "真相拆解"]
+            )
+            clause_cands: list[str] = []
+            for raw_seg in _split_clauses_preserving_quotes(shot_txt, "。！？；：，"):
+                seg_clean = _extract_clean_short_phrase(raw_seg, 8, "", min_chars=3)
+                if seg_clean and seg_clean not in clause_cands:
+                    clause_cands.append(seg_clean)
+            if metric_val and metric_val[:8] not in clause_cands:
+                if len(clause_cands) >= 2:
+                    clause_cands[1] = metric_val[:8]
+                else:
+                    clause_cands.append(metric_val[:8])
+            p_titles: list[str] = []
+            for pi in range(3):
+                if pi < len(clause_cands) and clause_cands[pi] not in p_titles:
+                    p_titles.append(clause_cands[pi])
+                else:
+                    fb = fallback_p_titles[pi]
+                    p_titles.append(fb if fb not in p_titles else f"{fb}{pi + 1}")
             panels_js = json.dumps(
                 [
                     {
@@ -3525,7 +3659,7 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
     # 4. Choreograph Per-Shot Mechanisms, Camera, Blocking & Storyboard v2
     narrative_acts: list[dict[str, Any]] = []
     if is_narrative_mode:
-        narrative_acts = plan_narrative_acts(shots, cues, format_mode, ep_title)
+        narrative_acts = plan_narrative_acts(shots, cues, format_mode, ep_title, is_medical=is_medical)
         storyboard_shots, ts_shot_entries, nar_sc_changed = _build_narrative_episode_shots(
             shots=shots,
             cues=cues,

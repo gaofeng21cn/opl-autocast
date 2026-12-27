@@ -1,6 +1,6 @@
 # 叙事木偶与连环画立体剪纸剧场引擎 SSOT（Narrative Puppet & Storybook Engine）
 
-> 适用范围：`opl-autocast` 中单人长视频叙事与演艺体裁（`solo_storyteller`、`cantonese_storyteller`、`solo_standup`、`solo_standup_social`），作为传统 `standard` 科普模式之外的**独立体裁导演层**。  
+> 适用范围：`opl-autocast` 中单人长视频叙事与演艺体裁（`solo_storyteller`、`cantonese_storyteller`、`solo_polyglot_storyteller`、`solo_fieldwork_flaneur`、`solo_standup`、`solo_standup_social`），作为传统 `standard` 科普模式之外的**独立体裁导演层**。  
 > 兼容承诺：`format_mode` 缺省或为 `"standard"` 时，既有 `BLOCKING_CYCLE`、`CAMERA_CYCLE`、`BACKDROP_THEMES`、6 个基础 `GESTURE_PRESETS` 与 `anti_ppt_gate` 规则保持 100% 不变。
 
 ---
@@ -34,12 +34,12 @@
 1. **`src/kit/puppetRig.ts`**：
    - `PuppetMood` 扩展：`neutral | focus | warm | shock | deadpan | smirk | sigh`。
    - `PuppetGesture` 扩展：新增 `gavel_strike | fan_point | shrug | facepalm | mic_lean`（保留原有 6 种预设值逐字段不变）。
-   - `PuppetRigSpec.expressions` 新增可选键 `shock? | deadpan? | smirk? | sigh?`。当图集缺少对应 PNG 头图时，自动回退基础头图并在 `drawPuppetRig` 中叠加**纯剪纸眉眼/汗滴情绪贴片**（`drawMoodExpressionOverlay`），并在 `PuppetSolvedPose.expressionOverlayMood` 中显式标记。
+   - `PuppetRigSpec.expressions` 新增可选键 `shock? | deadpan? | smirk? | sigh?`；另提供独立的 `expressionOverlay?: PuppetExpressionOverlaySpec`（`anchorX? / eyeY? / browY? / eyeSpan? / browWidth? / skinColor?`），供使用手绘 `mouthVisemes`（如 `anthropologist-rig.json`）的主持偶在不关闭口型贴图的前提下精准校准眉眼贴片坐标与肤色。当图集缺少对应 PNG 头图时，自动回退基础头图并在 `drawPuppetRig` 中叠加**纯剪纸眉眼/汗滴情绪贴片**（`drawMoodExpressionOverlay`），并在 `PuppetSolvedPose.expressionOverlayMood` 中显式标记。
 2. **`src/kit/storyPuppets.ts`**（零外部 PNG 依赖，双兼容 `esbuild` 与 `node --experimental-strip-types`）：
-   - 6 类原型 `StoryPuppetArchetype`：`historical_doctor | pompous_authority | citizen_patient | cantonese_elder | organ_worker | midwife_nurse`。
+   - 12 类原型 `StoryPuppetArchetype`：医学基础 6 类（`historical_doctor | pompous_authority | citizen_patient | cantonese_elder | organ_worker | midwife_nurse`）+ 跨账号人文/商业/职场 6 类（`merchant_trader | aristocrat_dandy | craftsman_artisan | office_worker | customs_clerk | traveler_explorer`）。
    - 6 种情绪 `StoryPuppetMood`：`neutral | happy | shocked | smug | annoyed | panicked`。
    - 9 种动作 `StoryPuppetAction`：`idle | talk | argue | point | hold_prop | panic_wave | bow | work_lever | recoil`。
-   - 12 种道具 `StoryPuppetProp`：`none | clipboard | flask | loupe | soap_basin | wrench | signboard | paintbrush | teacup | fan | bell | magnet_wand`。
+   - 20 种道具 `StoryPuppetProp`：基础 12 类（`none | clipboard | flask | loupe | soap_basin | wrench | signboard | paintbrush | teacup | fan | bell | magnet_wand`）+ 人文差旅 8 类（`ledger_book | coin_pouch | suitcase | spyglass | coffee_cup | briefcase | quill_pen | map_scroll`）。
    - 导出 `solveStoryPuppetPose`、`drawStoryPuppet` 与 `actStoryPuppetVignette`（支持 1–3 名群演纸偶走位、对视、持械、12fps 定格动画与黄铜铆钉关节；`c.clean === true` 时隐藏角色短签）。
 
 ### Layer 2：戏剧化摄影机 + 连环画/木偶戏台原语 + 叙事拟音
@@ -55,7 +55,7 @@
      - `drawComicFxBadge`（`exclamation | question | shock_bolts | sweat_drop | steam_puff | sparkle_eureka | stamp_seal`）
      - `drawChapterScrollInterlude`（章回篆印卡 + 醒木拍击波纹）
      - `drawComicPanelStrip`（2–3 格剪纸连环画递进板，兼容 `assetId` 与程序化 `StoryPuppet` 迷你格）
-     - `drawStoryPuppetTheatreStage`（内拱纸剧场 2.5D 多层实景底板：`vienna_snow_street | hospital_twin_doors | anatomy_crossroad | laboratory_bench | victorian_salon | teahouse_parlor | evolution_blueprint | generic_theatre` + 动态雪花/蒸汽/网格/灯笼视差 + 群演偶演出 + 可选核心数据铭牌）
+     - `drawStoryPuppetTheatreStage`（内拱纸剧场 2.5D 多层实景底板：医学基础 8 套 `vienna_snow_street | hospital_twin_doors | anatomy_crossroad | laboratory_bench | victorian_salon | teahouse_parlor | evolution_blueprint | generic_theatre` + 跨账号人文 6 套 `harbor_bazaar | stock_exchange_hall | european_palace_court | office_cubicle_floor | railway_terminal_platform | artisan_workshop_guild` + 动态雪花/水波/蒸汽/吊灯视差 + 群演偶演出 + 可选核心数据铭牌）
 3. **`scripts/sound_materials.py`**：
    - 新增 4 类程序化叙事/喜剧拟音：`rimshot`、`whoosh_flip`、`stamp_thud`、`record_stop`（原有 10 类保持不变）。
 
@@ -63,10 +63,9 @@
 
 `runtime/workbench/scripts/autocast_v2_rebuilder.py` 新增：
 
-1. `resolve_format_mode(nar_doc, proj_doc, series_slug)`：识别 `solo_storyteller`、`cantonese_storyteller`、`solo_standup`、`solo_standup_social` 或默认 `standard`。
-2. **严格医疗资产隔离（`asset_policy: "narrative_strict_quarantine"`）**：
-   - 叙事/演艺体裁下，仅允许 `overlap >= 2`（或显式同系列 `s_match`）的医疗资产入镜，**禁止** `r_rank == 0` 强行填充骨架，**禁止**用零重合临床图补齐 `flat_target = 6`。
-   - 重建旧工程时若检测到此前未启用 `narrative_strict_quarantine`，自动剔除零重合旧医疗图并刷新 `asset_manifest.json` 与 `qa/asset_fitness_gap.json`。
+1. `resolve_format_mode(nar_doc, proj_doc, series_slug)`：识别 `solo_storyteller`、`cantonese_storyteller`、`solo_polyglot_storyteller`、`solo_fieldwork_flaneur`、`solo_standup`、`solo_standup_social` 或默认 `standard`（并兼容 `fraud_and_heist` / `espionage_chronicles` / `civilization_duel` / `absurdities` / `awkward_history` / `status_tax` 等无后缀系列 slug 兜底识别）。
+2. **严格资产隔离（`asset_policy: "narrative_strict_quarantine"`）**：
+   - 医学与非医学叙事/演艺体裁均启用严格隔离，禁止跨题材资产硬凑回填；`is_medical=False` 时 `_pick_narrative_backdrop_and_cast(..., is_medical=False)` 走独立人文/商业/职场/差旅表驱动路由，绝不派发 `organ_worker` / `historical_doctor` / `midwife_nurse` / `cantonese_elder`，连环画 3 格短题自动按本镜分句提取。
 3. **宏观大幕规划与固定空间地理（`plan_narrative_acts` / `_build_narrative_episode_shots`）**：
    - 整集切分为 3–5 幕连贯大幕，幕内共享统一背景与主题色彩。
    - **评书/讲古（`solo_storyteller` / `cantonese_storyteller`）**：开场 `storyteller_desk_closeup` 拍醒木；章回切换/点评锁定 `storyteller_desk`（占比 ~20–25%，零右台瞬移）；其余 ~70–75% 为 `offstage` 全屏 `drawStoryPuppetTheatreStage` 与 `drawComicPanelStrip` 连续演戏。
