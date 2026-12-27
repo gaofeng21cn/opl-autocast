@@ -155,6 +155,17 @@ class TestPolyglotSeedVC(unittest.TestCase):
         self.assertIn("polyglot_seedvc.py", fcp.RUNTIME_SYNC_MODULES)
         self.assertEqual(tuple(fcp.RUNTIME_SYNC_MODULES), td._SYNC_FILES)
 
+    def test_worker_runtime_root_preserves_symlinked_checkpoints_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t_p = Path(tmp)
+            eval_ckpt = t_p / "breeze-tts-eval" / "checkpoints" / "Breeze-TTS-2"
+            eval_ckpt.mkdir(parents=True)
+            prod_root = t_p / "breeze-tts-prod"
+            prod_root.mkdir()
+            (prod_root / "checkpoints").symlink_to(t_p / "breeze-tts-eval" / "checkpoints")
+            resolved = tw.resolve_worker_runtime_root(prod_root / "checkpoints" / "Breeze-TTS-2")
+            self.assertEqual(str(resolved), str(prod_root))
+
 
 if __name__ == "__main__":
     unittest.main()

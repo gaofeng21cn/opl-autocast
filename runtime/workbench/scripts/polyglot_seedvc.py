@@ -170,10 +170,22 @@ def _upsample_to_wav_sr(audio: Any, src_sr: int, dst_sr: int) -> Any:
     return resample_poly(arr, up, down).astype(np.float32)
 
 
+def _resolve_ffmpeg() -> str:
+    import shutil
+
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for cand in ("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg", str(Path.home() / ".local" / "bin" / "ffmpeg")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return "ffmpeg"
+
+
 def _decode_mp3_to_wav(mp3_path: Path, wav_path: Path, target_sr: int = 22050) -> None:
     wav_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        _resolve_ffmpeg(), "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(mp3_path),
         "-ac", "1", "-ar", str(target_sr), "-sample_fmt", "s16",
         str(wav_path),
