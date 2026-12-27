@@ -189,6 +189,15 @@ _CUTOUT_DHASH_CACHE: OrderedDict[tuple[str, int, int], int | None] = OrderedDict
 _CUTOUT_DHASH_CACHE_MAX = 2048
 
 
+_ORGAN_DOMAIN_CLUSTERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("breast", ("breast", "mammary", "mammogra", "birads", "bi-rads", "乳腺", "乳房", "钼靶")),
+    ("thyroid_neck", ("thyroid", "thyroidectomy", "goiter", "parathyroid", "甲状腺", "大脖子", "甲亢", "甲减")),
+    ("colon_rectum", ("colon", "colorectal", "rectal", "rectum", "sigmoid", "mcrc", "结肠", "直肠", "大肠", "肠癌", "肠息肉", "肠镜")),
+    ("eye", ("retina", "ophthalm", "glaucoma", "cataract", "myopia", "macula", "眼底", "青光眼", "白内障", "视网膜", "眼科", "近视")),
+    ("dental", ("dental", "enamel", "caries", "periodont", "牙釉质", "蛀牙", "龋齿", "牙周", "拔牙", "智齿")),
+)
+
+
 def anatomical_domain_conflict(query_text: str, rec_hay: str) -> bool:
     q_low = (query_text or "").lower()
     h_low = (rec_hay or "").lower()
@@ -198,6 +207,11 @@ def anatomical_domain_conflict(query_text: str, rec_hay: str) -> bool:
         return True
     if q_female and not q_male and any(tok in h_low for tok in _MALE_ANATOMY_TOKENS):
         return True
+    q_organs = {name for name, toks in _ORGAN_DOMAIN_CLUSTERS if any(t in q_low for t in toks)}
+    if q_organs:
+        h_organs = {name for name, toks in _ORGAN_DOMAIN_CLUSTERS if any(t in h_low for t in toks)}
+        if h_organs and h_organs.isdisjoint(q_organs):
+            return True
     return False
 
 
