@@ -491,6 +491,152 @@ class FleetCudaPoolTests(unittest.TestCase):
                     p1.close()
                     p2.close()
 
+    def test_shared_lease_clamps_ttl_to_240_and_renews_at_60s(self) -> None:
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as td:
+            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py.write_text("# stub worker\n", encoding="utf-8")
+            nodes_meta = {
+                "ws-4090": {
+                    "approved": True,
+                    "labels": ["cuda", "gpu", "windows", "wsl"],
+                    "scheduling": {"priority": 900},
+                }
+            }
+            routes_map = {
+                "ws-4090": {
+                    "ssh": "ws-4090",
+                    "lan_ssh": "ws-4090-lan",
+                    "lan_host": "10.0.0.191",
+                }
+            }
+            daemon_snap = {
+                "ok": True,
+                "workers_max": 1,
+                "workers_busy": 0,
+                "streams_max": 3,
+                "streams_busy": 0,
+                "gpu_name": "NVIDIA GeForce RTX 4090",
+                "temp_c": 41,
+                "total_vram_mib": 24564,
+                "foreign_vram_mib": 512,
+                "formats": ["json", "tar"],
+            }
+            calls: list[list[str]] = []
+
+            def _fake_fleet(args: list[str], timeout: int = 35):
+                calls.append(list(args))
+                if args[:2] == ["lease", "acquire"]:
+                    return (0, {"lease": {"lease_id": "fl-ttl-1", "generation": 10, "nonce": "n-10"}}, "")
+                if args[:2] == ["lease", "renew"]:
+                    return (0, {"lease": {"lease_id": "fl-ttl-1", "generation": 11, "nonce": "n-11"}}, "")
+                if args[:2] == ["lease", "release"]:
+                    return (0, {"ok": True}, "")
+                return (0, {"nodes": [{"node_id": "ws-4090", "score": 900}]}, "")
+
+            with (
+                mock.patch.object(fcp, "GAMING_YIELD_STATE_PATH", Path(td) / "no_game.json"),
+                mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)),
+                mock.patch.object(fcp, "_read_cached_lease_snapshot", return_value={"leases": []}),
+                mock.patch.object(fcp, "_fast_screen_lan_node", return_value=(True, True)),
+                mock.patch.object(fcp, "_probe_voxcpm_daemon", return_value=("http://127.0.0.1:18940", daemon_snap)),
+                mock.patch.object(fcp, "_sync_worker_and_anchors"),
+                mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+                mock.patch.object(fcp, "_stop_lease_keepawake"),
+                mock.patch.object(fcp, "_run_fleet_json", side_effect=_fake_fleet),
+            ):
+                p = fcp.acquire_cuda_pool(
+                    owner_prefix="ttl-cap",
+                    local_worker_py=worker_py,
+                    max_nodes=1,
+                    ttl_seconds=7200,
+                    allow_wake=False,
+                    wait_if_busy=False,
+                )
+                try:
+                    self.assertEqual(p.nodes[0].ttl_seconds, 240)
+                    self.assertEqual(p._renew_interval_sec, 60.0)
+                    acq_cmd = next(c for c in calls if c[:2] == ["lease", "acquire"])
+                    ttl_idx = acq_cmd.index("--ttl-seconds")
+                    self.assertEqual(acq_cmd[ttl_idx + 1], "240")
+                finally:
+                    p.close()
+
+            calls.clear()
+            node = fcp.LeasedCudaNode(
+                node_id="ws-4090",
+                ssh_alias="ws-4090-lan",
+                gpu_name="NVIDIA GeForce RTX 4090",
+                score=900,
+                lease_id="fl-ttl-2",
+                generation=20,
+                nonce="n-20",
+                owner_task="ttl-renew",
+                ttl_seconds=240,
+                local_coexec_only=False,
+            )
+            with (
+                mock.patch.object(fcp, "_run_fleet_json", side_effect=_fake_fleet),
+                mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+                mock.patch.object(fcp, "_stop_lease_keepawake"),
+            ):
+                with fcp.FleetCudaLeasePool([node], renew_interval_sec=0.05):
+                    deadline = _time.monotonic() + 1.5
+                    while _time.monotonic() < deadline and not any(c[:2] == ["lease", "renew"] for c in calls):
+                        _time.sleep(0.02)
+                renew_cmd = next(c for c in calls if c[:2] == ["lease", "renew"])
+                self.assertEqual(renew_cmd[renew_cmd.index("--ttl-seconds") + 1], "240")
+                rel_cmd = next(c for c in calls if c[:2] == ["lease", "release"])
+                self.assertEqual(rel_cmd[rel_cmd.index("--generation") + 1], "11")
+                self.assertEqual(rel_cmd[rel_cmd.index("--nonce") + 1], "n-11")
+
+    def test_sigterm_hook_releases_active_shared_leases_idempotently(self) -> None:
+        import signal as _signal
+
+        calls: list[tuple[list[str], int]] = []
+        prev_called: list[tuple[int, object]] = []
+
+        def _fake_fleet(args: list[str], timeout: int = 35):
+            calls.append((list(args), timeout))
+            return (0, {"ok": True}, "")
+
+        def _prev_handler(signum: int, frame: object) -> None:
+            prev_called.append((signum, frame))
+
+        node = fcp.LeasedCudaNode(
+            node_id="ws-3090",
+            ssh_alias="ws-3090-lan",
+            gpu_name="NVIDIA GeForce RTX 3090",
+            score=700,
+            lease_id="fl-sig-1",
+            generation=7,
+            nonce="n-7",
+            owner_task="sig-test",
+            ttl_seconds=240,
+            local_coexec_only=False,
+        )
+        old_prev = fcp._PREV_SIGTERM_HANDLER
+        try:
+            with (
+                mock.patch.object(fcp, "_run_fleet_json", side_effect=_fake_fleet),
+                mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+                mock.patch.object(fcp, "_stop_lease_keepawake"),
+            ):
+                pool = fcp.FleetCudaLeasePool([node])
+                fcp._PREV_SIGTERM_HANDLER = _prev_handler
+                fcp._handle_sigterm(_signal.SIGTERM, None)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0][:3], ["lease", "release", "ws-3090"])
+                self.assertLessEqual(calls[0][1], 5)
+                self.assertEqual(len(prev_called), 1)
+                self.assertEqual(prev_called[0][0], _signal.SIGTERM)
+                # Subsequent close() must be strictly idempotent (zero duplicate release)
+                pool.close()
+                self.assertEqual(len(calls), 1)
+        finally:
+            fcp._PREV_SIGTERM_HANDLER = old_prev
+
 
 if __name__ == "__main__":
     unittest.main()
