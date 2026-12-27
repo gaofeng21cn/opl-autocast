@@ -571,12 +571,18 @@ def synthesize_job_with_backend(
             candidates_by_idx[o_idx].append(np.asarray(wav, dtype=np.float32).reshape(-1))
 
     # Sequential 4D/6D scoring across beat order + collect rescue list for beats failing limits
-    prev_by_spk: dict[str, dict[str, Any]] = {}
+    spk_by_idx: dict[int, str] = {}
+    prev_idx_by_idx: dict[int, int | None] = {}
+    last_idx_by_spk: dict[str, int] = {}
     chosen: dict[int, tuple[float, np.ndarray, dict[str, Any], list[str]]] = {}
     rescue_idxs: list[int] = []
 
     for idx, r in enumerate(resolved):
         spk = str(r["beat"].get("speaker") or r["ref_audio_path"] or "default")
+        spk_by_idx[idx] = spk
+        prev_idx = last_idx_by_spk.get(spk)
+        prev_idx_by_idx[idx] = prev_idx
+        prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
         anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
         anc_f0 = anc_stats.get("f0_med") if anc_stats else None
         limits = resolve_f0_guard_limits(anc_f0, r["rt"])
@@ -590,17 +596,16 @@ def synthesize_job_with_backend(
                 ac,
                 anc_f0,
                 limits,
-                prev_stats=prev_by_spk.get(spk),
+                prev_stats=prev_stats,
                 anchor_stats=anc_stats,
             )
             if best_tuple is None or pen < best_tuple[0]:
                 best_tuple = (pen, trimmed, ac, reasons)
         assert best_tuple is not None
         chosen[idx] = best_tuple
+        last_idx_by_spk[spk] = idx
         if best_tuple[0] > 0.0 and int(limits["max_retries"]) > 0:
             rescue_idxs.append(idx)
-        else:
-            prev_by_spk[spk] = best_tuple[2]
 
     # Single targeted Rescue micro-batch (N=2 orthogonal seed) ONLY for failed beats
     if rescue_idxs:
@@ -610,6 +615,7 @@ def synthesize_job_with_backend(
             pair_key = tuple((p["wav"], p["text"]) for p in r["two_turn_anchor_pair"]) if r["two_turn_anchor_pair"] else ()
             gkey = (r["synthesis_mode"], r["preset"], r["guidance_scale"], r["instruction"], r["ref_audio_path"], r["ref_text"], pair_key)
             r_groups.setdefault(gkey, []).append(idx)
+        rescue_candidates_by_idx: dict[int, list[np.ndarray]] = {}
         for gkey, idxs in r_groups.items():
             mode, preset, cfg, ins, ref_w, ref_t, _ = gkey
             r_reqs: list[dict[str, Any]] = []
@@ -635,15 +641,23 @@ def synthesize_job_with_backend(
                 max_new_tokens=int(rt_global.get("max_new_tokens", 1100)),
             )
             for o_idx, wav in zip(r_owners, r_wavs):
-                r = resolved[o_idx]
-                spk = str(r["beat"].get("speaker") or r["ref_audio_path"] or "default")
-                anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
-                limits = resolve_f0_guard_limits(anc_stats.get("f0_med") if anc_stats else None, r["rt"])
-                trimmed = trim_waveform_breath_edges(wav, sr) if bool(r["rt"].get("trim_preroll_breath", True)) else np.asarray(wav, dtype=np.float32).reshape(-1)
-                ac = measure_waveform_acoustics(trimmed, sr, spoken_units=estimate_spoken_units(r["tts_text"]))
-                pen, reasons = score_f0_guard(ac, anc_stats.get("f0_med") if anc_stats else None, limits, prev_stats=prev_by_spk.get(spk), anchor_stats=anc_stats)
-                if pen < chosen[o_idx][0]:
-                    chosen[o_idx] = (pen, trimmed, ac, reasons)
+                rescue_candidates_by_idx.setdefault(o_idx, []).append(np.asarray(wav, dtype=np.float32).reshape(-1))
+        for o_idx in sorted(rescue_candidates_by_idx.keys()):
+            r = resolved[o_idx]
+            prev_idx = prev_idx_by_idx.get(o_idx)
+            prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
+            anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
+            anc_f0 = anc_stats.get("f0_med") if anc_stats else None
+            limits = resolve_f0_guard_limits(anc_f0, r["rt"])
+            units = estimate_spoken_units(r["tts_text"])
+            best_tuple = chosen[o_idx]
+            for wav in rescue_candidates_by_idx[o_idx]:
+                trimmed = trim_waveform_breath_edges(wav, sr) if bool(r["rt"].get("trim_preroll_breath", True)) else wav
+                ac = measure_waveform_acoustics(trimmed, sr, spoken_units=units)
+                pen, reasons = score_f0_guard(ac, anc_f0, limits, prev_stats=prev_stats, anchor_stats=anc_stats)
+                if pen < best_tuple[0]:
+                    best_tuple = (pen, trimmed, ac, reasons)
+            chosen[o_idx] = best_tuple
 
     # Write final 48 kHz PCM_16 WAVs
     outputs: list[str] = []

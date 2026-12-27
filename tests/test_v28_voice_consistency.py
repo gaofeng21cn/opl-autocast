@@ -189,6 +189,113 @@ class TestV28VoiceConsistency(unittest.TestCase):
             self.assertGreaterEqual(len(off), 1)
             self.assertEqual(off[0]["beat_id"], "B02")
 
+    @unittest.skipIf(np is None, "numpy not installed in stdlib-only CI runner")
+    def test_audit_episode_voice_consistency_respects_profile_and_anchor_caps(self) -> None:
+        import wave
+
+        sr = 24000
+        # Expressive baritone anchor swinging 118 Hz <-> 176 Hz (~6.9 st intra-segment span)
+        anchor_wav_arr = _make_harmonic_voice(sr, [(118.0, 2.0), (176.0, 2.0), (128.0, 2.0)])
+        b1 = _make_harmonic_voice(sr, [(125.0, 2.0), (168.0, 2.0), (132.0, 2.0)])
+        b2 = _make_harmonic_voice(sr, [(130.0, 2.0), (156.0, 2.0), (136.0, 2.0)])
+        b3 = _make_harmonic_voice(sr, [(122.0, 2.0), (172.0, 2.0), (129.0, 2.0)])
+
+        def _write_wav(p: Path, arr) -> None:
+            pcm = np.clip(arr * 32767.0, -32768, 32767).astype(np.int16)
+            with wave.open(str(p), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+
+        with tempfile.TemporaryDirectory() as td:
+            anc = Path(td) / "anchor.wav"
+            p1, p2, p3 = Path(td) / "b1.wav", Path(td) / "b2.wav", Path(td) / "b3.wav"
+            _write_wav(anc, anchor_wav_arr)
+            _write_wav(p1, b1)
+            _write_wav(p2, b2)
+            _write_wav(p3, b3)
+            records = [
+                {"id": "B01", "audio": str(p1), "text": "第一句高表现力测试。", "lang": "zh", "speaker": "demo_baritone"},
+                {"id": "B02", "audio": str(p2), "text": "第二句衔接测试。", "lang": "zh", "speaker": "demo_baritone"},
+                {"id": "B03", "audio": str(p3), "text": "第三句收尾测试。", "lang": "zh", "speaker": "demo_baritone"},
+            ]
+            # Default empty profile without anchor must still reject wide intra span
+            aud_strict = rn.audit_episode_voice_consistency_v30(records, {}, {"runtime_profile": {}})
+            self.assertFalse(aud_strict["passed"])
+            # Explicit expressive profile + anchor must pass and report resolved caps
+            rt_prof = {
+                "f0_max_intra_span_semitones": 6.8,
+                "episode_p10_90_span_semitones": 4.4,
+                "episode_max_adj_jump_semitones": 5.5,
+            }
+            aud_ok = rn.audit_episode_voice_consistency_v30(
+                records, {}, {"prompt_wav_path": str(anc), "runtime_profile": rt_prof}
+            )
+            self.assertTrue(aud_ok["passed"], f"Expected expressive profile pass: {aud_ok}")
+            caps = aud_ok["tracks"]["demo_baritone:zh"]["caps"]
+            self.assertGreaterEqual(caps["max_intra_span_st"], 7.15)
+            self.assertAlmostEqual(caps["p10_90_span_st"], 4.4, places=3)
+            self.assertAlmostEqual(caps["max_adj_jump_st"], 5.5, places=3)
+
+    @unittest.skipIf(np is None, "numpy not installed in stdlib-only CI runner")
+    def test_rescue_updates_and_propagates_prev_stats_per_speaker(self) -> None:
+        sr = 24000
+        steady_130 = _make_harmonic_voice(sr, [(130.0, 2.5)])
+        bad_190 = _make_harmonic_voice(sr, [(190.0, 2.5)])
+        steady_132 = _make_harmonic_voice(sr, [(132.0, 2.5)])
+        seen_prev_f0s: list[float | None] = []
+        orig_score = vw.score_f0_guard
+
+        def _spy_score(stats, anchor_med, limits, **kwargs):
+            ps = kwargs.get("prev_stats")
+            seen_prev_f0s.append(ps.get("f0_med") if isinstance(ps, dict) else None)
+            return orig_score(stats, anchor_med, limits, **kwargs)
+
+        class _FakeBackend:
+            sample_rate = sr
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate_batch_requests(self, reqs, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    # beat 0 fails (triggers rescue), beat 1 should still see beat 0's chosen stats (not None)
+                    return [bad_190, steady_132]
+                # rescue for beat 0 returns steady_130
+                return [steady_130 for _ in reqs]
+
+        with tempfile.TemporaryDirectory() as td:
+            job = {
+                "seed": 42,
+                "runtime_profile": {
+                    "best_of_n": 1,
+                    "f0_max_retries": 2,
+                    "trim_preroll_breath": False,
+                    "f0_min_median_hz": 100.0,
+                    "f0_max_median_hz": 155.0,
+                    "f0_max_p98_hz": 195.0,
+                },
+                "beats": [
+                    {"key": "k0", "speaker": "ta", "text": "第一句测试", "output": str(Path(td) / "k0.wav")},
+                    {"key": "k1", "speaker": "ta", "text": "第二句测试", "output": str(Path(td) / "k1.wav")},
+                ],
+            }
+            fake = _FakeBackend()
+            with mock.patch.object(vw, "score_f0_guard", side_effect=_spy_score):
+                rec = vw.synthesize_job_with_backend(fake, job)
+            self.assertTrue(rec["ok"])
+            # Both beat 0 (out-of-range 190Hz) and beat 1 (saw beat 0's 190Hz prev_stats -> adj_jump penalty) enter rescue
+            self.assertEqual(rec["rescued_beats"], 2)
+            # wave0 beat0 -> None; wave0 beat1 -> ~190.0 (not skipped!); rescue beat0 -> None; rescue beat1 -> ~130.0 (updated!)
+            self.assertIsNone(seen_prev_f0s[0])
+            self.assertIsNotNone(seen_prev_f0s[1])
+            self.assertGreater(float(seen_prev_f0s[1]), 170.0)
+            self.assertIsNone(seen_prev_f0s[2])
+            self.assertAlmostEqual(float(seen_prev_f0s[-1]), 130.0, delta=3.0)
+            self.assertAlmostEqual(float(rec["beats"][0]["f0_med"]), 130.0, delta=3.0)
+
     def test_fleet_cuda_router_fast_fails_deterministic_500_without_retries(self) -> None:
         import http.client
         import json
