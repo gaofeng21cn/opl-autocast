@@ -2,7 +2,7 @@
 
 授权参考声线的医学科普旁白使用登记的 VoxCPM2；具体计算设备由部署档案登记。模型和 Python 环境由部署档案登记，统一入口是 `scripts/render_narration.py`；MAC 通过 `scripts/environment_check.py` 和 `scripts/media_backend.py doctor` 检查运行时、模型文件和参考音频。
 
-模型根目录、独立 Python、设备和运行参数由部署档案登记。当前推荐 profile 使用 `optimize=false`、`inference_timesteps=10`；具体性能、内存和缓存策略以对应部署实测为准。
+模型根目录、独立 Python、设备和运行参数由部署档案登记。**CUDA 生产环境永久锁定 `inference_timesteps=25`**（经 2026-12-27 RTX 3090 盲听实证：`25 > 10 >> 15 > 20`，严禁为提速下调或将生产配音降级至 10 步 MPS）；仅本地 MPS 调试/非生产环境可沿用 `optimize=false`、`inference_timesteps=10`，具体性能、内存和缓存策略以对应部署实测为准。
 
 VoxCPM2 通过括号式风格指令实现“条理讲解”，同一作者和整篇旁白固定参考音频与指令。上游示例还支持原生音素输入：中文用大括号包住带声调拼音，例如 `{ni3}{hao3}`（见 [官方示例](https://github.com/OpenBMB/VoxCPM/blob/main/app_old.py#L185-L189)）。工作台继续用可读的 `<文字|拼音>` 编辑标记，合成前自动把它转换为 VoxCPM2 的 `model_text`（例如 `<还|HAI2>` → `{hai2}`）；字幕和正文仍使用审定中文。带控制标记的声段会保持 `pronunciation_review: pending` 并要求人工完整听辨，不能用 ASR、输入标签或响度结果替代实际读音验收。
 
