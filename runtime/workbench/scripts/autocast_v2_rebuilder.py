@@ -1487,7 +1487,12 @@ def extract_narrative_stage_copy(
                 break
     if not h_clean or _NARRATIVE_FILLER_TAG_RE.search(h_clean):
         h_clean = _extract_clean_short_phrase(shot_text, 16, "", min_chars=4)
-    heading = h_clean or (fallback_title.strip() or "核心看点")
+    if h_clean and not _has_balanced_quotes(h_clean):
+        h_clean = ""
+    fb_h = fallback_title.strip()
+    if fb_h and not _has_balanced_quotes(fb_h):
+        fb_h = ""
+    heading = h_clean or fb_h or "核心看点"
 
     metric_val = ""
     metric_lbl = ""
@@ -1739,21 +1744,27 @@ def _extract_clean_short_phrase(
             trimmed = s
             while len(trimmed) > min_chars and trimmed[-1] in _DANGLING_TAIL_CHARS:
                 trimmed = trimmed[:-1]
-            if _INCOMPLETE_COMIC_TAIL_RE.search(trimmed):
+            if not _has_balanced_quotes(trimmed) or _INCOMPLETE_COMIC_TAIL_RE.search(trimmed):
                 return ""
             return trimmed if len(trimmed) >= min_chars else ""
         if not allow_prefix_slice:
             return ""
         if jieba is not None:
             toks = [tok for tok in jieba.lcut(s, HMM=False) if tok]
-            acc = ""
+            acc_toks: list[str] = []
+            cur_len = 0
             for tok in toks:
-                if len(acc) + len(tok) > max_chars:
+                if cur_len + len(tok) > max_chars:
                     break
-                acc += tok
-            while len(acc) > 0 and acc[-1] in _DANGLING_TAIL_CHARS:
-                acc = acc[:-1]
-            if _INCOMPLETE_COMIC_TAIL_RE.search(acc):
+                acc_toks.append(tok)
+                cur_len += len(tok)
+            while acc_toks and (
+                "".join(acc_toks)[-1] in _DANGLING_TAIL_CHARS
+                or not _has_balanced_quotes("".join(acc_toks))
+            ):
+                acc_toks.pop()
+            acc = "".join(acc_toks)
+            if not _has_balanced_quotes(acc) or _INCOMPLETE_COMIC_TAIL_RE.search(acc):
                 return ""
             return acc if len(acc) >= min_chars else ""
         # Without jieba, do not hard-slice mid-word; return empty to fall through cleanly.
@@ -1768,20 +1779,20 @@ def _extract_clean_short_phrase(
     for item in raw_pool:
         if not item:
             continue
-        for seg in re.split(r"[，。！？；：、…\s]+", item):
+        for seg in _split_clauses_preserving_quotes(item, "，。！？；：、…"):
             sc = _clean_text(seg)
             if not sc:
                 continue
             clauses.append(sc)
             if min_chars <= len(sc) <= max_chars and not _NARRATIVE_FILLER_TAG_RE.search(sc):
                 if not allow_prefix_slice:
-                    if sc[-1] in _DANGLING_TAIL_CHARS or _INCOMPLETE_COMIC_TAIL_RE.search(sc):
+                    if not _has_balanced_quotes(sc) or sc[-1] in _DANGLING_TAIL_CHARS or _INCOMPLETE_COMIC_TAIL_RE.search(sc):
                         continue
                     return sc
                 trimmed = sc
                 while len(trimmed) > min_chars and trimmed[-1] in _DANGLING_TAIL_CHARS:
                     trimmed = trimmed[:-1]
-                if min_chars <= len(trimmed) <= max_chars and not _INCOMPLETE_COMIC_TAIL_RE.search(trimmed):
+                if min_chars <= len(trimmed) <= max_chars and _has_balanced_quotes(trimmed) and not _INCOMPLETE_COMIC_TAIL_RE.search(trimmed):
                     return trimmed
 
     # Second pass: word-boundary prefix on non-filler clauses (disabled when allow_prefix_slice=False)
