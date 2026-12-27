@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""OPL Fleet Dynamic Multi-CUDA Pool Dispatcher for VoxCPM2 Narration Synthesis.
+"""OPL Fleet Dynamic Multi-CUDA Pool Dispatcher for Breeze TTS 2 Narration Synthesis.
 
 Replaces hardcoded single-node SSH + local `/tmp` GPU lock routing with OPL Fleet
 Lease v3 (`gpu-exclusive`) dynamic multi-host discovery, on-demand WoL wake, cooling &
 Windows gaming occupancy governance, self-WSL2 render non-starvation, automatic
 worker/reference anchor SHA-256 sync, and episode-contiguous multi-GPU parallel
-sharding (RTX 4090 2-shard + RTX 3090 2-shard).
+sharding across dedicated CUDA nodes (`ws-4090` + `ws-3090`, plus P1 Apple Silicon MPS spillover).
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -32,11 +33,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 _DEFAULT_REMOTE_USER = (os.environ.get("OPL_REMOTE_SSH_USER") or getpass.getuser()).strip() or "opl"
-REMOTE_VOXCPM_ROOT = (
-    os.environ.get("OPL_REMOTE_VOXCPM_ROOT", "").strip()
-    or f"/home/{_DEFAULT_REMOTE_USER}/ai/voxcpm-remote"
+REMOTE_TTS_ROOT = (
+    os.environ.get("OPL_REMOTE_TTS_ROOT", "").strip()
+    or f"/home/{_DEFAULT_REMOTE_USER}/ai/breeze-tts-prod"
 )
-REMOTE_MODEL_ROOT = f"{REMOTE_VOXCPM_ROOT}/models/VoxCPM2"
+REMOTE_MODEL_ROOT = f"{REMOTE_TTS_ROOT}/checkpoints/Breeze-TTS-2"
 MAX_GPU_TEMP_CELSIUS = 82
 MAX_PREEXISTING_VRAM_MIB = 3072
 LOCAL_GPU_COEXEC_LOCK_DIR = Path("/tmp/opl_wsl_cuda_coexec_locks")
@@ -77,7 +78,7 @@ def _effective_keepawake_seconds(requested_ttl: int) -> int:
 def select_daemon_wire_format(daemon_url: str, daemon_formats: tuple[str, ...] | None) -> str:
     """Use lossless raw `tar` on LAN/loopback to skip FLAC encode/decode overhead; keep `tar-flac` on WAN/Tailscale."""
     fmts = {str(x).lower() for x in (daemon_formats or ())}
-    allow_lan_raw = os.environ.get("OPL_VOXCPM_LAN_RAW_TAR", "1").strip() != "0"
+    allow_lan_raw = os.environ.get("OPL_TTS_LAN_RAW_TAR", "1").strip() != "0"
     host = ""
     try:
         import urllib.parse as _up
@@ -597,7 +598,7 @@ def _count_held_daemon_slots(node_id: str, slot_cap: int = 2) -> int:
 
 
 def _try_acquire_daemon_slot_lock(node_id: str, slot_cap: int = 2) -> Any | None:
-    """Acquire one of `slot_cap` concurrent micro-batch HTTP dispatch slots for a persistent `voxcpm-daemon` node."""
+    """Acquire one of `slot_cap` concurrent micro-batch HTTP dispatch slots for a persistent `opl-tts-daemon` node."""
     LOCAL_GPU_COEXEC_LOCK_DIR.mkdir(parents=True, exist_ok=True)
     safe_n = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in node_id)
     coexec_p = LOCAL_GPU_COEXEC_LOCK_DIR / f"{safe_n}.lock"
@@ -626,7 +627,7 @@ def _try_acquire_daemon_slot_lock(node_id: str, slot_cap: int = 2) -> Any | None
 
 def _default_daemon_urls(node_id: str, route: dict[str, Any] | None = None) -> list[str]:
     urls: list[str] = []
-    override = os.environ.get("OPL_VOXCPM_DAEMON_MAP", "").strip()
+    override = os.environ.get("OPL_TTS_DAEMON_MAP", "").strip()
     if override:
         try:
             doc = json.loads(override)
@@ -636,10 +637,10 @@ def _default_daemon_urls(node_id: str, route: dict[str, Any] | None = None) -> l
         except Exception:
             pass
     if route:
-        r_single = str(route.get("voxcpm_daemon_url") or "").strip()
+        r_single = str(route.get("tts_daemon_url") or route.get("voxcpm_daemon_url") or "").strip()
         if r_single:
             urls.append(r_single)
-        r_list = route.get("voxcpm_daemon_urls")
+        r_list = route.get("tts_daemon_urls") or route.get("voxcpm_daemon_urls")
         if isinstance(r_list, list):
             urls.extend(str(x).strip() for x in r_list if str(x).strip())
     nid_low = (node_id or "").lower()
@@ -649,7 +650,7 @@ def _default_daemon_urls(node_id: str, route: dict[str, Any] | None = None) -> l
         tunnel_url = "http://127.0.0.1:18941"
     elif "nuc" in nid_low or "3090" in nid_low:
         tunnel_url = "http://127.0.0.1:18942"
-    elif (route or {}).get("local") is True or "mini-m5" in nid_low:
+    elif (route or {}).get("local") is True or "mini-m5" in nid_low or nid_low in ("local", "local-mps"):
         urls.append("http://127.0.0.1:18940")
 
     # Prefer zero-overhead 10GbE/GbE direct LAN HTTP over single-core SSH loopback port-forwards
@@ -665,7 +666,7 @@ def _default_daemon_urls(node_id: str, route: dict[str, Any] | None = None) -> l
     return list(dict.fromkeys(u.rstrip("/") for u in urls if u))
 
 
-def _probe_voxcpm_daemon(node_id: str, route: dict[str, Any] | None = None, timeout: float = 1.5) -> tuple[str | None, dict[str, Any]]:
+def _probe_tts_daemon(node_id: str, route: dict[str, Any] | None = None, timeout: float = 1.5) -> tuple[str | None, dict[str, Any]]:
     import http.client
     import urllib.parse
 
@@ -692,7 +693,7 @@ def _probe_voxcpm_daemon(node_id: str, route: dict[str, Any] | None = None, time
     return None, {}
 
 
-def _unload_voxcpm_daemon(daemon_url: str | None) -> None:
+def _unload_tts_daemon(daemon_url: str | None) -> None:
     if not daemon_url:
         return
     import http.client
@@ -723,23 +724,23 @@ def _probe_remote_gpu_and_runtime(
 ) -> tuple[bool, str, dict[str, Any]]:
     probe_py = (
         "import json, pathlib, subprocess\n"
-        f"root = pathlib.Path({REMOTE_VOXCPM_ROOT!r})\n"
+        f"root = pathlib.Path({REMOTE_TTS_ROOT!r})\n"
         "venv_py = root / '.venv/bin/python'\n"
-        "model_sf = root / 'models/VoxCPM2/model.safetensors'\n"
-        "worker_py = root / 'voxcpm_worker.py'\n"
-        "if not (venv_py.is_file() and model_sf.is_file() and worker_py.is_file()):\n"
-        "    print(json.dumps({'ok': False, 'reason': 'voxcpm_runtime_missing'}))\n"
+        "model_cfg = root / 'checkpoints/Breeze-TTS-2/config.json'\n"
+        "worker_py = root / 'tts_worker.py'\n"
+        "if not (venv_py.is_file() and model_cfg.is_file() and worker_py.is_file()):\n"
+        "    print(json.dumps({'ok': False, 'reason': 'tts_runtime_missing'}))\n"
         "    raise SystemExit(0)\n"
         "smi = subprocess.run(['nvidia-smi', '--query-gpu=name,temperature.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'], capture_output=True, text=True)\n"
         "if smi.returncode != 0 or not smi.stdout.strip():\n"
         "    print(json.dumps({'ok': False, 'reason': 'nvidia_smi_unavailable'}))\n"
         "    raise SystemExit(0)\n"
         "parts = [p.strip() for p in smi.stdout.splitlines()[0].split(',')]\n"
-        "pg = subprocess.run(['pgrep', '-af', 'voxcpm_worker.py'], capture_output=True, text=True)\n"
+        "pg = subprocess.run(['pgrep', '-af', 'tts_worker.py'], capture_output=True, text=True)\n"
         "owned_pids = set()\n"
         "orphan_workers = []\n"
         "for ln in pg.stdout.splitlines():\n"
-        "    if 'voxcpm_worker.py' not in ln or 'pgrep' in ln:\n"
+        "    if 'tts_worker.py' not in ln or 'pgrep' in ln:\n"
         "        continue\n"
         "    pid_tok = ln.split(' ', 1)[0].strip()\n"
         "    if '--daemon-worker' in ln:\n"
@@ -779,7 +780,7 @@ def _probe_remote_gpu_and_runtime(
         "    'vram_total_mib': int(float(parts[3])) if len(parts) > 3 and parts[3].replace('.','',1).isdigit() else 0,\n"
         "    'daemon_vram_mib': daemon_mib,\n"
         "    'foreign_vram_mib': foreign_mib if apps.returncode == 0 else max(0, used_mib - daemon_mib),\n"
-        "    'active_voxcpm_workers': len(orphan_workers),\n"
+        "    'active_tts_workers': len(orphan_workers),\n"
         "    'daemon_workers': len(owned_pids),\n"
         "    'windows_game_running': win_game,\n"
         "}))\n"
@@ -797,19 +798,19 @@ def _probe_remote_gpu_and_runtime(
         return False, "windows_game_active", info
     if int(info.get("temp_c") or 0) >= MAX_GPU_TEMP_CELSIUS:
         return False, f"gpu_temp_high({info.get('temp_c')}C)", info
-    if int(info.get("active_voxcpm_workers") or 0) > 0:
+    if int(info.get("active_tts_workers") or 0) > 0:
         if not _reap_attempted and _node_confirmed_unleased_gpu(node_id):
             lk_probe = _try_acquire_local_gpu_coexec_lock(node_id)
             if lk_probe is not None:
                 lk_probe.close()
                 print(
-                    f"[FLEET CUDA AUTO-REAP] Reaping {info.get('active_voxcpm_workers')} orphaned unleased voxcpm_worker.py on {node_id}...",
+                    f"[FLEET CUDA AUTO-REAP] Reaping {info.get('active_tts_workers')} orphaned unleased tts_worker.py on {node_id}...",
                     flush=True,
                 )
-                _ssh_run(ssh_alias, "pkill -9 -f 'voxcpm_worker.py --job' >/dev/null 2>&1 || true", timeout=10)
+                _ssh_run(ssh_alias, "pkill -9 -f 'tts_worker.py --job' >/dev/null 2>&1 || true", timeout=10)
                 time.sleep(1.5)
                 return _probe_remote_gpu_and_runtime(ssh_alias, node_id=node_id, _reap_attempted=True)
-        return False, f"unleased_voxcpm_worker_active({info.get('active_voxcpm_workers')})", info
+        return False, f"unleased_tts_worker_active({info.get('active_tts_workers')})", info
     foreign_vram = int(info.get("foreign_vram_mib") if info.get("foreign_vram_mib") is not None else info.get("vram_used_mib") or 0)
     if foreign_vram > MAX_PREEXISTING_VRAM_MIB:
         return False, f"gpu_vram_busy({foreign_vram}MiB)", info
@@ -817,16 +818,17 @@ def _probe_remote_gpu_and_runtime(
 
 
 RUNTIME_SYNC_MODULES: tuple[str, ...] = (
-    "voxcpm_worker.py",
-    "voxcpm_daemon.py",
+    "tts_worker.py",
+    "tts_daemon.py",
     "tts_backends.py",
-    "_opl_audio_codec.py",
-    "one_take_continuity.py",
-    "chinese_prosody_lexicon.py",
-    "narration_text_guard.py",
-    "voice_noise_guard.py",
+    "breeze_homophone_compiler.py",
     "brand_rules.py",
     "brand_pronunciation_gate.py",
+    "_opl_audio_codec.py",
+    "chinese_prosody_lexicon.py",
+    "narration_text_guard.py",
+    "one_take_continuity.py",
+    "voice_noise_guard.py",
 )
 
 
@@ -839,17 +841,17 @@ def _sync_worker_and_anchors(
     daemon_url: str | None = None,
 ) -> None:
     expected: dict[str, tuple[Path, str]] = {
-        f"{REMOTE_VOXCPM_ROOT}/voxcpm_worker.py": (local_worker_py, _sha256_file(local_worker_py)),
+        f"{REMOTE_TTS_ROOT}/tts_worker.py": (local_worker_py, _sha256_file(local_worker_py)),
     }
     for mod_name in RUNTIME_SYNC_MODULES:
-        if mod_name == "voxcpm_worker.py":
+        if mod_name == "tts_worker.py":
             continue
         cand = local_worker_py.with_name(mod_name)
         if cand.is_file():
-            expected[f"{REMOTE_VOXCPM_ROOT}/{mod_name}"] = (cand, _sha256_file(cand))
+            expected[f"{REMOTE_TTS_ROOT}/{mod_name}"] = (cand, _sha256_file(cand))
     se_cand = local_worker_py.parent.parent / "worker_sub_engines.json"
     if se_cand.is_file():
-        expected[f"{REMOTE_VOXCPM_ROOT}/worker_sub_engines.json"] = (se_cand, _sha256_file(se_cand))
+        expected[f"{REMOTE_TTS_ROOT}/worker_sub_engines.json"] = (se_cand, _sha256_file(se_cand))
     for remote_path, local_path in local_anchor_wavs.items():
         if local_path.is_file():
             expected[remote_path] = (local_path, _sha256_file(local_path))
@@ -861,7 +863,7 @@ def _sync_worker_and_anchors(
     if last_sync is not None and (now_mono - last_sync) < 900.0:
         return
 
-    # Fast zero-SSH verification via voxcpm_daemon v1.3+ self-describing /healthz manifest
+    # Fast zero-SSH verification via tts_daemon self-describing /healthz manifest
     if isinstance(daemon_health, dict) and isinstance(daemon_health.get("runtime_files_sha256"), dict):
         rt_map = daemon_health["runtime_files_sha256"]
         anc_map = daemon_health.get("anchors_sha256") if isinstance(daemon_health.get("anchors_sha256"), dict) else {}
@@ -887,11 +889,11 @@ def _sync_worker_and_anchors(
         rt_from_health = ""
         if isinstance(daemon_health, dict):
             rt_from_health = str(daemon_health.get("runtime_root") or "").strip()
-        rt_from_env = os.environ.get("OPL_LOCAL_VOXCPM_ROOT", "").strip()
+        rt_from_env = os.environ.get("OPL_LOCAL_TTS_ROOT", "").strip()
         local_rt = (
             Path(rt_from_health).expanduser()
             if rt_from_health
-            else (Path(rt_from_env).expanduser() if rt_from_env else (Path.home() / "ai/voxcpm-remote"))
+            else (Path(rt_from_env).expanduser() if rt_from_env else (Path.home() / "ai/breeze-tts-prod"))
         )
         local_rt.mkdir(parents=True, exist_ok=True)
         py_updated = False
@@ -910,7 +912,7 @@ def _sync_worker_and_anchors(
             if dst.suffix == ".py":
                 py_updated = True
         if py_updated and daemon_url:
-            _unload_voxcpm_daemon(daemon_url)
+            _unload_tts_daemon(daemon_url)
         with _ANCHOR_SYNC_LOCK:
             _ANCHOR_SYNC_CACHE[cache_key] = time.monotonic()
         return
@@ -945,7 +947,7 @@ def _sync_worker_and_anchors(
         if remote_path.endswith(".py"):
             py_updated = True
     if py_updated and daemon_url:
-        _unload_voxcpm_daemon(daemon_url)
+        _unload_tts_daemon(daemon_url)
     with _ANCHOR_SYNC_LOCK:
         _ANCHOR_SYNC_CACHE[cache_key] = time.monotonic()
 
@@ -1143,16 +1145,14 @@ class FleetCudaLeasePool:
                     except Exception:
                         pass
                     node.local_lock_fh = None
-                if os.environ.get("OPL_VOXCPM_UNLOAD_ON_CLOSE", "0").strip() == "1":
-                    _unload_voxcpm_daemon(node.daemon_url)
-                is_mps_node = node.ssh_alias in ("local", "127.0.0.1") or "mps" in node.gpu_name.lower()
-                if not is_mps_node:
-                    _stop_lease_keepawake(node.ssh_alias, node.keepawake_pid)
-                    # Leave a 15-min post-lease render keepawake (throttled once per 300s on micro-batch daemon fast-path)
-                    now_ka = time.monotonic()
-                    if not node.daemon_url or (now_ka - _POST_KEEPAWAKE_CACHE.get(node.ssh_alias, -999.0)) >= 300.0:
-                        _POST_KEEPAWAKE_CACHE[node.ssh_alias] = now_ka
-                        _start_lease_keepawake(node.ssh_alias, 900)
+                if os.environ.get("OPL_TTS_UNLOAD_ON_CLOSE", "0").strip() == "1":
+                    _unload_tts_daemon(node.daemon_url)
+                _stop_lease_keepawake(node.ssh_alias, node.keepawake_pid)
+                # Leave a 15-min post-lease render keepawake (throttled once per 300s on micro-batch daemon fast-path)
+                now_ka = time.monotonic()
+                if not node.daemon_url or (now_ka - _POST_KEEPAWAKE_CACHE.get(node.ssh_alias, -999.0)) >= 300.0:
+                    _POST_KEEPAWAKE_CACHE[node.ssh_alias] = now_ka
+                    _start_lease_keepawake(node.ssh_alias, 900)
                 node.keepawake_pid = None
 
 
@@ -1208,20 +1208,22 @@ def _discover_cuda_candidates(nodes_meta: dict[str, Any], allow_wake: bool) -> t
                 prio = int(((meta.get("scheduling") or {}).get("priority")) or 500)
                 by_id[nid] = {"node_id": nid, "score": prio}
 
-    # Enroll warm Apple Silicon MPS persistent `voxcpm_daemon` spillover slots dynamically from registry/env
-    if os.environ.get("OPL_VOXCPM_ENABLE_MPS_SPILLOVER", "1").strip() != "0":
+    if os.environ.get("OPL_TTS_ENABLE_MPS_SPILLOVER", "1").strip() != "0" and os.environ.get("OPL_DISABLE_LOCAL_TTS_DAEMON", "0").strip() != "1":
         for nid, meta in nodes_meta.items():
             if not isinstance(meta, dict) or not meta.get("approved") or nid in by_id:
                 continue
+            cw = meta.get("compute_workload") if isinstance(meta.get("compute_workload"), dict) else {}
+            caps = {str(x).lower() for x in (cw.get("capabilities") or [])}
             labels = {str(x).lower() for x in (meta.get("labels") or [])}
-            sched_pref = {str(x).lower() for x in ((meta.get("scheduling") or {}).get("preferred_for") or [])}
-            if "mps" in labels or "apple-silicon" in labels or "macos" in labels or "apple-gui" in sched_pref:
-                prio = min(195, int(((meta.get("scheduling") or {}).get("priority")) or 180))
-                by_id[nid] = {"node_id": nid, "score": prio, "mps_spillover": True}
-        env_mps = [x.strip() for x in os.environ.get("OPL_MPS_SPILLOVER_NODES", "local-mps").split(",") if x.strip()]
-        for mps_id in env_mps:
-            if mps_id not in by_id:
-                by_id[mps_id] = {"node_id": mps_id, "score": 180, "mps_spillover": True}
+            if "mps_tts" in caps or ("mps" in labels and "macos" in labels):
+                by_id[nid] = {"node_id": nid, "score": 180, "mps_spillover": True}
+        if sys.platform == "darwin" and "local-mps" not in by_id and not any(v.get("mps_spillover") for v in by_id.values()):
+            try:
+                _load1 = float(os.getloadavg()[0])
+            except Exception:
+                _load1 = 0.0
+            if _load1 < 10.0:
+                by_id["local-mps"] = {"node_id": "local-mps", "score": 180, "mps_spillover": True}
 
     ordered = sorted(by_id.values(), key=lambda c: (-int(c.get("score") or 500), str(c.get("node_id") or "")))
     return ordered, sel_err
@@ -1286,14 +1288,12 @@ def acquire_cuda_pool(
                     continue
                 _is_mps = bool(_c.get("mps_spillover"))
                 _route = dict(routes_map.get(_nid) or {})
-                if _is_mps and not _route and _nid in ("local", "local-mps"):
-                    _route = {"local": True, "voxcpm_daemon_url": os.environ.get("OPL_LOCAL_VOXCPM_URL", "http://127.0.0.1:18940")}
                 _lan_ssh_cfg = str(_route.get("lan_ssh") or "").strip()
                 if gaming_flags.get(_nid) is True or (_lan_ssh_cfg and gaming_flags.get(_lan_ssh_cfg) is True):
                     continue
                 _has_s, _lan_up = screen_by_id.get(_nid, (False, True))
-                if _is_mps or not (_has_s and not _lan_up):
-                    preprobed_daemons[_nid] = _probe_voxcpm_daemon(_nid, _route, timeout=0.8 if _is_mps else 3.5)
+                if not (_has_s and not _lan_up):
+                    preprobed_daemons[_nid] = _probe_tts_daemon(_nid, _route, timeout=3.5)
 
             def _candidate_sort_key(c_obj: dict[str, Any]) -> tuple[int, int, int, float, int, int, str]:
                 _nid = str(c_obj.get("node_id") or "").strip()
@@ -1330,8 +1330,6 @@ def acquire_cuda_pool(
                     # use MPS daemon strictly when CUDA slots are full/sleeping or when 3+ slots are requested.
                     continue
                 route = dict(routes_map.get(node_id) or {})
-                if is_mps_spill and not route and node_id in ("local", "local-mps"):
-                    route = {"local": True, "voxcpm_daemon_url": os.environ.get("OPL_LOCAL_VOXCPM_URL", "http://127.0.0.1:18940")}
                 meta = nodes_meta.get(node_id) or {}
                 lan_ssh_cfg = str(route.get("lan_ssh") or "").strip()
 
@@ -1363,17 +1361,17 @@ def acquire_cuda_pool(
                         continue
 
                 # Lock-Free Per-Slot Persistent Daemon Fast-Path (<5ms HTTP healthz, zero SSH inventory/lease bubble):
-                # Activates when live voxcpm_daemon v1.1+ reports real GPU/MPS telemetry (`total_vram_mib` present).
+                # Activates when live opl-tts-daemon reports real GPU telemetry (`total_vram_mib` present).
                 if is_mps_spill or not (has_lan_screen and not lan_awake):
                     if node_id in preprobed_daemons:
                         fast_d_url, fast_d_snap = preprobed_daemons[node_id]
                     else:
-                        fast_d_url, fast_d_snap = _probe_voxcpm_daemon(node_id, route, timeout=0.8 if is_mps_spill else 3.5)
+                        fast_d_url, fast_d_snap = _probe_tts_daemon(node_id, route, timeout=3.5)
                     if fast_d_url and isinstance(fast_d_snap, dict) and "total_vram_mib" in fast_d_snap:
                         if required_sub_engines and not sub_engines_satisfy(fast_d_snap.get("sub_engines"), required_sub_engines):
                             skip_reasons.append(f"{node_id}:version_fenced")
                             continue
-                        if is_mps_spill and float(fast_d_snap.get("cpu_load1") or 0.0) >= 12.0:
+                        if is_mps_spill and float(fast_d_snap.get("cpu_load1") or 0.0) >= 10.0:
                             skip_reasons.append(f"{node_id}:mps_yield_high_cpu_load")
                             continue
                         d_temp = int(fast_d_snap.get("temp_c") or 0)
@@ -1490,7 +1488,7 @@ def acquire_cuda_pool(
                         is_24gb = (not is_mps_spill) and (is_4090 or ("3090" in gpu_name) or (vram_total_mib >= 22000))
                         raw_fmts = fast_d_snap.get("formats")
                         daemon_fmts = tuple(str(x).lower() for x in raw_fmts) if isinstance(raw_fmts, list) and raw_fmts else ("json", "tar")
-                        base_w = 0.42 if is_mps_spill else (1.45 if is_4090 else (1.05 if is_24gb else 0.65))
+                        base_w = 0.08 if is_mps_spill else (1.45 if is_4090 else (1.05 if is_24gb else 0.65))
                         eff_weight = base_w * (1.0 if d_busy == 0 else (0.72 if d_busy == 1 else 0.45))
                         leased.append(
                             LeasedCudaNode(
@@ -1693,7 +1691,7 @@ def acquire_cuda_pool(
                 vram_total_mib = int(gpu_info.get("vram_total_mib") or 0)
                 is_4090 = "4090" in gpu_name
                 is_24gb_dual_shard = is_4090 or ("3090" in gpu_name) or (vram_total_mib >= 22000)
-                daemon_url, daemon_snap = (None, {}) if _node_requires_cooling_software(meta) else _probe_voxcpm_daemon(node_id, route)
+                daemon_url, daemon_snap = (None, {}) if _node_requires_cooling_software(meta) else _probe_tts_daemon(node_id, route)
                 raw_fmts = daemon_snap.get("formats") if isinstance(daemon_snap, dict) else None
                 daemon_fmts = tuple(str(x).lower() for x in raw_fmts) if isinstance(raw_fmts, list) and raw_fmts else ("json", "tar")
                 if daemon_url and isinstance(daemon_snap, dict):
@@ -1795,7 +1793,7 @@ def prehydrate_remote_wave_wavs(wave_slug: str, dest_dir: Path) -> int:
     """Pull any previously synthesized WAVs for `wave_slug` from currently online Fleet CUDA hosts."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     nodes_meta, routes_map = _load_fleet_registry_and_routes()
-    remote_dir = f"{REMOTE_VOXCPM_ROOT}/runs/{wave_slug}"
+    remote_dir = f"{REMOTE_TTS_ROOT}/runs/{wave_slug}"
     pulled = 0
     for node_id, meta in nodes_meta.items():
         if not isinstance(meta, dict) or not meta.get("approved"):
@@ -1861,7 +1859,7 @@ def dispatch_episode_buckets_across_pool(
     if not pool.nodes:
         raise RuntimeError("FleetCudaLeasePool has no active nodes")
     download_dir.mkdir(parents=True, exist_ok=True)
-    remote_dir = f"{REMOTE_VOXCPM_ROOT}/runs/{wave_slug}"
+    remote_dir = f"{REMOTE_TTS_ROOT}/runs/{wave_slug}"
 
     ordered_nodes = sorted(pool.nodes, key=lambda n: (-n.weight, -n.score, n.node_id))
     assigned_by_node: dict[str, list[tuple[str, dict[str, Any], list[dict[str, Any]]]]] = {
@@ -1982,7 +1980,7 @@ def dispatch_episode_buckets_across_pool(
                     with cf.ThreadPoolExecutor(max_workers=min(4, len(flac_members))) as dec_pool:
                         list(dec_pool.map(_dec_one, flac_members))
                 dur = round(time.perf_counter() - t_d0, 2)
-                rec_raw = resp.getheader("x-opl-voxcpm-receipt") or ""
+                rec_raw = resp.getheader("x-opl-tts-receipt") or ""
                 rec_info = {}
                 if rec_raw:
                     try:
@@ -2006,7 +2004,7 @@ def dispatch_episode_buckets_across_pool(
                     "segments": len(payload_doc["beats"]),
                     "seconds": dur,
                     "wire_bytes": len(raw),
-                    "transport": "voxcpm_daemon_http",
+                    "transport": "tts_daemon_http",
                     "receipt": rec_info,
                 }
             except Exception as exc:
@@ -2020,43 +2018,18 @@ def dispatch_episode_buckets_across_pool(
                         pass
 
         daemon_payloads: dict[int, dict[str, Any]] = {}
-        local_mps_anchor_root = Path.home() / "ai/voxcpm-remote"
-        local_mps_rt_root = Path.home() / "ai/voxcpm-test"
-        local_mps_model_root = local_mps_rt_root / "models/VoxCPM2"
         for node, s_idx, tmpl_set, sh_items in shard_tasks:
-            is_mps_node = node.ssh_alias in ("local", "127.0.0.1") or "mps" in node.gpu_name.lower()
-            out_base = f"/tmp/opl_voxcpm_mps_runs/{wave_slug}" if is_mps_node else remote_dir
-            patched_items = [{**it, "output": f"{out_base}/{it['key']}.wav"} for it in sh_items]
-            if is_mps_node:
-                raw_ref = tmpl_set.get("reference")
-                local_ref = (
-                    str(Path(raw_ref))
-                    if (raw_ref and Path(str(raw_ref)).is_file())
-                    else str(local_mps_anchor_root / Path(str(raw_ref or "voice_reference_prosody_v2.wav")).name)
-                )
-                remote_settings: dict[str, Any] = {
-                    **tmpl_set,
-                    "device": "mps",
-                    "runtime_root": str(local_mps_rt_root),
-                    "model_root": str(local_mps_model_root),
-                    "reference": local_ref,
-                }
-                if tmpl_set.get("prompt_wav_path"):
-                    raw_pw = str(tmpl_set["prompt_wav_path"])
-                    remote_settings["prompt_wav_path"] = (
-                        raw_pw if Path(raw_pw).is_file() else str(local_mps_anchor_root / Path(raw_pw).name)
-                    )
-            else:
-                remote_settings = {
-                    **tmpl_set,
-                    "device": "cuda",
-                    "runtime_root": REMOTE_VOXCPM_ROOT,
-                    "model_root": REMOTE_MODEL_ROOT,
-                    "reference": remote_wav_mapper(tmpl_set.get("reference"))
-                    or f"{REMOTE_VOXCPM_ROOT}/voice_reference_prosody_v2.wav",
-                }
-                if tmpl_set.get("prompt_wav_path"):
-                    remote_settings["prompt_wav_path"] = remote_wav_mapper(tmpl_set["prompt_wav_path"])
+            patched_items = [{**it, "output": f"{remote_dir}/{it['key']}.wav"} for it in sh_items]
+            remote_settings: dict[str, Any] = {
+                **tmpl_set,
+                "device": "cuda",
+                "runtime_root": REMOTE_TTS_ROOT,
+                "model_root": REMOTE_MODEL_ROOT,
+                "reference": remote_wav_mapper(tmpl_set.get("reference"))
+                or f"{REMOTE_TTS_ROOT}/anchors/breeze_dr_mie_02_explainer_clean.wav",
+            }
+            if tmpl_set.get("prompt_wav_path"):
+                remote_settings["prompt_wav_path"] = remote_wav_mapper(tmpl_set["prompt_wav_path"])
             payload_doc = {
                 **remote_settings,
                 **({"required_sub_engines": dict(required_sub_engines)} if required_sub_engines else {}),
@@ -2110,7 +2083,7 @@ def dispatch_episode_buckets_across_pool(
                                 "shard_index": s_idx,
                                 "segments": len(sh_items),
                                 "seconds": 0.1,
-                                "transport": "voxcpm_daemon_http",
+                                "transport": "tts_daemon_http",
                             }
                         cur_payload = {**cur_payload, "beats": rem_beats}
                     use_url = tun_url if (_d_att >= 2 and tun_url) else node.daemon_url
@@ -2131,12 +2104,12 @@ def dispatch_episode_buckets_across_pool(
                         "shard_index": s_idx,
                         "segments": len(sh_items),
                         "seconds": 0.1,
-                        "transport": "voxcpm_daemon_http",
+                        "transport": "tts_daemon_http",
                     }
                 if str(node.lease_id).startswith("daemon-slot-"):
-                    # Never spawn unguarded raw SSH `voxcpm_worker.py --job` on top of voxcpm-daemon workers (causes 16-proc VRAM swap thrash)!
+                    # Never spawn unguarded raw SSH `tts_worker.py --job` on top of opl-tts-daemon workers!
                     raise RuntimeError(
-                        f"voxcpm-daemon HTTP failed after 3 attempts on {node.node_id} ({node.daemon_url}); refusing unguarded SSH --job fallback"
+                        f"opl-tts-daemon HTTP failed after 3 attempts on {node.node_id} ({node.daemon_url}); refusing unguarded SSH --job fallback"
                     )
 
             _ssh_run(node.ssh_alias, f"mkdir -p {remote_dir}", timeout=15)
@@ -2160,14 +2133,14 @@ def dispatch_episode_buckets_across_pool(
                 flush=True,
             )
             cmd = (
-                f"cd {REMOTE_VOXCPM_ROOT} && "
+                f"cd {REMOTE_TTS_ROOT} && "
                 f"(PS_BIN={WSL_PS_BIN}; [ -x \"$PS_BIN\" ] || PS_BIN=$(command -v powershell.exe 2>/dev/null || true); "
                 "if [ -n \"$PS_BIN\" ]; then "
                 "\"$PS_BIN\" -NoProfile -WindowStyle Hidden -Command "
                 "\"Add-Type -MemberDefinition '[DllImport(\\\"kernel32.dll\\\")] public static extern uint SetThreadExecutionState(uint f);' "
                 "-Name P -Namespace W; for ($i=0; $i -lt 120; $i++) { [W.P]::SetThreadExecutionState(0x80000001) | Out-Null; Start-Sleep -Seconds 30 }\" "
                 ">/dev/null 2>&1 & INH_PID=$!; trap 'kill $INH_PID 2>/dev/null || true' EXIT; fi; "
-                f"./.venv/bin/python voxcpm_worker.py --job {remote_dir}/job_shard_{s_idx}.json)"
+                f"./.venv/bin/python tts_worker.py --job {remote_dir}/job_shard_{s_idx}.json)"
             )
             cp: subprocess.CompletedProcess[str] | None = None
             for _ssh_att in range(1, 4):
@@ -2210,7 +2183,7 @@ def dispatch_episode_buckets_across_pool(
                 "shard_index": s_idx,
                 "segments": len(sh_items),
                 "seconds": dur,
-                "transport": "ssh_voxcpm_worker",
+                "transport": "ssh_tts_worker",
             }
 
         shard_receipts: list[dict[str, Any]] = []
@@ -2219,7 +2192,7 @@ def dispatch_episode_buckets_across_pool(
             for fut in cf.as_completed(futures):
                 shard_receipts.append(fut.result())
 
-        ssh_fallback_node_ids = {r["node_id"] for r in shard_receipts if r.get("transport") != "voxcpm_daemon_http"}
+        ssh_fallback_node_ids = {r["node_id"] for r in shard_receipts if r.get("transport") != "tts_daemon_http"}
         for node in active_nodes:
             if node.node_id not in ssh_fallback_node_ids:
                 continue

@@ -477,8 +477,8 @@ def sanitize_anchor_wav_file(
         return res[0], res[1], dict(res[2])
 
     eff_dir = cache_dir or Path(
-        os.environ.get("OPL_VOXCPM_SANITIZED_ANCHOR_DIR")
-        or (Path(tempfile.gettempdir()) / "opl_voxcpm_sanitized_anchors")
+        os.environ.get("OPL_TTS_SANITIZED_ANCHOR_DIR")
+        or (Path(tempfile.gettempdir()) / "opl_tts_sanitized_anchors")
     )
     eff_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(p.read_bytes()).hexdigest()[:16]

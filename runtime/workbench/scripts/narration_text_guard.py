@@ -48,8 +48,8 @@ from chinese_prosody_lexicon import (
 )
 
 ANNOTATION_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
-VOXCPM_PINYIN_RE = re.compile(r"^[A-Za-züÜ]+[1-5]$")
-# Keep in sync with render_narration.PINYIN_SYLLABLES without importing heavy TTS deps.
+PINYIN_ANNOTATION_RE = re.compile(r"^[A-Za-züÜvV]+[1-5]$")
+# Standard Mandarin syllables for validating legacy `<词|PIN1 YIN2>` input before homophone compilation.
 PINYIN_SYLLABLES = frozenset("""
 a ai an ang ao ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu
 ca cai can cang cao ce cen ceng cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo
@@ -76,27 +76,13 @@ CMU_VOWELS = frozenset("AA AE AH AO AW AY EH ER EY IH IY OW OY UH UW".split())
 CMU_CONSONANTS = frozenset("B CH D DH F G HH JH K L M N NG P R S SH T TH V W Y Z ZH".split())
 
 
-def is_valid_voxcpm_pinyin_annotation(word: str, phones: list[str]) -> bool:
-    """Return True iff every token is valid numbered Mandarin pinyin (or `<Dr.|D AA1 K T ER0>` honorific ARPAbet)."""
+def is_valid_pinyin_annotation(word: str, phones: list[str]) -> bool:
+    """Return True iff every token is valid numbered Mandarin pinyin (rejects `{...}` and ARPAbet `<Dr.|D AA1 K T ER0>`)."""
     if not phones:
         return False
-    if re.fullmatch(r"(?i)dr\.?", word.strip()):
-        has_vowel = False
-        all_cmu = True
-        for raw_tok in phones:
-            u = raw_tok.strip().upper()
-            if u in CMU_CONSONANTS:
-                continue
-            if len(u) >= 3 and u[-1] in "012" and u[:-1] in CMU_VOWELS:
-                has_vowel = True
-                continue
-            all_cmu = False
-            break
-        if all_cmu and has_vowel:
-            return True
     for raw_tok in phones:
         tok = raw_tok.strip().replace("Ü", "ü").replace("V", "v")
-        if not VOXCPM_PINYIN_RE.fullmatch(tok):
+        if not PINYIN_ANNOTATION_RE.fullmatch(tok):
             return False
         syllable = tok.lower().replace("ü", "v")[:-1]
         if syllable not in PINYIN_SYLLABLES:
@@ -707,14 +693,14 @@ def _validate_foreign_unit(
         })
     for m_ann in ANNOTATION_RE.finditer(tts):
         word, phones = m_ann.group(1), m_ann.group(2).upper().split()
-        if not is_valid_voxcpm_pinyin_annotation(word, phones):
+        if not is_valid_pinyin_annotation(word, phones):
             errors.append({
                 "beat": bid,
                 "code": "non_pinyin_phoneme_annotation",
                 "snippet": m_ann.group(0),
                 "message": (
-                    f"{bid} 注音 {m_ann.group(0)} 含非中文带调拼音或英文 CMU 音素"
-                    f"（VoxCPM2 仅支持中文带调拼音），请改写中文读音拼音或移除花括号音素"
+                    f"{bid} 注音 {m_ann.group(0)} 含非法注音标记；"
+                    "Breeze TTS 2 (3.0.0) 仅支持纯文本同音字编译或合法中文带调拼音兼容标注"
                 ),
             })
     m_dp = re.search(r"([,;:.!?])\s*[,;:]|\.\.(?!\.)", raw_text)
@@ -1100,14 +1086,14 @@ def validate_narration_beats(
         # 2d. Block non-pinyin phoneme annotations & known wrong-tone pinyin annotations across polyphone lexicon
         for m_ann in ANNOTATION_RE.finditer(tts):
             word, phones = m_ann.group(1), m_ann.group(2).upper().split()
-            if not is_valid_voxcpm_pinyin_annotation(word, phones):
+            if not is_valid_pinyin_annotation(word, phones):
                 errors.append({
                     "beat": bid,
                     "code": "non_pinyin_phoneme_annotation",
                     "snippet": m_ann.group(0),
                     "message": (
-                        f"{bid} 注音 {m_ann.group(0)} 含非中文带调拼音或英文 CMU 音素"
-                        f"（VoxCPM2 仅支持中文带调拼音），请改写中文读音拼音或移除花括号音素"
+                        f"{bid} 注音 {m_ann.group(0)} 含非中文带调拼音或旧英文 CMU 音素"
+                        f"（Breeze TTS 2 仅支持纯文本同音字编译或合法中文带调拼音兼容标注），请移除花括号音素与 ARPAbet 标注"
                     ),
                 })
                 continue

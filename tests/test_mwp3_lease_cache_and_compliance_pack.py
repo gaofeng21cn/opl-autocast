@@ -125,7 +125,7 @@ class Mwp3LeaseCacheAndCompliancePackTests(unittest.TestCase):
             )
 
             with (
-                mock.patch.dict(os.environ, {"OPL_FLEET_LEASE_SNAPSHOT": str(snap_path), "OPL_VOXCPM_ENABLE_MPS_SPILLOVER": "0"}),
+                mock.patch.dict(os.environ, {"OPL_FLEET_LEASE_SNAPSHOT": str(snap_path), "OPL_TTS_ENABLE_MPS_SPILLOVER": "0"}),
                 mock.patch.object(fcp, "_run_fleet_json", side_effect=AssertionError("Zero subprocess forks allowed on fresh lease_snapshot!")) as fork_mock,
             ):
                 t0 = time.perf_counter()

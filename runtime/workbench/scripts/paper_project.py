@@ -651,7 +651,7 @@ def assert_narration(p, c):
             # dependency on retired weights or environments. New generation is
             # always selected from the current registered backend.
             expected = (prepare_model_text(spoken, baseline.get("definition"))
-                        if baseline.get("definition") in ("voxcpm_2", "edge_tts")
+                        if baseline.get("definition") == "breeze_tts_2"
                         else beat.get("model_text", spoken))
             if beat.get("model_text", spoken) != expected:
                 raise ValueError(f"声段 {beat['id']} 的实际模型文本与当前发音控制不一致，请重配该声段")

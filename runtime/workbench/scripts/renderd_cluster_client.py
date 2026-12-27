@@ -182,7 +182,7 @@ def _load_cluster_nodes() -> list[dict[str, Any]]:
             fallback_eps = {str(k): str(v) for k, v in parsed.items()}
     except Exception:
         pass
-    default_tts_port = max(1, int(os.environ.get("OPL_VOXCPM_PORT", "18940") or 18940))
+    default_tts_port = max(1, int(os.environ.get("OPL_TTS_PORT", "18940") or 18940))
     cfg = _load_fleet_yaml()
     nodes_out: list[dict[str, Any]] = []
     for nd in cfg.get("nodes") or []:
@@ -357,7 +357,7 @@ def _probe_node_tts_load(node: dict[str, Any]) -> dict[str, Any]:
     if not has_tts:
         return _empty_tts_load_snapshot()
     if not raw_tts_eps:
-        tts_port = max(1, int(os.environ.get("OPL_VOXCPM_PORT", "18940") or 18940))
+        tts_port = max(1, int(os.environ.get("OPL_TTS_PORT", "18940") or 18940))
         raw_tts_eps = _derive_tts_endpoints(list(node.get("endpoints") or []), [], tts_port)
     if not raw_tts_eps:
         return _empty_tts_load_snapshot()

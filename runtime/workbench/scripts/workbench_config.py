@@ -190,7 +190,7 @@ def select_audio_backend(author: dict, backends: dict, explicit: str | None = No
         if not selected:
             raise ValueError("请登记唯一 Edge TTS 后端，或在部署默认值中指定它")
     elif voice.get("reference_audio"):
-        definition = voice.get("preferred_backend_definition") or "voxcpm_2"
+        definition = voice.get("preferred_backend_definition") or "breeze_tts_2"
         matches = [key for key, spec in choices.items() if spec.get("definition") == definition]
         selected = voice.get("backend") or (default if default in matches else matches[0] if len(matches) == 1 else None)
         if not selected:

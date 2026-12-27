@@ -166,7 +166,7 @@ def get_forbidden_aliases() -> tuple[dict[str, Any], ...]:
                 "regex": re.compile(pat, re.IGNORECASE),
                 "canonical": canonical,
                 "code": "forbidden_cjk_dr_transliteration",
-                "message": f"禁止使用三汉字“刀客特”拉长近似英文称谓，请统一书写“{canonical}”（引擎自动映射原生 <Dr.|D AA1 K T ER0> 音素）",
+                "message": f"禁止使用三汉字“刀客特”拉长近似英文称谓，请统一书写“{canonical}”（Breeze TTS 2 保留原文并由两轮锚点锁定读音）",
             })
         except re.error:
             pass
@@ -174,7 +174,7 @@ def get_forbidden_aliases() -> tuple[dict[str, Any], ...]:
 
 
 def _build_dr_honorific_tts_patterns() -> tuple[re.Pattern[str], ...]:
-    """Build annotation-tolerant `Dr.` -> `<Dr.|D AA1 K T ER0> ` expansion patterns for configured `Dr.*` brand terms."""
+    """Build annotation-tolerant `Dr.` normalization patterns for configured `Dr.*` brand terms."""
     pats: list[re.Pattern[str]] = []
     for term in sorted(get_brand_terms(), key=len, reverse=True):
         m = re.match(r"(?i)^dr\.?\s*(.+)$", term.strip())
@@ -221,14 +221,15 @@ def _rule_matches_lang(row: dict[str, Any], lang: str | None) -> bool:
 
 
 def _sanitize_tts_replacement(rep: str, *, is_yue: bool) -> str:
-    """Auto-upgrade stale `刀客特` or raw `Doctor ` replacements to native VoxCPM2 `<Dr.|D AA1 K T ER0> `."""
+    """Keep Mandarin `Dr.<CJK>` verbatim for Breeze TTS 2 and upgrade legacy `刀客特` / `Doctor ` hacks."""
     if is_yue:
         return rep
     out = rep
     if "刀客特" in out:
-        out = out.replace("刀客特", "<Dr.|D AA1 K T ER0> ")
-    out = re.sub(r"(?i)^\s*doctor\s+(?=<|[\u3400-\u9fff])", "<Dr.|D AA1 K T ER0> ", out)
-    out = re.sub(r"(?i)^\s*doctor\s*$", "<Dr.|D AA1 K T ER0> ", out)
+        out = out.replace("刀客特", "Dr.")
+    out = re.sub(r"(?i)^\s*<Dr\.\|D AA1 K T ER0>\s*", "Dr.", out)
+    out = re.sub(r"(?i)^\s*doctor\s+(?=<|[\u3400-\u9fff])", "Dr.", out)
+    out = re.sub(r"(?i)^\s*doctor\s*$", "Dr.", out)
     return out
 
 
@@ -245,21 +246,22 @@ def apply_tts_brand_pronunciations(text: str, *, lang: str | None = None) -> str
                 out = re.sub(str(row["pattern"]), rep, out)
             except re.error:
                 pass
-    # Built-in zero-config `Dr.<CJK>` resolution (works out-of-the-box even when `tts_pronunciations` is omitted)
+    # Built-in zero-config `Dr.<CJK>` resolution for Breeze TTS 2 (`3.0.0`):
+    # Mandarin keeps verbatim `Dr.<CJK>` (two-turn anchor handles cadence), Cantonese maps to `<CJK>医生`.
     for _, stem in _iter_dr_cjk_stems():
         esc = re.escape(stem)
         bare_pat = re.compile(rf"(?i)(?<![A-Za-z|<])Dr\.?\s*{esc}(?!\||\s*Pro(?![A-Za-z])|[A-Za-z])")
+        ann_pat = re.compile(rf"(?i)(?<![A-Za-z|<])Dr\.?\s*<{esc}\|[^<>|]+>(?!\s*Pro(?![A-Za-z])|[A-Za-z])")
         if is_yue:
-            ann_pat = re.compile(rf"(?i)(?<![A-Za-z|<])Dr\.?\s*<{esc}\|[^<>|]+>(?!\s*Pro(?![A-Za-z])|[A-Za-z])")
             out = ann_pat.sub(f"{stem}医生", out)
             out = bare_pat.sub(f"{stem}医生", out)
         else:
-            ann = _cjk_stem_to_pinyin_annotation(stem)
-            if ann:
-                out = bare_pat.sub(f"<Dr.|D AA1 K T ER0> {ann}", out)
+            out = ann_pat.sub(f"Dr.{stem}", out)
+            out = bare_pat.sub(f"Dr.{stem}", out)
     if not is_yue:
         for dr_pat in _build_dr_honorific_tts_patterns():
-            out = dr_pat.sub("<Dr.|D AA1 K T ER0> ", out)
+            out = dr_pat.sub("Dr.", out)
+        out = re.sub(r"(?i)<Dr\.\|D AA1 K T ER0>\s*", "Dr.", out)
     return out
 
 

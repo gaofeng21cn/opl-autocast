@@ -21,7 +21,7 @@ if str(SCRIPTS) not in sys.path:
 
 import chinese_prosody_lexicon as cpl  # noqa: E402
 import render_narration as rn  # noqa: E402
-import voxcpm_worker as vw  # noqa: E402
+import tts_worker as vw  # noqa: E402
 
 
 def _make_harmonic_voice(sr: int, segments: list[tuple[float, float]]):
@@ -108,53 +108,6 @@ class TestV28VoiceConsistency(unittest.TestCase):
         self.assertGreater(pen_bad, 35.0)
         self.assertTrue(any("intra_span=" in r for r in reas_bad), f"Expected intra_span reason: {reas_bad}")
 
-    def test_combined_prompt_bundle_always_builds_ref_only_cache_for_rolling(self) -> None:
-        sr = 24000
-        wav = _make_harmonic_voice(sr, [(120.0, 2.5)]) if np is not None else [0.0] * 24000
-
-        class _FakeSF:
-            @staticmethod
-            def read(_path: str, dtype: str = "float32"):
-                return (wav.astype(dtype) if np is not None else wav), sr
-
-        class _FakeModel:
-            def __init__(self) -> None:
-                self.calls: list[dict] = []
-
-            def build_prompt_cache(self, **kwargs):
-                self.calls.append(kwargs)
-                mode = "combined" if ("prompt_text" in kwargs and "reference_wav_path" in kwargs) else "reference"
-                return {"mode": mode, **kwargs}
-
-        fake_acoustics = {
-            "f0_med": 120.0,
-            "f0_p98": 136.0,
-            "voiced_ratio": 0.72,
-            "spectral_tilt_db": -12.0,
-            "timbre_vec": [0.1] * 16,
-        }
-        ctx = mock.patch.object(vw, "measure_waveform_acoustics", return_value=fake_acoustics) if np is None else nullcontext()
-        with tempfile.TemporaryDirectory() as td, ctx:
-            ref_p = Path(td) / "ref.wav"
-            anc_p = Path(td) / "anc.wav"
-            ref_p.write_bytes(b"fake-ref")
-            anc_p.write_bytes(b"fake-anc")
-            fake_m = _FakeModel()
-            lru: OrderedDict = OrderedDict()
-            bundle, hit = vw._lru_get_prompt_bundle(
-                fake_m,
-                lru,
-                reference=str(ref_p),
-                prompt_wav=str(anc_p),
-                prompt_text="话说当年威尼斯泻湖上有一座神秘孤岛。",
-                sf_mod=_FakeSF,
-                prompt_only_continuation=False,
-            )
-            self.assertFalse(hit)
-            self.assertEqual(bundle["prompt_cache"]["mode"], "combined")
-            self.assertIsNotNone(bundle["ref_only_prompt_cache"])
-            self.assertEqual(bundle["ref_only_prompt_cache"]["mode"], "reference")
-
     def test_split_zh_natural_sentences_handles_semicolons_colons_and_long_clauses(self) -> None:
         b07 = "在早期维京传统里，洛基是和主神奥丁割破手腕结拜的血盟兄弟，连雷神之锤都是他帮众神弄到手的；可在两百年后的中世纪手稿里，他却被一步步推上了率领地狱大军毁灭世界的终极反派宝座。"
         pairs_07 = rn.split_zh_natural_sentences(b07, b07)
@@ -202,18 +155,6 @@ class TestV28VoiceConsistency(unittest.TestCase):
             self.assertEqual(cpl.detect_mid_word_punctuation_splits(ok_txt), [])
             self.assertEqual(cpl.heal_zh_spoken_text(ok_txt), ok_txt)
 
-    def test_split_clause_for_intra_rescue_preserves_pinyin_tags(self) -> None:
-        txt = "普通旅客误车顶多骂两句铁路局，弗莱明却在冷风里掏出笔记本画了一整夜<草图|CAO3 TU2>：既然地球二十四小时自转三百六十度，为什么不切成二十四个标准时区？"
-        parts = vw._split_clause_for_intra_rescue(txt)
-        self.assertIsNotNone(parts)
-        left, right = parts  # type: ignore[misc]
-        self.assertEqual(f"{left}{right}", txt)
-        self.assertNotIn("<草图|", left.split(">")[-1])
-        self.assertIn("<草图|CAO3 TU2>", txt)
-        self.assertTrue(len(re.findall(r"[\u4e00-\u9fff]", left)) >= 6)
-        self.assertTrue(len(re.findall(r"[\u4e00-\u9fff]", right)) >= 6)
-        self.assertIsNone(vw._split_clause_for_intra_rescue("短句，无须切。"))
-
     @unittest.skipIf(np is None, "numpy not installed in stdlib-only CI runner")
     def test_audit_episode_voice_consistency_v28_reports_offending_beats(self) -> None:
         import wave
@@ -247,102 +188,6 @@ class TestV28VoiceConsistency(unittest.TestCase):
             off = trk.get("offending_beats") or []
             self.assertGreaterEqual(len(off), 1)
             self.assertEqual(off[0]["beat_id"], "B02")
-
-    @unittest.skipIf(np is None, "numpy not installed in stdlib-only CI runner")
-    def test_hard_gate_rescue_wave_recovers_with_studio_anchor_and_orthogonal_seed(self) -> None:
-        sr = 24000
-        bad_wav = _make_harmonic_voice(sr, [(118.0, 2.3), (168.0, 2.3), (118.0, 2.3)])
-        good_wav = _make_harmonic_voice(sr, [(119.0, 4.2)])
-        limits = vw.resolve_f0_guard_limits(119.0, {})
-        bad_ac = vw.measure_waveform_acoustics(bad_wav, sr, spoken_units=22.0)
-        bad_pen, bad_reas = vw.score_f0_guard(bad_ac, 119.0, limits)
-        self.assertGreater(bad_ac["intra_f0_span_st"], 4.20)
-
-        seen_calls: list[dict] = []
-
-        class _FakeBackend:
-            backend_id = "nano_vllm"
-
-            def generate_candidates_batch(self, *, target_text, prompt_cache, candidate_seeds, candidate_cfgs, base_settings):
-                seen_calls.append({"text": target_text, "cache": prompt_cache, "seeds": list(candidate_seeds), "cfgs": list(candidate_cfgs)})
-                return [(good_wav, {"feat": "ok"}) for _ in candidate_seeds]
-
-        def _eval_fn(arr):
-            ac = vw.measure_waveform_acoustics(arr, sr, spoken_units=22.0)
-            p, r = vw.score_f0_guard(ac, 119.0, limits)
-            return p, ac, r
-
-        pen, _aud, ac, _reas, att, _feat, waves, rescued = vw._run_hard_gate_rescue_wave(
-            backend=_FakeBackend(),
-            target_text="普通长句测试，用于触发硬门禁救援波。",
-            studio_prompt_cache={"kind": "studio_anchor"},
-            base_seed=42,
-            base_cfg=2.0,
-            cand_batch_width=2,
-            call_base_settings={},
-            eval_fn=_eval_fn,
-            best_tuple=(bad_pen, bad_wav, bad_ac, bad_reas, 4, None, 2),
-            beat_f0_limits={**limits, "anchor_med": 119.0},
-            sample_rate=sr,
-            spoken_units=22.0,
-        )
-        self.assertTrue(rescued)
-        self.assertEqual(seen_calls[0]["cache"], {"kind": "studio_anchor"})
-        self.assertEqual(seen_calls[0]["seeds"][0], 42 + 10007)
-        self.assertLess(ac["intra_f0_span_st"], 1.0)
-        self.assertEqual(pen, 0.0)
-        self.assertGreater(att, 4)
-        self.assertGreater(waves, 2)
-
-    @unittest.skipIf(np is None, "numpy not installed in stdlib-only CI runner")
-    def test_hard_gate_rescue_wave_stage2_eval_half_returns_3_tuple_and_splices(self) -> None:
-        sr = 24000
-        bad_wav = _make_harmonic_voice(sr, [(118.0, 2.3), (168.0, 2.3), (118.0, 2.3)])
-        good_wav = _make_harmonic_voice(sr, [(119.0, 2.4)])
-        limits = vw.resolve_f0_guard_limits(119.0, {})
-        bad_ac = vw.measure_waveform_acoustics(bad_wav, sr, spoken_units=24.0)
-        bad_pen, bad_reas = vw.score_f0_guard(bad_ac, 119.0, limits)
-        self.assertGreater(bad_ac["intra_f0_span_st"], 4.20)
-
-        seen_texts: list[str] = []
-
-        class _Stage2Backend:
-            backend_id = "nano_vllm"
-
-            def generate_candidates_batch(self, *, target_text, prompt_cache, candidate_seeds, candidate_cfgs, base_settings):
-                seen_texts.append(target_text)
-                # Stage 1 (full clause) still returns swinging audio so Stage 2 MUST run.
-                if target_text == "前半句长度足够触发拆分，后半句继续保持清晰连贯。":
-                    return [(bad_wav, {"feat": "bad"}) for _ in candidate_seeds]
-                return [(good_wav, {"feat": "ok"}) for _ in candidate_seeds]
-
-        def _eval_fn(arr):
-            ac = vw.measure_waveform_acoustics(arr, sr, spoken_units=24.0)
-            p, r = vw.score_f0_guard(ac, 119.0, limits)
-            return p, ac, r
-
-        _pen, spliced_aud, ac, _reas, att, _feat, waves, rescued = vw._run_hard_gate_rescue_wave(
-            backend=_Stage2Backend(),
-            target_text="前半句长度足够触发拆分，后半句继续保持清晰连贯。",
-            studio_prompt_cache={"kind": "studio_anchor"},
-            base_seed=7,
-            base_cfg=2.0,
-            cand_batch_width=2,
-            call_base_settings={},
-            eval_fn=_eval_fn,
-            best_tuple=(bad_pen, bad_wav, bad_ac, bad_reas, 4, None, 2),
-            beat_f0_limits={**limits, "anchor_med": 119.0},
-            sample_rate=sr,
-            spoken_units=24.0,
-        )
-        self.assertTrue(rescued)
-        self.assertGreaterEqual(len(seen_texts), 3)
-        self.assertIn("前半句长度足够触发拆分，", seen_texts)
-        self.assertIn("后半句继续保持清晰连贯。", seen_texts)
-        self.assertLess(ac["intra_f0_span_st"], 1.5)
-        self.assertGreater(spliced_aud.size, good_wav.size * 2)
-        self.assertGreater(att, 4)
-        self.assertGreater(waves, 2)
 
     def test_fleet_cuda_router_fast_fails_deterministic_500_without_retries(self) -> None:
         import http.client
@@ -462,13 +307,13 @@ class TestV28VoiceConsistency(unittest.TestCase):
             _sys.path.insert(0, str(scripts_dir))
         import fleet_cuda_pool as fcp
 
-        daemon_ast = ast.parse((scripts_dir / "voxcpm_daemon.py").read_text(encoding="utf-8"))
+        daemon_ast = ast.parse((scripts_dir / "tts_daemon.py").read_text(encoding="utf-8"))
         worker_files: tuple[str, ...] | None = None
         for node in daemon_ast.body:
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "WORKER_RUNTIME_FILES":
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "_SYNC_FILES":
                 worker_files = tuple(ast.literal_eval(node.value))
                 break
-            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "WORKER_RUNTIME_FILES" for t in node.targets):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_SYNC_FILES" for t in node.targets):
                 worker_files = tuple(ast.literal_eval(node.value))
                 break
         self.assertIsNotNone(worker_files)

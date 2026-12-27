@@ -48,7 +48,7 @@ class TestDeclarativeSeriesAndBrandGuard(unittest.TestCase):
             self.assertEqual(prof_path, author_p)
             self.assertEqual(prof_doc["profile_id"], "default_host")
 
-    def test_annotated_mixed_cjk_ascii_brand_term_passes_text_guard_and_voxcpm_text(self) -> None:
+    def test_annotated_mixed_cjk_ascii_brand_term_passes_text_guard_and_prepare_model_text(self) -> None:
         prev = os.environ.get("OPL_BRAND_RULES_JSON")
         os.environ["OPL_BRAND_RULES_JSON"] = json.dumps(
             {"brand_terms": ["Dr.云Pro", "Dr.云"]},
@@ -70,8 +70,8 @@ class TestDeclarativeSeriesAndBrandGuard(unittest.TestCase):
             rep = ntg.validate_narration_beats(beats, normalize=False, language="zh")
             self.assertEqual(rep["errors"], [], f"Unexpected guard errors: {rep['errors']}")
 
-            model_txt = rn.voxcpm_text(beats[0]["tts_text"])
-            self.assertIn("{D AA1 K T ER0} {yun2}Pro", model_txt)
+            model_txt = rn.prepare_model_text(beats[0]["tts_text"], "breeze_tts_2", lang="zh")
+            self.assertIn("Dr.云Pro", model_txt)
 
             # True unannotated foreign ASCII outside brand terms must still be caught fail-closed
             bad_beats = [
@@ -154,8 +154,8 @@ class TestDeclarativeSeriesAndBrandGuard(unittest.TestCase):
             ]
             ok_rep = ntg.validate_narration_beats(good_beats, normalize=False, language="zh")
             self.assertEqual(ok_rep["errors"], [])
-            self.assertEqual(rn.voxcpm_text("我是Dr.云，你好", lang="zh"), "我是 {D AA1 K T ER0} {yun2}，你好")
-            self.assertIn("云医生", rn.voxcpm_text("我是Dr.云", lang="yue"))
+            self.assertEqual(rn.prepare_model_text("我是Dr.云，你好", "breeze_tts_2", lang="zh"), "我是Dr.云，你好")
+            self.assertIn("云医生", rn.prepare_model_text("我是Dr.云", "breeze_tts_2", lang="yue"))
 
             self.assertEqual(br.apply_tts_brand_pronunciations("我是Dr.云Pro", lang="zh"), "我是Dr.云Pro")
 
@@ -201,10 +201,10 @@ class TestDeclarativeSeriesAndBrandGuard(unittest.TestCase):
         os.environ["OPL_BRAND_RULES_JSON"] = json.dumps({"brand_terms": ["Dr.云"]}, ensure_ascii=False)
         try:
             br._cached_rules.cache_clear()
-            # 1. Zero-config Mandarin: Dr.云 -> {D AA1 K T ER0} {yun2} without needing tts_pronunciations
-            self.assertEqual(rn.voxcpm_text("大家好，我是Dr.云，你好", lang="zh"), "大家好，我是 {D AA1 K T ER0} {yun2}，你好")
+            # 1. Zero-config Mandarin: Dr.云 stays verbatim for Breeze TTS 2 two-turn anchor
+            self.assertEqual(rn.prepare_model_text("大家好，我是Dr.云，你好", "breeze_tts_2", lang="zh"), "大家好，我是Dr.云，你好")
             # 2. Zero-config Cantonese: Dr.云 -> 云医生
-            self.assertEqual(rn.voxcpm_text("大家好，我系Dr.云", lang="yue"), "大家好，我系云医生")
+            self.assertEqual(rn.prepare_model_text("大家好，我系Dr.云", "breeze_tts_2", lang="yue"), "大家好，我系云医生")
             # 3. Account handle Dr.云Pro stays untouched by Dr.云 rule
             self.assertEqual(br.apply_tts_brand_pronunciations("欢迎来到Dr.云Pro", lang="zh"), "欢迎来到Dr.云Pro")
             # 4. Built-in anti-regression blocks 刀客特云 in editorial text or tts_text

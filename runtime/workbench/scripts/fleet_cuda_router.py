@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Unified OPL AutoCast Fleet Dual-CUDA Router (`voice_engine 2.8.1`).
+"""Unified OPL AutoCast Fleet Dual-CUDA Router (`voice_engine 3.0.0`, Breeze TTS 2).
 
-Promotes full-precision Dual-CUDA (`ws-4090` + `ws-3090`, >=25 steps, 48 kHz AudioVAE)
-whole-episode VoxCPM2 synthesis from Bilibili-only ops scripts into `opl-autocast` core
-so every caller of `render_narration.synthesize()` (including declarative `.season.json`
-`matrix_reconciler`, `v3_studio_production_hook.py`, `bilibili_studio.py`, and CLI runs)
-automatically routes through Fleet Dual-CUDA without degrading to local Mac 10-step MPS.
+Routes whole-episode Breeze TTS 2 synthesis (`ws-4090` + `ws-3090`, 48 kHz polyphase PCM)
+through Fleet Dual-CUDA daemons with zero local MPS spillover.
 """
 from __future__ import annotations
 
@@ -120,12 +117,9 @@ def _report_active_v3_lease_worker_node(worker_node: str) -> bool:
 def map_remote_anchor_path(local_ref_str: str | None, remote_root: str | None = None) -> str | None:
     if not local_ref_str:
         return None
-    r_root = str(remote_root or _fcp.REMOTE_VOXCPM_ROOT).rstrip("/")
-    p = Path(str(local_ref_str))
-    name = p.name
-    if name == "voice_anchor_en_v1.wav" and "med-science-video" in str(local_ref_str) and p.parent.name:
-        return f"{r_root}/{p.parent.name}_{name}"
-    return f"{r_root}/{name}"
+    r_root = str(remote_root or _fcp.REMOTE_TTS_ROOT).rstrip("/")
+    name = Path(str(local_ref_str)).name
+    return f"{r_root}/anchors/{name}"
 
 
 def discover_studio_cuda_anchors(
@@ -135,7 +129,7 @@ def discover_studio_cuda_anchors(
     remote_root: str | None = None,
 ) -> dict[str, Path]:
     """Collect active episode anchors and studio author `.wav` anchors generically (zero persona hardcoding)."""
-    r_root = str(remote_root or _fcp.REMOTE_VOXCPM_ROOT).rstrip("/")
+    r_root = str(remote_root or _fcp.REMOTE_TTS_ROOT).rstrip("/")
     anchors: dict[str, Path] = {}
 
     if isinstance(settings, dict):
@@ -204,74 +198,81 @@ def build_cuda_daemon_shard_payload(
     *,
     is_local_daemon: bool,
     run_tag: str,
-    min_cuda_timesteps: int = 25,
 ) -> tuple[dict[str, Any], dict[str, Path], list[dict[str, Any]]]:
-    """Translate local episode beat paths and enforce >=25 timesteps on remote CUDA daemons."""
+    """Translate local episode beat paths and Breeze two-turn anchor pairs for remote CUDA daemons."""
+    _ = is_local_daemon
     beats = list(req_doc.get("beats") or [])
     if not beats:
         raise ValueError("empty_beats_in_shard")
     key_to_local_out: dict[str, Path] = {}
     patched_beats: list[dict[str, Any]] = []
-    run_dir = f"/var/tmp/opl_voxcpm_runs/{run_tag}" if is_local_daemon else f"{_fcp.REMOTE_VOXCPM_ROOT}/runs/{run_tag}"
+    run_dir = f"{_fcp.REMOTE_TTS_ROOT}/runs/{run_tag}"
+
+    def _remap_pair(pair_val: Any) -> Any:
+        if not isinstance(pair_val, list):
+            return pair_val
+        out_p = []
+        for item in pair_val:
+            if isinstance(item, dict) and item.get("wav"):
+                out_p.append({**item, "wav": map_remote_anchor_path(str(item["wav"]))})
+            else:
+                out_p.append(item)
+        return out_p
 
     for b in beats:
         k = str(b["key"])
         key_to_local_out[k] = Path(str(b["output"]))
         b_copy = dict(b)
         b_copy["output"] = f"{run_dir}/{k}.wav"
-        if not is_local_daemon:
-            if b_copy.get("reference"):
-                b_copy["reference"] = map_remote_anchor_path(str(b_copy["reference"]))
-            if b_copy.get("prompt_wav_path"):
-                b_copy["prompt_wav_path"] = map_remote_anchor_path(str(b_copy["prompt_wav_path"]))
-            if isinstance(b_copy.get("runtime_profile"), dict):
-                brp = dict(b_copy["runtime_profile"])
-                brp["inference_timesteps"] = max(min_cuda_timesteps, int(brp.get("inference_timesteps") or 10))
-                b_copy["runtime_profile"] = brp
+        if b_copy.get("reference"):
+            b_copy["reference"] = map_remote_anchor_path(str(b_copy["reference"]))
+        if b_copy.get("prompt_wav_path"):
+            b_copy["prompt_wav_path"] = map_remote_anchor_path(str(b_copy["prompt_wav_path"]))
+        if isinstance(b_copy.get("two_turn_anchor_pair"), list):
+            b_copy["two_turn_anchor_pair"] = _remap_pair(b_copy["two_turn_anchor_pair"])
+        if isinstance(b_copy.get("brand_anchor_pair"), list):
+            b_copy["brand_anchor_pair"] = _remap_pair(b_copy["brand_anchor_pair"])
+        if isinstance(b_copy.get("runtime_profile"), dict):
+            brp = dict(b_copy["runtime_profile"])
+            if isinstance(brp.get("two_turn_anchor_pair"), list):
+                brp["two_turn_anchor_pair"] = _remap_pair(brp["two_turn_anchor_pair"])
+            if isinstance(brp.get("brand_anchor_pair"), list):
+                brp["brand_anchor_pair"] = _remap_pair(brp["brand_anchor_pair"])
+            b_copy["runtime_profile"] = brp
         patched_beats.append(b_copy)
 
-    if is_local_daemon:
-        remote_payload: dict[str, Any] = {
-            **req_doc,
-            "required_sub_engines": {"voice_engine": "2.8.0"},
-            "beats": patched_beats,
-        }
-    else:
-        rt_prof = dict(req_doc.get("runtime_profile") or {})
-        rt_prof["inference_timesteps"] = max(min_cuda_timesteps, int(rt_prof.get("inference_timesteps") or 10))
-        remote_payload = {
-            **req_doc,
-            "device": "cuda",
-            "runtime_root": _fcp.REMOTE_VOXCPM_ROOT,
-            "model_root": _fcp.REMOTE_MODEL_ROOT,
-            "reference": map_remote_anchor_path(str(req_doc["reference"])),
-            "runtime_profile": rt_prof,
-            "required_sub_engines": {"voice_engine": "2.8.0"},
-            "beats": patched_beats,
-        }
-        if req_doc.get("prompt_wav_path"):
-            remote_payload["prompt_wav_path"] = map_remote_anchor_path(str(req_doc["prompt_wav_path"]))
+    rt_prof = dict(req_doc.get("runtime_profile") or {})
+    if isinstance(rt_prof.get("two_turn_anchor_pair"), list):
+        rt_prof["two_turn_anchor_pair"] = _remap_pair(rt_prof["two_turn_anchor_pair"])
+    if isinstance(rt_prof.get("brand_anchor_pair"), list):
+        rt_prof["brand_anchor_pair"] = _remap_pair(rt_prof["brand_anchor_pair"])
+
+    remote_payload: dict[str, Any] = {
+        **req_doc,
+        "device": "cuda",
+        "runtime_root": _fcp.REMOTE_TTS_ROOT,
+        "model_root": _fcp.REMOTE_MODEL_ROOT,
+        "reference": map_remote_anchor_path(str(req_doc["reference"])) if req_doc.get("reference") else None,
+        "runtime_profile": rt_prof,
+        "required_sub_engines": {"voice_engine": "3.0.0"},
+        "beats": patched_beats,
+    }
+    if req_doc.get("prompt_wav_path"):
+        remote_payload["prompt_wav_path"] = map_remote_anchor_path(str(req_doc["prompt_wav_path"]))
     return remote_payload, key_to_local_out, patched_beats
 
 
 class FleetCudaWholeEpisodeProxy:
     """Localhost `/synthesize-shard` proxy forwarding whole-episode batches to a leased Fleet CUDA daemon."""
 
-    def __init__(self, cuda_node: _fcp.LeasedCudaNode, *, min_cuda_timesteps: int = 25) -> None:
+    def __init__(self, cuda_node: _fcp.LeasedCudaNode) -> None:
         self.node = cuda_node
         self.short_id = dashboard_node_id(cuda_node.node_id)
         d_url_init = str(cuda_node.daemon_url or "").rstrip("/")
-        parsed_init = urllib.parse.urlparse(d_url_init)
-        host_init = (parsed_init.hostname or "127.0.0.1").lower()
-        node_id_low = str(cuda_node.node_id or "").strip().lower()
-        self.is_local_daemon = (
-            host_init in ("127.0.0.1", "localhost", "::1")
-            and (node_id_low in ("local", "local-mps", "ws-m5") or "mini" in node_id_low or "m5" in node_id_low)
-        )
-        self.min_cuda_timesteps = max(10, int(min_cuda_timesteps))
+        self.is_local_daemon = False
         self.hw_streams = _probe_daemon_streams_max(
             d_url_init,
-            is_local_daemon=self.is_local_daemon,
+            is_local_daemon=False,
             fallback_shards=int(getattr(cuda_node, "max_shards", 0) or 1),
         )
         self.latest_receipt: dict[str, Any] = {}
@@ -304,12 +305,11 @@ class FleetCudaWholeEpisodeProxy:
                 body_bytes = self.rfile.read(clen)
                 try:
                     req_doc = json.loads(body_bytes.decode("utf-8"))
-                    run_tag = f"ac281_{uuid.uuid4().hex[:8]}"
+                    run_tag = f"ac300_{uuid.uuid4().hex[:8]}"
                     remote_payload, key_to_local_out, patched_beats = build_cuda_daemon_shard_payload(
                         req_doc,
                         is_local_daemon=outer.is_local_daemon,
                         run_tag=run_tag,
-                        min_cuda_timesteps=outer.min_cuda_timesteps,
                     )
                     d_url = str(outer.node.daemon_url or "").rstrip("/")
                     parsed = urllib.parse.urlparse(d_url)
@@ -351,7 +351,7 @@ class FleetCudaWholeEpisodeProxy:
                                 )
                                 resp = conn.getresponse()
                                 tar_raw = resp.read()
-                                rec_hdr = resp.getheader("x-opl-voxcpm-receipt") or ""
+                                rec_hdr = resp.getheader("x-opl-tts-receipt") or ""
                                 status_code = resp.status
                                 if status_code == 200 and tar_raw:
                                     break
@@ -424,24 +424,16 @@ class FleetCudaWholeEpisodeProxy:
                             rec_info = json.loads(urllib.parse.unquote(rec_hdr))
                         except Exception:
                             rec_info = {}
-                    rec_steps_raw = rec_info.get("inference_timesteps")
-                    if rec_steps_raw is not None:
-                        eff_steps = int(rec_steps_raw)
-                    else:
-                        eff_steps = int(
-                            (remote_payload.get("runtime_profile") or {}).get("inference_timesteps")
-                            or outer.min_cuda_timesteps
-                        )
                     rec_summary = {
                         "node_id": outer.short_id,
                         "gpu_name": outer.node.gpu_name,
-                        "device": "mps" if outer.is_local_daemon else "cuda",
-                        "inference_timesteps": eff_steps,
+                        "device": "cuda",
+                        "voice_engine": "3.0.0",
                         "units": len(patched_beats),
                         "seconds": hw_elapsed_s,
                         "rtf": rec_info.get("rtf"),
                         "wire_bytes": len(tar_raw),
-                        "tts_backend": rec_info.get("tts_backend"),
+                        "tts_backend": rec_info.get("tts_backend") or "breeze_tts_2",
                     }
                     with outer._lock:
                         outer.latest_receipt = rec_summary
@@ -590,12 +582,12 @@ class DualCudaRoundRobinRouter:
 
 
 def should_auto_route_fleet_cuda(settings: dict[str, Any]) -> bool:
-    """Return True only for real VoxCPM2 synthesis calls without an already-active outer CUDA proxy."""
-    if str(settings.get("definition") or "") != "voxcpm_2":
+    """Return True only for real Breeze TTS 2 synthesis calls without an already-active outer CUDA proxy."""
+    if str(settings.get("definition") or "") != "breeze_tts_2":
         return False
     if os.environ.get("OPL_AUTO_FLEET_CUDA", "1").strip() == "0":
         return False
-    if os.environ.get("OPL_DISABLE_LOCAL_VOXCPM_DAEMON", "0").strip() == "1":
+    if os.environ.get("OPL_DISABLE_LOCAL_TTS_DAEMON", "0").strip() == "1":
         return False
     if (
         os.environ.get("PYTEST_CURRENT_TEST")
@@ -607,16 +599,11 @@ def should_auto_route_fleet_cuda(settings: dict[str, Any]) -> bool:
         or os.environ.get("OPL_FLEET_CUDA_PROXY_ACTIVE") == "1"
     ):
         return False
-    cur_port = int(os.environ.get("OPL_LOCAL_VOXCPM_PORT", "18940") or "18940")
+    cur_port = int(os.environ.get("OPL_LOCAL_TTS_PORT", "18940") or "18940")
     if cur_port != 18940:
-        # An outer worker (`v3_campaign_revoice_worker` / `bilibili_studio`) already attached a proxy.
         return False
-    model_root = Path(str(settings.get("model_root") or ""))
-    model_sf = model_root / "model.safetensors"
-    try:
-        if not model_sf.is_file() or model_sf.stat().st_size < 10 * 1024 * 1024:
-            return False
-    except OSError:
+    m_root = str(settings.get("model_root") or "").strip()
+    if m_root and not Path(m_root).expanduser().is_dir():
         return False
     return True
 
@@ -626,21 +613,17 @@ def auto_fleet_cuda_proxy_scope(
     studio_root: Path,
     settings: dict[str, Any],
 ) -> Iterator[DualCudaRoundRobinRouter | None]:
-    """Automatically lease Fleet Dual-CUDA (`ws-4090` / `ws-3090`, >=25 steps) for real studio VoxCPM2 jobs."""
+    """Automatically lease Fleet Dual-CUDA (`ws-4090` / `ws-3090`) for real Breeze TTS 2 (`3.0.0`) jobs."""
     if not should_auto_route_fleet_cuda(settings):
         yield None
         return
 
     keys = (
-        "OPL_VOXCPM_ENABLE_MPS_SPILLOVER",
-        "OPL_LOCAL_VOXCPM_PORT",
+        "OPL_LOCAL_TTS_PORT",
         "OPL_FLEET_CUDA_PROXY_ACTIVE",
     )
     saved = {k: os.environ.get(k) for k in keys}
-    allow_mps_fallback = os.environ.get("OPL_AUTO_FLEET_ALLOW_MPS_FALLBACK", "0").strip() == "1"
-    os.environ["OPL_VOXCPM_ENABLE_MPS_SPILLOVER"] = "1" if allow_mps_fallback else "0"
-    min_steps = max(10, int(os.environ.get("OPL_CUDA_MIN_TIMESTEPS", "25") or "25"))
-    worker_py = Path(__file__).with_name("voxcpm_worker.py")
+    worker_py = Path(__file__).with_name("tts_worker.py")
     anchors = discover_studio_cuda_anchors(studio_root, settings)
 
     cuda_pool: _fcp.FleetCudaLeasePool | None = None
@@ -649,10 +632,10 @@ def auto_fleet_cuda_proxy_scope(
     try:
         auto_max_nodes = max(1, int(os.environ.get("OPL_AUTO_FLEET_CUDA_MAX_NODES", "1") or "1"))
         cuda_pool = _fcp.acquire_cuda_pool(
-            owner_prefix="autocast-v281-cuda",
+            owner_prefix="autocast-v300-cuda",
             local_worker_py=worker_py,
             local_anchor_wavs=anchors,
-            required_sub_engines={"voice_engine": "2.8.0"},
+            required_sub_engines={"voice_engine": "3.0.0"},
             max_nodes=auto_max_nodes,
             ttl_seconds=_fcp.DEFAULT_LEASE_TTL_SECONDS,
             allow_wake=True,
@@ -660,15 +643,13 @@ def auto_fleet_cuda_proxy_scope(
         )
         cuda_pool.__enter__()
         for cnode in list(cuda_pool.nodes):
-            if not allow_mps_fallback and dashboard_node_id(cnode.node_id) == "ws-m5":
-                continue
             if not cnode.daemon_url:
                 continue
-            proxies.append(FleetCudaWholeEpisodeProxy(cnode, min_cuda_timesteps=min_steps))
+            proxies.append(FleetCudaWholeEpisodeProxy(cnode))
         if not proxies:
             raise RuntimeError("Fleet Dual-CUDA auto-routing acquired 0 daemon-backed CUDA nodes")
         router = DualCudaRoundRobinRouter(proxies)
-        os.environ["OPL_LOCAL_VOXCPM_PORT"] = str(router.port)
+        os.environ["OPL_LOCAL_TTS_PORT"] = str(router.port)
         os.environ["OPL_FLEET_CUDA_PROXY_ACTIVE"] = "1"
         yield router
     finally:

@@ -129,8 +129,8 @@ def heal_tts_broken_commas(text: str) -> str:
     return _BROKEN_COMMA_UNION_RX.sub(_replace_if_lexical, text)
 
 
-def infer_voxcpm_pinyin(word: str) -> str | None:
-    """Infer VoxCPM2 uppercase numbered pinyin (`QIU1 CI2`) via `POLYPHONE_LEXICON` first, then `pypinyin`."""
+def infer_numbered_pinyin(word: str) -> str | None:
+    """Infer uppercase numbered Mandarin pinyin (`QIU1 CI2`) via `POLYPHONE_LEXICON` first, then `pypinyin`."""
     clean = (word or "").strip()
     if not clean:
         return None
@@ -3853,7 +3853,7 @@ def project_verbatim_cues_onto_timings(
                     specs = _extract_unit_cue_specs(
                         s_src, str(b_src.get("lang") or default_lang), protected_terms, doc_default_lang=default_lang
                     )
-                    _emit_specs_in_window(specs, float(s_rec["start"]), float(s_rec["end"]), bid, "voxcpm_segment_exact")
+                    _emit_specs_in_window(specs, float(s_rec["start"]), float(s_rec["end"]), bid, "tts_segment_exact")
             elif isinstance(src_segs, list) and src_segs:
                 bt0, bt1 = float(b_rec["start"]), float(b_rec["end"])
                 b_dur = max(0.20, bt1 - bt0)
@@ -3873,10 +3873,10 @@ def project_verbatim_cues_onto_timings(
                     st0 = bt0 + b_dur * (s_acc / sw_sum)
                     s_acc += sw
                     st1 = bt1 if si == len(seg_specs) - 1 else (bt0 + b_dur * (s_acc / sw_sum))
-                    _emit_specs_in_window(sp_list, st0, st1, bid, "voxcpm_beat_proportional")
+                    _emit_specs_in_window(sp_list, st0, st1, bid, "tts_beat_proportional")
             else:
                 specs = _extract_unit_cue_specs(b_src, default_lang, protected_terms, doc_default_lang=default_lang)
-                _emit_specs_in_window(specs, float(b_rec["start"]), float(b_rec["end"]), bid, "voxcpm_beat_exact")
+                _emit_specs_in_window(specs, float(b_rec["start"]), float(b_rec["end"]), bid, "tts_beat_exact")
     elif ex_by_bid and all(str(b.get("id") or f"B{i + 1:02d}") in ex_by_bid for i, b in enumerate(beats_src)):
         for b_idx, b_src in enumerate(beats_src):
             bid = str(b_src.get("id") or f"B{b_idx + 1:02d}")

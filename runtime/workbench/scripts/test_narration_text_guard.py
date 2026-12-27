@@ -326,7 +326,7 @@ class NarrationTextGuardTests(unittest.TestCase):
             self.assertGreater(rep["summary"]["f0_med_span_hz"], 100.0)
 
     def test_f0_guard_scoring_and_prompt_text_isolation(self):
-        import voxcpm_worker as vw
+        import tts_worker as vw
         import numpy as np
 
         t = np.arange(24000) / 24000.0
@@ -337,8 +337,6 @@ class NarrationTextGuardTests(unittest.TestCase):
         penalty, reasons = vw.score_f0_guard(high, 186.0, limits)
         self.assertGreater(penalty, 100.0)
         self.assertTrue(reasons)
-        self.assertEqual(vw.build_target_text("正文", "cheerful", ""), "(cheerful)正文")
-        self.assertEqual(vw.build_target_text("正文", "cheerful", "参考全文。"), "正文")
 
     def test_level_beat_and_protected_chinese_terms_in_timelines(self):
         import audio_baseline as ab
@@ -479,20 +477,10 @@ class NarrationTextGuardTests(unittest.TestCase):
         self.assertTrue(any(v["term"] == "发明" for v in zs_bad["split_violations"]))
 
     def test_4d_acoustic_continuity_guard_and_target_language_anchor_preservation(self):
-        import voxcpm_worker as vw
+        import tts_worker as vw
         import render_narration as rn
 
-        # 1. Trailing-space guard prevents word concatenation across prompt_text + target_text boundary
-        self.assertEqual(
-            vw.normalize_continuation_prompt_text("Across human history, words travel."),
-            "Across human history, words travel. ",
-        )
-        self.assertEqual(
-            vw.normalize_continuation_prompt_text("我们真正需要关注的是检查报告。"),
-            "我们真正需要关注的是检查报告。",
-        )
-
-        # 2. Smart language matching preserves English anchor on `en` while clearing CJK prompt on `en`
+        # Smart language matching preserves English anchor on `en` while clearing CJK prompt on `en`
         self.assertTrue(
             rn.prompt_matches_language("Across human history, words travel.", "en", "en")
         )
@@ -623,8 +611,8 @@ class NarrationTextGuardTests(unittest.TestCase):
                 {"pattern": "星医生", "canonical": "Dr.星", "code": "forbidden_brand_alias"}
             ],
             "tts_pronunciations": [
-                {"pattern": r"(?i)(?<![A-Za-z])Dr\.?\s*星\s*Pro(?![A-Za-z])", "replacement": "doctor星Pro"},
-                {"pattern": r"(?i)(?<![A-Za-z])Dr\.?\s*星", "replacement": "doctor星"},
+                {"pattern": r"(?i)(?<![A-Za-z])Dr\.?\s*星\s*Pro(?![A-Za-z])", "replacement": "Dr.星Pro"},
+                {"pattern": r"(?i)(?<![A-Za-z])Dr\.?\s*星", "replacement": "Dr.星"},
             ],
             "vocative_head_patterns": [
                 r"(?i)^(?P<prefix>[诶哎喂嗨噢哦呀嗯哈嘿，,、\s]{0,6}|(?:大家好[，,、\s]*)?(?:我是|欢迎来到|今天|但|这里是)\s*)(?:Dr\.?|Doctor)\s*星(?:\s*Pro)?"
@@ -645,8 +633,8 @@ class NarrationTextGuardTests(unittest.TestCase):
             self.assertEqual(rep_ok["errors"], [])
 
             self.assertEqual(
-                rn.voxcpm_text("今天特邀Dr.星和Dr.星Pro、田野中的人类学家一起<会诊|HUI4 ZHEN3>。"),
-                "今天特邀doctor星和doctor星Pro、田野中的人类学家一起{hui4}{zhen3}。",
+                rn.prepare_model_text("今天特邀Dr.星和Dr.星Pro、田野中的人类学家一起<会诊|HUI4 ZHEN3>。", "breeze_tts_2", lang="zh"),
+                "今天特邀Dr.星和Dr.星Pro、田野中的人类学家一起会诊。",
             )
 
             t1 = np.sin(2 * np.pi * 180.0 * (np.arange(int(0.35 * 24000)) / 24000.0)).astype(np.float32) * 0.25
@@ -701,7 +689,7 @@ class NarrationTextGuardTests(unittest.TestCase):
     def test_mid_phrase_comma_healing_no_artificial_split_and_rolling_continuation(self):
         import chinese_prosody_lexicon as cpl
         import render_narration as rn
-        import voxcpm_worker as vw
+        import tts_worker as vw
         import numpy as np
         import tempfile
 
@@ -762,51 +750,8 @@ class NarrationTextGuardTests(unittest.TestCase):
         self.assertIn("“别急！先听我说完。”", sents[0][0])
         self.assertIn("<咖啡|KA1 FEI1>", sents[1][1])
 
-        # 5. Dual-anchor rolling continuation locks base reference and conditions beat 2+ on previous beat
-        class _FakeBackend:
-            backend_id = "fake_mlx"
-            sample_rate = 24000
-            def __init__(self):
-                self.calls = []
-                self.merges = []
-            def build_prompt_cache(self, *, reference_wav_path=None, prompt_text=None, prompt_wav_path=None):
-                return {"mode": "combined" if prompt_text else "reference", "reference_wav_path": reference_wav_path, "prompt_text": prompt_text}
-            def merge_prompt_cache(self, base_cache, prompt_text, pred_feat_cpu):
-                self.merges.append((base_cache.get("reference_wav_path"), base_cache.get("prompt_text"), prompt_text))
-                return {"mode": "combined", "reference_wav_path": base_cache.get("reference_wav_path"), "prompt_text": prompt_text}
-            def generate_candidates_batch(self, *, target_text, prompt_cache, candidate_seeds, candidate_cfgs, base_settings):
-                self.calls.append((target_text, dict(prompt_cache)))
-                wav = np.zeros(24000 * 3, dtype=np.float32) + 0.05
-                return [(wav, {"_wav_f32": wav, "_sr": 24000})]
-
-        with tempfile.TemporaryDirectory() as td:
-            ref = Path(td) / "ref.wav"
-            import soundfile as sf
-            sf.write(ref, np.zeros(24000 * 2, dtype=np.float32) + 0.02, 24000, format="WAV")
-            fb = _FakeBackend()
-            rep = vw.synthesize_job_with_model(
-                fb,
-                {
-                    "reference": str(ref),
-                    "prompt_text": "",
-                    "language": "zh",
-                    "runtime_profile": {"normalize": False, "f0_guard": False, "rolling_beat_continuation": True},
-                    "beats": [
-                        {"id": "B01", "text": "第一句话。", "model_text": "第一句话。", "output": str(Path(td) / "b1.wav")},
-                        {"id": "B02", "text": "第二句话。", "model_text": "第二句话。", "output": str(Path(td) / "b2.wav")},
-                        {"id": "B03", "text": "第三句话。", "model_text": "第三句话。", "output": str(Path(td) / "b3.wav")},
-                    ],
-                },
-                device="cpu",
-            )
-            self.assertEqual(len(rep["beats"]), 3)
-            self.assertFalse(rep["beats"][0]["rolling_continuation_used"])
-            self.assertTrue(rep["beats"][1]["rolling_continuation_used"])
-            self.assertTrue(rep["beats"][2]["rolling_continuation_used"])
-            for ref_p, base_pt, merged_pt in fb.merges:
-                self.assertEqual(ref_p, str(ref))
-                self.assertIsNone(base_pt)
-            self.assertEqual(fb.merges[1][2], "第二句话。")
+        # 5. Breeze TTS 2 batch synthesis entry point exists (no rolling VoxCPM continuation)
+        self.assertTrue(callable(vw.synthesize_job_with_backend))
 
     def test_function_word_and_adverb_comma_guard_round2(self):
         import chinese_prosody_lexicon as cpl

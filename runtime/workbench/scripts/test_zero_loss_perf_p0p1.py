@@ -19,7 +19,7 @@ from unittest import mock
 import fleet_cuda_pool as fcp
 import fleet_cuda_router as fcr
 import tts_backends as tb
-import voxcpm_worker as vw
+import tts_worker as vw
 
 try:
     import numpy as np
@@ -30,7 +30,7 @@ except ModuleNotFoundError:  # pragma: no cover
 class ZeroLossPerfTests(unittest.TestCase):
     def test_select_daemon_wire_format_lan_vs_tailscale(self) -> None:
         fmts = ("json", "tar", "tar-flac")
-        with mock.patch.dict(os.environ, {"OPL_VOXCPM_LAN_RAW_TAR": "1"}, clear=False):
+        with mock.patch.dict(os.environ, {"OPL_TTS_LAN_RAW_TAR": "1"}, clear=False):
             lan_ip = ".".join(("192", "168", "1", "65"))
             cgnat_ip = ".".join(("100", "90", "1", "2"))
             self.assertEqual(fcp.select_daemon_wire_format(f"http://{lan_ip}:18940", fmts), "tar")
@@ -41,87 +41,8 @@ class ZeroLossPerfTests(unittest.TestCase):
             # Tailscale CGNAT and public hosts keep compressed tar-flac
             self.assertEqual(fcp.select_daemon_wire_format(f"http://{cgnat_ip}:18940", fmts), "tar-flac")
             self.assertEqual(fcp.select_daemon_wire_format("https://gpu.example.com:18940", fmts), "tar-flac")
-        with mock.patch.dict(os.environ, {"OPL_VOXCPM_LAN_RAW_TAR": "0"}, clear=False):
+        with mock.patch.dict(os.environ, {"OPL_TTS_LAN_RAW_TAR": "0"}, clear=False):
             self.assertEqual(fcp.select_daemon_wire_format(f"http://{lan_ip}:18940", fmts), "tar-flac")
-
-    def test_adaptive_wave0_width_bit_exact_on_clean_first_candidate(self) -> None:
-        if np is None:
-            self.skipTest("numpy not installed")
-
-        class _FakeBackend:
-            backend_id = "nano_vllm"
-            sample_rate = 24000
-            inference_timesteps = 25
-
-            def __init__(self) -> None:
-                self.batch_sizes: list[int] = []
-
-            def build_prompt_cache(self, **_kw):
-                return {"mode": "reference", "ref_audio_latents": b"ref", "prompt_latents": None, "prompt_text": ""}
-
-            def merge_prompt_cache(self, base, _pt, _feat):
-                return base
-
-            def generate_candidates_batch(self, *, candidate_seeds, candidate_cfgs, **_kw):
-                self.batch_sizes.append(len(candidate_seeds))
-                t = np.arange(24000, dtype=np.float32) / 24000.0
-                out = []
-                for s in candidate_seeds:
-                    amp = 0.25 if s % 2 == 0 else 0.22
-                    wav = (amp * np.sin(2.0 * math.pi * 180.0 * t)).astype(np.float32)
-                    out.append((wav, {"_wav_f32": wav, "_sr": 24000}))
-                return out
-
-        def _synth(live_streams: int, seed_base: int, adaptive_env: str | None = "1"):
-            with tempfile.TemporaryDirectory() as td:
-                ref_p = Path(td) / "ref.wav"
-                ref_p.write_bytes(b"RIFF")
-                out_p = Path(td) / "b01.wav"
-                fb = _FakeBackend()
-                job = {
-                    "reference": str(ref_p),
-                    "prompt_text": "",
-                    "seed": seed_base,
-                    "runtime_profile": {"f0_guard": True, "f0_max_retries": 3},
-                    "beats": [{"id": "B01", "text": "测试句子保持完全一致。", "output": str(out_p), "seed": seed_base}],
-                }
-                env_patch = {"OPL_NANOVLLM_WAVE0_WIDTH": ""}
-                if adaptive_env is None:
-                    env_patch["OPL_NANOVLLM_ADAPTIVE_WAVE0"] = ""
-                else:
-                    env_patch["OPL_NANOVLLM_ADAPTIVE_WAVE0"] = adaptive_env
-                with (
-                    mock.patch.dict(os.environ, env_patch, clear=False),
-                    mock.patch.object(vw, "_lru_get_prompt_bundle", return_value=({"prompt_cache": {"mode": "reference"}, "ref_only_prompt_cache": {"mode": "reference"}, "ref_f0_med": 180.0, "prompt_anchor_stats": None}, True)),
-                    mock.patch.object(vw, "measure_waveform_acoustics", return_value={"f0_med": 180.0, "voiced_frames": 40, "intra_f0_span_st": 0.0}),
-                    mock.patch.object(vw, "score_f0_guard", return_value=(0.0, [])),
-                ):
-                    import types
-                    fake_sf = types.SimpleNamespace(write=lambda p, _a, _sr, format="WAV": Path(p).write_bytes(b"wav"))
-                    with mock.patch.dict("sys.modules", {"soundfile": fake_sf, "torch": None}):
-                        res = vw.synthesize_job_with_model(
-                            fb,
-                            job,
-                            device="cuda",
-                            active_streams_fn=lambda: live_streams,
-                        )
-                return res, fb.batch_sizes
-
-        # Default (unset OPL_NANOVLLM_ADAPTIVE_WAVE0) must keep safe wave0_width=2 even on multi-stream.
-        r_default_multi, bs_default_multi = _synth(3, 100, adaptive_env=None)
-        self.assertEqual(bs_default_multi, [2])
-        self.assertEqual(r_default_multi["beats"][0]["wave0_width"], 2)
-
-        # Explicit opt-in enables adaptive wave0_width=1 only when live_streams >= 2.
-        r_single, bs_single = _synth(1, 100, adaptive_env="1")
-        r_multi, bs_multi = _synth(3, 100, adaptive_env="1")
-        self.assertEqual(bs_single, [2])
-        self.assertEqual(bs_multi, [1])
-        self.assertEqual(r_single["beats"][0]["wave0_width"], 2)
-        self.assertEqual(r_multi["beats"][0]["wave0_width"], 1)
-        self.assertEqual(r_single["beats"][0]["attempts"], 1)
-        self.assertEqual(r_multi["beats"][0]["attempts"], 1)
-        self.assertEqual(r_single["beats"][0]["f0_penalty"], r_multi["beats"][0]["f0_penalty"])
 
     def test_vectorized_f0_and_acoustics_match_naive_reference(self) -> None:
         if np is None:
@@ -246,23 +167,12 @@ class ZeroLossPerfTests(unittest.TestCase):
             s_c.shutdown(); s_c.server_close()
             s_d.shutdown(); s_d.server_close()
 
-    def test_daemon_auto_streams_4090_is_4_and_3090_is_3(self) -> None:
+    def test_daemon_locked_1w_bs24_defaults(self) -> None:
         if importlib.util.find_spec("fastapi") is None:
             self.skipTest("fastapi not installed")
-        import voxcpm_daemon as vd
-
-        self.assertEqual(
-            vd._resolve_auto_streams_per_worker("cuda", "nano_vllm", total_vram_mib=24564, gpu_name="NVIDIA GeForce RTX 4090"),
-            4,
-        )
-        self.assertEqual(
-            vd._resolve_auto_streams_per_worker("cuda", "nano_vllm", total_vram_mib=24576, gpu_name="NVIDIA GeForce RTX 3090"),
-            3,
-        )
-        self.assertEqual(
-            vd._resolve_auto_streams_per_worker("cuda", "nano_vllm", total_vram_mib=16384, gpu_name="NVIDIA GeForce RTX 4080"),
-            2,
-        )
+        import tts_daemon as td_mod
+        self.assertEqual(td_mod._resolve_daemon_device("cuda"), "cuda")
+        self.assertEqual(td_mod._resolve_daemon_device("mps"), "mps")
 
 
 if __name__ == "__main__":

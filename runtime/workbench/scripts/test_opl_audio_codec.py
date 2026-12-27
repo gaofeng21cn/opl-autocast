@@ -81,7 +81,7 @@ class TestOplAudioCodecAndCas(unittest.TestCase):
 
     def test_daemon_runs_gc_ttl_and_active_protection(self) -> None:
         try:
-            import voxcpm_daemon as vd  # type: ignore
+            import tts_daemon as td_mod  # type: ignore
         except Exception as exc:
             self.skipTest(f"fastapi/uvicorn unavailable in test env: {exc}")
         with tempfile.TemporaryDirectory() as td:
@@ -99,20 +99,22 @@ class TestOplAudioCodecAndCas(unittest.TestCase):
             os.utime(active_dir / "seg.wav", (old_ts, old_ts))
             os.utime(active_dir, (old_ts, old_ts))
 
-            pool = vd.WorkerPool(
+            pool = td_mod.BreezeWorkerPool(
                 runtime_root=rt,
                 model_root=rt / "models",
+                worker_py=rt / "tts_worker.py",
+                venv_py=pathlib.Path(sys.executable),
                 max_workers=1,
-                optimize=False,
+                max_batch_size=24,
                 idle_unload_sec=60.0,
                 max_temp_c=82,
-                yield_foreign_vram_mib=4096,
-                reject_foreign_vram_mib=6144,
+                soft_throttle_temp_c=79,
+                soft_resume_temp_c=74,
                 runs_ttl_hours=24.0,
                 runs_max_gib=4.0,
             )
             try:
-                pool.mark_run_dirs_active({str(active_dir)})
+                pool._active_run_dirs[str(active_dir)] = 1
                 rep = pool.gc_runs_dir(grace_sec=1800.0)
                 self.assertEqual(rep["removed_dirs"], 1)
                 self.assertFalse(old_dir.exists())

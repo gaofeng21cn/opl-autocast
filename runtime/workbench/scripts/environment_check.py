@@ -158,7 +158,7 @@ def narration_dependencies(workspace: Path, packages: dict) -> dict:
             return {**result, 'state': 'dependencies_present' if packages['edge_tts']['state'] == 'ready' else 'missing',
                     'network_required': True, 'fix': packages['edge_tts']['fix'],
                     'next': '用固定参数合成短旁白，核对完整音轨与语气；包已安装不代表在线服务可用'}
-        if spec.get('kind') == 'voxcpm':
+        if spec.get('kind') == 'breeze_tts_2':
             def locate(value):
                 p = Path(value)
                 return p if p.is_absolute() else workspace / p
@@ -178,7 +178,7 @@ def narration_dependencies(workspace: Path, packages: dict) -> dict:
             version = None
             if paths['python']:
                 try:
-                    probe = subprocess.run([str(python), '-c', 'import importlib.metadata; print(importlib.metadata.version("voxcpm"))'], capture_output=True, text=True, timeout=10, check=True)
+                    probe = subprocess.run([str(python), '-c', 'import torch, transformers, soundfile, scipy; print(torch.__version__)'], capture_output=True, text=True, timeout=10, check=True)
                     version = probe.stdout.strip()
                     package = 'ready'
                 except (OSError, subprocess.SubprocessError):
@@ -187,8 +187,8 @@ def narration_dependencies(workspace: Path, packages: dict) -> dict:
             return {**result, 'state': 'paths_present' if ready else 'missing',
                     'paths': paths, 'package': package, 'package_version': version,
                     'network_required': False,
-                    'fix': '按 backends/voxcpm/README.md 准备 VoxCPM2 独立运行时、完整权重和授权参考音频',
-                    'next': '路径齐备后运行真实短旁白；模型加载、MPS 稳定性和发音听辨以实际合成与人工审听为准'}
+                    'fix': '按 backends/breeze_tts_2/README.md 准备 Breeze TTS 2 独立 CUDA 运行时、完整权重和第一代 48 kHz 洁净参考音频',
+                    'next': '路径齐备后运行真实短旁白并检查 /healthz（engine=breeze_tts_2, voice_engine=3.0.0）'}
         return {**result, 'state': 'not_probed', 'next': '按登记的后端运行短旁白验收'}
     except Exception as exc:
         return {'state': 'needs_setup', 'synthesis_verified': False, 'error': str(exc),

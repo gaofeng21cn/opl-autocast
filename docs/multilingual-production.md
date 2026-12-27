@@ -22,14 +22,14 @@
      - 语种元数据统一解耦至结构化字段 `lang_badge` / `Cue.langBadge`（30 语全量映射 `"中文名 · 原语自称 Endonym"`，如 `"阿拉伯语 · العربية"`、`"葡萄牙语 · Português"`、`"缅甸语 · မြန်မာ"`），由 `overlays.ts` 在底部胡桃木字幕台顶缘（`yBadge = 589px`，`22px` 高半透明古铜描边胶囊）渲染；**仅在多语混用剧集切入外语示范句时显示**，在普通中文讲解句、纯中文剧集与纯英文双语剧集中自动隐藏。
      - 拉丁字母外语副字幕 `subtext` 必须 100% 保留 `text` 原生变音符与西语倒置标点（如 `capitão`、`pão`、`¿Cómo está?`、`l'océan`），非拉丁文字（如梵天系缅/高棉/老挝/泰/天城文及阿拉伯/希伯来/日/韩文）保留学术罗马化转写或原文双轨，`narration_text_guard.py`（`inline_language_prefix_in_caption`）与 `polish-narration` 自动拦截并自愈。
 
-## 二、`VoxCPM2` 跨语种声纹克隆、同语种声学锚定与音素控制硬规律
+## 二、`Breeze TTS 2` 跨语种声纹克隆、两轮品牌锚定与同音字编译硬规律
 
-1. **跨语种隔离中文 `prompt_text` + 同语种 `ref_continuation` 声学锚定锁死**：
-   - 在 `voxcpm_worker.py` 中，非空 `prompt_text` 会激活“参考声纹 + 声学前缀续写模式（`ref_continuation`）”。若用中文 `prompt_text` 续写英文或意大利语，会导致中式韵律串扰；但若完全置空目标语 `prompt_text`，退化为孤立 `reference` 模式逐句重采样，又会导致相邻英文句子在声道共鸣、基频高度与语速上出现跨句突变。
-   - **双层锁死机制**：
-     1. `render_narration.py` 通过 `prompt_matches_language` 精准隔离跨语种串扰（英文轨自动清空中文 `prompt_text`，但**完整保留** `papercut_theatre_en` 注册的英文同声纹锚点音频 `voice_anchor_en_v1.wav` 及其英文 `prompt_text`）；同时 `voxcpm_worker.py` 自动为拉丁/外语 `prompt_text` 补齐尾部词界空格 `" "`，防止 `prompt_text + target_text` 拼接粘连词首。
-     2. 对于未显式配置目标语锚点音频的多语混用子声段（如法语、西语、韩语、德语等），`voxcpm_worker.py` 自动启用 `auto_lang_continuation`：将该语种首个通过声学护栏的自然句通过 `merge_prompt_cache` 升级为同语种动态 `ref_continuation` 锚点，使后续同语种句段全程锁定同一共鸣腔体与语速。
-     3. 远端多卡/双进程并发合成（如 RTX 4090 双分片）必须按**整集连续分片**派发，严禁将同一集或同一幕的 `s1/s2` 奇偶交错拆分至不同 worker 进程。
+1. **跨语种参考隔离 + `two_turn_anchor_pair` 声学锚定锁死**：
+   - 在 `tts_worker.py` 中，中文/粤语推理固定锁定 `cfg=1.0`（严禁传 `cfg>1.0`），纯英文采用 `cfg=4.0`。`Dr.咩` 等双语品牌词保留原文，由 `two_turn_anchor_pair` / `brand_anchor_pair` 两轮同风格 48 kHz 锚点对锁死发音，禁止退回单锚点覆盖或旧 `{D AA1 K T ER0}` 花括号。
+   - **锁死机制**：
+     1. `render_narration.py` 在 `cross_lingual_edit` 模式下保留中文 `prompt_text`，在纯英文轨下按锚点语言匹配避免中文韵律串扰；`tts_worker.py` 统一输出 `24 kHz -> 48 kHz` 高阶 `resample_poly` 重采样波形。
+     2. 实测多语混用（FR/ES/IT/DE/NL/RU/EL）在 Breeze TTS 2 上存在非中英文外语发音混淆（Whisper 评估确认），历史 `polyglot_*` 剧集应保留原音轨或仅替换中文讲解段。
+     3. 远端双卡并发合成（WS-4090 + WS-3090，各 `--workers 1 --max-batch-size 24`）必须按**整集连续分片**派发，严禁将同一集或同一幕的 `s1/s2` 奇偶交错拆分至不同 worker 进程。
 2. **彻底下线英文 CMU 音素花括号（`{...}` 仅限中文带调拼音）**：
    - 实测听辨证实：`VoxCPM2` 原生 `{...}` 音素标记**仅支持小写带调汉语拼音**（如 `<还|HAI2>` → `{hai2}`、`<拓片|TA4 PIAN4>` → `{ta4}{pian4}`），传入英文 CMU ARPAbet（如 `{HH AH0 L OW1}`）会导致严重乱码吞音。`render_narration.py` 已在合成前静态拦截任何非拼音花括号注音。
 3. **规避单裸词英语化、句首软辅音截切与短句响度跳变**：

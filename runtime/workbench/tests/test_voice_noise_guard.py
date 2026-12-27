@@ -20,8 +20,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 import fleet_cuda_pool as fcp
 import one_take_continuity as otc
 import voice_noise_guard as vng
-import voxcpm_daemon as vd
-import voxcpm_worker as vw
+import tts_daemon as vd
+import tts_worker as vw
 
 
 def _synth_baritone_voice_with_pauses(sr: int = 24000, f0_hz: float = 120.0) -> np.ndarray:
@@ -54,7 +54,7 @@ def _synth_baritone_voice_with_pauses(sr: int = 24000, f0_hz: float = 120.0) -> 
 
 class TestVoiceNoiseGuard(unittest.TestCase):
     def test_runtime_sync_manifests_include_voice_noise_guard(self) -> None:
-        self.assertIn("voice_noise_guard.py", vd.WORKER_RUNTIME_FILES)
+        self.assertIn("voice_noise_guard.py", vd._SYNC_FILES)
         self.assertIn("voice_noise_guard.py", fcp.RUNTIME_SYNC_MODULES)
 
     def test_cola_stft_istft_exact_sample_reconstruction(self) -> None:
@@ -116,31 +116,6 @@ class TestVoiceNoiseGuard(unittest.TestCase):
             self.assertNotEqual(p_noisy, str(noisy_wav))
             self.assertTrue(Path(str(p_noisy)).is_file())
             self.assertLess(meta_n["after"]["pause_p12_dbfs"], -68.0)
-
-            seen_paths: list[str] = []
-
-            class _FakeBackend:
-                def build_prompt_cache(self, *, reference_wav_path=None, prompt_text=None, prompt_wav_path=None):
-                    if reference_wav_path:
-                        seen_paths.append(str(reference_wav_path))
-                    if prompt_wav_path:
-                        seen_paths.append(str(prompt_wav_path))
-                    return {"mode": "combined" if prompt_text else "reference"}
-
-            lru: OrderedDict = OrderedDict()
-            vw._lru_get_prompt_bundle(
-                _FakeBackend(),
-                lru,
-                reference=str(noisy_wav),
-                prompt_wav=str(noisy_wav),
-                prompt_text="测试锚点净化。",
-                sf_mod=sf,
-            )
-            self.assertTrue(seen_paths)
-            for sp in seen_paths:
-                self.assertNotEqual(sp, str(noisy_wav))
-                y_chk, sr_chk = sf.read(sp, dtype="float32")
-                self.assertFalse(vng.measure_pause_noise_floor(y_chk, sr_chk)["is_noisy_anchor"])
 
     def test_denoise_mixed_program_preserves_harmonic_bgm_and_exact_duration(self) -> None:
         sr = 48000

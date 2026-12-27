@@ -1,12 +1,13 @@
 {
   "style_id": "papercut_theatre",
   "intent": "明快亲切、卡纸落桌质感与自然稳态声线并重",
-  "preferred_voice_profile": "persona_example_voice_v4_1_papercut_natural",
+  "preferred_voice_profile": "persona_example_voice_v3_papercut_natural",
   "voice_recipe": {
-    "definition": "voxcpm_2",
-    "clone_mode": "ref_continuation_ultimate_cloning",
-    "reference_audio": "assets/authors/persona_example/voice_reference_clean_10s.wav",
-    "cfg_value": 1.9,
+    "definition": "breeze_tts_2",
+    "voice_engine": "3.0.0",
+    "clone_mode": "two_turn_brand_anchor_and_reference",
+    "reference_audio": "assets/authors/persona_example/breeze_01_storyteller_brand.wav",
+    "cfg_scale": 1.0,
     "pitch_shift_ratio": 1.0,
     "f0_guard": true,
     "per_beat_loudness_leveled": true,

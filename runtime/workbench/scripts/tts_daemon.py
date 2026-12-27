@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""Persistent CUDA HTTP daemon for Breeze TTS 2 (`voice_engine = 3.0.0`).
+
+Replaces legacy `voxcpm_daemon.py`. Preserves all backend-agnostic production controls:
+- Lock-free `/healthz` reporting `engine="breeze_tts_2"`, `voice_engine="3.0.0"`, `max_batch_size`, `streams_max`.
+- `queue_wait_sec` short-wait returning HTTP `503 daemon_streams_busy` for fast cross-GPU failover.
+- Zero-compression lossless raw `tar` wire transport on trusted LAN (optional `tar-flac` for WAN).
+- Thermal hysteresis soft-throttle (`79°C -> 74°C`) and `82°C` hard cutoff.
+- Idle weight unload (`idle_unload_sec`) and runs/ directory TTL + size GC.
+- Automatic LAN/Tailscale source-IP allowlist guard (`OPL_TTS_LAN_ONLY=1`).
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import concurrent.futures as _cf
+import hashlib
+import io
+import ipaddress
+import json
+import os
+import pathlib
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.parse
+import uuid
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, Response
+import uvicorn
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import tts_backends as _tts_backends  # noqa: E402
+
+APP = FastAPI(title="OPL Breeze TTS 2 Daemon", version="3.0.0")
+_MANIFEST_CACHE: dict[str, Any] = {"sig": None, "files": {}, "anchors": {}, "digest": ""}
+_SYNC_FILES = (
+    "tts_worker.py",
+    "tts_daemon.py",
+    "tts_backends.py",
+    "breeze_homophone_compiler.py",
+    "brand_rules.py",
+    "brand_pronunciation_gate.py",
+    "_opl_audio_codec.py",
+    "chinese_prosody_lexicon.py",
+    "narration_text_guard.py",
+    "one_take_continuity.py",
+    "voice_noise_guard.py",
+)
+
+
+def is_trusted_lan_client_ip(host_str: str | None) -> bool:
+    raw = str(host_str or "").strip()
+    if not raw or raw in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(raw)
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        cgnat_net = ipaddress.ip_network(".".join(("100", "64", "0", "0")) + "/10")
+        return ip.is_loopback or ip.is_private or (ip.version == 4 and ip in cgnat_net)
+    except ValueError:
+        return False
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _load_worker_sub_engines(runtime_root: pathlib.Path) -> dict[str, str]:
+    cand = runtime_root / "worker_sub_engines.json"
+    if cand.is_file():
+        try:
+            doc = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(doc.get("sub_engines"), dict):
+                return {str(k): str(v) for k, v in doc["sub_engines"].items()}
+        except Exception:
+            pass
+    return {"voice_engine": "3.0.0"}
+
+
+def _parse_semver(raw: Any) -> tuple[int, int, int]:
+    parts = [int(p) for p in str(raw or "0").split(".")[:3] if p.isdigit()]
+    while len(parts) < 3:
+        parts.append(0)
+    return parts[0], parts[1], parts[2]
+
+
+def check_version_fencing(have: dict[str, str], required: dict[str, Any] | None) -> list[dict[str, Any]]:
+    lagging: list[dict[str, Any]] = []
+    if not isinstance(required, dict):
+        return lagging
+    for k, req_v in required.items():
+        cur_v = have.get(str(k), "0.0.0")
+        if _parse_semver(cur_v) < _parse_semver(req_v):
+            lagging.append({"engine": str(k), "have": cur_v, "required": str(req_v)})
+    return lagging
+
+
+def _compute_runtime_manifest(runtime_root: pathlib.Path) -> tuple[dict[str, str], dict[str, str], str]:
+    sig_items = []
+    for fn in _SYNC_FILES:
+        fp = runtime_root / fn
+        if fp.is_file():
+            st = fp.stat()
+            sig_items.append((fn, int(st.st_mtime_ns), int(st.st_size)))
+    anc_dir = runtime_root / "anchors"
+    if anc_dir.is_dir():
+        for fp in sorted(anc_dir.glob("*.wav")):
+            st = fp.stat()
+            sig_items.append((f"anchors/{fp.name}", int(st.st_mtime_ns), int(st.st_size)))
+    sig = tuple(sig_items)
+    if _MANIFEST_CACHE["sig"] == sig:
+        return _MANIFEST_CACHE["files"], _MANIFEST_CACHE["anchors"], _MANIFEST_CACHE["digest"]
+    files_sha = {fn: _sha256_file(runtime_root / fn) for fn in _SYNC_FILES if (runtime_root / fn).is_file()}
+    anchors_sha = {fp.name: _sha256_file(fp) for fp in sorted(anc_dir.glob("*.wav"))} if anc_dir.is_dir() else {}
+    digest = hashlib.sha256(json.dumps({"f": files_sha, "a": anchors_sha}, sort_keys=True).encode()).hexdigest()
+    _MANIFEST_CACHE.update({"sig": sig, "files": files_sha, "anchors": anchors_sha, "digest": digest})
+    return files_sha, anchors_sha, digest
+
+
+def _resolve_daemon_device(raw: str | None = None) -> str:
+    val = str(raw or "auto").strip().lower()
+    if val in ("cuda", "mps", "cpu"):
+        return val
+    if sys.platform == "darwin":
+        import platform as _plat
+        if _plat.machine().lower() in ("arm64", "aarch64"):
+            return "mps"
+    return "cuda"
+
+
+def _query_mps_telemetry() -> dict[str, Any]:
+    try:
+        load1 = float(os.getloadavg()[0])
+    except Exception:
+        load1 = 0.0
+    return {
+        "gpu_name": "Apple Silicon MPS",
+        "used_vram_mib": 0,
+        "total_vram_mib": 0,
+        "temp_c": 0,
+        "foreign_vram_mib": 0,
+        "cpu_load1": round(load1, 2),
+    }
+
+
+def _query_gpu_telemetry(owned_pids: set[int], *, device: str = "cuda") -> dict[str, Any]:
+    if str(device).lower() == "mps":
+        return _query_mps_telemetry()
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+            text=True, timeout=3.0,
+        ).strip().splitlines()[0]
+        parts = [p.strip() for p in out.split(",")]
+        name, used_mib, total_mib, temp_c = parts[0], int(float(parts[1])), int(float(parts[2])), int(float(parts[3]))
+    except Exception:
+        return {"gpu_name": "unknown", "used_vram_mib": 0, "total_vram_mib": 0, "temp_c": 0, "foreign_vram_mib": 0}
+    foreign = used_mib if not owned_pids else 0
+    return {"gpu_name": name, "used_vram_mib": used_mib, "total_vram_mib": total_mib, "temp_c": temp_c, "foreign_vram_mib": foreign}
+
+
+class WorkerSlot:
+    def __init__(self, slot_id: int, proc: subprocess.Popen[str], manifest_sha256: str) -> None:
+        self.slot_id = slot_id
+        self.proc = proc
+        self.pid = proc.pid
+        self.manifest_sha256 = manifest_sha256
+        self.io_lock = threading.Lock()
+        self.inflight = 0
+        self.initializing = False
+        self.draining = False
+        self.last_used = time.monotonic()
+        self.ready_info: dict[str, Any] = {}
+        self._pending: dict[str, queue.Queue[dict[str, Any] | BaseException]] = {}
+        self._r_lock = threading.Lock()
+        self._router: threading.Thread | None = None
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def start_router(self) -> None:
+        if self._router is not None:
+            return
+
+        def _loop() -> None:
+            assert self.proc.stdout is not None
+            try:
+                for line in self.proc.stdout:
+                    raw = line.strip()
+                    if not raw or not raw.startswith("{"):
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except ValueError:
+                        continue
+                    rid = str(msg.get("req_id") or "")
+                    with self._r_lock:
+                        q = self._pending.pop(rid, None)
+                    if q is not None:
+                        q.put_nowait(msg)
+            finally:
+                with self._r_lock:
+                    for q in self._pending.values():
+                        try:
+                            q.put_nowait(RuntimeError(f"worker slot {self.slot_id} stdout closed"))
+                        except queue.Full:
+                            pass
+                    self._pending.clear()
+
+        self._router = threading.Thread(target=_loop, daemon=True, name=f"breeze-router-{self.slot_id}")
+        self._router.start()
+
+    def send_and_recv(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        self.start_router()
+        rid = str(payload.get("req_id") or uuid.uuid4().hex[:12])
+        wire = {**payload, "req_id": rid}
+        res_q: queue.Queue[dict[str, Any] | BaseException] = queue.Queue(maxsize=1)
+        with self._r_lock:
+            self._pending[rid] = res_q
+        try:
+            with self.io_lock:
+                if not self.alive() or self.proc.stdin is None:
+                    raise RuntimeError(f"worker slot {self.slot_id} dead")
+                self.proc.stdin.write(json.dumps(wire, ensure_ascii=False) + "\n")
+                self.proc.stdin.flush()
+            res = res_q.get(timeout=timeout)
+            if isinstance(res, BaseException):
+                raise res
+            return res
+        finally:
+            with self._r_lock:
+                self._pending.pop(rid, None)
+
+    def terminate(self, grace_sec: float = 2.5) -> None:
+        if not self.alive():
+            return
+        try:
+            with self.io_lock:
+                if self.proc.stdin and not self.proc.stdin.closed:
+                    self.proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
+                    self.proc.stdin.flush()
+            self.proc.wait(timeout=grace_sec)
+            return
+        except Exception:
+            pass
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(os.getpgid(self.proc.pid), sig)
+                self.proc.wait(timeout=2.0)
+                return
+            except Exception:
+                continue
+
+
+class BreezeWorkerPool:
+    def __init__(
+        self,
+        *,
+        runtime_root: pathlib.Path,
+        model_root: pathlib.Path,
+        worker_py: pathlib.Path,
+        venv_py: pathlib.Path,
+        max_workers: int,
+        max_batch_size: int,
+        idle_unload_sec: float,
+        max_temp_c: int,
+        soft_throttle_temp_c: int,
+        soft_resume_temp_c: int,
+        runs_ttl_hours: float,
+        runs_max_gib: float,
+        device: str = "auto",
+    ) -> None:
+        self.runtime_root = runtime_root
+        self.model_root = model_root
+        self.worker_py = worker_py
+        self.venv_py = venv_py
+        self.device = _resolve_daemon_device(device)
+        self.max_workers = max(1, int(max_workers))
+        self.max_batch_size = max(1, int(max_batch_size))
+        self.idle_unload_sec = float(idle_unload_sec)
+        self.max_temp_c = int(max_temp_c)
+        self.soft_throttle_temp_c = int(soft_throttle_temp_c)
+        self.soft_resume_temp_c = min(int(soft_resume_temp_c), self.soft_throttle_temp_c - 1)
+        self.runs_ttl_hours = float(runs_ttl_hours)
+        self.runs_max_gib = float(runs_max_gib)
+        self._thermal_throttled = False
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._slots: list[WorkerSlot] = []
+        self._next_id = 0
+        self._last_activity = time.monotonic()
+        self._active_run_dirs: dict[str, int] = {}
+        self._stop = threading.Event()
+        self._telemetry_cache = _query_gpu_telemetry(set(), device=self.device)
+        self._atomic_state: tuple[int, int, int, int] = (0, 0, 0, self.max_workers)
+        self._wd = threading.Thread(target=self._watchdog_loop, daemon=True, name="breeze-watchdog")
+        self._wd.start()
+
+    def _effective_max_workers(self) -> int:
+        return 1 if self._thermal_throttled else self.max_workers
+
+    def _publish_state_locked(self) -> None:
+        alive = [s for s in self._slots if s.alive()]
+        self._atomic_state = (
+            len(alive),
+            sum(1 for s in alive if s.inflight > 0),
+            sum(s.inflight for s in alive),
+            self._effective_max_workers(),
+        )
+
+    def _spawn_locked(self, manifest_sha256: str) -> WorkerSlot:
+        sid = self._next_id
+        self._next_id += 1
+        cmd = [
+            os.path.abspath(str(self.venv_py)),
+            "-u",
+            os.path.abspath(str(self.worker_py)),
+            "--daemon-worker",
+            "--model-root", str(self.model_root),
+            "--device", self.device,
+            "--max-batch-size", str(self.max_batch_size),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        return WorkerSlot(sid, proc, manifest_sha256)
+
+    def _wait_ready(self, slot: WorkerSlot, timeout: float = 180.0) -> None:
+        deadline = time.monotonic() + timeout
+        assert slot.proc.stdout is not None
+        while time.monotonic() < deadline:
+            if not slot.alive():
+                raise RuntimeError(f"Breeze worker slot {slot.slot_id} exited during load (rc={slot.proc.returncode})")
+            line = slot.proc.stdout.readline()
+            if not line:
+                time.sleep(0.05)
+                continue
+            raw = line.strip()
+            if not raw.startswith("{"):
+                continue
+            try:
+                evt = json.loads(raw)
+            except ValueError:
+                continue
+            if evt.get("event") == "ready":
+                slot.ready_info = evt
+                return
+        raise TimeoutError(f"Breeze worker slot {slot.slot_id} ready timeout")
+
+    def acquire_slot(self, wait_timeout: float) -> tuple[WorkerSlot, bool]:
+        deadline = time.monotonic() + max(0.05, wait_timeout)
+        _, _, live_sha = _compute_runtime_manifest(self.runtime_root)
+        stale: list[WorkerSlot] = []
+        chosen: WorkerSlot | None = None
+        spawned: WorkerSlot | None = None
+        with self._cond:
+            while True:
+                self._slots = [s for s in self._slots if s.alive()]
+                keep = []
+                for s in self._slots:
+                    if s.manifest_sha256 and s.manifest_sha256 != live_sha:
+                        if s.inflight == 0 and not s.initializing:
+                            stale.append(s)
+                            continue
+                        s.draining = True
+                    keep.append(s)
+                self._slots = keep
+                self._publish_state_locked()
+
+                idle_cands = [s for s in self._slots if not s.initializing and not s.draining and s.inflight == 0]
+                if idle_cands:
+                    chosen = idle_cands[0]
+                    chosen.inflight = 1
+                    self._last_activity = time.monotonic()
+                    self._publish_state_locked()
+                    break
+                if len(self._slots) < self._effective_max_workers():
+                    spawned = self._spawn_locked(live_sha)
+                    spawned.initializing = True
+                    spawned.inflight = 1
+                    self._slots.append(spawned)
+                    self._last_activity = time.monotonic()
+                    self._publish_state_locked()
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("daemon_streams_busy")
+                self._cond.wait(timeout=min(0.5, rem))
+
+        for s in stale:
+            s.terminate(grace_sec=1.0)
+        if chosen is not None:
+            return chosen, False
+        assert spawned is not None
+        try:
+            self._wait_ready(spawned)
+            with self._cond:
+                spawned.initializing = False
+                self._publish_state_locked()
+                self._cond.notify_all()
+            return spawned, True
+        except Exception:
+            with self._cond:
+                self._slots = [s for s in self._slots if s is not spawned]
+                self._publish_state_locked()
+                self._cond.notify_all()
+            spawned.terminate(grace_sec=1.0)
+            raise
+
+    def release_slot(self, slot: WorkerSlot, *, failed: bool = False) -> None:
+        _, _, live_sha = _compute_runtime_manifest(self.runtime_root)
+        kill_slot = None
+        with self._cond:
+            slot.inflight = max(0, slot.inflight - 1)
+            slot.last_used = time.monotonic()
+            if failed or not slot.alive() or (slot.draining and slot.inflight == 0) or (slot.manifest_sha256 != live_sha and slot.inflight == 0):
+                self._slots = [s for s in self._slots if s is not slot]
+                kill_slot = slot
+            self._last_activity = time.monotonic()
+            self._publish_state_locked()
+            self._cond.notify_all()
+        if kill_slot is not None:
+            kill_slot.terminate(grace_sec=1.0)
+
+    def unload(self, *, force: bool = False) -> dict[str, Any]:
+        to_kill: list[WorkerSlot] = []
+        with self._cond:
+            keep = []
+            for s in self._slots:
+                if force or (s.inflight == 0 and not s.initializing):
+                    to_kill.append(s)
+                else:
+                    s.draining = True
+                    keep.append(s)
+            self._slots = keep
+            self._publish_state_locked()
+            self._cond.notify_all()
+        for s in to_kill:
+            s.terminate()
+        return {"unloaded": len(to_kill), "killed_pids": [s.pid for s in to_kill], "remaining": len(self._slots)}
+
+    def gc_runs_dir(self, grace_sec: float = 1800.0) -> dict[str, Any]:
+        runs_dir = self.runtime_root / "runs"
+        if not runs_dir.is_dir():
+            return {"removed_dirs": 0, "reclaimed_mib": 0.0}
+        now_t = time.time()
+        removed = 0
+        reclaimed = 0
+        entries = []
+        for p in runs_dir.iterdir():
+            if not p.is_dir():
+                continue
+            with self._lock:
+                if self._active_run_dirs.get(str(p), 0) > 0:
+                    continue
+            st = p.stat()
+            size_b = sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+            entries.append((st.st_mtime, size_b, p))
+        entries.sort()
+        total_b = sum(x[1] for x in entries)
+        max_b = int(self.runs_max_gib * (1024 ** 3))
+        for mtime, size_b, p in entries:
+            age_s = now_t - mtime
+            if age_s < grace_sec:
+                continue
+            if age_s > self.runs_ttl_hours * 3600.0 or total_b > max_b:
+                shutil.rmtree(p, ignore_errors=True)
+                removed += 1
+                reclaimed += size_b
+                total_b -= size_b
+        return {"removed_dirs": removed, "reclaimed_mib": round(reclaimed / (1024 ** 2), 2)}
+
+    def _watchdog_loop(self) -> None:
+        while not self._stop.wait(10.0):
+            try:
+                with self._lock:
+                    owned = {s.pid for s in self._slots if s.alive()}
+                    any_busy = any(s.inflight > 0 or s.initializing for s in self._slots)
+                    idle_s = time.monotonic() - self._last_activity
+                tel = _query_gpu_telemetry(owned, device=self.device)
+                self._telemetry_cache = tel
+                temp = int(tel.get("temp_c") or 0)
+                if self.device != "mps":
+                    if not self._thermal_throttled and temp >= self.soft_throttle_temp_c:
+                        self._thermal_throttled = True
+                    elif self._thermal_throttled and 0 < temp <= self.soft_resume_temp_c:
+                        self._thermal_throttled = False
+                if not any_busy and owned and (idle_s >= self.idle_unload_sec or (self.device != "mps" and temp >= self.max_temp_c)):
+                    self.unload(force=False)
+                self.gc_runs_dir()
+            except Exception:
+                pass
+
+    def health_snapshot_nonblocking(self) -> dict[str, Any]:
+        loaded, busy, s_busy, s_max = self._atomic_state
+        files_sha, anchors_sha, digest = _compute_runtime_manifest(self.runtime_root)
+        tel = dict(self._telemetry_cache)
+        return {
+            "ok": True,
+            "status": "ok",
+            "engine": "breeze_tts_2",
+            "tts_backend": "breeze_tts_2",
+            "voice_engine": "3.0.0",
+            "device": self.device,
+            "runtime_root": str(self.runtime_root),
+            "sub_engines": _load_worker_sub_engines(self.runtime_root),
+            "workers_loaded": loaded,
+            "workers_busy": busy,
+            "workers_max": self._effective_max_workers(),
+            "streams_busy": s_busy,
+            "streams_max": s_max,
+            "max_batch_size": self.max_batch_size,
+            "thermal_throttled": self._thermal_throttled,
+            "formats": ["tar", "tar-flac", "json"],
+            "runtime_files_sha256": files_sha,
+            "anchors_sha256": anchors_sha,
+            "runtime_manifest_sha256": digest,
+            **tel,
+        }
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        self.unload(force=True)
+
+
+POOL: BreezeWorkerPool | None = None
+LAN_ONLY: bool = os.environ.get("OPL_TTS_LAN_ONLY", "1").strip() != "0"
+
+
+@APP.post("/unload")
+def unload_endpoint(force: int = Query(default=0)) -> JSONResponse:
+    assert POOL is not None
+    return JSONResponse({"ok": True, **POOL.unload(force=bool(force))})
+
+
+@APP.post("/gc-runs")
+def gc_runs_endpoint(grace_sec: float = Query(default=1800.0)) -> JSONResponse:
+    assert POOL is not None
+    return JSONResponse(POOL.gc_runs_dir(grace_sec=max(0.0, grace_sec)))
+
+
+@APP.post("/synthesize-shard")
+async def synthesize_shard(
+    request: Request,
+    format: str = Query(default="tar"),
+    queue_wait_sec: float = Query(default=0.0),
+) -> Response:
+    assert POOL is not None
+    job = await request.json()
+    if not isinstance(job, dict) or not job.get("beats"):
+        raise HTTPException(status_code=400, detail="missing beats")
+    return await asyncio.to_thread(_synthesize_shard_sync, job, format, queue_wait_sec)
+
+
+def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: float) -> Response:
+    assert POOL is not None
+    req_sub = job.get("required_sub_engines")
+    if isinstance(req_sub, dict) and req_sub:
+        have_sub = _load_worker_sub_engines(POOL.runtime_root)
+        lag = check_version_fencing(have_sub, req_sub)
+        if lag:
+            raise HTTPException(status_code=409, detail={"ok": False, "error": "version_fenced", "lagging": lag})
+
+    snap = POOL.health_snapshot_nonblocking()
+    if int(snap.get("temp_c") or 0) >= POOL.max_temp_c:
+        raise HTTPException(status_code=503, detail=f"gpu_temp_high({snap['temp_c']}C)")
+
+    run_tag = uuid.uuid4().hex[:10]
+    run_dir = POOL.runtime_root / "runs" / run_tag
+    run_dir.mkdir(parents=True, exist_ok=True)
+    patched_beats = []
+    for i, b in enumerate(job.get("beats") or []):
+        if not isinstance(b, dict):
+            continue
+        bc = dict(b)
+        key = str(bc.get("key") or bc.get("id") or f"b{i:03d}")
+        bc["output"] = str(run_dir / f"{key}.wav")
+        patched_beats.append(bc)
+    job = {**job, "beats": patched_beats, "runtime_root": str(POOL.runtime_root), "model_root": str(POOL.model_root)}
+
+    with POOL._lock:
+        POOL._active_run_dirs[str(run_dir)] = POOL._active_run_dirs.get(str(run_dir), 0) + 1
+    try:
+        eff_wait = float(queue_wait_sec) if float(queue_wait_sec) > 0.0 else 3600.0
+        slot, spawned = POOL.acquire_slot(wait_timeout=eff_wait)
+    except TimeoutError as exc:
+        with POOL._lock:
+            POOL._active_run_dirs.pop(str(run_dir), None)
+        raise HTTPException(status_code=503, detail="daemon_streams_busy") from exc
+
+    failed = False
+    try:
+        resp = slot.send_and_recv({"cmd": "synthesize", "job": job}, timeout=3600.0)
+        receipt = resp.get("receipt") or {"ok": False, "error": f"bad_worker_resp:{resp}"}
+        if not receipt.get("ok"):
+            raise HTTPException(status_code=500, detail=str(receipt.get("error") or "synthesis_failed"))
+        receipt.update({"worker_slot": slot.slot_id, "worker_pid": slot.pid, "worker_spawned": spawned})
+
+        fmt_low = format.lower().strip()
+        if fmt_low in ("tar", "tar-flac"):
+            out_paths = [pathlib.Path(p) for p in (receipt.get("outputs") or []) if pathlib.Path(p).is_file()]
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tf:
+                for fp in out_paths:
+                    tf.add(fp, arcname=fp.name)
+            wire = buf.getvalue()
+            compact = {k: v for k, v in receipt.items() if k not in ("outputs", "beats")}
+            compact["audio_codec"] = "wav"
+            compact["wire_bytes"] = len(wire)
+            hdr = urllib.parse.quote(json.dumps(compact, ensure_ascii=False))
+            return Response(content=wire, media_type="application/x-tar", headers={"X-Opl-Tts-Receipt": hdr})
+        return JSONResponse(receipt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        failed = True
+        raise HTTPException(status_code=500, detail=repr(exc)) from exc
+    finally:
+        with POOL._lock:
+            cnt = POOL._active_run_dirs.get(str(run_dir), 1) - 1
+            if cnt <= 0:
+                POOL._active_run_dirs.pop(str(run_dir), None)
+            else:
+                POOL._active_run_dirs[str(run_dir)] = cnt
+        POOL.release_slot(slot, failed=failed)
+
+
+class _HealthzLanGuardASGI:
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            client = scope.get("client")
+            chost = client[0] if isinstance(client, (tuple, list)) and client else None
+            if LAN_ONLY and not is_trusted_lan_client_ip(chost):
+                body = b'{"ok":false,"error":"forbidden_ip"}\n'
+                await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+                await send({"type": "http.response.body", "body": body})
+                return
+            if scope.get("path") == "/healthz" and scope.get("method") in ("GET", "HEAD") and POOL is not None:
+                body = json.dumps(POOL.health_snapshot_nonblocking(), ensure_ascii=False).encode("utf-8")
+                await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json; charset=utf-8"), (b"cache-control", b"no-store"), (b"content-length", str(len(body)).encode())]})
+                await send({"type": "http.response.body", "body": b"" if scope.get("method") == "HEAD" else body})
+                return
+        await self.inner(scope, receive, send)
+
+
+ASGI_APP = _HealthzLanGuardASGI(APP)
+
+
+def main() -> None:
+    global POOL, LAN_ONLY
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=18940)
+    ap.add_argument("--runtime-root", type=pathlib.Path, default=pathlib.Path.home() / "ai/breeze-tts-prod")
+    ap.add_argument("--model-root", type=pathlib.Path, default=None)
+    ap.add_argument("--worker-py", type=pathlib.Path, default=None)
+    ap.add_argument("--venv-py", type=pathlib.Path, default=None)
+    ap.add_argument("--workers", type=int, default=int(os.environ.get("OPL_TTS_WORKERS", "1")))
+    ap.add_argument("--device", choices=("auto", "cuda", "mps"), default=os.environ.get("OPL_TTS_DEVICE", "auto"))
+    ap.add_argument("--max-batch-size", type=int, default=int(os.environ.get("OPL_BREEZE_MAX_BATCH_SIZE", "24")))
+    ap.add_argument("--idle-unload-sec", type=float, default=float(os.environ.get("OPL_TTS_IDLE_UNLOAD_SEC", "180")))
+    ap.add_argument("--max-temp-c", type=int, default=82)
+    ap.add_argument("--soft-throttle-temp-c", type=int, default=79)
+    ap.add_argument("--soft-resume-temp-c", type=int, default=74)
+    ap.add_argument("--runs-ttl-hours", type=float, default=24.0)
+    ap.add_argument("--runs-max-gib", type=float, default=4.0)
+    ap.add_argument("--allow-public-bind", action="store_true")
+    args = ap.parse_args()
+
+    if args.allow_public_bind:
+        LAN_ONLY = False
+    rt = args.runtime_root.expanduser().resolve()
+    m_root = (args.model_root.expanduser().resolve() if args.model_root else (rt / "checkpoints/Breeze-TTS-2"))
+    w_py = (args.worker_py.expanduser().resolve() if args.worker_py else (rt / "tts_worker.py"))
+    if not w_py.is_file():
+        w_py = SCRIPT_DIR / "tts_worker.py"
+    v_py = args.venv_py if args.venv_py else (rt / ".venv/bin/python")
+    v_py = pathlib.Path(os.path.abspath(str(v_py)))
+
+    POOL = BreezeWorkerPool(
+        runtime_root=rt,
+        model_root=m_root,
+        worker_py=w_py,
+        venv_py=v_py,
+        max_workers=args.workers,
+        max_batch_size=args.max_batch_size,
+        idle_unload_sec=args.idle_unload_sec,
+        max_temp_c=args.max_temp_c,
+        soft_throttle_temp_c=args.soft_throttle_temp_c,
+        soft_resume_temp_c=args.soft_resume_temp_c,
+        runs_ttl_hours=args.runs_ttl_hours,
+        runs_max_gib=args.runs_max_gib,
+        device=args.device,
+    )
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        if POOL is not None:
+            POOL.shutdown()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+    try:
+        uvicorn.run(ASGI_APP, host=args.host, port=args.port, log_level="warning")
+    finally:
+        if POOL is not None:
+            POOL.shutdown()
+
+
+if __name__ == "__main__":
+    main()
