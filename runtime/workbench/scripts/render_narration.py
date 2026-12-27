@@ -325,6 +325,28 @@ def split_zh_natural_sentences(text, tts_text_val, min_total_cjk=34):
         if re.sub(r"\s+", "", ts_plain) != re.sub(r"\s+", "", ps):
             return None
         expanded_pairs.extend(_subsplit_overlong_pair(ps, ts))
+    def _coalesce_short_pairs(pairs, min_cjk=9, max_merged_cjk=48):
+        work = list(pairs)
+        merged = []
+        i = 0
+        while i < len(work):
+            ps_cur, ts_cur = work[i]
+            cur_n = _cjk_n(ps_cur)
+            if cur_n < min_cjk:
+                if merged and (_cjk_n(merged[-1][0]) + cur_n <= max_merged_cjk):
+                    merged[-1] = (merged[-1][0] + ps_cur, merged[-1][1] + ts_cur)
+                elif i + 1 < len(work):
+                    work[i + 1] = (ps_cur + work[i + 1][0], ts_cur + work[i + 1][1])
+                elif merged:
+                    merged[-1] = (merged[-1][0] + ps_cur, merged[-1][1] + ts_cur)
+                else:
+                    merged.append((ps_cur, ts_cur))
+            else:
+                merged.append((ps_cur, ts_cur))
+            i += 1
+        return merged
+
+    expanded_pairs = _coalesce_short_pairs(expanded_pairs)
     if len(expanded_pairs) < 2:
         return None
     for ps, ts in expanded_pairs:
@@ -461,6 +483,9 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
                 continue
             fm = ac.get("f0_med")
             if fm is not None and int(ac.get("voiced_frames") or 0) >= 16:
+                _vd_s = ac.get("voiced_duration_s")
+                if _vd_s is not None and float(_vd_s) < 1.20:
+                    continue
                 f_val = float(fm)
                 intra_val = float(ac.get("intra_f0_span_st") or 0.0)
                 uid_s = str(_uid)
@@ -2100,6 +2125,8 @@ def synthesize_episode_unified(cfg):
         by_beat_id = {}
         primary_settings = {}
         settings_by_spk = {}
+        audits_by_spk = {}
+        soft_accepted_any = False
         primary_spk = str(cfg.get("primary_speaker") or matched_spks[0]).strip()
         for spk_name in matched_spks:
             scfg = raw_spk_profs[spk_name]
@@ -2127,6 +2154,8 @@ def synthesize_episode_unified(cfg):
             )
             spk_base = dict(sub_res.get("baseline") or {})
             settings_by_spk[spk_name] = spk_base
+            audits_by_spk[spk_name] = sub_res.get("voice_consistency_audit")
+            soft_accepted_any = soft_accepted_any or bool(sub_res.get("soft_accepted"))
             if spk_name == primary_spk:
                 primary_settings = spk_base
             for rb in sub_res.get("beats") or []:
@@ -2198,7 +2227,11 @@ def synthesize_episode_unified(cfg):
             spk_settings = settings_by_spk[spk_name]
             if bool((spk_settings.get("runtime_profile") or {}).get("enforce_voice_consistency_gate", False)):
                 enforce_any = True
-            spk_aud = audit_episode_voice_consistency_v30(spk_recs, {}, spk_settings)
+            sub_aud = audits_by_spk.get(spk_name)
+            if isinstance(sub_aud, dict) and sub_aud.get("tracks"):
+                spk_aud = sub_aud
+            else:
+                spk_aud = audit_episode_voice_consistency_v30(spk_recs, {}, spk_settings)
             prompt_anchored_any = prompt_anchored_any or bool(spk_aud.get("prompt_anchored"))
             for tk, tv in (spk_aud.get("tracks") or {}).items():
                 merged_tracks[tk] = tv
@@ -2211,7 +2244,7 @@ def synthesize_episode_unified(cfg):
         }
         vc_severity = _classify_voice_consistency_severity(vc_audit)
         vc_audit["severity"] = vc_severity
-        soft_accepted = False
+        soft_accepted = soft_accepted_any
         if enforce_any and not vc_audit["passed"]:
             if vc_severity == "soft_warn":
                 soft_accepted = True
