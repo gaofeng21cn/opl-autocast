@@ -51,6 +51,12 @@ BREEZE_RUNTIME_PROFILE_KEYS = (
     "max_timbre_dist",
     "f0_max_retries",
     "trim_preroll_breath",
+    "tts_backend",
+    "inference_timesteps",
+    "cfg_value",
+    "disable_direction_prefix",
+    "retry_badcase",
+    "max_len",
 )
 
 
@@ -86,9 +92,11 @@ def _merge_breeze_runtime_profile(base_profile, *layers):
     ):
         if f_key in merged and merged[f_key] is not None:
             merged[f_key] = float(merged[f_key])
-    for i_key in ("best_of_n", "max_new_tokens", "f0_max_retries"):
+    for i_key in ("best_of_n", "max_new_tokens", "f0_max_retries", "inference_timesteps", "max_len"):
         if i_key in merged and merged[i_key] is not None:
             merged[i_key] = int(merged[i_key])
+    if "cfg_value" in merged and merged["cfg_value"] is not None:
+        merged["cfg_value"] = float(merged["cfg_value"])
     for b_key in (
         "forbid_instruction_cfg",
         "prompt_only_continuation",
@@ -98,6 +106,8 @@ def _merge_breeze_runtime_profile(base_profile, *layers):
         "pace_guard",
         "f0_guard",
         "trim_preroll_breath",
+        "disable_direction_prefix",
+        "retry_badcase",
     ):
         if b_key in merged and merged[b_key] is not None:
             merged[b_key] = bool(merged[b_key])
@@ -217,13 +227,24 @@ def prompt_matches_language(prompt_text_val, target_lang, profile_lang="zh"):
     return t_prim == p_prim
 
 
-def split_zh_natural_sentences(text, tts_text_val, min_total_cjk=34):
-    """Split a Chinese beat/segment into natural sentence units (`<= 11.5s` VoxCPM2 sweet spot).
+def split_zh_natural_sentences(
+    text,
+    tts_text_val,
+    min_total_cjk=34,
+    *,
+    colon_split_cjk=46,
+    comma_split_cjk=52,
+):
+    """Split a Chinese beat/segment into natural sentence units.
+
+    Defaults match VoxCPM2 (`34/46/52`); Breeze TTS 2 passes relaxed thresholds
+    (`48/64/76`) to avoid gratuitous mid-sentence splits while still honoring
+    sentence stops (`。！？；`) and brand clause boundaries.
 
     Pass 1 splits top-level `[。！？；]` outside paired quotes/brackets.
-    Pass 2 sub-splits overlong (`>= 46` CJK) single sentences on top-level `：` when both sides have `>= 12` CJK.
-    Pass 3 sub-splits ultra-long (`>= 52` CJK, `>11.5s`) clause chains once near the midpoint on a major top-level `，`
-    where both halves have `>= 16` CJK, eliminating 15-24s AR pitch/timbre collapses while preserving 1:1 `tts_text` parity.
+    Pass 2 sub-splits overlong (`>= colon_split_cjk` CJK) single sentences on top-level `：` when both sides have `>= 12` CJK.
+    Pass 3 sub-splits ultra-long (`>= comma_split_cjk` CJK) clause chains once near the midpoint on a major top-level `，`
+    where both halves have `>= 16` CJK, eliminating AR pitch/timbre collapses while preserving 1:1 `tts_text` parity.
     """
     plain = (text or "").strip()
     tts_s = (tts_text_val or plain).strip()
@@ -280,7 +301,7 @@ def split_zh_natural_sentences(text, tts_text_val, min_total_cjk=34):
 
     def _subsplit_overlong_pair(ps_in, ts_in):
         n_cjk = _cjk_n(ps_in)
-        if n_cjk >= 46:
+        if n_cjk >= colon_split_cjk:
             p_cols = _top_level_delim_positions(ps_in, "：")
             t_cols = _top_level_delim_positions(ts_in, "：")
             if p_cols and len(p_cols) == len(t_cols):
@@ -289,7 +310,7 @@ def split_zh_natural_sentences(text, tts_text_val, min_total_cjk=34):
                     lt, rt = ts_in[: tc + 1].strip(), ts_in[tc + 1 :].strip()
                     if _cjk_n(lp) >= 12 and _cjk_n(rp) >= 12:
                         return _subsplit_overlong_pair(lp, lt) + _subsplit_overlong_pair(rp, rt)
-        if n_cjk >= 52:
+        if n_cjk >= comma_split_cjk:
             p_coms = _top_level_delim_positions(ps_in, "，")
             t_coms = _top_level_delim_positions(ts_in, "，")
             if p_coms and len(p_coms) == len(t_coms):
@@ -354,6 +375,33 @@ def split_zh_natural_sentences(text, tts_text_val, min_total_cjk=34):
         if re.sub(r"\s+", "", ts_plain) != re.sub(r"\s+", "", ps):
             return None
     return expanded_pairs
+
+
+def classify_sub_boundary_gap_ms(prev_text: str, backend_def: str = "breeze_tts_2") -> tuple[str, int]:
+    """Return `(boundary_kind, target_audible_gap_ms)` calibrated so sentence stops exceed intra-clause commas."""
+    tail = (prev_text or "").rstrip()
+    # Strip trailing closing quote/bracket to inspect the true terminal punctuation
+    while tail and tail[-1] in "”’」』》）)> ":
+        tail = tail[:-1]
+    last_ch = tail[-1] if tail else ""
+    is_breeze = str(backend_def or "breeze_tts_2").strip().lower() == "breeze_tts_2"
+    if last_ch in "。！？!?":
+        return "sentence_stop", (480 if is_breeze else 320)
+    if last_ch in "：；:":
+        return "colon_semicolon", (420 if is_breeze else 260)
+    return "comma", (280 if is_breeze else 180)
+
+
+def _compute_sub_boundary_gaps(sub_entries: list[dict], backend_def: str) -> tuple[list[str], list[int | None]]:
+    kinds: list[str] = ["start"]
+    gaps_ms: list[int | None] = [None]
+    for idx in range(1, len(sub_entries)):
+        prev_txt = str(sub_entries[idx - 1].get("text") or sub_entries[idx - 1].get("tts_text") or "")
+        explicit_ms = sub_entries[idx].get("pause_before_ms")
+        b_kind, default_ms = classify_sub_boundary_gap_ms(prev_txt, backend_def=backend_def)
+        kinds.append(b_kind)
+        gaps_ms.append(int(explicit_ms) if explicit_ms is not None else default_ms)
+    return kinds, gaps_ms
 
 
 def _read_pcm_wav_mono(path_obj):
@@ -785,6 +833,27 @@ def synthesize(
             style_profile,
             narration_doc.get("runtime_profile") if isinstance(narration_doc.get("runtime_profile"), dict) else None,
         )
+        eff_tts_backend = str(
+            narration_doc.get("tts_backend")
+            or (style_profile.get("tts_backend") if style_profile else None)
+            or rt_profile.get("tts_backend")
+            or "breeze_tts_2"
+        ).strip().lower()
+        if eff_tts_backend in ("voxcpm2", "voxcpm"):
+            eff_tts_backend = "voxcpm_2"
+        elif eff_tts_backend != "voxcpm_2":
+            eff_tts_backend = "breeze_tts_2"
+        rt_profile["tts_backend"] = eff_tts_backend
+        settings["tts_backend"] = eff_tts_backend
+        if eff_tts_backend == "voxcpm_2":
+            # VoxCPM2 Cantonese/audition sidecar uses single reference+prompt anchor (no Breeze two_turn pair)
+            rt_profile.pop("two_turn_anchor_pair", None)
+            rt_profile.pop("brand_anchor_pair", None)
+            rt_profile.pop("synthesis_mode", None)
+            rt_profile.pop("forbid_instruction_cfg", None)
+            rt_profile.setdefault("inference_timesteps", 25)
+            rt_profile.setdefault("cfg_value", 2.0)
+            rt_profile.setdefault("best_of_n", 1)
         for pair_key in ("two_turn_anchor_pair", "brand_anchor_pair"):
             raw_pair = rt_profile.get(pair_key)
             if isinstance(raw_pair, list) and raw_pair:
@@ -896,7 +965,14 @@ def synthesize(
     _bpg_rules = _bpg.get_brand_anchor_rules()
 
     def _expand_zh_with_brand_splits(p_txt: str, t_txt: str, s_lang_raw: str) -> list[tuple[str, str]]:
-        sent_pairs = split_zh_natural_sentences(p_txt, t_txt)
+        is_breeze = str(spec.get("definition") or "") == "breeze_tts_2"
+        sent_pairs = split_zh_natural_sentences(
+            p_txt,
+            t_txt,
+            min_total_cjk=(48 if is_breeze else 34),
+            colon_split_cjk=(64 if is_breeze else 46),
+            comma_split_cjk=(76 if is_breeze else 52),
+        )
         base_pairs = list(sent_pairs) if sent_pairs else [(p_txt, t_txt)]
         if not _bpg_rules:
             return base_pairs if sent_pairs else []
@@ -949,8 +1025,8 @@ def synthesize(
                     "_orig_seg_meta": dict(seg),
                 })
             b_copy = dict(b)
-            if any_subsplit:
-                b_copy["intra_gap_seconds"] = float(b.get("intra_gap_seconds", 0.13))
+            if any_subsplit and "intra_gap_seconds" in b:
+                b_copy["intra_gap_seconds"] = float(b["intra_gap_seconds"])
             b_copy["segments"] = expanded_segs
             b_copy["_had_explicit_segments"] = True
             effective_rows.append(b_copy)
@@ -959,7 +1035,8 @@ def synthesize(
             sent_pairs = _expand_zh_with_brand_splits(str(b.get("text") or ""), tts_text(b), prim_lang)
             if sent_pairs:
                 b_copy = dict(b)
-                b_copy["intra_gap_seconds"] = float(b.get("intra_gap_seconds", 0.15))
+                if "intra_gap_seconds" in b:
+                    b_copy["intra_gap_seconds"] = float(b["intra_gap_seconds"])
                 b_copy["_had_explicit_segments"] = False
                 b_copy["segments"] = [
                     {"id": f"s{si + 1}", "text": ps, "tts_text": ts, "lang": prim_lang}
@@ -1151,10 +1228,19 @@ def synthesize(
                     "audio": str(s_target),
                     "cache_key": s_key,
                 })
-            intra_gap_s = float(b.get("intra_gap_seconds", 0.14))
+            sub_boundary_kinds, sub_gap_before_ms = _compute_sub_boundary_gaps(
+                sub_entries, str(spec.get("definition") or "breeze_tts_2")
+            )
+            _valid_gaps = [g for g in sub_gap_before_ms if g is not None]
+            intra_gap_s = (
+                float(b["intra_gap_seconds"])
+                if b.get("intra_gap_seconds") is not None
+                else (round(sum(_valid_gaps) / len(_valid_gaps) / 1000.0, 3) if _valid_gaps else 0.42)
+            )
             comp_key = digest({
-                "kind": "composite_beat/v1",
+                "kind": "composite_beat/v2",
                 "intra_gap_seconds": intra_gap_s,
+                "gap_before_ms_list": sub_gap_before_ms,
                 "subs": [e["cache_key"] for e in sub_entries],
             })
             target = output / "segments" / f"{comp_key}.wav"
@@ -1162,6 +1248,8 @@ def synthesize(
                 "target": target,
                 "key": comp_key,
                 "intra_gap_seconds": intra_gap_s,
+                "gap_before_ms_list": sub_gap_before_ms,
+                "boundary_kinds": sub_boundary_kinds,
                 "subs": sub_entries,
                 "had_explicit_segments": bool(b.get("_had_explicit_segments", True)),
             }
@@ -1677,6 +1765,7 @@ def synthesize(
                     else:
                         sub_paths.append(sp)
                 c_staged = ctmp_dir / f"{bid}_comp.wav"
+                sub_gap_list = plan.get("gap_before_ms_list")
                 sub_rep = join(
                     sub_paths,
                     c_staged,
@@ -1684,7 +1773,24 @@ def synthesize(
                     gap_ms=round(float(plan["intra_gap_seconds"]) * 1000),
                     lead_ms=40,
                     tail_ms=60,
+                    gap_before_ms_list=sub_gap_list if isinstance(sub_gap_list, list) and len(sub_gap_list) == len(sub_paths) else None,
                 )
+                b_kinds = plan.get("boundary_kinds") or []
+                sub_boundary_audit = []
+                for s_i in range(1, len(sub_rep)):
+                    aud_gap_ms = (
+                        round(float(sub_rep[s_i]["audible_gap_before_seconds"]) * 1000)
+                        if sub_rep[s_i].get("audible_gap_before_seconds") is not None
+                        else None
+                    )
+                    b_kind = str(b_kinds[s_i]) if s_i < len(b_kinds) else "comma"
+                    sub_boundary_audit.append({
+                        "sub_id": plan["subs"][s_i]["sub_id"],
+                        "boundary_kind": b_kind,
+                        "requested_gap_ms": sub_rep[s_i].get("requested_gap_before_ms"),
+                        "audible_gap_ms": aud_gap_ms,
+                    })
+                plan["sub_boundary_gaps_ms"] = sub_boundary_audit
                 c_target.parent.mkdir(parents=True, exist_ok=True)
                 c_staged.replace(c_target)
                 sub_sentence_timings = []
@@ -1929,12 +2035,14 @@ def synthesize(
             and any(s["cache_key"] in generated_job_keys for s in composite_plans[b["id"]]["subs"])
         )
     ]
+    _eff_out_backend = str(settings.get("tts_backend") or "breeze_tts_2")
+    _eff_out_ve = "3.0.0"
     result = {
         "source": eff_source_path,
         "author_profile": str(profile),
         "backend": backend,
-        "voice_engine": "3.0.0",
-        "tts_backend": "breeze_tts_2",
+        "voice_engine": _eff_out_ve,
+        "tts_backend": _eff_out_backend,
         "sample_rate": rate,
         **({"cuda_routing": cuda_routing_receipt} if cuda_routing_receipt is not None else {}),
         "voice_rolling_continuation_v27": eff_rolling,
@@ -1953,6 +2061,13 @@ def synthesize(
     }
     if otc_telemetry is not None:
         result["one_take_continuity"] = otc_telemetry
+    sub_pause_warnings = []
+    for _bid, _pl in composite_plans.items():
+        for _bg in (_pl.get("sub_boundary_gaps_ms") or []):
+            _bk = str(_bg.get("boundary_kind") or "")
+            _ag = _bg.get("audible_gap_ms")
+            if str(spec.get("definition") or "") == "breeze_tts_2" and _bk in ("colon_semicolon", "sentence_stop") and _ag is not None and _ag < 260:
+                sub_pause_warnings.append({"beat": _bid, **_bg})
     result["splice"] = {
         "schema": "narration_splice/v2",
         "policy": "resample_correctly_preserve_all_source_samples",
@@ -1960,6 +2075,7 @@ def synthesize(
         "gap_seconds": round(effective_gap, 6),
         "lead_seconds": 0.32,
         "tail_seconds": 0.7,
+        "sub_boundary_pause_warnings": sub_pause_warnings,
         "takes": splice_report,
         "raw_sha256": sha256_file(output / "narration.wav"),
         "normalized_sha256": sha256_file(normalized),

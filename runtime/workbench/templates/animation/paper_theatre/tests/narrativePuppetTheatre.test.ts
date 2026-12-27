@@ -651,3 +651,83 @@ test("theatreDirector Phase A/B/C narrative primitives render cleanly with cover
   assert.ok(mock.texts.includes("锡汞玻璃炉"));
   assert.equal(mock.stage.tracking, true);
 });
+
+test("drawEvidenceDossierCard matches fontStack during measure & wrap so wide Latin citations never overflow", async (t) => {
+  const mod = await bundleKitEntry("src/kit/papercutStage.ts");
+  if (!mod) {
+    t.skip("缺少 esbuild，跳过 drawEvidenceDossierCard 溢出回归单测");
+    return;
+  }
+  const drawn: { text: string; width: number; font: string }[] = [];
+  const gradStub = { addColorStop() {} };
+  const measureWidth = (s: string, font: string) => {
+    const m = font.match(/(\d+(?:\.\d+)?)px/);
+    const px = m ? Number(m[1]) : 16;
+    const isAvenir = font.includes("Avenir Next");
+    // Simulate Avenir Next bold Latin glyphs being 1.28x wider than PingFang SC fallback
+    let units = 0;
+    for (const ch of s) {
+      units += ch.charCodeAt(0) < 128 ? (isAvenir ? 0.68 : 0.50) : 1.0;
+    }
+    return units * px;
+  };
+  const g: any = new Proxy(
+    {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      lineCap: "butt",
+      lineJoin: "miter",
+      globalAlpha: 1,
+      shadowColor: "",
+      shadowBlur: 0,
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+      textAlign: "left",
+      textBaseline: "middle",
+      font: "16px sans-serif",
+      measureText(s: string) {
+        return { width: measureWidth(s, this.font) };
+      },
+      fillText(s: string) {
+        drawn.push({ text: s, width: measureWidth(s, this.font), font: this.font });
+      },
+      createLinearGradient: () => gradStub,
+      createRadialGradient: () => gradStub,
+    },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        return () => {};
+      },
+    },
+  );
+  const stage: any = {
+    g,
+    width: 1280,
+    height: 720,
+    tracking: true,
+    images: {},
+    text() {},
+    shadow() {},
+    bounds() {},
+  };
+  const c: any = { t: 2.0, beat: { start: 0, end: 10 }, stage, clean: false };
+  const w = 710;
+  const availW = (w - 52) - 84;
+  mod.drawEvidenceDossierCard(c, {
+    cx: 738,
+    cy: 306,
+    w,
+    h: 314,
+    items: [
+      { idxLabel: "[1]", citation: "Ignaz Semmelweis, Die Ätiologie, der Begriff und die Prophylaxis des Kindbettfiebers (1861)" },
+      { idxLabel: "[2]", citation: "Vienna General Hospital First & Second Maternity Clinic Mortality Ledgers (1841-1849)" },
+    ],
+  });
+  const citLines = drawn.filter((d) => !["[1]", "[2]", "核心循证指南与原始文献档案", "循证", "核验"].includes(d.text));
+  assert.ok(citLines.length >= 4, `expected both long citations to wrap onto >=2 lines, got ${JSON.stringify(citLines)}`);
+  for (const row of citLines) {
+    assert.ok(row.width <= availW + 0.5, `overflow: "${row.text}" width=${row.width.toFixed(1)} > availW=${availW} (${row.font})`);
+  }
+});

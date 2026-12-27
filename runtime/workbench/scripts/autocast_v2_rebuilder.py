@@ -1920,6 +1920,16 @@ def _build_narrative_episode_shots(
 
         if d_shot is not None:
             d_role = str(d_shot.get("role") or "puppet_skit")
+            d_sub_idx = int(d_shot.get("subshot_index") or 0)
+            d_sub_tot = int(d_shot.get("subshot_total") or 1)
+            # Never hold an opener/chapter scroll interlude past the first sub-shot: transition to active host/stage play
+            if d_role in ("opener", "chapter_interlude") and d_sub_idx >= 1:
+                if d_shot.get("plate_id") and f"{d_shot['plate_id']}_bg" in staged_set:
+                    d_role = "parallax_diorama"
+                elif d_shot.get("plate_asset_id") and d_shot["plate_asset_id"] in staged_set:
+                    d_role = "illustrated_stage"
+                else:
+                    d_role = "host_closeup" if (d_sub_idx % 2 == 1) else "puppet_skit"
             d_theme = str(d_shot.get("backdrop_theme") or act_theme)
             backdrop_ts, _bg_hex, accent_hex = _narrative_backdrop_palette(d_theme)
             if d_shot.get("heading"):
@@ -2028,6 +2038,9 @@ def _build_narrative_episode_shots(
                         opts_d["stampText"] = d_stamp
                     if d_shot.get("driftX") is not None:
                         opts_d["driftX"] = float(d_shot["driftX"])
+                    if d_sub_tot > 1:
+                        opts_d["subshotIndex"] = d_sub_idx
+                        opts_d["subshotTotal"] = d_sub_tot
                     body_ts = f"drawParallaxDioramaStage(c, {json.dumps(opts_d, ensure_ascii=False)});"
                 else:
                     role = "puppet_scene"
@@ -2061,6 +2074,9 @@ def _build_narrative_episode_shots(
                             opts_i["metricLabel"] = d_mlabel
                     if d_actors:
                         opts_i["actors"] = d_actors
+                    if d_sub_tot > 1:
+                        opts_i["subshotIndex"] = d_sub_idx
+                        opts_i["subshotTotal"] = d_sub_tot
                     body_ts = f"drawIllustratedStoryStage(c, {json.dumps(opts_i, ensure_ascii=False)});"
                 else:
                     role = "puppet_scene"
@@ -2139,6 +2155,9 @@ def _build_narrative_episode_shots(
                     led_opts["sideActor"] = d_shot["side_actor"]
                 if d_shot.get("prop_asset_id") and d_shot["prop_asset_id"] in staged_set:
                     led_opts["propAssetId"] = d_shot["prop_asset_id"]
+                if d_sub_tot > 1:
+                    led_opts["subshotIndex"] = d_sub_idx
+                    led_opts["subshotTotal"] = d_sub_tot
                 body_ts = f"drawArtifactLedgerBoard(c, {json.dumps(led_opts, ensure_ascii=False)});"
                 _append_director_foley([("stamp_hit", "stamp_thud", round(min(1.4, span * 0.32), 2), 0.86)])
             elif d_role == "comic_strip":

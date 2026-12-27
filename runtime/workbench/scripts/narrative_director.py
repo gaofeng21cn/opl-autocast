@@ -342,6 +342,10 @@ def load_and_validate_director_plan(
             entry["evidence_metric"] = _clean_short_text(sh["evidence_metric"], 14)
         if sh.get("metric_label"):
             entry["metric_label"] = _clean_short_text(sh["metric_label"], 10)
+        if sh.get("target_duration_sec") is not None:
+            entry["target_duration_sec"] = max(2.0, float(sh["target_duration_sec"]))
+        if sh.get("max_duration_sec") is not None:
+            entry["max_duration_sec"] = max(2.0, float(sh["max_duration_sec"]))
 
         # Normalize actors list
         if isinstance(sh.get("actors"), list):
@@ -464,14 +468,25 @@ def load_and_validate_director_plan(
     # Audio-decoupling fallback: map beat_id bindings & inherit parent shot directives for subdivided subshots (e.g. S03a/S03b -> S03)
     for sc_sh in score_shots:
         sc_sid = str(sc_sh.get("id") or "").strip()
-        if not sc_sid or sc_sid in shots_by_id:
+        if not sc_sid:
+            continue
+        if sc_sid in shots_by_id:
+            if sc_sh.get("subshot_index") is not None:
+                shots_by_id[sc_sid]["subshot_index"] = int(sc_sh["subshot_index"])
+            if sc_sh.get("subshot_total") is not None:
+                shots_by_id[sc_sid]["subshot_total"] = int(sc_sh["subshot_total"])
             continue
         sc_bid = str(sc_sh.get("beat_id") or "").strip()
+        extra_sub = {}
+        if sc_sh.get("subshot_index") is not None:
+            extra_sub["subshot_index"] = int(sc_sh["subshot_index"])
+        if sc_sh.get("subshot_total") is not None:
+            extra_sub["subshot_total"] = int(sc_sh["subshot_total"])
         if sc_bid and sc_bid in raw_by_beat:
-            shots_by_id[sc_sid] = {**raw_by_beat[sc_bid], "shot_id": sc_sid, "inherited_from": f"beat:{sc_bid}"}
+            shots_by_id[sc_sid] = {**raw_by_beat[sc_bid], "shot_id": sc_sid, "inherited_from": f"beat:{sc_bid}", **extra_sub}
         elif sc_sid in subshot_parent and subshot_parent[sc_sid] in raw_by_stem:
             p_sid = subshot_parent[sc_sid]
-            shots_by_id[sc_sid] = {**raw_by_stem[p_sid], "shot_id": sc_sid, "inherited_from": p_sid}
+            shots_by_id[sc_sid] = {**raw_by_stem[p_sid], "shot_id": sc_sid, "inherited_from": p_sid, **extra_sub}
 
     return {
         "schema": str(raw.get("schema") or "opl.narrative_director.v1"),

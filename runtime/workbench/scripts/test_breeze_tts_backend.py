@@ -35,8 +35,12 @@ class TestBreezeTtsBackend(unittest.TestCase):
         self.assertEqual(eff_id, "breeze_tts_2")
         self.assertTrue(eff_ver)
         self.assertIsNone(warn)
+        vox_id, vox_ver, vox_warn = tb.resolve_effective_tts_backend("voxcpm_2", device="cuda")
+        self.assertEqual(vox_id, "voxcpm_2")
+        self.assertEqual(vox_ver, "voxcpm_2")
+        self.assertIsNone(vox_warn)
         with self.assertRaises(ValueError):
-            tb.resolve_effective_tts_backend("voxcpm_2", device="cuda")
+            tb.resolve_effective_tts_backend("legacy_unknown_engine", device="cuda")
 
     def test_three_synthesis_modes_and_cantonese_cfg_hard_reject(self) -> None:
         self.assertEqual(

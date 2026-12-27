@@ -45,14 +45,12 @@ def _tail_index(env, threshold):
     return None
 
 
-def leading_activity_frames(samples, rate: int, *, threshold_ratio: float = 0.03,
-                             window_ms: int = 5, consecutive_windows: int = 4) -> int:
+def leading_activity_frames(samples, rate: int, *, threshold_ratio: float = 0.012,
+                             window_ms: int = 5, consecutive_windows: int = 3) -> int:
     """Locate the first stable speech activity without deleting any samples.
 
-    TTS takes often contain a variable pre-roll.  The locator is deliberately
-    conservative and is used only to place a complete take earlier in the
-    joined track; it is never used as a cut boundary.  Requiring consecutive
-    active windows avoids treating encoder noise as the first syllable.
+    Uses a low threshold (`0.012`, min `6.0` LSB) so soft onset consonants and glides
+    (e.g. `w`/`v`/`k`/`r`) are never mistaken for silence and eaten out of sentence pauses.
     """
     env = envelope(samples, rate, window_ms)
     if not env:
@@ -60,7 +58,7 @@ def leading_activity_frames(samples, rate: int, *, threshold_ratio: float = 0.03
     peak = max(env)
     if peak <= 0:
         return 0
-    threshold = max(8.0, peak * threshold_ratio)
+    threshold = max(6.0, peak * threshold_ratio)
     run = max(1, int(consecutive_windows))
     for index in range(max(0, len(env) - run + 1)):
         if all(value > threshold for value in env[index:index + run]):
@@ -68,8 +66,8 @@ def leading_activity_frames(samples, rate: int, *, threshold_ratio: float = 0.03
     return 0
 
 
-def trailing_silence_frames(samples, rate: int, *, threshold_ratio: float = 0.03,
-                            window_ms: int = 5, consecutive_windows: int = 4) -> int:
+def trailing_silence_frames(samples, rate: int, *, threshold_ratio: float = 0.012,
+                            window_ms: int = 5, consecutive_windows: int = 3) -> int:
     """Locate trailing silence after the last stable speech activity without cutting samples."""
     env = envelope(samples, rate, window_ms)
     if not env:
@@ -77,7 +75,7 @@ def trailing_silence_frames(samples, rate: int, *, threshold_ratio: float = 0.03
     peak = max(env)
     if peak <= 0:
         return 0
-    threshold = max(8.0, peak * threshold_ratio)
+    threshold = max(6.0, peak * threshold_ratio)
     run = max(1, int(consecutive_windows))
     step = max(1, int(rate * window_ms / 1000))
     for index in range(len(env) - run, -1, -1):
@@ -94,16 +92,18 @@ def effective_gap_frames(
     *,
     allow_negative_overlap: bool = False,
     max_overlap_frames: int = 0,
+    rate: int = 48000,
 ) -> int:
     """Return frame delta to advance after a complete take before placing the next take.
 
     Both the previous take's trailing silence and the next take's leading
     pre-roll are preserved bit-for-bit. Subtracting both keeps the *audible*
     pause near ``gap_frames`` without creating doubled dead-air pauses or
-    cutting any source samples. When ``allow_negative_overlap`` is True (for
-    J-cut crosstalk / tight dialogue snaps), negative deltas are permitted down
-    to ``-(next_activity_frames + prev_trailing_silence_frames + max_overlap_frames)``.
+    cutting any source samples. Together with the lowered `0.012` energy
+    threshold in `leading_activity_frames` / `trailing_silence_frames`, soft
+    consonant onsets are never mistaken for silence.
     """
+    _ = rate
     raw_delta = int(gap_frames) - int(next_activity_frames) - int(prev_trailing_silence_frames)
     if not allow_negative_overlap:
         return max(0, raw_delta)
@@ -273,10 +273,11 @@ def join(takes, out_path: Path, rate: int = 24000, gap_ms: int = 260,
                     tail_sil,
                     allow_negative_overlap=(clamped_ms < 160),
                     max_overlap_frames=max_jcut_overlap_frames,
+                    rate=rate,
                 )
                 cursor_frames = max(prev_start_frame + min_turn_advance_frames, end_frame + delta)
             else:
-                cursor_frames += effective_gap_frames(default_gap_frames, next_activity, tail_sil)
+                cursor_frames += effective_gap_frames(default_gap_frames, next_activity, tail_sil, rate=rate)
     total = max(cursor_frames, max_end_frame) + tail_frames
     if total_seconds is not None:
         total = max(total, round(total_seconds * rate))

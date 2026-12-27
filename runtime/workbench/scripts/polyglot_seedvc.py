@@ -713,6 +713,11 @@ class PolyglotSeedVCClient:
     def _ensure_started_locked(self) -> subprocess.Popen[str]:
         if self._closed:
             raise RuntimeError("PolyglotSeedVCClient is closed")
+        if os.environ.get("OPL_POLYGLOT_AUDITION_MODE", "0").strip().lower() not in ("1", "true", "yes", "on"):
+            raise RuntimeError(
+                "PolyglotSeedVC (Edge-TTS + Seed-VC) production rollout is paused pending human-ear "
+                "multilingual A/B audition. Set OPL_POLYGLOT_AUDITION_MODE=1 for controlled audition runs."
+            )
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         if not is_polyglot_runtime_ready(self.runtime_root):
