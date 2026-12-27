@@ -1643,6 +1643,23 @@ def synthesize(
                     ]
                 plan["rel_timings"] = rel_timings
                 rec = next(r for r in records if r["id"] == bid)
+                sub_brand_audits = []
+                for _sub_it in plan.get("subs", []):
+                    _sck = _sub_it.get("cache_key")
+                    _aud = brand_audits_by_key.get(_sck) if _sck else None
+                    if _aud is None:
+                        _srp = Path(_sub_it["audio"]).with_suffix(".json")
+                        if _srp.is_file():
+                            try:
+                                _aud = json.loads(_srp.read_text()).get("brand_pronunciation_audit")
+                            except Exception:
+                                _aud = None
+                    if isinstance(_aud, dict):
+                        sub_brand_audits.append(_aud)
+                if sub_brand_audits:
+                    rec["brand_pronunciation_audit"] = sub_brand_audits[0]
+                    if len(sub_brand_audits) > 1:
+                        rec["brand_pronunciation_audits"] = sub_brand_audits
                 save(
                     c_receipt,
                     {
@@ -1662,6 +1679,7 @@ def synthesize(
                         "control_status": rec["control_status"],
                         "baseline": settings,
                         "full_listening": "pending",
+                        **({"brand_pronunciation_audit": sub_brand_audits[0]} if sub_brand_audits else {}),
                     },
                 )
 
@@ -1763,6 +1781,16 @@ def synthesize(
             b["trimmed_tail_seconds"] = round(row["duration"] - row["trim_end"], 3)
             b["source_sample_rate"] = row["source_sample_rate"]
             b["source_sha256"] = sha256_file(orig_path)
+            if b["id"] not in composite_plans and "brand_pronunciation_audit" not in b:
+                _bck = b.get("cache_key")
+                _baud = brand_audits_by_key.get(_bck) if _bck else None
+                if _baud is None and orig_path.with_suffix(".json").is_file():
+                    try:
+                        _baud = json.loads(orig_path.with_suffix(".json").read_text()).get("brand_pronunciation_audit")
+                    except Exception:
+                        _baud = None
+                if isinstance(_baud, dict):
+                    b["brand_pronunciation_audit"] = _baud
             if b["id"] in composite_plans:
                 b["segment_timings"] = [
                     {

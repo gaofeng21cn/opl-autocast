@@ -5,20 +5,13 @@ Rules are supplied at runtime via `OPL_BRAND_RULES_JSON` (inline JSON string or
 path to a JSON file) or via a DomainPack manifest's `brand_rules` section.
 When unset, defaults are empty so the public engine stays 100% creator-agnostic.
 
-Expected JSON shape:
-{
-  "brand_terms": ["BrandName", "BrandNamePro"],
-  "forbidden_aliases": [
-    {"pattern": "OldAlias", "canonical": "BrandName", "code": "forbidden_brand_alias"}
-  ],
-  "tts_pronunciations": [
-    {"pattern": "(?i)(?<![A-Za-z])Brand\\.Name(?![A-Za-z])", "replacement": "brandname"}
-  ],
-  "vocative_head_patterns": [
-    "(?i)^(?P<prefix>...)(?:Brand)"
-  ],
-  "host_rig_file": "medical-host-rig.json"
-}
+Built-in Bilingual `Dr.<CJK>` Core Capability:
+Whenever `brand_terms` declares a `Dr.<CJK>` persona (e.g. `Dr.云`), AutoCast natively:
+1. Converts Cantonese (`yue` / `cantonese` / `zh-yue`) `Dr.<CJK>` -> `<CJK>医生`.
+2. Converts Mandarin / mixed-Chinese `Dr.<CJK>` -> `<Dr.|D AA1 K T ER0> <CJK|PINYIN_TONE>`
+   (native VoxCPM2 space-separated CMUDict ARPAbet + numbered Mandarin pinyin, zero 3-char CJK drag).
+3. Auto-upgrades any legacy `刀客特` or raw `Doctor ` `tts_pronunciations` entries to `<Dr.|D AA1 K T ER0> `.
+4. Blocks `刀客特<CJK>` regressions in editorial `text` / `tts_text` via `forbidden_cjk_dr_transliteration`.
 """
 from __future__ import annotations
 
@@ -28,6 +21,36 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+try:
+    from pypinyin import Style as _PinyinStyle, pinyin as _pypinyin  # type: ignore
+except Exception:  # pragma: no cover
+    _PinyinStyle = None  # type: ignore
+    _pypinyin = None  # type: ignore
+
+# Deterministic tone overrides for common colloquial/onomatopoeic CJK brand characters
+_BUILTIN_CHAR_PINYIN_OVERRIDES: dict[str, str] = {
+    "咩": "MIE1",
+}
+
+
+def _cjk_stem_to_pinyin_annotation(stem: str) -> str | None:
+    """Convert pure-CJK stem (e.g. `'云'` or `'小云'`) to `<云|YUN2>` using pypinyin TONE3."""
+    if not stem or not all("\u3400" <= ch <= "\u9fff" for ch in stem):
+        return None
+    phones: list[str] = []
+    for ch in stem:
+        if ch in _BUILTIN_CHAR_PINYIN_OVERRIDES:
+            phones.append(_BUILTIN_CHAR_PINYIN_OVERRIDES[ch])
+            continue
+        if _pypinyin is None or _PinyinStyle is None:
+            return None
+        res = _pypinyin(ch, style=_PinyinStyle.TONE3, neutral_tone_with_five=True, heteronym=False)
+        raw_p = (res[0][0] if res and res[0] else "").strip().upper()
+        if not raw_p or not re.fullmatch(r"[A-ZÜV]+[1-5]", raw_p):
+            return None
+        phones.append(raw_p)
+    return f"<{stem}|{' '.join(phones)}>"
 
 
 def _load_raw_rules(raw_env: str) -> dict[str, Any]:
@@ -63,6 +86,20 @@ def get_brand_terms() -> tuple[str, ...]:
     rules = get_brand_rules()
     raw = rules.get("brand_terms") or []
     return tuple(str(x).strip() for x in raw if str(x).strip())
+
+
+def _iter_dr_cjk_stems() -> tuple[tuple[str, str], ...]:
+    """Yield `(canonical_term, pure_cjk_stem)` for configured `Dr.<CJK>` brand terms (excluding `*Pro` handles)."""
+    out_map: dict[str, tuple[str, str]] = {}
+    for term in sorted(get_brand_terms(), key=len, reverse=True):
+        clean_t = re.sub(r"[^\w.\u3400-\u9fff-]+", "", term).strip()
+        m = re.match(r"(?i)^dr\.?\s*([\u3400-\u9fff]+)$", clean_t)
+        if not m:
+            continue
+        stem = m.group(1)
+        if stem not in out_map and len(out_map) < 256:
+            out_map[stem] = (f"Dr.{stem}", stem)
+    return tuple(out_map.values())
 
 
 def _compile_whitespace_tolerant_brand_pattern(term: str) -> re.Pattern[str] | None:
@@ -120,11 +157,24 @@ def get_forbidden_aliases() -> tuple[dict[str, Any], ...]:
                 })
             except re.error:
                 pass
+    # Built-in anti-regression gate: block 3-char CJK transliteration `刀客特<CJK>` in editorial text / tts_text
+    for canonical, stem in _iter_dr_cjk_stems():
+        esc = re.escape(stem)
+        pat = rf"刀客特\s*(?:{esc}|<{esc}\|[^<>|]+>|\{{[a-züv1-5 ]+\}})"
+        try:
+            out.append({
+                "regex": re.compile(pat, re.IGNORECASE),
+                "canonical": canonical,
+                "code": "forbidden_cjk_dr_transliteration",
+                "message": f"禁止使用三汉字“刀客特”拉长近似英文称谓，请统一书写“{canonical}”（引擎自动映射原生 <Dr.|D AA1 K T ER0> 音素）",
+            })
+        except re.error:
+            pass
     return tuple(out)
 
 
 def _build_dr_honorific_tts_patterns() -> tuple[re.Pattern[str], ...]:
-    """Build annotation-tolerant `Dr.` -> `doctor` expansion patterns for configured `Dr.*` brand terms."""
+    """Build annotation-tolerant `Dr.` -> `<Dr.|D AA1 K T ER0> ` expansion patterns for configured `Dr.*` brand terms."""
     pats: list[re.Pattern[str]] = []
     for term in sorted(get_brand_terms(), key=len, reverse=True):
         m = re.match(r"(?i)^dr\.?\s*(.+)$", term.strip())
@@ -170,18 +220,43 @@ def _rule_matches_lang(row: dict[str, Any], lang: str | None) -> bool:
     return True
 
 
+def _sanitize_tts_replacement(rep: str, *, is_yue: bool) -> str:
+    """Auto-upgrade stale `刀客特` or raw `Doctor ` replacements to native VoxCPM2 `<Dr.|D AA1 K T ER0> `."""
+    if is_yue:
+        return rep
+    out = rep
+    if "刀客特" in out:
+        out = out.replace("刀客特", "<Dr.|D AA1 K T ER0> ")
+    out = re.sub(r"(?i)^\s*doctor\s+(?=<|[\u3400-\u9fff])", "<Dr.|D AA1 K T ER0> ", out)
+    out = re.sub(r"(?i)^\s*doctor\s*$", "<Dr.|D AA1 K T ER0> ", out)
+    return out
+
+
 def apply_tts_brand_pronunciations(text: str, *, lang: str | None = None) -> str:
+    norm_l = str(lang or "zh").strip().lower()
+    is_yue = norm_l in ("yue", "cantonese", "zh-yue") or norm_l.split("-")[0] in ("yue", "cantonese")
     out = text
     for row in get_brand_rules().get("tts_pronunciations") or []:
         if isinstance(row, dict) and row.get("pattern") and "replacement" in row:
             if not _rule_matches_lang(row, lang):
                 continue
+            rep = _sanitize_tts_replacement(str(row["replacement"]), is_yue=is_yue)
             try:
-                out = re.sub(str(row["pattern"]), str(row["replacement"]), out)
+                out = re.sub(str(row["pattern"]), rep, out)
             except re.error:
                 pass
-    norm_l = str(lang or "zh").strip().lower()
-    is_yue = norm_l in ("yue", "cantonese", "zh-yue") or norm_l.split("-")[0] in ("yue", "cantonese")
+    # Built-in zero-config `Dr.<CJK>` resolution (works out-of-the-box even when `tts_pronunciations` is omitted)
+    for _, stem in _iter_dr_cjk_stems():
+        esc = re.escape(stem)
+        bare_pat = re.compile(rf"(?i)(?<![A-Za-z|<])Dr\.?\s*{esc}(?!\||\s*Pro(?![A-Za-z])|[A-Za-z])")
+        if is_yue:
+            ann_pat = re.compile(rf"(?i)(?<![A-Za-z|<])Dr\.?\s*<{esc}\|[^<>|]+>(?!\s*Pro(?![A-Za-z])|[A-Za-z])")
+            out = ann_pat.sub(f"{stem}医生", out)
+            out = bare_pat.sub(f"{stem}医生", out)
+        else:
+            ann = _cjk_stem_to_pinyin_annotation(stem)
+            if ann:
+                out = bare_pat.sub(f"<Dr.|D AA1 K T ER0> {ann}", out)
     if not is_yue:
         for dr_pat in _build_dr_honorific_tts_patterns():
             out = dr_pat.sub("<Dr.|D AA1 K T ER0> ", out)
