@@ -2086,7 +2086,7 @@ def synthesize(
 
 
 def synthesize_episode_unified(cfg):
-    """Unified single-speaker & dual-IP crossover episode synthesis entry point (`voice_engine 3.0.0`)."""
+    """Unified single-speaker & multi-speaker crossover episode synthesis entry point (`voice_engine 3.0.0`)."""
     import shutil as _shutil
     nar_p = Path(cfg["nar_p"])
     audio_out = Path(cfg["audio_out"])
@@ -2094,18 +2094,20 @@ def synthesize_episode_unified(cfg):
     beats = list(nar_doc.get("beats") or [])
     spks = {str(b.get("speaker") or "default").strip() for b in beats if isinstance(b, dict)}
     auto_repair_passes = int(cfg.get("auto_repair_passes", 2))
+    raw_spk_profs = cfg.get("speaker_profiles") if isinstance(cfg.get("speaker_profiles"), dict) else {}
+    matched_spks = sorted(s for s in spks if s in raw_spk_profs and isinstance(raw_spk_profs[s], dict))
 
-    if {"dr_mie", "traveling_anthropologist"}.issubset(spks):
+    if len(matched_spks) >= 2:
         audio_out.mkdir(parents=True, exist_ok=True)
-        spk_cfgs = {
-            "traveling_anthropologist": (Path(cfg["gsv_studio_root"]), Path(cfg["ta_profile_path"]), "duet_dialogue"),
-            "dr_mie": (Path(cfg["msv_studio_root"]), Path(cfg["dm_profile_path"]), "duet_dialogue"),
-        }
         by_beat_id = {}
         primary_settings = {}
         settings_by_spk = {}
-        primary_spk = "traveling_anthropologist" if cfg.get("acct") == "traveling-anthropologist" else "dr_mie"
-        for spk_name, (s_root, p_path, s_style) in spk_cfgs.items():
+        primary_spk = str(cfg.get("primary_speaker") or matched_spks[0]).strip()
+        for spk_name in matched_spks:
+            scfg = raw_spk_profs[spk_name]
+            s_root = Path(scfg["studio_root"])
+            p_path = Path(scfg["profile_path"])
+            s_style = str(scfg.get("style_id") or "duet_dialogue")
             sub_beats = [b for b in beats if str(b.get("speaker") or "").strip() == spk_name]
             if not sub_beats:
                 continue
@@ -2131,6 +2133,8 @@ def synthesize_episode_unified(cfg):
                 primary_settings = spk_base
             for rb in sub_res.get("beats") or []:
                 by_beat_id[str(rb["id"])] = rb
+        if not primary_settings and settings_by_spk:
+            primary_settings = next(iter(settings_by_spk.values()))
 
         ordered_records = [dict(by_beat_id[str(b["id"])]) for b in beats]
         source_paths = [Path(r["audio"]) for r in ordered_records]

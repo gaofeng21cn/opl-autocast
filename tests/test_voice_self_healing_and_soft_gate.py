@@ -47,11 +47,11 @@ class TestVoiceSelfHealingAndSoftGate(unittest.TestCase):
             rn._classify_voice_consistency_severity({"passed": True, "tracks": {}}),
             "pass",
         )
-        # Marginal +0.065 st adjacent overrun (like 02_inca_trepanation: 5.565 vs 5.5) -> soft_warn
+        # Marginal +0.065 st adjacent overrun (5.565 vs 5.5) -> soft_warn
         soft_audit = {
             "passed": False,
             "tracks": {
-                "traveling_anthropologist:zh": {
+                "host_b:zh": {
                     "passed": False,
                     "oob_units": 0,
                     "max_adj_jump_st": 5.565,
@@ -65,12 +65,12 @@ class TestVoiceSelfHealingAndSoftGate(unittest.TestCase):
 
         # Hard overrun on adjacent jump (> cap + 0.50) -> hard_fail
         hard_adj = json.loads(json.dumps(soft_audit))
-        hard_adj["tracks"]["traveling_anthropologist:zh"]["max_adj_jump_st"] = 6.2
+        hard_adj["tracks"]["host_b:zh"]["max_adj_jump_st"] = 6.2
         self.assertEqual(rn._classify_voice_consistency_severity(hard_adj), "hard_fail")
 
         # OOB unit -> hard_fail
         hard_oob = json.loads(json.dumps(soft_audit))
-        hard_oob["tracks"]["traveling_anthropologist:zh"]["oob_units"] = 1
+        hard_oob["tracks"]["host_b:zh"]["oob_units"] = 1
         self.assertEqual(rn._classify_voice_consistency_severity(hard_oob), "hard_fail")
 
     @unittest.skipIf(np is None, "numpy required")
@@ -124,15 +124,15 @@ class TestVoiceSelfHealingAndSoftGate(unittest.TestCase):
             self.assertTrue(m_synth.call_args.kwargs["rolling_continuation"])
 
     @unittest.skipIf(np is None, "numpy required")
-    def test_unified_entry_dual_ip_soft_warns_without_raising(self) -> None:
+    def test_unified_entry_multi_speaker_soft_warns_without_raising(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tp = Path(td)
             nar_p = tp / "narration.json"
             nar_p.write_text(
                 json.dumps({
                     "beats": [
-                        {"id": "B01", "text": "医生提问。", "speaker": "dr_mie"},
-                        {"id": "B02", "text": "人类学家回答。", "speaker": "traveling_anthropologist"},
+                        {"id": "B01", "text": "主持甲提问。", "speaker": "host_a"},
+                        {"id": "B02", "text": "主持乙回答。", "speaker": "host_b"},
                     ]
                 }, ensure_ascii=False),
                 encoding="utf-8",
@@ -147,7 +147,7 @@ class TestVoiceSelfHealingAndSoftGate(unittest.TestCase):
                 spk = sub_beats[0]["speaker"]
                 return {
                     "baseline": {"runtime_profile": {"enforce_voice_consistency_gate": True}},
-                    "beats": [{**sub_beats[0], "audio": str(wav_a if spk == "dr_mie" else wav_b)}],
+                    "beats": [{**sub_beats[0], "audio": str(wav_a if spk == "host_a" else wav_b)}],
                 }
 
             soft_aud = {
@@ -155,7 +155,7 @@ class TestVoiceSelfHealingAndSoftGate(unittest.TestCase):
                 "prompt_anchored": True,
                 "severity": "soft_warn",
                 "tracks": {
-                    "traveling_anthropologist:zh": {
+                    "host_b:zh": {
                         "passed": False,
                         "oob_units": 0,
                         "max_adj_jump_st": 5.56,
@@ -172,14 +172,14 @@ class TestVoiceSelfHealingAndSoftGate(unittest.TestCase):
                  mock.patch.object(rn, "normalize", side_effect=lambda src, dst: Path(dst).write_bytes(Path(src).read_bytes())), \
                  mock.patch.object(rn, "audit_episode_voice_consistency_v30", return_value=soft_aud):
                 res = rn.synthesize_episode_unified({
-                    "acct": "traveling-anthropologist",
-                    "gsv_studio_root": td,
-                    "msv_studio_root": td,
-                    "ta_profile_path": str(tp / "ta.yaml"),
-                    "dm_profile_path": str(tp / "dm.yaml"),
+                    "primary_speaker": "host_b",
+                    "speaker_profiles": {
+                        "host_a": {"studio_root": td, "profile_path": str(tp / "a.yaml"), "style_id": "duet_dialogue"},
+                        "host_b": {"studio_root": td, "profile_path": str(tp / "b.yaml"), "style_id": "duet_dialogue"},
+                    },
                     "nar_p": str(nar_p),
                     "audio_out": str(tp / "audio_out"),
-                    "profile_path": str(tp / "ta.yaml"),
+                    "profile_path": str(tp / "b.yaml"),
                     "force": False,
                 })
             self.assertTrue(res.get("soft_accepted"))
