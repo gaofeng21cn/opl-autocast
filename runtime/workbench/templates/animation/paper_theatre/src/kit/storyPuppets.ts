@@ -1121,9 +1121,9 @@ function drawHatOverride(
       g.strokeStyle = "#6c7682";
       g.lineWidth = 1.6;
       g.beginPath();
-      g.arc(-2, -4, 26, Math.PI * 0.65, Math.PI * 2.02);
-      g.lineTo(14, -22);
-      g.quadraticCurveTo(-8, -32, -27, -2);
+      g.arc(0, -3, 23, Math.PI * 0.68, Math.PI * 1.98);
+      g.lineTo(14, -15);
+      g.quadraticCurveTo(-5, -24, -22, -2);
       g.closePath();
       g.fill();
       g.stroke();
@@ -1273,8 +1273,8 @@ function drawPuppetSpeechBubble(
     g.beginPath();
     for (let i = 0; i < spikes * 2; i++) {
       const ang = (i / (spikes * 2)) * Math.PI * 2;
-      const rx = (i % 2 === 0 ? bw * 0.56 : bw * 0.46);
-      const ry = (i % 2 === 0 ? bh * 0.72 : bh * 0.52);
+      const rx = i % 2 === 0 ? bw * 0.56 : bw * 0.46;
+      const ry = i % 2 === 0 ? bh * 0.72 : bh * 0.52;
       const px = Math.cos(ang) * rx;
       const py = Math.sin(ang) * ry;
       if (i === 0) g.moveTo(px, py);
@@ -1285,6 +1285,16 @@ function drawPuppetSpeechBubble(
     g.fill();
     g.strokeStyle = "#b53126";
     g.lineWidth = 2.8;
+    g.stroke();
+    // Pointer tail toward speaker head
+    const txS = clamp((headPt.x - bx) * 0.45, -bw * 0.25, bw * 0.25);
+    g.beginPath();
+    g.moveTo(txS - 6, bh * 0.48);
+    g.lineTo(txS, bh * 0.78);
+    g.lineTo(txS + 7, bh * 0.48);
+    g.closePath();
+    g.fillStyle = "#fff3d6";
+    g.fill();
     g.stroke();
   } else if (style === "thought") {
     roundedRect(g, -bw * 0.5, -bh * 0.5, bw, bh, 22);
@@ -1325,7 +1335,8 @@ function drawPuppetSpeechBubble(
   }
 
   g.shadowColor = "transparent";
-  c.stage.text(txt, bx, by + 1, fontSize, style === "shout" ? "#91231b" : "#2a1f16", {
+  // Already translated to (bx, by): draw centered at local (0, 1) to avoid double-translation!
+  c.stage.text(txt, 0, 1, fontSize, style === "shout" ? "#91231b" : "#2a1f16", {
     weight: style === "shout" ? 860 : 780,
   });
   g.restore();

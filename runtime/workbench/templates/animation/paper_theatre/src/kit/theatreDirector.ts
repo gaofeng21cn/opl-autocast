@@ -3064,20 +3064,21 @@ export function drawComicPanelStrip(
       if (panel.speechBubble && isRevealed && !c.clean) {
         const bTxt = panel.speechBubble.trim().slice(0, 9);
         if (bTxt) {
-          const bFont = bTxt.length <= 5 ? 16 : 14;
-          const bw = Math.min(pw - 56, Math.max(84, bTxt.length * (bFont + 1) + 24));
-          const bh = 32;
-          const bx = px + pw - bw * 0.5 - 24;
-          const by = py + 44 + dy;
+          const bFont = bTxt.length <= 5 ? 15 : 13;
+          const bw = Math.min(pw - 44, Math.max(82, bTxt.length * (bFont + 1) + 22));
+          const bh = 28;
+          // Sit cleanly above panel caption strip so faces/eyes in upper frame stay 100% unobstructed
+          const bx = pCenter.x;
+          const by = py + panelH - 68 + dy;
           g.save();
-          g.shadowColor = "rgba(18, 12, 8, 0.28)";
+          g.shadowColor = "rgba(18, 12, 8, 0.34)";
           g.shadowBlur = 6;
           g.shadowOffsetY = 2;
-          roundRectPath(g, bx - bw * 0.5, by - bh * 0.5, bw, bh, 10);
-          g.fillStyle = "#fff8e8";
+          roundRectPath(g, bx - bw * 0.5, by - bh * 0.5, bw, bh, 9);
+          g.fillStyle = "rgba(255, 248, 232, 0.96)";
           g.fill();
           g.strokeStyle = panel.accent ?? "#9b2f24";
-          g.lineWidth = 2.2;
+          g.lineWidth = 2.0;
           g.stroke();
           g.restore();
           c.stage.text(bTxt, bx, by + 1, bFont, "#2a1f16", { weight: 800 });
@@ -3887,7 +3888,7 @@ export function drawStoryMapRoute(
     x: bx + clamp(nd.xRatio, 0.1, 0.9) * w,
     y: by + clamp(nd.yRatio, 0.2, 0.82) * h,
   }));
-  const progress = clamp(c.t / Math.max(2.2, dur * 0.78), 0, 1);
+  const progress = clamp(c.t / Math.max(1.8, dur * 0.56), 0, 1);
 
   const g = c.stage.g;
   const prev = c.stage.tracking;
@@ -3916,18 +3917,38 @@ export function drawStoryMapRoute(
     g.fillStyle = bg;
     g.fillRect(bx, by, w, h);
 
-    // Subtle decorative landmass silhouettes
-    g.fillStyle = "rgba(130, 110, 74, 0.16)";
-    g.strokeStyle = "rgba(104, 82, 50, 0.32)";
+    // Decorative layered parchment landmasses + subtle ridge silhouettes
+    g.fillStyle = "rgba(130, 108, 72, 0.22)";
+    g.strokeStyle = "rgba(104, 82, 50, 0.36)";
     g.lineWidth = 2;
     g.beginPath();
-    g.ellipse(bx + w * 0.24, by + h * 0.62, w * 0.26, h * 0.30, -0.18, 0, Math.PI * 2);
+    g.moveTo(bx + 20, by + h * 0.42);
+    g.quadraticCurveTo(bx + w * 0.16, by + h * 0.24, bx + w * 0.34, by + h * 0.36);
+    g.quadraticCurveTo(bx + w * 0.42, by + h * 0.52, bx + w * 0.38, by + h * 0.78);
+    g.quadraticCurveTo(bx + w * 0.20, by + h * 0.90, bx + 20, by + h * 0.80);
+    g.closePath();
     g.fill();
     g.stroke();
     g.beginPath();
-    g.ellipse(bx + w * 0.76, by + h * 0.38, w * 0.28, h * 0.32, 0.22, 0, Math.PI * 2);
+    g.moveTo(bx + w * 0.54, by + h * 0.18);
+    g.quadraticCurveTo(bx + w * 0.78, by + h * 0.10, bx + w - 26, by + h * 0.34);
+    g.quadraticCurveTo(bx + w - 20, by + h * 0.70, bx + w * 0.74, by + h * 0.78);
+    g.quadraticCurveTo(bx + w * 0.50, by + h * 0.62, bx + w * 0.54, by + h * 0.18);
+    g.closePath();
     g.fill();
     g.stroke();
+    // Stylized mountain ridge triangles near center crossing
+    g.fillStyle = "rgba(110, 88, 56, 0.28)";
+    for (const [mx, my, mh] of [[0.46, 0.36, 26], [0.51, 0.31, 34], [0.56, 0.37, 24]]) {
+      const pxm = bx + w * mx;
+      const pym = by + h * my;
+      g.beginPath();
+      g.moveTo(pxm - 18, pym + mh * 0.5);
+      g.lineTo(pxm, pym - mh * 0.5);
+      g.lineTo(pxm + 18, pym + mh * 0.5);
+      g.closePath();
+      g.fill();
+    }
 
     // Latitude / longitude dashed lines
     g.strokeStyle = "rgba(112, 84, 52, 0.22)";
@@ -4183,8 +4204,8 @@ export function drawSplitContrastStage(
         drawStoryPuppet(c, {
           ...spec.actor,
           x: sx + hw * 0.5,
-          y: by + h - 42,
-          scale: Math.min(0.98, spec.actor.scale ?? 0.94),
+          y: by + h - (spec.caption && !c.clean ? 56 : 42),
+          scale: Math.min(0.95, spec.actor.scale ?? 0.92),
           label: undefined,
         });
       }
@@ -4394,20 +4415,20 @@ export function drawArtifactLedgerBoard(
 
         const lbl = row.label.trim().slice(0, 16);
         const val = row.value.trim().slice(0, 14);
-        const prevAlign = g.textAlign;
-        g.textAlign = "left";
-        c.stage.text(lbl, bx + 42, ry, 18, "#2a1f16", { weight: row.highlight ? 840 : 740 });
-        g.textAlign = "right";
-        c.stage.text(val, bx + w - 40, ry, 19, row.highlight ? "#9b2f24" : "#2f5756", { weight: 860 });
-        g.textAlign = prevAlign;
+        // stage.text() overrides g.textAlign from options.align (defaults to "center")
+        const leftX = bx + 44;
+        const rightX = bx + w - 42;
+        c.stage.text(lbl, leftX, ry, 18, "#2a1f16", { align: "left", weight: row.highlight ? 840 : 740 });
+        c.stage.text(val, rightX, ry, 19, row.highlight ? "#9b2f24" : "#2f5756", { align: "right", weight: 860 });
 
         if (row.strike && c.t >= at + 0.55) {
           const su = clamp((c.t - (at + 0.55)) / 0.28, 0, 1);
+          const estValW = Math.max(54, val.length * 19 + 8);
           g.strokeStyle = "#b53126";
           g.lineWidth = 3;
           g.beginPath();
-          g.moveTo(bx + w - 165, ry);
-          g.lineTo(bx + w - 165 + 132 * su, ry);
+          g.moveTo(rightX - estValW, ry);
+          g.lineTo(rightX - estValW + estValW * su, ry);
           g.stroke();
         }
         g.restore();
