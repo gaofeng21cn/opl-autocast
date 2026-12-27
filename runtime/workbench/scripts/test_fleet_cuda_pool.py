@@ -593,6 +593,7 @@ class FleetCudaPoolTests(unittest.TestCase):
 
     def test_sigterm_hook_releases_active_shared_leases_idempotently(self) -> None:
         import signal as _signal
+        import weakref as _weakref
 
         calls: list[tuple[list[str], int]] = []
         prev_called: list[tuple[int, object]] = []
@@ -619,6 +620,7 @@ class FleetCudaPoolTests(unittest.TestCase):
         old_prev = fcp._PREV_SIGTERM_HANDLER
         try:
             with (
+                mock.patch.object(fcp, "_ACTIVE_POOLS", _weakref.WeakSet()),
                 mock.patch.object(fcp, "_run_fleet_json", side_effect=_fake_fleet),
                 mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
                 mock.patch.object(fcp, "_stop_lease_keepawake"),

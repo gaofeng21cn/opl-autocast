@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -50,7 +51,7 @@ _ANCHOR_SYNC_LOCK = threading.Lock()
 _ANCHOR_SYNC_CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
 _POST_KEEPAWAKE_CACHE: dict[str, float] = {}
 _ACTIVE_POOLS_LOCK = threading.Lock()
-_ACTIVE_POOLS: set["FleetCudaLeasePool"] = set()
+_ACTIVE_POOLS: weakref.WeakSet["FleetCudaLeasePool"] = weakref.WeakSet()
 _ATEXIT_REGISTERED = False
 _SIGTERM_HOOK_INSTALLED = False
 _PREV_SIGTERM_HANDLER: Any = None
