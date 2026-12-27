@@ -1818,7 +1818,12 @@ def _pick_complete_scroll_subtitle(shot_txt: str, fallback: str, *, exclude_text
 
     for seg in _split_clauses_preserving_quotes(shot_txt, "。！？；：，"):
         cand = re.sub(r"[\"'“”《》]", "", seg).strip()
-        if 6 <= len(cand) <= 18 and not _NARRATIVE_FILLER_TAG_RE.search(cand) and not _is_dup(cand):
+        if (
+            6 <= len(cand) <= 18
+            and _has_balanced_quotes(cand)
+            and not _NARRATIVE_FILLER_TAG_RE.search(cand)
+            and not _is_dup(cand)
+        ):
             return cand
     fb_clean = _extract_clean_short_phrase(fallback, 16, "")
     if fb_clean and not _is_dup(fb_clean):
@@ -2528,6 +2533,10 @@ def _build_narrative_episode_shots(
             sh["events"] = events_dict
             score_changed = True
 
+        heading = _strip_unbalanced_delimiters(heading)
+        stage_heading = _strip_unbalanced_delimiters(stage_heading)
+        metric_val = _strip_unbalanced_delimiters(metric_val)
+
         storyboard_shots.append({
             "shot_id": sid,
             "act_id": act["act_id"],
@@ -2725,6 +2734,34 @@ def _has_balanced_quotes(s: str) -> bool:
     if masked_sq.startswith("' ") or masked_sq.endswith(" '"):
         return False
     return True
+
+
+def _strip_unbalanced_delimiters(text: str) -> str:
+    """Drop only unmatched quote/parenthesis characters so stage text never leaks broken delimiters."""
+    s = str(text or "")
+    if not s or _has_balanced_quotes(s):
+        return s
+    for open_ch, close_ch in (("“", "”"), ("《", "》"), ("（", "）"), ("(", ")")):
+        if s.count(open_ch) != s.count(close_ch):
+            chars = list(s)
+            stack: list[int] = []
+            drop: set[int] = set()
+            for idx, ch in enumerate(chars):
+                if ch == open_ch:
+                    stack.append(idx)
+                elif ch == close_ch:
+                    if stack:
+                        stack.pop()
+                    else:
+                        drop.add(idx)
+            drop.update(stack)
+            s = "".join(ch for idx, ch in enumerate(chars) if idx not in drop)
+    if s.count('"') % 2 != 0:
+        s = s.replace('"', "")
+    masked_sq = _APOSTROPHE_IN_WORD_RE.sub("", s)
+    if masked_sq.count("'") % 2 != 0 or masked_sq.startswith("' ") or masked_sq.endswith(" '"):
+        s = re.sub(r"(?<![A-Za-z0-9])'|'(?![A-Za-z0-9])", "", s)
+    return s.strip()
 
 
 def _split_clauses_preserving_quotes(text: str, seps: str = "。！？；：，、.!?;:—") -> list[str]:
@@ -3185,7 +3222,7 @@ def _extract_heading_from_sources(
     max_h = 74 if is_pure_en else 28
 
     def _accept(cand: str) -> str:
-        if not cand:
+        if not cand or not _has_balanced_quotes(cand):
             return ""
         if not is_pure_en and "，" in cand:
             parts = [p.strip() for p in cand.split("，") if p.strip()]
@@ -3196,6 +3233,8 @@ def _extract_heading_from_sources(
                     cand = v_p
             else:
                 cand = " · ".join(parts)
+        if not _has_balanced_quotes(cand):
+            return ""
         out = _capitalize_en_display(cand) if is_pure_en else cand
         key = out.lower() if is_pure_en else out
         if key in used_headings:
@@ -4528,6 +4567,10 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
                     blocking=blocking,
                     shot_assets=shot_props,
                 )
+
+            heading = _strip_unbalanced_delimiters(heading)
+            tag_a = _strip_unbalanced_delimiters(tag_a)
+            tag_b = _strip_unbalanced_delimiters(tag_b)
 
             sb_mech_name = (
                 f"freeform_canvas:{base_mech}" if base_mech.startswith("drawBespoke") else base_mech
