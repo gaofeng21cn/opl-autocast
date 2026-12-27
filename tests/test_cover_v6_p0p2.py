@@ -258,6 +258,19 @@ class TestCoverV6P0P2(unittest.TestCase):
         for ch in ("荷马", "迈锡尼", "五百年", "野猪牙", "头盔"):
             self.assertIn(ch, "".join(lines))
 
+    def test_nosplit_followup_and_ice_duel_headlines(self) -> None:
+        self.assertEqual(
+            cec.split_chinese_two_lines_smart("沙漠夜空造冰对决古冰窖"),
+            ["沙漠夜空造冰", "对决古冰窖"],
+        )
+        im = cec.Image.new("RGBA", (1200, 200), (0, 0, 0, 0))
+        dr = cec.ImageDraw.Draw(im)
+        font = cec.load_cjk_font(72, serif=True, weight="bold")
+        w6 = cec._text_size(dr, "乳腺结节定期", font)[0]
+        lines, ok = cec._wrap_text_lines_balanced(dr, "乳腺结节定期随访", font, w6 + 2, max_lines=2)
+        self.assertTrue(ok, lines)
+        self.assertEqual(lines, ["乳腺结节", "定期随访"])
+
 
 if __name__ == "__main__":
     unittest.main()
