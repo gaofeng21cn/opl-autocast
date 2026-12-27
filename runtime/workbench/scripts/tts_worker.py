@@ -533,7 +533,7 @@ def synthesize_job_with_backend(
     seed_base = int(job.get("seed", 42))
     sr = int(getattr(backend, "sample_rate", _tts_backends.OUTPUT_SAMPLE_RATE))
 
-    resolved = [_resolve_beat_request(b, job, runtime_root) for b in beats]
+    resolved = [_resolve_beat_request(b, job, Path(os.path.abspath(str(job.get("runtime_root") or runtime_root or SCRIPT_DIR)))) for b in beats]
     owns_polyglot = False
     active_polyglot = polyglot_client
     source_engine_by_idx: dict[int, str] = {}
@@ -541,7 +541,8 @@ def synthesize_job_with_backend(
     def _get_polyglot_client() -> Any:
         nonlocal active_polyglot, owns_polyglot
         if active_polyglot is None:
-            active_polyglot = _polyglot_seedvc.PolyglotSeedVCClient(runtime_root=runtime_root)
+            rt_eff = Path(os.path.abspath(str(job.get("runtime_root") or runtime_root or SCRIPT_DIR)))
+            active_polyglot = _polyglot_seedvc.PolyglotSeedVCClient(runtime_root=rt_eff)
             owns_polyglot = True
         return active_polyglot
 
@@ -747,12 +748,23 @@ def synthesize_job_with_backend(
             active_polyglot.close()
 
 
+def resolve_worker_runtime_root(model_root: str | Path, *, script_dir: Path | None = None) -> Path:
+    """Resolve `runtime_root` WITHOUT dereferencing symlinked `checkpoints/` into `breeze-tts-eval/`."""
+    env_rt = os.environ.get("OPL_TTS_RUNTIME_ROOT", "").strip()
+    if env_rt:
+        return Path(os.path.abspath(env_rt))
+    mr_abs = os.path.abspath(os.path.expanduser(str(model_root)))
+    if os.path.sep + "checkpoints" + os.path.sep in mr_abs:
+        return Path(mr_abs.split(os.path.sep + "checkpoints" + os.path.sep, 1)[0])
+    return Path(os.path.abspath(str(script_dir or SCRIPT_DIR)))
+
+
 def _run_daemon_worker_loop(model_root: str, device: str, max_batch_size: int) -> None:
     def send(obj: dict[str, Any]) -> None:
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
-    runtime_root = Path(model_root).expanduser().resolve().parents[1] if "checkpoints" in str(model_root) else Path.home() / "ai/breeze-tts-prod"
+    runtime_root = resolve_worker_runtime_root(model_root)
     backend = _tts_backends.BreezeTTS2Backend(
         model_root,
         device=device,
