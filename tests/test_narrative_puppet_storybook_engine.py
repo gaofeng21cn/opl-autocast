@@ -872,7 +872,16 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
         self.assertFalse(any(e.get("code") == "missing_cue_lang_badge" for e in errs), errs)
 
         # 2. Incomplete or overlong comic clause stems must never be emitted with allow_prefix_slice=False
-        for bad_raw in ("发现这根本不是", "自己锁死在旧", "自己锁死在旧规矩里出不去", "这话写得那叫一个", "全写着同一条神圣"):
+        for bad_raw in (
+            "发现这根本不是",
+            "自己锁死在旧",
+            "自己锁死在旧规矩里出不去",
+            "这话写得那叫一个",
+            "全写着同一条神圣",
+            "威尼斯人为什么要",
+            "海报大字张口就是",
+            "还把古印欧语里",
+        ):
             out = autocast_v2_rebuilder._extract_clean_short_phrase(bad_raw, 10, "", min_chars=3, allow_prefix_slice=False)
             self.assertEqual(out, "", f"incomplete/overlong clause should be skipped: {bad_raw} -> {out}")
         self.assertEqual(
