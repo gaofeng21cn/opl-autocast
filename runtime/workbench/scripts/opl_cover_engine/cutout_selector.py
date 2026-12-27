@@ -391,7 +391,7 @@ class SemanticCutoutRanker:
         out: list[dict[str, Any]] = []
         for idx, rec in enumerate(self.records):
             aid = str(rec.get("asset_id") or "")
-            if not aid or aid in avoid_set:
+            if not aid or aid in avoid_set or rec.get("is_exclusive_hero"):
                 continue
             hay = self._hays[idx]
             if anat_conflict_fn is not None and anat_conflict_fn(q_low, hay):
@@ -425,7 +425,7 @@ class SemanticCutoutRanker:
             adj = 0.0
             if generic_badge_tokens and any(tok in aid for tok in generic_badge_tokens):
                 adj -= 10.0
-            if "_hero" in aid or rec.get("is_exclusive_hero"):
+            if "_hero" in aid and (bm25 + onto_score) > 0:
                 adj += 1.6
 
             total_score = bm25 + onto_score + adj
