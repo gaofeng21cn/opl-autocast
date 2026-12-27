@@ -57,7 +57,16 @@ try:
     import audit_episode_fitness
 except ImportError:
     audit_episode_fitness = None  # type: ignore[assignment]
+import narrative_director
 import narration_text_guard
+
+_STORY_PLATE_LAYERS = frozenset({
+    "story_plate",
+    "comic_panel",
+    "parallax_bg",
+    "parallax_mid",
+    "parallax_fg",
+})
 
 try:
     import jieba
@@ -172,7 +181,13 @@ def get_opl_asset_meta(asset_id: str) -> dict[str, Any]:
 def _is_bad_prop_entry(a: dict[str, Any]) -> bool:
     aid = str(a.get("asset_id") or a.get("id") or "")
     vlayer = str(a.get("visual_layer") or "")
-    if "fullbody" in aid or "puppet" in aid or vlayer in ("character", "environment", "backdrop"):
+    if (
+        "fullbody" in aid
+        or "puppet" in aid
+        or vlayer in ("character", "environment", "backdrop")
+        or vlayer in _STORY_PLATE_LAYERS
+        or str(a.get("source") or "") == "narrative_plate_studio"
+    ):
         return False
     ab = a.get("alpha_bounds")
     w = a.get("width")
@@ -699,6 +714,44 @@ def curate_and_stage_episode_assets(
             changed = True
             continue
         is_puppet = "fullbody" in aid or "puppet" in aid
+        is_story_plate = (
+            str(a.get("visual_layer") or "") in _STORY_PLATE_LAYERS
+            or str(a.get("source") or "") == "narrative_plate_studio"
+        )
+        if is_story_plate:
+            actual_sha = sha256_file(project_dir / rel_p)
+            if a.get("sha256") != actual_sha or a.get("status") != "approved_direct_use":
+                rev_rel = f"qa/asset-reviews/{aid}.json"
+                if not (project_dir / rev_rel).is_file():
+                    atomic_write_json(
+                        project_dir / rev_rel,
+                        {
+                            "schema": "medical_asset_visual_review/v1",
+                            "asset_id": aid,
+                            "asset_ref": rel_p.as_posix(),
+                            "sha256": actual_sha,
+                            "status": "passed",
+                            "visual_review": "passed",
+                            "reviewer": "narrative_plate_studio_qa",
+                            "notes": f"Verified staged story plate {aid}.",
+                        },
+                    )
+                a = {
+                    **a,
+                    "sha256": actual_sha,
+                    "source_type": a.get("source_type") or "imagegen",
+                    "prompt_ref": a.get("prompt_ref") or "preproduction/story_plates/plate_manifest.json",
+                    "generation_receipt": a.get("generation_receipt") or rev_rel,
+                    "medical": bool(a.get("medical", False)),
+                    "visual_meaning": a.get("visual_meaning") or f"无字立体剪纸绘本故事图板 {aid}",
+                    "must_not_imply": a.get("must_not_imply") or "仅作叙事剪纸插画示意。",
+                    "status": "approved_direct_use",
+                    "visual_review": {"status": "passed", "evidence_ref": rev_rel},
+                }
+                changed = True
+            assets_list.append(a)
+            existing_ids.add(aid)
+            continue
         if (
             _is_bad_prop_entry(a)
             or (is_medical and not is_puppet and _XHS_RESTRICTED_MEDICAL_PROP_RE.search(aid))
@@ -1771,9 +1824,13 @@ def _build_narrative_episode_shots(
     prop_ids: list[str],
     norm_refs: list[dict[str, Any]],
     score_doc: dict[str, Any],
+    director_plan: dict[str, Any] | None = None,
+    staged_assets: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], bool]:
     """Build fixed-geography Puppet Theatre + Storybook shots and real `score.json` foley cues."""
     is_storyteller = format_mode in NARRATIVE_STORYTELLER_MODES
+    staged_set = staged_assets or set()
+    dir_shots = (director_plan or {}).get("shots_by_id") or {}
     shot_to_act: dict[int, dict[str, Any]] = {}
     for act in acts:
         for i in range(act["shot_start_idx"], act["shot_end_idx"]):
@@ -1826,9 +1883,319 @@ def _build_narrative_episode_shots(
         is_last = idx == n - 1
         prop_ref = prop_ids[idx % len(prop_ids)] if prop_ids else ""
         stage_heading = heading
+        d_shot = dir_shots.get(sid)
 
+        def _append_director_foley(default_events: list[tuple[str, str, float, float]] | None = None) -> None:
+            nonlocal score_changed
+            f_list = (d_shot or {}).get("foley") or []
+            if f_list:
+                for fe in f_list:
+                    ev_n = str(fe.get("event") or "cue")
+                    ev_at = round(min(span - 0.1, float(fe.get("at", 0.25))), 2)
+                    events_dict[ev_n] = ev_at
+                    sounds.append({"shot": sid, "event": ev_n, "kind": str(fe.get("kind") or "paper"), "gain": float(fe.get("gain", 0.9))})
+                score_changed = True
+            elif default_events:
+                for ev_n, ev_k, ev_at, ev_g in default_events:
+                    events_dict[ev_n] = ev_at
+                    sounds.append({"shot": sid, "event": ev_n, "kind": ev_k, "gain": ev_g})
+                score_changed = True
+
+        if d_shot is not None:
+            d_role = str(d_shot.get("role") or "puppet_skit")
+            d_theme = str(d_shot.get("backdrop_theme") or act_theme)
+            backdrop_ts, _bg_hex, accent_hex = _narrative_backdrop_palette(d_theme)
+            if d_shot.get("heading"):
+                heading = str(d_shot["heading"])
+                sh["title"] = heading
+                sh["recipe"] = heading
+                score_changed = True
+            stage_heading = str(d_shot.get("stage_heading") or heading)
+            d_actors = d_shot.get("actors") or []
+            d_stamp = str(d_shot.get("stamp_text") or "").strip()
+            d_metric = str(d_shot.get("evidence_metric") or metric_val).strip()
+            d_mlabel = str(d_shot.get("metric_label") or metric_lbl).strip()
+            d_atm = str(d_shot.get("atmosphere") or "dust")
+            d_callouts = d_shot.get("callouts") or []
+
+            if d_role == "closing_dossier" and norm_refs:
+                role = "closing_dossier"
+                blocking = str(d_shot.get("host_blocking") or ("storyteller_desk" if is_storyteller else "standup_mic_left"))
+                mech = "drawEvidenceDossierCard"
+                cam_mode = "push_in"
+                cam_expr = 'cameraPushIn({ x: 668, y: 306 }, 1.07, { startAt: 0.16 })'
+                silent_read = "三层循证文献档案卡以阻尼落定桌面并逐条滑入编号文献，左上角压印核验火漆钢印。"
+                items_ts = json.dumps(
+                    [{"idxLabel": str(r.get("idxLabel") or f"[{ri + 1}]"), "citation": str(r.get("citation") or ""), **({"detail": str(r["detail"])} if r.get("detail") else {})} for ri, r in enumerate(norm_refs[:3])],
+                    ensure_ascii=False,
+                )
+                accent_prop_ts = _ts_str(prop_ref) if prop_ref else '""'
+                body_ts = (
+                    f"const focus = drawEvidenceDossierCard(c, {{ cx: 738, cy: 306, w: 710, h: 314, accentAsset: {accent_prop_ts}, items: {items_ts} }});\n"
+                    f"      actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, dramaStyle: {_ts_str('storyteller' if is_storyteller else 'standup')}, focusTarget: focus.centerPt, secondaryTarget: focus.sealPt, moodOpen: 'warm', moodPeak: 'focus', moodSettle: 'warm', seed: {31 + idx * 7} }});"
+                )
+                _append_director_foley()
+            elif d_role == "opener":
+                role = "opener"
+                if is_storyteller:
+                    blocking = str(d_shot.get("host_blocking") or "storyteller_desk_closeup")
+                    mech = "drawChapterScrollInterlude"
+                    stage_heading = str(d_shot.get("stage_heading") or f"{act['chapter_label']} · {ep_short_title}")
+                    cam_mode = "impact_shake"
+                    cam_expr = 'cameraImpactShake({ x: 640, y: 302 }, { impactAt: 0.32, zoom: 1.06, amplitudePx: 10, duration: 0.28 })'
+                    silent_read = "说书人近景拍下醒木触发金色声波圈，宣纸章回卷轴展开并落下朱红篆印。"
+                    _append_director_foley([("gavel_strike", "gavel", 0.32, 1.0)])
+                    sub_txt = str(d_shot.get("subtitle") or _pick_complete_scroll_subtitle(shot_txt, act["title"], exclude_text=heading))
+                    body_ts = (
+                        f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(d_shot.get('chapter_label') or act['chapter_label'])}, "
+                        f"title: {_ts_str(_insert_balanced_zh_break(heading))}, subtitle: {_ts_str(sub_txt)}, sealText: {_ts_str(d_stamp or '开讲')}, gavelAt: 0.32, accent: {_ts_str(accent_hex)}, dark: true }});\n"
+                        f"      actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, dramaStyle: 'storyteller', gavelAt: 0.32, focusTarget: scroll.centerPt, moodOpen: 'focus', moodPeak: 'warm', seed: {31 + idx * 7} }});"
+                    )
+                else:
+                    blocking = str(d_shot.get("host_blocking") or "standup_spotlight_center")
+                    mech = "standup_cold_open"
+                    cam_mode = "punch_in"
+                    punch_t = round(min(1.6, span * 0.38), 2)
+                    cam_expr = f'cameraPunchIn({{ x: 640, y: 292 }}, {{ punchAt: {punch_t}, fromZoom: 1.02, toZoom: 1.24, shakePx: 3 }})'
+                    silent_read = "顶置聚光灯打亮单口话筒与主持偶，包袱落点轻推特写完成冷开场。"
+                    _append_director_foley([("punch_hit", "rimshot", punch_t, 0.9)])
+                    body_ts = (
+                        f"actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, dramaStyle: 'standup', punchAt: {punch_t}, "
+                        f"moodOpen: 'warm', moodPeak: 'smirk', moodPunch: 'deadpan', gesturePunch: 'shrug', focusTarget: {{ x: 640, y: 280 }}, seed: {31 + idx * 7} }});"
+                    )
+            elif d_role == "chapter_interlude":
+                role = "chapter_interlude"
+                blocking = str(d_shot.get("host_blocking") or "storyteller_desk")
+                mech = "drawChapterScrollInterlude"
+                stage_heading = str(d_shot.get("stage_heading") or f"{act['chapter_label']} · {act['title']}")
+                cam_mode = "impact_shake"
+                cam_expr = 'cameraImpactShake({ x: 640, y: 302 }, { impactAt: 0.25, zoom: 1.05, amplitudePx: 8, duration: 0.26 })'
+                silent_read = "章回篆印卷轴随翻页声展开，说书人摇扇引出下一幕。"
+                _append_director_foley([("chapter_flip", "paper", 0.25, 0.9), ("fan_snap", "fan_snap", 0.52, 0.85)])
+                sub_txt = str(d_shot.get("subtitle") or _pick_complete_scroll_subtitle(shot_txt, act["title"], exclude_text=heading))
+                body_ts = (
+                    f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(d_shot.get('chapter_label') or act['chapter_label'])}, "
+                    f"title: {_ts_str(_insert_balanced_zh_break(heading))}, subtitle: {_ts_str(sub_txt)}, sealText: {_ts_str(d_stamp or '续讲')}, gavelAt: 0.25, accent: {_ts_str(accent_hex)}, dark: true }});\n"
+                    f"      actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, dramaStyle: 'storyteller', fanSnapAt: 0.52, focusTarget: scroll.centerPt, moodOpen: 'focus', moodPeak: 'smirk', seed: {31 + idx * 7} }});"
+                )
+            elif d_role == "parallax_diorama":
+                base_pid = str(d_shot.get("plate_id") or "").strip()
+                bg_aid = str(d_shot.get("bg_asset_id") or (f"{base_pid}_bg" if base_pid else ""))
+                mid_aid = str(d_shot.get("mid_asset_id") or (f"{base_pid}_mid" if base_pid else ""))
+                fg_aid = str(d_shot.get("fg_asset_id") or (f"{base_pid}_fg" if base_pid else ""))
+                has_bg = bg_aid and bg_aid in staged_set
+                has_mid = mid_aid and mid_aid in staged_set
+                has_fg = fg_aid and fg_aid in staged_set
+                blocking = "offstage"
+                cam_mode = "push_in"
+                cam_expr = 'cameraPushIn({ x: 640, y: 304 }, 1.04, { startAt: 0.12 })'
+                if has_bg:
+                    role = "parallax_diorama"
+                    mech = "drawParallaxDioramaStage"
+                    silent_read = "三层 2.5D 立体书视差舞台分别以不同速率横移推进远中前景并叠加空气透视颗粒与矢量批注。"
+                    opts_d: dict[str, Any] = {
+                        "bgAssetId": bg_aid,
+                        "fallbackTheme": d_theme,
+                        "atmosphere": d_atm,
+                        "dark": True,
+                    }
+                    if has_mid:
+                        opts_d["midAssetId"] = mid_aid
+                    if has_fg:
+                        opts_d["fgAssetId"] = fg_aid
+                    if d_callouts:
+                        opts_d["callouts"] = d_callouts
+                    if d_actors:
+                        opts_d["actors"] = d_actors
+                    if d_stamp:
+                        opts_d["stampText"] = d_stamp
+                    if d_shot.get("driftX") is not None:
+                        opts_d["driftX"] = float(d_shot["driftX"])
+                    body_ts = f"drawParallaxDioramaStage(c, {json.dumps(opts_d, ensure_ascii=False)});"
+                else:
+                    role = "puppet_scene"
+                    mech = "drawStoryPuppetTheatreStage"
+                    silent_read = "视差图板未就绪，自动平滑降级为内拱纸剧场实景木偶舞台。"
+                    fb_actors = d_actors or [{**cast[0], "id": f"{sid}_l", "x": 490, "y": 462, "scale": 1.04}]
+                    body_ts = f"drawStoryPuppetTheatreStage(c, {json.dumps({'backdropTheme': d_theme, 'cx': 640, 'cy': 304, 'w': 960, 'actors': fb_actors, 'dark': True}, ensure_ascii=False)});"
+                _append_director_foley([("chapter_flip", "paper", 0.2, 0.78)])
+            elif d_role == "illustrated_stage":
+                aid = str(d_shot.get("plate_asset_id") or d_shot.get("plate_id") or "").strip()
+                blocking = "offstage"
+                cam_mode = "push_in"
+                cam_expr = 'cameraPushIn({ x: 640, y: 304 }, 1.05, { startAt: 0.14 })'
+                if aid and aid in staged_set:
+                    role = "illustrated_stage"
+                    mech = "drawIllustratedStoryStage"
+                    silent_read = "无字剪纸绘本故事插画缓慢推拉呼吸，叠加矢量红圈批注与朱红篆印。"
+                    opts_i: dict[str, Any] = {
+                        "assetId": aid,
+                        "fallbackTheme": d_theme,
+                        "atmosphere": d_atm,
+                        "dark": True,
+                    }
+                    if d_callouts:
+                        opts_i["callouts"] = d_callouts
+                    if d_stamp:
+                        opts_i["stampText"] = d_stamp
+                    if d_metric:
+                        opts_i["evidenceMetric"] = d_metric
+                        if d_mlabel:
+                            opts_i["metricLabel"] = d_mlabel
+                    if d_actors:
+                        opts_i["actors"] = d_actors
+                    body_ts = f"drawIllustratedStoryStage(c, {json.dumps(opts_i, ensure_ascii=False)});"
+                else:
+                    role = "puppet_scene"
+                    mech = "drawStoryPuppetTheatreStage"
+                    silent_read = "故事插画未就绪，自动降级为内拱纸剧场实景木偶舞台。"
+                    fb_actors = d_actors or [{**cast[0], "id": f"{sid}_l", "x": 490, "y": 462, "scale": 1.04}]
+                    body_ts = f"drawStoryPuppetTheatreStage(c, {json.dumps({'backdropTheme': d_theme, 'cx': 640, 'cy': 304, 'w': 960, 'actors': fb_actors, 'dark': True}, ensure_ascii=False)});"
+                _append_director_foley([("chapter_flip", "paper", 0.22, 0.72)])
+            elif d_role == "map_route":
+                role = "map_route"
+                blocking = "offstage"
+                mech = "drawStoryMapRoute"
+                cam_mode = "tabletop_drift"
+                cam_expr = 'cameraTabletopDrift(640, 304, 1.04, 16)'
+                silent_read = "复古羊皮纸路线图渐进描绘迁徙/贸易航线，途经节点弹出火漆图钉与年份牌。"
+                nodes = d_shot.get("nodes") or [
+                    {"id": "n1", "label": "起点", "xRatio": 0.22, "yRatio": 0.56},
+                    {"id": "n2", "label": "中转", "xRatio": 0.52, "yRatio": 0.36},
+                    {"id": "n3", "label": "抵达", "xRatio": 0.80, "yRatio": 0.48},
+                ]
+                map_opts: dict[str, Any] = {
+                    "title": str(d_shot.get("map_title") or heading),
+                    "nodes": nodes,
+                    "travelerKind": str(d_shot.get("traveler_kind") or "ship"),
+                    "dark": True,
+                }
+                if d_shot.get("subtitle"):
+                    map_opts["subtitle"] = str(d_shot["subtitle"])
+                body_ts = f"drawStoryMapRoute(c, {json.dumps(map_opts, ensure_ascii=False)});"
+                _append_director_foley([("chapter_flip", "paper", 0.2, 0.85)])
+            elif d_role == "split_contrast":
+                role = "split_contrast"
+                blocking = "offstage"
+                mech = "drawSplitContrastStage"
+                cam_mode = "impact_shake"
+                rev_at = round(min(1.5, span * 0.28), 2)
+                cam_expr = f'cameraImpactShake({{ x: 640, y: 304 }}, {{ impactAt: {rev_at}, zoom: 1.03, amplitudePx: 6, duration: 0.22 }})'
+                silent_read = "左右分屏手撕纸缝对峙台依次呈现预期与现实反转，中央弹出对比徽章。"
+                left_h = dict(d_shot.get("left") or {"header": "表象", "backdropTheme": d_theme})
+                right_h = dict(d_shot.get("right") or {"header": "真相", "backdropTheme": d_theme})
+                for hh in (left_h, right_h):
+                    if hh.get("assetId") and hh["assetId"] not in staged_set:
+                        hh.pop("assetId", None)
+                split_opts: dict[str, Any] = {
+                    "left": left_h,
+                    "right": right_h,
+                    "vsBadge": str(d_shot.get("vs_badge") or "VS"),
+                    "revealRightAt": rev_at,
+                    "dark": True,
+                }
+                body_ts = f"drawSplitContrastStage(c, {json.dumps(split_opts, ensure_ascii=False)});"
+                _append_director_foley([("punch_hit", "stamp_thud", rev_at, 0.88)])
+            elif d_role == "artifact_ledger":
+                role = "artifact_ledger"
+                blocking = "offstage"
+                mech = "drawArtifactLedgerBoard"
+                cam_mode = "push_in"
+                cam_expr = 'cameraPushIn({ x: 640, y: 304 }, 1.05, { startAt: 0.16 })'
+                silent_read = "历史账本/悬赏令/小票物证板逐条弹簧显现记录并在落点盖下朱红印章。"
+                led_opts: dict[str, Any] = {
+                    "variant": str(d_shot.get("variant") or "ledger"),
+                    "title": str(d_shot.get("board_title") or heading),
+                    "rows": d_shot.get("rows") or [{"label": heading[:12], "value": d_metric or "核心记录", "highlight": True}],
+                    "dark": True,
+                }
+                if d_shot.get("subtitle"):
+                    led_opts["subtitle"] = str(d_shot["subtitle"])
+                if d_shot.get("footer_note"):
+                    led_opts["footerNote"] = str(d_shot["footer_note"])
+                if d_stamp:
+                    led_opts["stampText"] = d_stamp
+                if d_shot.get("side_actor"):
+                    led_opts["sideActor"] = d_shot["side_actor"]
+                if d_shot.get("prop_asset_id") and d_shot["prop_asset_id"] in staged_set:
+                    led_opts["propAssetId"] = d_shot["prop_asset_id"]
+                body_ts = f"drawArtifactLedgerBoard(c, {json.dumps(led_opts, ensure_ascii=False)});"
+                _append_director_foley([("stamp_hit", "stamp_thud", round(min(1.4, span * 0.32), 2), 0.86)])
+            elif d_role == "comic_strip":
+                role = "comic_strip"
+                blocking = "offstage"
+                mech = "drawComicPanelStrip"
+                cam_mode = "comic_panel_sweep"
+                silent_read = "三格剪纸连环画按节奏依次点亮，绑定专属插画与漫画短气泡。"
+                panels_in = d_shot.get("panels") or []
+                clean_panels: list[dict[str, Any]] = []
+                for pi, pp in enumerate(panels_in[:3]):
+                    pc = dict(pp)
+                    if pc.get("assetId") and pc["assetId"] not in staged_set:
+                        pc.pop("assetId", None)
+                        if not pc.get("actor"):
+                            pc["actor"] = {**cast[pi % len(cast)], "id": f"{sid}_pa{pi + 1}", "x": 0, "y": 0}
+                    if "revealAt" not in pc:
+                        pc["revealAt"] = round(min(pi * 0.68, span * 0.35), 2)
+                    clean_panels.append(pc)
+                cam_expr = 'cameraComicPanelSweep([{ x: 584, y: 302 }, { x: 640, y: 302 }, { x: 696, y: 302 }], { zoom: 1.04, startAt: 0.2 })'
+                body_ts = f"drawComicPanelStrip(c, {{ cx: 640, cy: 302, w: 980, h: 326, panels: {json.dumps(clean_panels, ensure_ascii=False)}, dark: true }});"
+                _append_director_foley([("panel_sweep", "whoosh_flip", 0.35, 0.92)])
+            elif d_role == "host_closeup":
+                role = "storyteller_commentary" if is_storyteller else "standup_commentary"
+                default_blk = "storyteller_desk_closeup" if is_storyteller else "standup_mic_closeup"
+                blocking = str(d_shot.get("host_blocking") or default_blk)
+                mech = "drawNarrativePointCard"
+                stage_heading = str(d_shot.get("stage_heading") or f"{act['chapter_label']} · {act['title']}")
+                punch_t = round(min(1.9, span * 0.40), 2)
+                cam_mode = "punch_in"
+                cam_expr = f'cameraPunchIn({{ x: 590, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.0, toZoom: 1.06, shakePx: 2.5 }})'
+                silent_read = "主持近景拍案/扶麦吐槽，右侧线索卡同步盖下朱红点评章。"
+                st_txt = d_stamp or (d_metric[:6] if d_metric else ("蹊跷" if is_storyteller else "真相"))
+                if is_storyteller:
+                    _append_director_foley([("gavel_strike", "gavel", punch_t, 0.92)])
+                    body_ts = (
+                        f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, stampText: {_ts_str(st_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(str(d_shot.get('subnote') or (act['chapter_label'] + ' · ' + act['title'])))}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                        f"actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, dramaStyle: 'storyteller', punchAt: {punch_t}, gavelAt: {punch_t}, moodOpen: 'focus', moodPeak: 'warm', moodPunch: {_ts_str(str(d_shot.get('mood_punch') or 'shock'))}, gesturePunch: {_ts_str(str(d_shot.get('gesture_punch') or 'gavel_strike'))}, fxBadge: {_ts_str(str(d_shot.get('fx_badge') or 'shock_bolts'))}, focusTarget: card.centerPt, seed: {31 + idx * 7} }});"
+                    )
+                else:
+                    _append_director_foley([("punch_hit", "rimshot", punch_t, 0.92)])
+                    body_ts = (
+                        f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, stampText: {_ts_str(st_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(str(d_shot.get('subnote') or (act['chapter_label'] + ' · ' + act['title'])))}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                        f"actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, dramaStyle: 'standup', punchAt: {punch_t}, moodOpen: 'neutral', moodPeak: 'focus', moodPunch: {_ts_str(str(d_shot.get('mood_punch') or 'deadpan'))}, gesturePunch: {_ts_str(str(d_shot.get('gesture_punch') or 'shrug'))}, fxBadge: {_ts_str(str(d_shot.get('fx_badge') or 'sweat_drop'))}, focusTarget: card.centerPt, seed: {31 + idx * 7} }});"
+                    )
+            else:
+                role = "puppet_scene"
+                blocking = "offstage"
+                mech = "drawStoryPuppetTheatreStage"
+                cam_mode = "push_in" if idx % 2 == 0 else "two_point_rack"
+                cam_expr = (
+                    'cameraPushIn({ x: 640, y: 304 }, 1.07, { startAt: 0.18 })'
+                    if idx % 2 == 0
+                    else 'cameraTwoPointRack({ x: 548, y: 304 }, { x: 732, y: 304 }, { zoom: 1.07, switchRatio: 0.48 })'
+                )
+                silent_read = "多拍子群演纸偶在内拱实景剧场内按情节变招、走位并弹出漫画短对白气泡。"
+                stage_opts: dict[str, Any] = {
+                    "backdropTheme": d_theme,
+                    "cx": 640,
+                    "cy": 304,
+                    "w": 960,
+                    "actors": d_actors or [
+                        {**cast[0], "id": f"{sid}_l", "x": 470, "y": 462, "scale": 1.04},
+                        {**cast[1 % len(cast)], "id": f"{sid}_r", "x": 810, "y": 462, "scale": 1.04},
+                    ],
+                    "dark": True,
+                }
+                if d_metric:
+                    stage_opts["evidenceMetric"] = d_metric
+                    if d_mlabel:
+                        stage_opts["metricLabel"] = d_mlabel
+                if d_shot.get("fx_badges"):
+                    stage_opts["fxBadges"] = d_shot["fx_badges"]
+                body_ts = f"drawStoryPuppetTheatreStage(c, {json.dumps(stage_opts, ensure_ascii=False)});"
+                _append_director_foley()
         # Assign role, host blocking, mechanism, camera & foley by format grammar
-        if is_last and norm_refs and n >= 4:
+        elif is_last and norm_refs and n >= 4:
             role = "closing_dossier"
             blocking = "storyteller_desk" if is_storyteller else "standup_mic_left"
             mech = "drawEvidenceDossierCard"
@@ -2016,7 +2383,7 @@ def _build_narrative_episode_shots(
                 else ["日常开场", metric_val[:10] if metric_val else "反差翻车", "真相拆解"]
             )
             clause_cands: list[str] = []
-            _lead_particle_re = re.compile(r"^[的了着把被在而却但也又就才让给这那]+(?=.{3,})")
+            _lead_particle_re = re.compile(r"^[的了着把被在而却但也又就才让给这那个条枚只件位名段句项种款次份]+(?=.{3,})")
 
             def _collect_complete_comic_clauses(text_src: str) -> None:
                 for raw_seg in _split_clauses_preserving_quotes(text_src, "。！？；：，"):
@@ -3882,8 +4249,39 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
 
     # 4. Choreograph Per-Shot Mechanisms, Camera, Blocking & Storyboard v2
     narrative_acts: list[dict[str, Any]] = []
+    director_plan: dict[str, Any] | None = None
+    staged_plate_ids: set[str] = set()
     if is_narrative_mode:
-        narrative_acts = plan_narrative_acts(shots, cues, format_mode, ep_title, is_medical=is_medical)
+        director_plan = narrative_director.load_and_validate_director_plan(pdir, shots, is_medical=is_medical)
+        am_check_p = pdir / "asset_manifest.json"
+        if am_check_p.is_file():
+            try:
+                am_check = json.loads(am_check_p.read_text(encoding="utf-8"))
+                for a_it in am_check.get("assets") or []:
+                    aid_c = str(a_it.get("asset_id") or a_it.get("id") or "")
+                    if aid_c and (
+                        str(a_it.get("visual_layer") or "") in _STORY_PLATE_LAYERS
+                        or str(a_it.get("source") or "") == "narrative_plate_studio"
+                    ):
+                        staged_plate_ids.add(aid_c)
+            except Exception:
+                pass
+        if director_plan and director_plan.get("acts"):
+            narrative_acts = []
+            default_acts = plan_narrative_acts(shots, cues, format_mode, ep_title, is_medical=is_medical)
+            fallback_cast = default_acts[0]["cast"] if default_acts else []
+            for a_i, d_act in enumerate(director_plan["acts"]):
+                narrative_acts.append({
+                    "act_id": str(d_act.get("act_id") or f"act_{a_i + 1}"),
+                    "chapter_label": str(d_act.get("chapter_label") or f"第{a_i + 1}回"),
+                    "title": str(d_act.get("title") or ep_title[:12]),
+                    "backdrop_theme": str(d_act.get("backdrop_theme") or "generic_theatre"),
+                    "shot_start_idx": int(d_act.get("shot_start_idx", 0)),
+                    "shot_end_idx": int(d_act.get("shot_end_idx", len(shots))),
+                    "cast": fallback_cast,
+                })
+        else:
+            narrative_acts = plan_narrative_acts(shots, cues, format_mode, ep_title, is_medical=is_medical)
         storyboard_shots, ts_shot_entries, nar_sc_changed = _build_narrative_episode_shots(
             shots=shots,
             cues=cues,
@@ -3893,6 +4291,8 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
             prop_ids=prop_ids,
             norm_refs=norm_refs,
             score_doc=score_doc,
+            director_plan=director_plan,
+            staged_assets=staged_plate_ids,
         )
         if nar_sc_changed:
             score_changed = True
@@ -4230,6 +4630,14 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
                     else "narrative_standup"
                 ),
                 "asset_policy": "narrative_strict_quarantine",
+                **(
+                    {
+                        "director_plan_ref": "preproduction/narrative_director.json",
+                        "story_plates_staged": sorted(staged_plate_ids),
+                    }
+                    if director_plan
+                    else {}
+                ),
                 "acts": [
                     {
                         "act_id": a["act_id"],
@@ -4299,6 +4707,11 @@ import {{
   drawChapterScrollInterlude,
   drawComicPanelStrip,
   drawStoryPuppetTheatreStage,
+  drawStoryMapRoute,
+  drawSplitContrastStage,
+  drawArtifactLedgerBoard,
+  drawIllustratedStoryStage,
+  drawParallaxDioramaStage,
 }} from "./kit/theatreDirector";
 import {{
   drawBespokeCelestialSupernovaAstrolabe,

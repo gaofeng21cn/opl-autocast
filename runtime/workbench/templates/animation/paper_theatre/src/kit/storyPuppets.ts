@@ -55,7 +55,61 @@ export type StoryPuppetProp =
   | "coffee_cup"
   | "briefcase"
   | "quill_pen"
-  | "map_scroll";
+  | "map_scroll"
+  | "scroll_edict"
+  | "money_bag"
+  | "mirror_hand"
+  | "gavel_small"
+  | "letter_sealed"
+  | "lantern";
+
+export type StoryPuppetHatOverride =
+  | "none"
+  | "crown"
+  | "top_hat"
+  | "tricorn"
+  | "beret"
+  | "turban"
+  | "scholar_cap"
+  | "hood"
+  | "laurel"
+  | "bowler"
+  | "cap";
+
+export type StoryPuppetFacialHair =
+  | "none"
+  | "mustache"
+  | "goatee"
+  | "full_beard"
+  | "mutton_chops";
+
+export type StoryPuppetEyewear =
+  | "none"
+  | "round_glasses"
+  | "monocle"
+  | "sunglasses";
+
+export type StoryPuppetSpeechStyle = "speech" | "shout" | "thought" | "whisper";
+
+export type StoryPuppetSpeechBubble = {
+  text: string;
+  at?: number;
+  duration?: number;
+  style?: StoryPuppetSpeechStyle;
+  side?: "left" | "right" | "top";
+};
+
+export type StoryPuppetBeatSpec = {
+  at: number;
+  mood?: StoryPuppetMood;
+  action?: StoryPuppetAction;
+  prop?: StoryPuppetProp;
+  facing?: "left" | "right";
+  moveToX?: number;
+  moveDuration?: number;
+  speaking?: boolean;
+  speechBubble?: Omit<StoryPuppetSpeechBubble, "at">;
+};
 
 export type StoryPuppetActorSpec = {
   id: string;
@@ -76,6 +130,13 @@ export type StoryPuppetActorSpec = {
   label?: string;
   accentColor?: string;
   enterAt?: number;
+  coatColor?: string;
+  hatOverride?: StoryPuppetHatOverride;
+  facialHair?: StoryPuppetFacialHair;
+  eyewear?: StoryPuppetEyewear;
+  cape?: boolean;
+  speechBubble?: StoryPuppetSpeechBubble;
+  beats?: readonly StoryPuppetBeatSpec[];
 };
 
 export type StoryPuppetVignetteOpts = {
@@ -84,6 +145,17 @@ export type StoryPuppetVignetteOpts = {
   floorY?: number;
   layout?: "confrontation" | "discovery" | "assembly_chaos" | "teahouse_chat" | "solo_mime";
   actors: readonly StoryPuppetActorSpec[];
+};
+
+export type SolvedStoryPuppetBeatState = {
+  mood: StoryPuppetMood;
+  action: StoryPuppetAction;
+  prop: StoryPuppetProp;
+  facing: "left" | "right";
+  speaking: boolean;
+  curX: number;
+  isMoving: boolean;
+  activeSpeechBubble: (StoryPuppetSpeechBubble & { at: number; duration: number }) | null;
 };
 
 export type SolvedStoryPuppetPose = {
@@ -102,6 +174,10 @@ export type SolvedStoryPuppetPose = {
   mouthOpen01: number;
   isWalking: boolean;
   walkProgress: number;
+  resolvedMood: StoryPuppetMood;
+  resolvedAction: StoryPuppetAction;
+  resolvedProp: StoryPuppetProp;
+  resolvedFacing: "left" | "right";
 };
 
 type ArchetypePalette = {
@@ -286,6 +362,77 @@ function brassPin(g: CanvasRenderingContext2D, x: number, y: number, r = 3.1): v
 }
 
 /**
+ * Pure deterministic multi-beat state resolver for a story puppet actor.
+ * Evaluates cumulative beats in ascending `at` order with smooth cosine X interpolation
+ * and returns the currently active comic speech bubble, if any.
+ */
+export function resolveStoryPuppetBeatState(
+  t: number,
+  spec: StoryPuppetActorSpec,
+): SolvedStoryPuppetBeatState {
+  const enterAt = spec.enterAt ?? 0;
+  const rawDt = Math.max(0, t - enterAt);
+  const walkDur = Math.max(0.35, spec.walkDuration ?? 0.95);
+  const hasWalk = spec.walkFromX !== undefined && Math.abs(spec.walkFromX - spec.x) > 6;
+  const walkU = hasWalk ? smoothCos01(rawDt / walkDur) : 1;
+  let curX = hasWalk ? mix(spec.walkFromX!, spec.x, walkU) : spec.x;
+  let isMoving = hasWalk && rawDt < walkDur;
+
+  let mood: StoryPuppetMood = spec.mood;
+  let action: StoryPuppetAction = spec.action;
+  let prop: StoryPuppetProp = spec.prop ?? "none";
+  let facing: "left" | "right" = spec.facing;
+  let speaking = Boolean(spec.speaking);
+  let activeSpeechBubble: (StoryPuppetSpeechBubble & { at: number; duration: number }) | null = null;
+
+  if (spec.beats && spec.beats.length > 0) {
+    const ordered = [...spec.beats].sort((a, b) => a.at - b.at);
+    for (const beat of ordered) {
+      if (beat.at > t) break;
+      if (beat.mood !== undefined) mood = beat.mood;
+      if (beat.action !== undefined) action = beat.action;
+      if (beat.prop !== undefined) prop = beat.prop;
+      if (beat.facing !== undefined) facing = beat.facing;
+      if (beat.speaking !== undefined) speaking = beat.speaking;
+      if (beat.moveToX !== undefined) {
+        const dur = Math.max(0.25, beat.moveDuration ?? 0.65);
+        const dtB = Math.max(0, t - beat.at);
+        const uB = smoothCos01(dtB / dur);
+        curX = mix(curX, beat.moveToX, uB);
+        if (dtB < dur && Math.abs(beat.moveToX - curX) > 2) {
+          isMoving = true;
+        }
+      }
+      if (beat.speechBubble && beat.speechBubble.text.trim()) {
+        const bDur = Math.max(0.6, beat.speechBubble.duration ?? 2.6);
+        if (t >= beat.at && t <= beat.at + bDur) {
+          activeSpeechBubble = { ...beat.speechBubble, at: beat.at, duration: bDur };
+        }
+      }
+    }
+  }
+
+  if (!activeSpeechBubble && spec.speechBubble && spec.speechBubble.text.trim()) {
+    const bAt = spec.speechBubble.at ?? enterAt + 0.25;
+    const bDur = Math.max(0.6, spec.speechBubble.duration ?? 2.8);
+    if (t >= bAt && t <= bAt + bDur) {
+      activeSpeechBubble = { ...spec.speechBubble, at: bAt, duration: bDur };
+    }
+  }
+
+  return {
+    mood,
+    action,
+    prop,
+    facing,
+    speaking,
+    curX,
+    isMoving,
+    activeSpeechBubble,
+  };
+}
+
+/**
  * Pure deterministic pose solver for modular 2D papercut story NPC puppets.
  * Uses 12fps stop-motion quantization and spring-like easing so every frame is random-seek-safe.
  */
@@ -312,28 +459,32 @@ export function solveStoryPuppetPose(
       mouthOpen01: 0,
       isWalking: false,
       walkProgress: 0,
+      resolvedMood: spec.mood,
+      resolvedAction: spec.action,
+      resolvedProp: spec.prop ?? "none",
+      resolvedFacing: spec.facing,
     };
   }
 
   const rawDt = Math.max(0, t - enterAt);
   const qT = Math.floor(rawDt * 12) / 12;
+  const beatState = resolveStoryPuppetBeatState(qT + enterAt, spec);
   const seedPhase = (stableHash(spec.id) % 628) / 100;
   const walkDur = Math.max(0.35, spec.walkDuration ?? 0.95);
   const hasWalk = spec.walkFromX !== undefined && Math.abs(spec.walkFromX - spec.x) > 6;
   const walkU = hasWalk ? smoothCos01(qT / walkDur) : 1;
-  const isWalking = hasWalk && qT < walkDur;
-  const curX = hasWalk ? mix(spec.walkFromX!, spec.x, walkU) : spec.x;
+  const isWalking = beatState.isMoving;
+  const curX = beatState.curX;
 
   let lowerBodyY = 0;
   let lowerBodyRot = 0;
   let walkSwing = 0;
   if (isWalking) {
-    const damp = Math.sin(walkU * Math.PI);
-    const steps = Math.max(2, Math.min(5, Math.round(Math.abs(spec.x - (spec.walkFromX ?? spec.x)) / 42)));
-    const ph = walkU * steps * Math.PI;
-    lowerBodyY = -Math.abs(Math.sin(ph)) * 11 * damp;
+    const ph = qT * 9.6 + seedPhase;
+    const damp = hasWalk && qT < walkDur ? Math.sin(walkU * Math.PI) : 0.72;
+    lowerBodyY = -Math.abs(Math.sin(ph)) * 10 * damp;
     lowerBodyRot = Math.sin(ph) * 0.08 * damp;
-    walkSwing = Math.sin(ph) * 0.45 * damp;
+    walkSwing = Math.sin(ph) * 0.44 * damp;
   }
 
   const breath = Math.sin(qT * 2.1 + seedPhase);
@@ -345,7 +496,7 @@ export function solveStoryPuppetPose(
   let armFarUpper = -0.18 - walkSwing * 0.8;
   let armFarFore = -0.16;
 
-  switch (spec.action) {
+  switch (beatState.action) {
     case "talk":
       armNearUpper = -0.45 + Math.sin(qT * 5.2 + seedPhase) * 0.18;
       armNearFore = -0.58 + Math.cos(qT * 5.2 + seedPhase) * 0.16;
@@ -410,7 +561,7 @@ export function solveStoryPuppetPose(
       break;
   }
 
-  const facingSign = spec.facing === "right" ? 1 : -1;
+  const facingSign = beatState.facing === "right" ? 1 : -1;
   const sc = spec.scale ?? 1;
   if (spec.lookAt) {
     const dx = (spec.lookAt.x - curX) * facingSign;
@@ -418,17 +569,21 @@ export function solveStoryPuppetPose(
     const pitch = Math.atan2(dy, Math.max(60, Math.abs(dx)));
     headRot += clamp(pitch * 0.42, -0.28, 0.28);
   }
-  if (spec.pointAt && (spec.action === "point" || spec.action === "hold_prop")) {
+  if (spec.pointAt && (beatState.action === "point" || beatState.action === "hold_prop")) {
     const dx = (spec.pointAt.x - curX) * facingSign;
     const dy = spec.pointAt.y - (spec.y - 96 * sc);
     const angle = Math.atan2(dy, Math.max(40, Math.abs(dx)));
     armNearUpper = clamp(angle - 1.35, -2.25, -0.25);
   }
 
-  const speakActive = Boolean(spec.speaking) || spec.action === "talk" || spec.action === "argue";
+  const speakActive =
+    beatState.speaking ||
+    beatState.action === "talk" ||
+    beatState.action === "argue" ||
+    Boolean(beatState.activeSpeechBubble);
   const mouthOpen01 = speakActive
     ? 0.2 + 0.8 * Math.abs(Math.sin(qT * 8.6 + seedPhase))
-    : spec.mood === "shocked" || spec.mood === "panicked"
+    : beatState.mood === "shocked" || beatState.mood === "panicked"
       ? 0.85
       : 0;
 
@@ -448,6 +603,10 @@ export function solveStoryPuppetPose(
     mouthOpen01,
     isWalking,
     walkProgress: walkU,
+    resolvedMood: beatState.mood,
+    resolvedAction: beatState.action,
+    resolvedProp: beatState.prop,
+    resolvedFacing: beatState.facing,
   };
 }
 
@@ -758,7 +917,417 @@ function drawHeldProp(
       g.quadraticCurveTo(0, -9, 7, 1);
       g.stroke();
       break;
+    case "scroll_edict":
+      roundedRect(g, -13, -18, 26, 30, 3);
+      g.fillStyle = "#f4e4bd";
+      g.fill();
+      g.strokeStyle = "#b0843c";
+      g.lineWidth = 1.8;
+      g.stroke();
+      g.fillStyle = "#8a5228";
+      g.fillRect(-15, -20, 30, 5);
+      g.fillRect(-15, 9, 30, 5);
+      g.fillStyle = "#b23328";
+      g.beginPath();
+      g.arc(0, 0, 5, 0, Math.PI * 2);
+      g.fill();
+      break;
+    case "money_bag":
+      g.fillStyle = "#c99b49";
+      g.strokeStyle = "#f7ead0";
+      g.lineWidth = 1.7;
+      g.beginPath();
+      g.moveTo(-6, -13);
+      g.lineTo(-11, -20);
+      g.lineTo(11, -20);
+      g.lineTo(6, -13);
+      g.quadraticCurveTo(19, 2, 13, 14);
+      g.quadraticCurveTo(0, 20, -13, 14);
+      g.quadraticCurveTo(-19, 2, -6, -13);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      g.fillStyle = "#7a3b2a";
+      g.fillRect(-7, -14, 14, 3.5);
+      g.fillStyle = "#5c3b16";
+      g.beginPath();
+      g.arc(0, 3, 5.5, 0, Math.PI * 2);
+      g.stroke();
+      break;
+    case "mirror_hand":
+      g.fillStyle = "#8c6131";
+      g.fillRect(-2.5, 0, 5, 18);
+      g.fillStyle = "#c4dce3";
+      g.strokeStyle = "#d9b066";
+      g.lineWidth = 3.2;
+      g.beginPath();
+      g.ellipse(0, -12, 10, 14, 0, 0, Math.PI * 2);
+      g.fill();
+      g.stroke();
+      g.fillStyle = "rgba(255,255,255,0.65)";
+      g.beginPath();
+      g.moveTo(-5, -18);
+      g.lineTo(3, -18);
+      g.lineTo(-3, -6);
+      g.closePath();
+      g.fill();
+      break;
+    case "gavel_small":
+      g.fillStyle = "#754325";
+      g.fillRect(-2.5, -12, 5, 28);
+      roundedRect(g, -13, -19, 26, 11, 3);
+      g.fillStyle = "#4d2718";
+      g.fill();
+      g.strokeStyle = "#d9b066";
+      g.lineWidth = 1.6;
+      g.stroke();
+      break;
+    case "letter_sealed":
+      roundedRect(g, -16, -11, 32, 22, 3);
+      g.fillStyle = "#faf0da";
+      g.fill();
+      g.strokeStyle = "#8d7456";
+      g.lineWidth = 1.6;
+      g.stroke();
+      g.strokeStyle = "#b59a74";
+      g.lineWidth = 1.3;
+      g.beginPath();
+      g.moveTo(-15, -10);
+      g.lineTo(0, 1);
+      g.lineTo(15, -10);
+      g.stroke();
+      g.fillStyle = "#b03227";
+      g.beginPath();
+      g.arc(0, 1, 4.6, 0, Math.PI * 2);
+      g.fill();
+      break;
+    case "lantern":
+      g.strokeStyle = "#2b2520";
+      g.lineWidth = 2;
+      g.beginPath();
+      g.arc(0, -14, 7, Math.PI, 0);
+      g.stroke();
+      roundedRect(g, -9, -11, 18, 22, 4);
+      g.fillStyle = "#f2c15a";
+      g.fill();
+      g.strokeStyle = "#3a2e25";
+      g.lineWidth = 2.4;
+      g.stroke();
+      g.fillStyle = "#fff5d2";
+      g.beginPath();
+      g.arc(0, 0, 5.5, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#3a2e25";
+      g.fillRect(-11, -13, 22, 4);
+      g.fillRect(-11, 10, 22, 4);
+      break;
   }
+  g.restore();
+}
+
+function drawHatOverride(
+  g: CanvasRenderingContext2D,
+  hat: StoryPuppetHatOverride,
+  pal: ArchetypePalette,
+): boolean {
+  if (hat === "none") return true;
+  // Base side hair behind custom hat
+  g.fillStyle = pal.hair;
+  g.beginPath();
+  g.arc(-3, -10, 22, Math.PI * 0.85, Math.PI * 2.08);
+  g.fill();
+  switch (hat) {
+    case "crown":
+      g.fillStyle = "#e0b34c";
+      g.strokeStyle = "#8a5a18";
+      g.lineWidth = 1.6;
+      g.beginPath();
+      g.moveTo(-18, -16);
+      g.lineTo(-20, -34);
+      g.lineTo(-8, -24);
+      g.lineTo(0, -38);
+      g.lineTo(8, -24);
+      g.lineTo(20, -34);
+      g.lineTo(18, -16);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      g.fillStyle = "#b93327";
+      g.beginPath();
+      g.arc(0, -21, 3.2, 0, Math.PI * 2);
+      g.fill();
+      return true;
+    case "top_hat":
+      g.fillStyle = "#1f191b";
+      g.fillRect(-29, -21, 58, 6);
+      roundedRect(g, -18, -54, 36, 35, 3);
+      g.fill();
+      g.fillStyle = "#d9b066";
+      g.fillRect(-18, -27, 36, 4.5);
+      return true;
+    case "tricorn":
+      g.fillStyle = "#262328";
+      g.strokeStyle = "#d9b066";
+      g.lineWidth = 1.6;
+      g.beginPath();
+      g.moveTo(-30, -17);
+      g.lineTo(0, -38);
+      g.lineTo(30, -17);
+      g.quadraticCurveTo(0, -12, -30, -17);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      return true;
+    case "beret":
+      g.fillStyle = "#7a2c30";
+      g.beginPath();
+      g.ellipse(-3, -24, 24, 11, -0.18, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#4d1a1d";
+      g.fillRect(-2, -36, 4, 6);
+      return true;
+    case "turban":
+      g.fillStyle = "#f2e5c9";
+      g.strokeStyle = "#b59663";
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.ellipse(0, -22, 24, 14, 0, 0, Math.PI * 2);
+      g.fill();
+      g.stroke();
+      g.fillStyle = "#c0392b";
+      g.beginPath();
+      g.arc(8, -22, 4.5, 0, Math.PI * 2);
+      g.fill();
+      return true;
+    case "scholar_cap":
+      g.fillStyle = "#25303d";
+      g.fillRect(-16, -24, 32, 9);
+      g.beginPath();
+      g.moveTo(-30, -26);
+      g.lineTo(0, -35);
+      g.lineTo(30, -26);
+      g.lineTo(0, -18);
+      g.closePath();
+      g.fill();
+      g.strokeStyle = "#d9b066";
+      g.lineWidth = 2;
+      g.beginPath();
+      g.moveTo(22, -25);
+      g.lineTo(24, -8);
+      g.stroke();
+      return true;
+    case "hood":
+      g.fillStyle = "#2d323b";
+      g.strokeStyle = "#6c7682";
+      g.lineWidth = 1.6;
+      g.beginPath();
+      g.arc(-2, -4, 26, Math.PI * 0.65, Math.PI * 2.02);
+      g.lineTo(14, -22);
+      g.quadraticCurveTo(-8, -32, -27, -2);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      return true;
+    case "laurel":
+      g.strokeStyle = "#4d8252";
+      g.lineWidth = 4;
+      g.beginPath();
+      g.arc(0, -8, 22, Math.PI * 1.15, Math.PI * 1.85);
+      g.stroke();
+      return true;
+    case "bowler":
+      g.fillStyle = "#2e2724";
+      g.fillRect(-26, -20, 52, 5.5);
+      g.beginPath();
+      g.arc(0, -20, 17, Math.PI, 0);
+      g.closePath();
+      g.fill();
+      return true;
+    case "cap":
+      g.fillStyle = "#3f586e";
+      roundedRect(g, -22, -27, 44, 12, 5);
+      g.fill();
+      g.fillRect(6, -19, 20, 4.5);
+      return true;
+  }
+}
+
+function drawFacialHairOverlay(g: CanvasRenderingContext2D, style: StoryPuppetFacialHair, color: string): void {
+  if (style === "none") return;
+  g.save();
+  g.fillStyle = color;
+  switch (style) {
+    case "mustache":
+      g.beginPath();
+      g.ellipse(4, 6.5, 6.5, 2.8, -0.18, 0, Math.PI * 2);
+      g.ellipse(13, 6.5, 6.5, 2.8, 0.18, 0, Math.PI * 2);
+      g.fill();
+      break;
+    case "goatee":
+      g.beginPath();
+      g.moveTo(4, 14);
+      g.lineTo(13, 14);
+      g.lineTo(9, 24);
+      g.closePath();
+      g.fill();
+      break;
+    case "full_beard":
+      g.beginPath();
+      g.arc(6, 12, 13, 0, Math.PI);
+      g.closePath();
+      g.fill();
+      break;
+    case "mutton_chops":
+      g.beginPath();
+      g.ellipse(-6, 8, 6.5, 9, -0.2, 0, Math.PI * 2);
+      g.fill();
+      break;
+  }
+  g.restore();
+}
+
+function drawEyewearOverlay(g: CanvasRenderingContext2D, style: StoryPuppetEyewear): void {
+  if (style === "none") return;
+  g.save();
+  if (style === "round_glasses") {
+    g.strokeStyle = "#c99742";
+    g.lineWidth = 2;
+    g.beginPath();
+    g.arc(7, -2, 6.5, 0, Math.PI * 2);
+    g.stroke();
+    g.beginPath();
+    g.moveTo(-4, -2);
+    g.lineTo(0.5, -2);
+    g.stroke();
+  } else if (style === "monocle") {
+    g.strokeStyle = "#e2bc6b";
+    g.lineWidth = 2.2;
+    g.beginPath();
+    g.arc(7, -2, 6.6, 0, Math.PI * 2);
+    g.stroke();
+    g.lineWidth = 1.2;
+    g.beginPath();
+    g.moveTo(13.5, -1);
+    g.quadraticCurveTo(18, 9, 13, 19);
+    g.stroke();
+  } else if (style === "sunglasses") {
+    g.fillStyle = "#1d2228";
+    g.strokeStyle = "#d9b066";
+    g.lineWidth = 1.5;
+    roundedRect(g, 0, -7, 15, 9.5, 3);
+    g.fill();
+    g.stroke();
+    g.beginPath();
+    g.moveTo(-6, -3);
+    g.lineTo(0, -3);
+    g.stroke();
+  }
+  g.restore();
+}
+
+function drawPuppetSpeechBubble(
+  c: ShotContext,
+  headPt: Point,
+  bubble: StoryPuppetSpeechBubble & { at: number; duration: number },
+  accent: string,
+): void {
+  if (c.clean) return;
+  const txt = bubble.text.trim().slice(0, 12);
+  if (!txt) return;
+  const dt = c.t - bubble.at;
+  const rem = bubble.at + bubble.duration - c.t;
+  if (dt < 0 || rem < 0) return;
+
+  const popU = clamp(dt / 0.22, 0, 1);
+  const fadeOut = rem < 0.18 ? clamp(rem / 0.18, 0, 1) : 1;
+  const sc = popU < 1 ? 0.65 + 0.35 * (1 - Math.pow(1 - popU, 3)) : 1;
+  const style = bubble.style ?? "speech";
+  const side = bubble.side ?? (headPt.x < 640 ? "right" : "left");
+
+  const g = c.stage.g;
+  const fontSize = txt.length <= 5 ? 18 : txt.length <= 8 ? 16 : 14;
+  const estW = txt.length * (fontSize * 1.05) + 34;
+  const bw = clamp(estW, 88, 224);
+  const bh = 44;
+
+  const rawX =
+    side === "top"
+      ? headPt.x
+      : side === "right"
+        ? headPt.x + bw * 0.48 + 18
+        : headPt.x - bw * 0.48 - 18;
+  const rawY = side === "top" ? headPt.y - 68 : headPt.y - 54;
+  const bx = clamp(rawX, 116 + bw * 0.5, 1164 - bw * 0.5);
+  const by = clamp(rawY, 112, 266);
+
+  g.save();
+  g.globalAlpha = fadeOut;
+  g.translate(bx, by);
+  g.scale(sc, sc);
+  g.shadowColor = "rgba(18, 12, 8, 0.28)";
+  g.shadowBlur = 10;
+  g.shadowOffsetY = 4;
+
+  if (style === "shout") {
+    const spikes = 12;
+    g.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const ang = (i / (spikes * 2)) * Math.PI * 2;
+      const rx = (i % 2 === 0 ? bw * 0.56 : bw * 0.46);
+      const ry = (i % 2 === 0 ? bh * 0.72 : bh * 0.52);
+      const px = Math.cos(ang) * rx;
+      const py = Math.sin(ang) * ry;
+      if (i === 0) g.moveTo(px, py);
+      else g.lineTo(px, py);
+    }
+    g.closePath();
+    g.fillStyle = "#fff3d6";
+    g.fill();
+    g.strokeStyle = "#b53126";
+    g.lineWidth = 2.8;
+    g.stroke();
+  } else if (style === "thought") {
+    roundedRect(g, -bw * 0.5, -bh * 0.5, bw, bh, 22);
+    g.fillStyle = "#f9f5eb";
+    g.fill();
+    g.strokeStyle = "#486073";
+    g.lineWidth = 2.2;
+    g.stroke();
+    // Trailing thought dots
+    const dotDir = side === "left" ? 1 : -1;
+    g.fillStyle = "#f9f5eb";
+    g.beginPath();
+    g.arc(dotDir * (bw * 0.25), bh * 0.5 + 8, 5, 0, Math.PI * 2);
+    g.arc(dotDir * (bw * 0.31), bh * 0.5 + 18, 3.2, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+  } else {
+    roundedRect(g, -bw * 0.5, -bh * 0.5, bw, bh, 12);
+    g.fillStyle = style === "whisper" ? "#f4efe4" : "#fff8e8";
+    g.fill();
+    g.strokeStyle = style === "whisper" ? "#7a6f61" : accent;
+    g.lineWidth = style === "whisper" ? 1.8 : 2.4;
+    if (style === "whisper") {
+      g.setLineDash([5, 4]);
+    }
+    g.stroke();
+    g.setLineDash([]);
+    // Tail pointing down toward puppet head
+    const tx = clamp((headPt.x - bx) * 0.55, -bw * 0.28, bw * 0.28);
+    g.beginPath();
+    g.moveTo(tx - 8, bh * 0.5 - 2);
+    g.lineTo(tx, bh * 0.5 + 11);
+    g.lineTo(tx + 9, bh * 0.5 - 2);
+    g.closePath();
+    g.fillStyle = style === "whisper" ? "#f4efe4" : "#fff8e8";
+    g.fill();
+    g.stroke();
+  }
+
+  g.shadowColor = "transparent";
+  c.stage.text(txt, bx, by + 1, fontSize, style === "shout" ? "#91231b" : "#2a1f16", {
+    weight: style === "shout" ? 860 : 780,
+  });
   g.restore();
 }
 
@@ -1092,11 +1661,12 @@ export function drawStoryPuppet(
   spec: StoryPuppetActorSpec,
 ): { headPt: Point; handPt: Point; footPt: Point } {
   const span = Math.max(2.0, c.beat.end - c.beat.start);
+  const beatState = resolveStoryPuppetBeatState(c.t, spec);
   const pose = solveStoryPuppetPose(c.t, spec, span);
   const sc = spec.scale ?? 1;
   const footPt: Point = { x: pose.curX, y: pose.footY };
   const headPt: Point = { x: pose.curX, y: pose.footY - 122 * sc };
-  const signX = spec.facing === "right" ? 1 : -1;
+  const signX = pose.resolvedFacing === "right" ? 1 : -1;
   const handPt: Point = { x: pose.curX + signX * 36 * sc, y: pose.footY - 82 * sc };
 
   if (!pose.visible) {
@@ -1112,11 +1682,13 @@ export function drawStoryPuppet(
     (spec.archetype === "office_worker" && spec.variant === "b") ||
     (spec.archetype === "traveler_explorer" && spec.variant === "b");
   const isFemalePatient = spec.archetype === "citizen_patient" && spec.variant === "b";
-  const coatFill = isFemalePatient
-    ? "#9d6b66"
-    : spec.archetype === "aristocrat_dandy" && spec.variant === "b"
-      ? "#38577a"
-      : pal.coat;
+  const coatFill =
+    spec.coatColor ??
+    (isFemalePatient
+      ? "#9d6b66"
+      : spec.archetype === "aristocrat_dandy" && spec.variant === "b"
+        ? "#38577a"
+        : pal.coat);
   const accent = spec.accentColor ?? pal.badgeColor;
   const g = c.stage.g;
   const prevTrack = c.stage.tracking;
@@ -1182,6 +1754,25 @@ export function drawStoryPuppet(
     g.save();
     g.translate(0, -44 + pose.torsoBobY);
     g.rotate(pose.torsoRot);
+
+    // Optional flowing papercut cape behind torso
+    if (spec.cape) {
+      g.save();
+      const sway = Math.sin(c.t * 2.8 + stableHash(spec.id)) * 4;
+      g.beginPath();
+      g.moveTo(-18, -55);
+      g.lineTo(14, -55);
+      g.lineTo(-36 + sway, 18);
+      g.lineTo(-42 + sway * 0.6, 6);
+      g.closePath();
+      g.fillStyle = accent;
+      g.globalAlpha *= 0.92;
+      g.fill();
+      g.strokeStyle = pal.cardBorder;
+      g.lineWidth = 2;
+      g.stroke();
+      g.restore();
+    }
 
     // Far arm behind torso
     g.save();
@@ -1287,8 +1878,18 @@ export function drawStoryPuppet(
     g.strokeStyle = pal.cardBorder;
     g.lineWidth = 2.6;
     g.stroke();
-    drawPuppetHeadAccessories(g, spec, pal);
-    drawStoryPuppetFace(g, spec.mood, pose.mouthOpen01);
+    const hatApplied =
+      spec.hatOverride !== undefined ? drawHatOverride(g, spec.hatOverride, pal) : false;
+    if (!hatApplied) {
+      drawPuppetHeadAccessories(g, spec, pal);
+    }
+    if (spec.facialHair && spec.facialHair !== "none") {
+      drawFacialHairOverlay(g, spec.facialHair, pal.hair);
+    }
+    drawStoryPuppetFace(g, pose.resolvedMood, pose.mouthOpen01);
+    if (spec.eyewear && spec.eyewear !== "none") {
+      drawEyewearOverlay(g, spec.eyewear);
+    }
     g.restore();
 
     // Near arm (in front of torso) + held prop
@@ -1315,19 +1916,24 @@ export function drawStoryPuppet(
     g.beginPath();
     g.arc(0, 25, 6.8, 0, Math.PI * 2);
     g.fill();
-    if (spec.prop && spec.prop !== "none") {
+    if (pose.resolvedProp && pose.resolvedProp !== "none") {
       g.save();
-      if (spec.prop === "clipboard") {
+      if (pose.resolvedProp === "clipboard") {
         g.scale(1.25, 1.25);
         g.rotate(0.18);
       }
-      drawHeldProp(g, spec.prop, accent);
+      drawHeldProp(g, pose.resolvedProp, accent);
       g.restore();
     }
     g.restore();
 
     g.restore(); // end torso
     g.restore(); // end actor
+
+    // Optional comic speech bubble (suppressed in `?clean=1` verification renders)
+    if (beatState.activeSpeechBubble && !c.clean) {
+      drawPuppetSpeechBubble(c, headPt, beatState.activeSpeechBubble, accent);
+    }
 
     // Optional clean role badge below feet (suppressed in `?clean=1` verification renders)
     if (spec.label && !c.clean) {
@@ -1374,12 +1980,15 @@ export function actStoryPuppetVignette(
   let centerPt: Point = { x: cx, y: floorY - 120 };
 
   opts.actors.forEach((rawSpec, idx) => {
-    const defaultX =
+    const rawDefaultX =
       count === 1
         ? cx
         : count === 2
           ? cx + (idx === 0 ? -155 : 155)
-          : cx + (idx - 1) * 205;
+          : count === 3
+            ? cx + (idx - 1) * 205
+            : cx + (idx - 1.5) * 190;
+    const defaultX = clamp(rawDefaultX, cx - 340, cx + 340);
     const spec: StoryPuppetActorSpec = {
       ...rawSpec,
       x: rawSpec.x || defaultX,

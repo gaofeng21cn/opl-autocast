@@ -897,6 +897,175 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             "自己锁死在旧规矩里",
         )
 
+    def test_phase_abc_director_plan_plate_studio_and_quarantine_preservation(self) -> None:
+        if importlib.util.find_spec("PIL") is None or importlib.util.find_spec("numpy") is None or importlib.util.find_spec("scipy") is None:
+            self.skipTest("PIL/numpy/scipy unavailable in this python")
+        import numpy as np
+        from PIL import Image, ImageDraw
+        import narrative_director
+        import narrative_plate_studio
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            lines = [
+                "开场醒木一拍，今晚讲一场十六世纪的工艺间谍战。",
+                "月夜暗船悄悄离开玻璃岛，身后追兵逼近。",
+                "一边是严刑峻法，一边是重金收买。",
+                "密令写明拒不归国者全家受累。",
+                "路线从水城翻越山口一路直奔都城。",
+                "三格连环画看清这场密逃如何反转。",
+                "镜厅落成后欧洲贵族争相疯抢。",
+                "说书人拍案点破垄断终被打破。",
+            ]
+            ep_dir = _seed_narrative_episode(
+                base,
+                format_mode="solo_storyteller",
+                series_id="demo_espionage_chronicles",
+                title="玻璃工匠密逃奇案",
+                lines=lines,
+            )
+
+            # Seed director plan exercising all Phase A/B/C roles
+            director = {
+                "schema": "opl.narrative_director.v1",
+                "cast": {
+                    "master": {"archetype": "craftsman_artisan", "label": "工匠", "hatOverride": "beret", "coatColor": "#7a4d2f"},
+                    "agent": {"archetype": "customs_clerk", "label": "密探", "hatOverride": "hood", "cape": True},
+                },
+                "visual_plates": [
+                    {"plate_id": "pl_hero", "kind": "story_plate", "prompt_en": "venetian glass furnace diorama"},
+                    {"plate_id": "pl_trip", "kind": "comic_triptych", "prompt_en": "three panel escape story"},
+                    {"plate_id": "pl_dio", "kind": "parallax_diorama", "prompt_en": "moonlit lagoon escape boat diorama"},
+                ],
+                "shots": [
+                    {"shot_id": "S01", "role": "opener", "heading": "十六世纪工艺谍战", "stamp_text": "开讲"},
+                    {
+                        "shot_id": "S02",
+                        "role": "parallax_diorama",
+                        "plate_id": "pl_dio",
+                        "atmosphere": "mist",
+                        "stamp_text": "夜逃",
+                        "callouts": [{"xRatio": 0.48, "yRatio": 0.52, "label": "暗夜渡船"}],
+                    },
+                    {
+                        "shot_id": "S03",
+                        "role": "split_contrast",
+                        "vs_badge": "对峙",
+                        "left": {"header": "岛内禁令", "caption": "终生不得离岛", "badge": "死罪", "actor": {"cast_id": "agent"}},
+                        "right": {"header": "王室挖角", "caption": "免税赏金", "badge": "重金", "actor": {"cast_id": "master"}},
+                    },
+                    {
+                        "shot_id": "S04",
+                        "role": "artifact_ledger",
+                        "variant": "bounty",
+                        "board_title": "委员会密令",
+                        "rows": [{"label": "私自离境", "value": "追捕归案", "highlight": True, "strike": True}],
+                        "stamp_text": "绝密",
+                    },
+                    {
+                        "shot_id": "S05",
+                        "role": "map_route",
+                        "map_title": "密逃路线",
+                        "nodes": [
+                            {"id": "n1", "label": "玻璃岛", "xRatio": 0.2, "yRatio": 0.62, "year": "1665"},
+                            {"id": "n2", "label": "巴黎", "xRatio": 0.8, "yRatio": 0.42, "year": "1666"},
+                        ],
+                    },
+                    {
+                        "shot_id": "S06",
+                        "role": "comic_strip",
+                        "panels": [
+                            {"id": "p1", "assetId": "pl_trip_p1", "title": "个暗夜登船", "speechBubble": "快走！"},
+                            {"id": "p2", "assetId": "pl_trip_p2", "title": "大雾藏身"},
+                            {"id": "p3", "assetId": "pl_trip_p3", "title": "抵达新都"},
+                        ],
+                    },
+                    {
+                        "shot_id": "S07",
+                        "role": "illustrated_stage",
+                        "plate_asset_id": "pl_hero",
+                        "stamp_text": "名场面",
+                        "callouts": [{"xRatio": 0.5, "yRatio": 0.45, "label": "水银镜面"}],
+                    },
+                    {
+                        "shot_id": "S08",
+                        "role": "puppet_skit",
+                        "backdrop_theme": "european_palace_court",
+                        "actors": [
+                            {
+                                "cast_id": "master",
+                                "beats": [
+                                    {"at": 0.0, "mood": "neutral", "action": "talk", "speechBubble": {"text": "成了！", "style": "shout"}},
+                                    {"at": 2.0, "mood": "happy", "action": "hold_prop", "prop": "mirror_hand"},
+                                ],
+                            },
+                            {"cast_id": "agent", "mood": "panicked", "action": "recoil"},
+                        ],
+                    },
+                ],
+            }
+            (ep_dir / "preproduction/narrative_director.json").write_text(json.dumps(director, ensure_ascii=False), encoding="utf-8")
+
+            # Verify brief + raw plate processing + native_layer_pair parallax + QA rejecting flat black image
+            narrative_plate_studio.cmd_brief(ep_dir)
+            raw_dir = ep_dir / "preproduction/story_plates/raw"
+            # Story plate (textured)
+            rng = np.random.default_rng(42)
+            hero = Image.fromarray(rng.integers(30, 220, (480, 640, 3), dtype=np.uint8), mode="RGB")
+            hero.save(raw_dir / "pl_hero.png")
+            # Triptych with crisp gutters (1260x420 -> each sliced panel > 380x390)
+            trip = Image.new("RGB", (1260, 420), (255, 255, 255))
+            d_t = ImageDraw.Draw(trip)
+            for pi, col in enumerate(((60, 120, 160), (180, 90, 60), (80, 150, 95))):
+                x0 = pi * 420 + 8
+                d_t.rectangle([x0, 8, x0 + 404, 412], fill=col)
+                d_t.ellipse([x0 + 100, 90, x0 + 300, 310], fill=(240, 220, 170))
+            trip.save(raw_dir / "pl_trip.png")
+            # Parallax diorama + clean background pair
+            dio = Image.fromarray(rng.integers(25, 200, (480, 640, 3), dtype=np.uint8), mode="RGB")
+            d_d = ImageDraw.Draw(dio)
+            d_d.ellipse([200, 180, 440, 430], fill=(220, 120, 60))
+            dio.save(raw_dir / "pl_dio.png")
+            dio_bg = Image.fromarray(rng.integers(20, 130, (480, 640, 3), dtype=np.uint8), mode="RGB")
+            dio_bg.save(raw_dir / "pl_dio_bg_clean.png")
+
+            qa_rep = narrative_plate_studio.cmd_qa_and_stage(ep_dir)
+            self.assertGreaterEqual(qa_rep["staged_count"], 5, qa_rep)
+            # Flat black image rejected by QA
+            bad_p = base / "flat_black.png"
+            Image.new("RGB", (640, 480), (0, 0, 0)).save(bad_p)
+            self.assertFalse(narrative_plate_studio._qa_check_plate_image(bad_p, is_rgba_cutout=False)["ok"])
+
+            # Verify comic orphan classifier stripped
+            ddoc = narrative_director.load_and_validate_director_plan(ep_dir, json.loads((ep_dir / "score.json").read_text(encoding="utf-8"))["shots"], is_medical=False)
+            self.assertEqual(ddoc["shots_by_id"]["S06"]["panels"][0]["title"], "暗夜登船")
+
+            # Rebuild must preserve story_plate assets despite narrative_strict_quarantine & pass all gates
+            with patch.object(autocast_v2_rebuilder, "get_opl_assets_catalog", return_value=[]):
+                res = autocast_v2_rebuilder.rebuild_episode_v2(ep_dir, compile_bundle=True)
+            self.assertTrue(res["ok"])
+            ts_src = (ep_dir / "src/episodeshots.ts").read_text(encoding="utf-8")
+            for sym in (
+                "drawParallaxDioramaStage",
+                "drawSplitContrastStage",
+                "drawArtifactLedgerBoard",
+                "drawStoryMapRoute",
+                "drawComicPanelStrip",
+                "drawIllustratedStoryStage",
+                "drawStoryPuppetTheatreStage",
+            ):
+                self.assertIn(sym, ts_src, f"missing {sym} in generated TS")
+            am_after = json.loads((ep_dir / "asset_manifest.json").read_text(encoding="utf-8"))
+            ids_after = {a["asset_id"] for a in am_after["assets"]}
+            self.assertIn("pl_hero", ids_after)
+            self.assertIn("pl_dio_bg", ids_after)
+            self.assertIn("pl_trip_p1", ids_after)
+
+            sb_v = validate_paper_theatre_storyboard.validate(ep_dir / "preproduction/storyboard.json")
+            self.assertEqual(sb_v.get("status"), "passed", sb_v)
+            ap_v = anti_ppt_gate.audit_project_anti_ppt(ep_dir)
+            self.assertTrue(ap_v["ok"], ap_v)
+
 
 if __name__ == "__main__":
     unittest.main()

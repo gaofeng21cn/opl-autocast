@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opl.local/contracts/narrative_director.v1.schema.json",
+  "title": "Narrative Puppet & Storybook Director Plan v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schema", "shots"],
+  "properties": {
+    "schema": {
+      "const": "opl.narrative_director.v1"
+    },
+    "style_bible": {
+      "type": "string",
+      "description": "Episode-level visual bible applied across all text-free illustrated story plates."
+    },
+    "cast": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "archetype": { "type": "string" },
+          "variant": { "type": "string", "enum": ["a", "b"] },
+          "label": { "type": "string" },
+          "coatColor": { "type": "string" },
+          "accentColor": { "type": "string" },
+          "hatOverride": { "type": "string" },
+          "facialHair": { "type": "string" },
+          "eyewear": { "type": "string" },
+          "cape": { "type": "boolean" },
+          "prop": { "type": "string" }
+        }
+      }
+    },
+    "acts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "act_id": { "type": "string" },
+          "chapter_label": { "type": "string" },
+          "title": { "type": "string" },
+          "backdrop_theme": { "type": "string" },
+          "shot_start_idx": { "type": "integer", "minimum": 0 },
+          "shot_end_idx": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "visual_plates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["plate_id", "kind"],
+        "properties": {
+          "plate_id": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": ["story_plate", "comic_triptych", "comic_panel_set", "parallax_diorama"]
+          },
+          "aspect_ratio": { "type": "string" },
+          "prompt_en": { "type": "string" },
+          "bg_clean_prompt_en": { "type": "string" },
+          "panel_prompts_en": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "reference_plate_id": { "type": "string" }
+        }
+      }
+    },
+    "shots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["shot_id", "role"],
+        "properties": {
+          "shot_id": { "type": "string" },
+          "role": {
+            "type": "string",
+            "enum": [
+              "opener",
+              "chapter_interlude",
+              "puppet_skit",
+              "comic_strip",
+              "illustrated_stage",
+              "parallax_diorama",
+              "map_route",
+              "split_contrast",
+              "artifact_ledger",
+              "host_closeup",
+              "closing_dossier"
+            ]
+          },
+          "heading": { "type": "string" },
+          "stage_heading": { "type": "string" },
+          "backdrop_theme": { "type": "string" },
+          "host_blocking": { "type": "string" },
+          "stamp_text": { "type": "string" },
+          "evidence_metric": { "type": "string" },
+          "metric_label": { "type": "string" },
+          "atmosphere": { "type": "string", "enum": ["dust", "snow", "mist", "sparks", "none"] },
+          "foley": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "event": { "type": "string" },
+                "kind": { "type": "string" },
+                "at": { "type": "number" },
+                "gain": { "type": "number" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
