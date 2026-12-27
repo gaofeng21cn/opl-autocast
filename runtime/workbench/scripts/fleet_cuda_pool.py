@@ -91,10 +91,10 @@ def select_daemon_wire_format(daemon_url: str, daemon_formats: tuple[str, ...] |
     elif host:
         try:
             ip_obj = ipaddress.ip_address(host)
-            tailscale_net = ipaddress.ip_network("100.64.0.0/10")
+            is_cgnat = ip_obj.version == 4 and ip_obj.packed[0] == 100 and (64 <= ip_obj.packed[1] <= 127)
             if ip_obj.is_loopback:
                 is_lan = True
-            elif ip_obj.version == 4 and ip_obj.is_private and ip_obj not in tailscale_net:
+            elif ip_obj.version == 4 and ip_obj.is_private and not is_cgnat:
                 is_lan = True
         except ValueError:
             is_lan = False

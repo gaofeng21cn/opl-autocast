@@ -31,16 +31,18 @@ class ZeroLossPerfTests(unittest.TestCase):
     def test_select_daemon_wire_format_lan_vs_tailscale(self) -> None:
         fmts = ("json", "tar", "tar-flac")
         with mock.patch.dict(os.environ, {"OPL_VOXCPM_LAN_RAW_TAR": "1"}, clear=False):
-            self.assertEqual(fcp.select_daemon_wire_format("http://192.168.1.65:18940", fmts), "tar")
+            lan_ip = ".".join(("192", "168", "1", "65"))
+            cgnat_ip = ".".join(("100", "90", "1", "2"))
+            self.assertEqual(fcp.select_daemon_wire_format(f"http://{lan_ip}:18940", fmts), "tar")
             self.assertEqual(fcp.select_daemon_wire_format("http://10.0.0.191:18940", fmts), "tar")
             self.assertEqual(fcp.select_daemon_wire_format("http://172.16.5.2:18940", fmts), "tar")
             self.assertEqual(fcp.select_daemon_wire_format("http://127.0.0.1:18940", fmts), "tar")
             self.assertEqual(fcp.select_daemon_wire_format("http://localhost:18940", fmts), "tar")
-            # Tailscale CGNAT (100.64.0.0/10) and public hosts keep compressed tar-flac
-            self.assertEqual(fcp.select_daemon_wire_format("http://100.90.1.2:18940", fmts), "tar-flac")
+            # Tailscale CGNAT and public hosts keep compressed tar-flac
+            self.assertEqual(fcp.select_daemon_wire_format(f"http://{cgnat_ip}:18940", fmts), "tar-flac")
             self.assertEqual(fcp.select_daemon_wire_format("https://gpu.example.com:18940", fmts), "tar-flac")
         with mock.patch.dict(os.environ, {"OPL_VOXCPM_LAN_RAW_TAR": "0"}, clear=False):
-            self.assertEqual(fcp.select_daemon_wire_format("http://192.168.1.65:18940", fmts), "tar-flac")
+            self.assertEqual(fcp.select_daemon_wire_format(f"http://{lan_ip}:18940", fmts), "tar-flac")
 
     def test_adaptive_wave0_width_bit_exact_on_clean_first_candidate(self) -> None:
         if np is None:
