@@ -375,6 +375,112 @@ def score_f0_guard(
     return round(penalty, 3), reasons
 
 
+def needs_rescue_from_guard(
+    stats: dict[str, Any],
+    anchor_med: float | None,
+    limits: dict[str, float | int],
+    *,
+    prev_stats: dict[str, Any] | None = None,
+    anchor_stats: dict[str, Any] | None = None,
+    target_cps: float | None = None,
+    strict_repair: bool = False,
+) -> tuple[bool, list[str]]:
+    """Decouple fine-grained candidate ranking (`score_f0_guard`) from hard Rescue triggers.
+
+    Hard Rescue triggers align safely inside `render_narration.py`'s `audit_episode_voice_consistency_v30`
+    episode caps so expressive clean beats are not re-synthesized 3-5x while real audio/pitch/timbre
+    faults still trigger targeted Rescue (and `strict_repair` / `OPL_BREEZE_STRICT_RESCUE=1` stays strict).
+    """
+    if strict_repair or os.environ.get("OPL_BREEZE_STRICT_RESCUE", "").strip() == "1":
+        pen, reasons = score_f0_guard(
+            stats,
+            anchor_med,
+            limits,
+            prev_stats=prev_stats,
+            anchor_stats=anchor_stats,
+            target_cps=target_cps,
+        )
+        return (pen > 0.0, reasons)
+    if int(limits.get("max_retries", 0)) <= 0:
+        return False, []
+
+    hard_reasons: list[str] = []
+    # 1. Hard audio faults (always active)
+    if stats.get("peak_abs") is not None and float(stats["peak_abs"]) >= 0.999:
+        hard_reasons.append(f"clipping_peak={float(stats['peak_abs']):.4f}")
+    if stats.get("active_rms_db") is not None and float(stats["active_rms_db"]) < -38.0:
+        hard_reasons.append(f"near_silent_rms={float(stats['active_rms_db']):.1f}dB")
+    if stats.get("p80_pause_db") is not None and float(stats["p80_pause_db"]) > -40.0:
+        hard_reasons.append(f"pause_hiss_p80={float(stats['p80_pause_db']):.1f}dB>-40.0dB")
+
+    # 2. F0 & consistency guards (only when voiced F0 is measured)
+    f0_med = stats.get("f0_med")
+    f0_p98 = stats.get("f0_p98")
+    if f0_med is not None:
+        med = float(f0_med)
+        if med > float(limits["max_median_hz"]):
+            hard_reasons.append(f"f0_med={med:.1f}>{float(limits['max_median_hz']):.1f}Hz")
+        if med < float(limits["min_median_hz"]):
+            hard_reasons.append(f"f0_med={med:.1f}<{float(limits['min_median_hz']):.1f}Hz")
+
+        anchor_intra = float((anchor_stats or {}).get("intra_f0_span_st") or 0.0)
+        anchor_intra_cap = min(7.8, anchor_intra + 0.35) if anchor_intra > 0 else 0.0
+        ep_intra_cap = max(4.35, float(limits["max_intra_span_semitones"]) + 0.35, anchor_intra_cap)
+        hard_intra_lim = max(4.5, ep_intra_cap - 0.15)
+        intra = float(stats.get("intra_f0_span_st") or 0.0)
+        if intra > hard_intra_lim:
+            hard_reasons.append(f"intra_span={intra:.2f}st>{hard_intra_lim:.2f}st")
+
+        hard_jump_lim = max(3.2, float(limits["max_jump_semitones"]) + 1.0)
+        if anchor_med and anchor_med > 0 and med > 0:
+            jump = abs(12.0 * math.log2(med / float(anchor_med)))
+            if jump > hard_jump_lim:
+                hard_reasons.append(f"beat_jump={jump:.2f}st>{hard_jump_lim:.2f}st")
+
+        # Never trigger Rescue on falling-tail -> rising-onset `seam_jump`
+        ep_adj_cap = max(3.95, float(limits["max_adj_jump_semitones"]) + 1.85)
+        hard_adj_lim = max(3.2, ep_adj_cap - 0.55)
+        if prev_stats and prev_stats.get("f0_med") and med > 0:
+            adj = abs(12.0 * math.log2(med / float(prev_stats["f0_med"])))
+            if adj > hard_adj_lim:
+                hard_reasons.append(f"adj_jump={adj:.2f}st>{hard_adj_lim:.2f}st")
+
+        anchor_ref = float(anchor_med) if (anchor_med and anchor_med > 0) else 185.0
+        if anchor_ref < 175.0:
+            pct_gt300 = float(stats.get("pct_gt300") or 0.0)
+            if pct_gt300 > 12.0:
+                hard_reasons.append(f"pct_gt300={pct_gt300:.1f}%>12.0%")
+        else:
+            hard_p98_lim = max(420.0, float(limits["max_p98_hz"]) * 1.25)
+            if f0_p98 is not None and float(f0_p98) > hard_p98_lim:
+                hard_reasons.append(f"f0_p98={float(f0_p98):.1f}>{hard_p98_lim:.1f}Hz")
+
+    cur_tilt = stats.get("spectral_tilt_db")
+    cur_tvec = stats.get("timbre_vec")
+    hard_tilt_lim = max(7.0, float(limits["max_tilt_jump_db"]) + 3.2)
+    hard_timbre_lim = max(0.42, float(limits["max_timbre_dist"]) + 0.10)
+    for label, ref_s in (("adj", prev_stats), ("anc", anchor_stats)):
+        if not ref_s:
+            continue
+        if cur_tilt is not None and ref_s.get("spectral_tilt_db") is not None:
+            dt = abs(float(cur_tilt) - float(ref_s["spectral_tilt_db"]))
+            if dt > hard_tilt_lim:
+                hard_reasons.append(f"{label}_tilt={dt:.2f}dB>{hard_tilt_lim:.2f}dB")
+        tdist = _timbre_distance(cur_tvec, ref_s.get("timbre_vec"))
+        if tdist is not None and tdist > hard_timbre_lim:
+            hard_reasons.append(f"{label}_timbre={tdist:.3f}>{hard_timbre_lim:.3f}")
+
+    cur_cps = stats.get("voiced_cps")
+    eff_cps = float(target_cps) if (target_cps and target_cps > 0.5) else float(limits.get("target_voiced_cps") or 0.0)
+    if bool(limits.get("pace_guard", 1)) and cur_cps is not None and cur_cps > 0.5 and eff_cps > 0.5:
+        hard_cps_drift = max(0.32, float(limits["max_cps_drift_ratio"]) * 2.2)
+        drift = abs(float(cur_cps) - eff_cps) / eff_cps
+        if drift > hard_cps_drift:
+            hard_reasons.append(f"pace_drift={drift*100:.1f}%>{hard_cps_drift*100:.1f}%")
+
+    return bool(hard_reasons), hard_reasons
+
+
 def trim_waveform_breath_edges(
     audio: np.ndarray,
     sample_rate: int,
@@ -530,7 +636,10 @@ def synthesize_job_with_backend(
         return {"ok": True, "outputs": [], "beats": [], "voice_engine": "3.0.0", "tts_backend": "breeze_tts_2"}
 
     rt_global = dict(job.get("runtime_profile") or {})
-    wave0_n = max(1, min(4, int(rt_global.get("best_of_n", os.environ.get("OPL_BREEZE_BEST_OF_N", "2")) or 2)))
+    explicit_best_of_n = rt_global.get("best_of_n")
+    single_wave0_n = max(1, min(4, int((explicit_best_of_n if explicit_best_of_n is not None else os.environ.get("OPL_BREEZE_BEST_OF_N", "1")) or 1)))
+    two_turn_wave0_n = max(1, min(4, int((explicit_best_of_n if explicit_best_of_n is not None else os.environ.get("OPL_BREEZE_TWO_TURN_BEST_OF_N", "2")) or 2)))
+    rescue_n = max(2, min(4, int(os.environ.get("OPL_BREEZE_RESCUE_N", "2") or 2)))
     seed_base = int(job.get("seed", 42))
     sr = int(getattr(backend, "sample_rate", _tts_backends.OUTPUT_SAMPLE_RATE))
 
@@ -594,11 +703,12 @@ def synthesize_job_with_backend(
             gkey = (r["synthesis_mode"], r["preset"], r["guidance_scale"], r["instruction"], r["ref_audio_path"], r["ref_text"], pair_key)
             groups.setdefault(gkey, []).append(idx)
 
-        # Wave-0 generation: duplicate each item `wave0_n` times inside the SAME batch!
+        # Wave-0 generation: mode-aware candidate count packed inside the SAME batch!
         candidates_by_idx: dict[int, list[np.ndarray]] = {i: [] for i in range(len(resolved))}
         for gkey, idxs in groups.items():
             mode, preset, _cfg, _ins, _ref_w, _ref_t, _ = gkey
-            reqs_expanded, owner_map = _build_group_reqs(idxs, wave0_n, "b")
+            eff_wave0_n = 1 if mode == "polyglot_seedvc" else (two_turn_wave0_n if mode == "two_turn" else single_wave0_n)
+            reqs_expanded, owner_map = _build_group_reqs(idxs, eff_wave0_n, "b")
             if mode == "polyglot_seedvc":
                 wavs, metas = _get_polyglot_client().synthesize_batch(reqs_expanded, seed=seed_base)
                 for o_idx, meta in zip(owner_map, metas):
@@ -614,12 +724,14 @@ def synthesize_job_with_backend(
             for o_idx, wav in zip(owner_map, wavs):
                 candidates_by_idx[o_idx].append(np.asarray(wav, dtype=np.float32).reshape(-1))
 
-        # Sequential 4D/6D scoring across beat order + collect rescue list for beats failing limits
+        # Sequential 4D/6D scoring across beat order + collect rescue list for beats failing hard limits
         spk_by_idx: dict[int, str] = {}
         prev_idx_by_idx: dict[int, int | None] = {}
         last_idx_by_spk: dict[str, int] = {}
+        strict_repair_by_idx: dict[int, bool] = {}
         chosen: dict[int, tuple[float, np.ndarray, dict[str, Any], list[str]]] = {}
         rescue_idxs: list[int] = []
+        rescue_set: set[int] = set()
 
         for idx, r in enumerate(resolved):
             spk = str(r["beat"].get("speaker") or r["ref_audio_path"] or "default")
@@ -630,6 +742,7 @@ def synthesize_job_with_backend(
             anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
             anc_f0 = anc_stats.get("f0_med") if anc_stats else None
             limits = resolve_f0_guard_limits(anc_f0, r["rt"])
+            strict_repair_by_idx[idx] = (int(limits["max_retries"]) >= 6) or (str(r["preset"]) == "tight")
             if r["synthesis_mode"] == "polyglot_seedvc":
                 # Keep full 4D F0/tilt/timbre/clipping/noise guard; disable CJK/Latin `voiced_cps` heuristic on non-Latin scripts
                 limits["pace_guard"] = 0
@@ -657,8 +770,17 @@ def synthesize_job_with_backend(
             assert best_tuple is not None
             chosen[idx] = best_tuple
             last_idx_by_spk[spk] = idx
-            if best_tuple[0] > 0.0 and int(limits["max_retries"]) > 0:
+            do_rescue, _hard_reasons = needs_rescue_from_guard(
+                best_tuple[2],
+                anc_f0,
+                limits,
+                prev_stats=prev_stats,
+                anchor_stats=anc_stats,
+                strict_repair=strict_repair_by_idx[idx],
+            )
+            if do_rescue:
                 rescue_idxs.append(idx)
+                rescue_set.add(idx)
 
         # Single targeted Rescue micro-batch (N=2 orthogonal seed) ONLY for failed beats
         if rescue_idxs:
@@ -671,7 +793,7 @@ def synthesize_job_with_backend(
             rescue_candidates_by_idx: dict[int, list[np.ndarray]] = {}
             for gkey, idxs in r_groups.items():
                 mode, preset, _cfg, _ins, _ref_w, _ref_t, _ = gkey
-                r_reqs, r_owners = _build_group_reqs(idxs, 2, "res")
+                r_reqs, r_owners = _build_group_reqs(idxs, rescue_n, "res")
                 if mode == "polyglot_seedvc":
                     r_wavs, r_metas = _get_polyglot_client().synthesize_batch(r_reqs, seed=seed_base + 10007)
                     for o_idx, meta in zip(r_owners, r_metas):
@@ -711,6 +833,66 @@ def synthesize_job_with_backend(
                         best_tuple = (pen, trimmed, ac, reasons)
                 chosen[o_idx] = best_tuple
 
+            # Lightweight in-worker tight pre-rescue: catch residual hard adj_jump / intra_span / f0_med faults
+            # inside the same shard RPC so fewer episodes bounce back for tiny AUTO_REPAIR RPCs.
+            pre_rescue_idxs: list[int] = []
+            for o_idx in sorted(rescue_candidates_by_idx.keys()):
+                r = resolved[o_idx]
+                if r["synthesis_mode"] == "polyglot_seedvc":
+                    continue
+                prev_idx = prev_idx_by_idx.get(o_idx)
+                prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
+                anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
+                anc_f0 = anc_stats.get("f0_med") if anc_stats else None
+                limits = resolve_f0_guard_limits(anc_f0, r["rt"])
+                still_bad, hard_reasons = needs_rescue_from_guard(
+                    chosen[o_idx][2],
+                    anc_f0,
+                    limits,
+                    prev_stats=prev_stats,
+                    anchor_stats=anc_stats,
+                    strict_repair=strict_repair_by_idx.get(o_idx, False),
+                )
+                if still_bad and any(
+                    ("adj_jump" in str(rs) or "intra_span" in str(rs) or "f0_med" in str(rs))
+                    for rs in hard_reasons
+                ):
+                    pre_rescue_idxs.append(o_idx)
+            if 1 <= len(pre_rescue_idxs) <= 6:
+                t_groups: dict[tuple[Any, ...], list[int]] = {}
+                for idx in pre_rescue_idxs:
+                    r = resolved[idx]
+                    pair_key = tuple((p["wav"], p["text"]) for p in r["two_turn_anchor_pair"]) if r["two_turn_anchor_pair"] else ()
+                    gkey = (r["synthesis_mode"], r["guidance_scale"], r["instruction"], r["ref_audio_path"], r["ref_text"], pair_key)
+                    t_groups.setdefault(gkey, []).append(idx)
+                tight_cands: dict[int, list[np.ndarray]] = {}
+                for gkey, idxs in t_groups.items():
+                    t_reqs, t_owners = _build_group_reqs(idxs, 2, "pre")
+                    t_wavs = backend.generate_batch_requests(
+                        t_reqs,
+                        preset="tight",
+                        seed=seed_base + 20011,
+                        max_new_tokens=int(rt_global.get("max_new_tokens", 1100)),
+                    )
+                    for o_idx, wav in zip(t_owners, t_wavs):
+                        tight_cands.setdefault(o_idx, []).append(np.asarray(wav, dtype=np.float32).reshape(-1))
+                for o_idx in sorted(tight_cands.keys()):
+                    r = resolved[o_idx]
+                    prev_idx = prev_idx_by_idx.get(o_idx)
+                    prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
+                    anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
+                    anc_f0 = anc_stats.get("f0_med") if anc_stats else None
+                    limits = resolve_f0_guard_limits(anc_f0, r["rt"])
+                    units = estimate_spoken_units(r["tts_text"])
+                    best_tuple = chosen[o_idx]
+                    for wav in tight_cands[o_idx]:
+                        trimmed = trim_waveform_breath_edges(wav, sr) if bool(r["rt"].get("trim_preroll_breath", True)) else wav
+                        ac = measure_waveform_acoustics(trimmed, sr, spoken_units=units)
+                        pen, reasons = score_f0_guard(ac, anc_f0, limits, prev_stats=prev_stats, anchor_stats=anc_stats)
+                        if pen < best_tuple[0]:
+                            best_tuple = (pen, trimmed, ac, reasons)
+                    chosen[o_idx] = best_tuple
+
         # Write final 48 kHz PCM_16 WAVs
         outputs: list[str] = []
         beat_events: list[dict[str, Any]] = []
@@ -734,6 +916,7 @@ def synthesize_job_with_backend(
                 "applied_rules": r["applied_rules"],
                 "penalty": pen,
                 "guard_reasons": reasons,
+                "rescued": bool(idx in rescue_set),
                 "f0_med": ac.get("f0_med"),
                 "intra_f0_span_st": ac.get("intra_f0_span_st"),
                 "voiced_cps": ac.get("voiced_cps"),

@@ -96,6 +96,18 @@ def _load_worker_sub_engines(runtime_root: pathlib.Path) -> dict[str, str]:
     return {"voice_engine": "3.0.0"}
 
 
+def _load_daemon_tuning_override(runtime_root: pathlib.Path) -> dict[str, Any]:
+    """Read optional forward-compatible `<runtime_root>/daemon_config.json` tuning overrides."""
+    cand = runtime_root / "daemon_config.json"
+    if not cand.is_file():
+        return {}
+    try:
+        doc = json.loads(cand.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
 def _parse_semver(raw: Any) -> tuple[int, int, int]:
     parts = [int(p) for p in str(raw or "0").split(".")[:3] if p.isdigit()]
     while len(parts) < 3:
@@ -295,6 +307,8 @@ class BreezeWorkerPool:
         runs_ttl_hours: float,
         runs_max_gib: float,
         device: str = "auto",
+        worker_env_overrides: dict[str, str] | None = None,
+        polyglot_slot_id: int = 0,
     ) -> None:
         self.runtime_root = runtime_root
         self.model_root = model_root
@@ -309,6 +323,8 @@ class BreezeWorkerPool:
         self.soft_resume_temp_c = min(int(soft_resume_temp_c), self.soft_throttle_temp_c - 1)
         self.runs_ttl_hours = float(runs_ttl_hours)
         self.runs_max_gib = float(runs_max_gib)
+        self.worker_env_overrides = dict(worker_env_overrides or {})
+        self.polyglot_slot_id = max(0, min(self.max_workers - 1, int(polyglot_slot_id)))
         self._thermal_throttled = False
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -355,9 +371,20 @@ class BreezeWorkerPool:
             self._effective_max_workers(),
         )
 
-    def _spawn_locked(self, manifest_sha256: str, *, backend: str = "breeze_tts_2") -> WorkerSlot:
-        sid = self._next_id
-        self._next_id += 1
+    def _spawn_locked(
+        self,
+        manifest_sha256: str,
+        *,
+        backend: str = "breeze_tts_2",
+        forced_slot_id: int | None = None,
+    ) -> WorkerSlot:
+        used_ids = {s.slot_id for s in self._slots if s.alive()}
+        if forced_slot_id is not None and forced_slot_id not in used_ids:
+            sid = int(forced_slot_id)
+        else:
+            free_pool = [i for i in range(self.max_workers) if i not in used_ids]
+            sid = free_pool[0] if free_pool else self._next_id
+        self._next_id = max(self._next_id, sid + 1)
         if backend == "voxcpm_2":
             vp = self._resolve_voxcpm_sidecar_paths()
             if vp is None:
@@ -381,6 +408,10 @@ class BreezeWorkerPool:
                 "--device", self.device,
                 "--max-batch-size", str(self.max_batch_size),
             ]
+        child_env = dict(os.environ)
+        child_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        for ek, ev in self.worker_env_overrides.items():
+            child_env[str(ek)] = str(ev)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -388,6 +419,7 @@ class BreezeWorkerPool:
             stderr=sys.stderr,
             text=True,
             bufsize=1,
+            env=child_env,
             start_new_session=True,
         )
         slot = WorkerSlot(sid, proc, manifest_sha256)
@@ -416,7 +448,13 @@ class BreezeWorkerPool:
                 return
         raise TimeoutError(f"Breeze worker slot {slot.slot_id} ready timeout")
 
-    def acquire_slot(self, wait_timeout: float, *, backend: str = "breeze_tts_2") -> tuple[WorkerSlot, bool]:
+    def acquire_slot(
+        self,
+        wait_timeout: float,
+        *,
+        backend: str = "breeze_tts_2",
+        prefer_slot_id: int | None = None,
+    ) -> tuple[WorkerSlot, bool]:
         req_backend = "voxcpm_2" if str(backend or "").strip().lower() in ("voxcpm_2", "voxcpm2", "voxcpm") else "breeze_tts_2"
         deadline = time.monotonic() + max(0.05, wait_timeout)
         _, _, live_sha = _compute_runtime_manifest(self.runtime_root)
@@ -445,27 +483,55 @@ class BreezeWorkerPool:
                 # Never co-load breeze_tts_2 and voxcpm_2 simultaneously (mutually exclusive VRAM safety)
                 other_busy = any(getattr(s, "backend", "breeze_tts_2") != req_backend for s in self._slots)
                 if not other_busy:
+                    eff_max = self._effective_max_workers()
+                    eff_pref = (
+                        min(int(prefer_slot_id), eff_max - 1)
+                        if (prefer_slot_id is not None and eff_max > 1 and req_backend == "breeze_tts_2")
+                        else None
+                    )
                     idle_cands = [s for s in self._slots if not s.initializing and not s.draining and s.inflight == 0 and getattr(s, "backend", "breeze_tts_2") == req_backend]
-                    if idle_cands:
-                        chosen = idle_cands[0]
-                        chosen.inflight = 1
-                        self._active_backend = req_backend
-                        self._last_activity = time.monotonic()
-                        self._publish_state_locked()
-                        break
-                    if len(self._slots) < self._effective_max_workers():
-                        if swapped_out:
-                            # Release mutex temporarily so swapped-out worker frees VRAM BEFORE spawning new backend
-                            pass
-                        else:
-                            spawned = self._spawn_locked(live_sha, backend=req_backend)
-                            spawned.initializing = True
-                            spawned.inflight = 1
+                    if eff_pref is not None:
+                        pref_idle = [s for s in idle_cands if s.slot_id == eff_pref]
+                        if pref_idle:
+                            chosen = pref_idle[0]
+                            chosen.inflight = 1
                             self._active_backend = req_backend
-                            self._slots.append(spawned)
                             self._last_activity = time.monotonic()
                             self._publish_state_locked()
                             break
+                        pref_exists = any(s.slot_id == eff_pref for s in self._slots)
+                        if (not pref_exists) and len(self._slots) < eff_max:
+                            if swapped_out:
+                                pass
+                            else:
+                                spawned = self._spawn_locked(live_sha, backend=req_backend, forced_slot_id=eff_pref)
+                                spawned.initializing = True
+                                spawned.inflight = 1
+                                self._active_backend = req_backend
+                                self._slots.append(spawned)
+                                self._last_activity = time.monotonic()
+                                self._publish_state_locked()
+                                break
+                    else:
+                        if idle_cands:
+                            chosen = idle_cands[0]
+                            chosen.inflight = 1
+                            self._active_backend = req_backend
+                            self._last_activity = time.monotonic()
+                            self._publish_state_locked()
+                            break
+                        if len(self._slots) < eff_max:
+                            if swapped_out:
+                                pass
+                            else:
+                                spawned = self._spawn_locked(live_sha, backend=req_backend)
+                                spawned.initializing = True
+                                spawned.inflight = 1
+                                self._active_backend = req_backend
+                                self._slots.append(spawned)
+                                self._last_activity = time.monotonic()
+                                self._publish_state_locked()
+                                break
                 if swapped_out:
                     break
                 rem = deadline - time.monotonic()
@@ -479,7 +545,7 @@ class BreezeWorkerPool:
             for s in swapped_out:
                 s.terminate(grace_sec=3.0)
             time.sleep(0.6)
-            return self.acquire_slot(max(1.0, deadline - time.monotonic()), backend=req_backend)
+            return self.acquire_slot(max(1.0, deadline - time.monotonic()), backend=req_backend, prefer_slot_id=prefer_slot_id)
         if chosen is not None:
             return chosen, False
         assert spawned is not None
@@ -604,6 +670,8 @@ class BreezeWorkerPool:
             "streams_busy": s_busy,
             "streams_max": s_max,
             "max_batch_size": self.max_batch_size,
+            "polyglot_slot_id": self.polyglot_slot_id,
+            "daemon_tuning": dict(self.worker_env_overrides),
             "thermal_throttled": self._thermal_throttled,
             "formats": ["tar", "tar-flac", "json"],
             "runtime_files_sha256": files_sha,
@@ -672,6 +740,11 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
         patched_beats.append(bc)
     job = {**job, "beats": patched_beats, "runtime_root": str(POOL.runtime_root), "model_root": str(POOL.model_root)}
 
+    needs_polyglot_slot = any(
+        _polyglot_seedvc.is_polyglot_seedvc_lang(str(bc.get("lang") or bc.get("language") or job.get("language") or "zh"))
+        for bc in patched_beats
+    )
+    pref_slot = POOL.polyglot_slot_id if needs_polyglot_slot else None
     with POOL._lock:
         POOL._active_run_dirs[str(run_dir)] = POOL._active_run_dirs.get(str(run_dir), 0) + 1
     req_backend = str(job.get("tts_backend") or (job.get("runtime_profile") or {}).get("tts_backend") or "breeze_tts_2").strip().lower()
@@ -681,7 +754,7 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
         req_backend = "breeze_tts_2"
     try:
         eff_wait = float(queue_wait_sec) if float(queue_wait_sec) > 0.0 else 3600.0
-        slot, spawned = POOL.acquire_slot(wait_timeout=eff_wait, backend=req_backend)
+        slot, spawned = POOL.acquire_slot(wait_timeout=eff_wait, backend=req_backend, prefer_slot_id=pref_slot)
     except TimeoutError as exc:
         with POOL._lock:
             POOL._active_run_dirs.pop(str(run_dir), None)
@@ -779,13 +852,28 @@ def main() -> None:
     v_py = args.venv_py if args.venv_py else (rt / ".venv/bin/python")
     v_py = pathlib.Path(os.path.abspath(str(v_py)))
 
+    tuning = _load_daemon_tuning_override(rt)
+    eff_workers = max(1, int(tuning.get("max_workers") or args.workers))
+    eff_max_bs = max(1, int(tuning.get("max_batch_size") or args.max_batch_size))
+    eff_poly_slot = int(tuning.get("polyglot_slot_id") or 0)
+    worker_env_ov: dict[str, str] = {}
+    for cfg_key, env_key in (
+        ("best_of_n", "OPL_BREEZE_BEST_OF_N"),
+        ("two_turn_best_of_n", "OPL_BREEZE_TWO_TURN_BEST_OF_N"),
+        ("rescue_n", "OPL_BREEZE_RESCUE_N"),
+        ("dynamic_token_cap", "OPL_BREEZE_DYNAMIC_TOKEN_CAP"),
+        ("length_bucket", "OPL_BREEZE_LENGTH_BUCKET"),
+    ):
+        if cfg_key in tuning and tuning[cfg_key] is not None:
+            worker_env_ov[env_key] = str(tuning[cfg_key])
+
     POOL = BreezeWorkerPool(
         runtime_root=rt,
         model_root=m_root,
         worker_py=w_py,
         venv_py=v_py,
-        max_workers=args.workers,
-        max_batch_size=args.max_batch_size,
+        max_workers=eff_workers,
+        max_batch_size=eff_max_bs,
         idle_unload_sec=args.idle_unload_sec,
         max_temp_c=args.max_temp_c,
         soft_throttle_temp_c=args.soft_throttle_temp_c,
@@ -793,6 +881,8 @@ def main() -> None:
         runs_ttl_hours=args.runs_ttl_hours,
         runs_max_gib=args.runs_max_gib,
         device=args.device,
+        worker_env_overrides=worker_env_ov,
+        polyglot_slot_id=eff_poly_slot,
     )
 
     def _on_term(_signum: int, _frame: Any) -> None:

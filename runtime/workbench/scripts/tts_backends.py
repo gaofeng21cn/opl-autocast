@@ -16,10 +16,12 @@ Production defaults (verified in Phase 2 dual-GPU ablation on RTX 4090 & RTX 309
 """
 from __future__ import annotations
 
+import concurrent.futures as _cf
 import importlib.util
 from math import gcd
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -60,6 +62,42 @@ PRESET_MID: dict[str, Any] = {
 }
 
 _PROBE_MODULES: tuple[str, ...] = ("torch", "transformers", "scipy", "soundfile", "pypinyin", "jieba")
+_BREEZE_CJK_RE = re.compile(r"[\u3400-\u9fff]")
+_BREEZE_WORD_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0370-\u052F\u0900-\u097F]+")
+_BREEZE_DIGIT_RE = re.compile(r"[0-9]+")
+_BREEZE_PUNCT_RE = re.compile(r"[，。！？；：、,.;!?]+")
+
+
+def estimate_breeze_spoken_units(text: str | None) -> float:
+    """Estimate spoken units for Breeze 12.5 Hz dynamic token caps and length bucketing."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return 0.0
+    cjk_n = len(_BREEZE_CJK_RE.findall(cleaned))
+    rest = _BREEZE_CJK_RE.sub(" ", cleaned)
+    word_n = len(_BREEZE_WORD_RE.findall(rest))
+    digit_n = len(_BREEZE_DIGIT_RE.findall(rest))
+    punct_n = len(_BREEZE_PUNCT_RE.findall(cleaned))
+    return float(cjk_n) + 1.6 * float(word_n) + 0.8 * float(digit_n) + 0.5 * float(punct_n)
+
+
+def compute_dynamic_breeze_max_new_tokens(
+    max_units: float,
+    *,
+    hard_cap: int = 1100,
+    mode: str = "single_turn",
+) -> int:
+    """Compute a per-batch `max_new_tokens` cap matched to Mimi 12.5 Hz codec frame rate."""
+    cap = max(1, int(hard_cap))
+    flag = os.environ.get("OPL_BREEZE_DYNAMIC_TOKEN_CAP", "1").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return cap
+    units = max(0.0, float(max_units))
+    if str(mode or "").strip().lower() == "cross_lingual_edit":
+        dyn = max(160, int(round(units * 9.5 + 90)))
+    else:
+        dyn = max(140, int(round(units * 8.5 + 75)))
+    return min(cap, dyn)
 
 
 def resolve_sampling_preset(name_or_dict: Any) -> dict[str, Any]:
@@ -359,15 +397,35 @@ class BreezeTTS2Backend:
         mode = next(iter(modes))
 
         gen_cfg = resolve_sampling_preset(preset)
-        gen_cfg["max_new_tokens"] = int(max_new_tokens)
+        hard_cap = int(max_new_tokens)
+        gen_cfg["max_new_tokens"] = hard_cap
 
-        results: list[Any] = []
+        indexed = [
+            (orig_idx, req, estimate_breeze_spoken_units(req.get("tts_text")))
+            for orig_idx, req in enumerate(requests)
+        ]
+        bucket_flag = os.environ.get("OPL_BREEZE_LENGTH_BUCKET", "1").strip().lower()
+        if bucket_flag not in ("0", "false", "no", "off") and len(indexed) > 1:
+            ordered = sorted(indexed, key=lambda item: (item[2], item[0]))
+        else:
+            ordered = indexed
+
+        out_by_idx: dict[int, Any] = {}
         step = self.max_batch_size
         with self._lock:
-            self._update_gen_cfg(self.model, gen_cfg)
-            for start in range(0, len(requests), step):
-                chunk = requests[start : start + step]
-                inp = self._prepare_batch_inputs(chunk, mode)
+            for start in range(0, len(ordered), step):
+                chunk_items = ordered[start : start + step]
+                chunk_reqs = [it[1] for it in chunk_items]
+                chunk_max_units = max(it[2] for it in chunk_items)
+                chunk_cap = compute_dynamic_breeze_max_new_tokens(
+                    chunk_max_units,
+                    hard_cap=hard_cap,
+                    mode=mode,
+                )
+                gen_cfg_chunk = dict(gen_cfg)
+                gen_cfg_chunk["max_new_tokens"] = chunk_cap
+                self._update_gen_cfg(self.model, gen_cfg_chunk)
+                inp = self._prepare_batch_inputs(chunk_reqs, mode)
                 self._set_all_seeds(int(seed) + start * 31)
                 with self._torch.inference_mode():
                     audios = self.model.generate(
@@ -375,16 +433,26 @@ class BreezeTTS2Backend:
                         output_audio=True,
                         audio_tokenizer=self.audio_tokenizer,
                         logits_processor=self._logits_proc,
-                        max_new_tokens=gen_cfg["max_new_tokens"],
+                        max_new_tokens=chunk_cap,
                     )
                 if self._torch.cuda.is_available():
                     self._torch.cuda.synchronize()
                 elif str(self.device).startswith("mps") and hasattr(self._torch, "mps"):
                     self._torch.mps.synchronize()
-                for seg in audios:
-                    w24 = seg.detach().float().cpu().numpy().reshape(-1)
-                    results.append(upsample_24k_to_48k(w24, MODEL_SAMPLE_RATE, OUTPUT_SAMPLE_RATE))
-        return results
+                w24_list = [seg.detach().float().cpu().numpy().reshape(-1) for seg in audios]
+                if len(w24_list) >= 4:
+                    with _cf.ThreadPoolExecutor(max_workers=min(8, len(w24_list))) as pool:
+                        w48_list = list(
+                            pool.map(
+                                lambda w: upsample_24k_to_48k(w, MODEL_SAMPLE_RATE, OUTPUT_SAMPLE_RATE),
+                                w24_list,
+                            )
+                        )
+                else:
+                    w48_list = [upsample_24k_to_48k(w, MODEL_SAMPLE_RATE, OUTPUT_SAMPLE_RATE) for w in w24_list]
+                for (orig_idx, _req, _units), w48 in zip(chunk_items, w48_list):
+                    out_by_idx[orig_idx] = w48
+        return [out_by_idx[i] for i in range(len(requests))]
 
     def close(self) -> None:
         with self._lock:

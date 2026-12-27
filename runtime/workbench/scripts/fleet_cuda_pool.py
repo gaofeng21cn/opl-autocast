@@ -1504,7 +1504,7 @@ def acquire_cuda_pool(
                                 owner_task=owner_task,
                                 ttl_seconds=eff_shared_ttl,
                                 woken=False,
-                                max_shards=1,
+                                max_shards=slot_cap,
                                 weight=eff_weight,
                                 keepawake_pid=None,
                                 daemon_url=fast_d_url,
