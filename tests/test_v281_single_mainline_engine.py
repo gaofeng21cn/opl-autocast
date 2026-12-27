@@ -27,7 +27,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
     def test_worker_sub_engines_and_sync_manifest(self) -> None:
         doc = json.loads((REPO_ROOT / "runtime/workbench/worker_sub_engines.json").read_text(encoding="utf-8"))
         subs = doc.get("sub_engines") or {}
-        self.assertEqual(subs.get("voice_engine"), "2.8.1")
+        self.assertEqual(subs.get("voice_engine"), "3.0.0")
         self.assertEqual(subs.get("package_engine"), "2.5.1")
         self.assertIn("brand_rules.py", fcp.RUNTIME_SYNC_MODULES)
         self.assertNotIn("fleet_cuda_router.py", fcp.RUNTIME_SYNC_MODULES)
@@ -74,16 +74,16 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
         dbfs = 20.0 * math.log10(max(1e-12, rms))
         self.assertLessEqual(dbfs, -80.5)
 
-    def test_cuda_router_payload_enforces_25_steps_and_disjoint_anchors(self) -> None:
+    def test_cuda_router_payload_maps_disjoint_anchors(self) -> None:
         req = {
             "reference": "/opt/studios/med-science-video/assets/authors/clinician_a/voice_anchor_en_v1.wav",
             "prompt_wav_path": "/opt/studios/med-science-video/assets/authors/clinician_a/storyteller_anchor_v2.wav",
-            "runtime_profile": {"inference_timesteps": 10, "cfg_value": 1.9},
+            "runtime_profile": {"cfg_scale": 1.0},
             "beats": [
                 {
                     "key": "k1",
                     "output": "/tmp/local/k1.wav",
-                    "runtime_profile": {"inference_timesteps": 10},
+                    "runtime_profile": {},
                 }
             ],
         }
@@ -91,100 +91,42 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
             req,
             is_local_daemon=False,
             run_tag="t1",
-            min_cuda_timesteps=25,
         )
         self.assertEqual(payload["device"], "cuda")
-        self.assertEqual(payload["runtime_profile"]["inference_timesteps"], 25)
-        self.assertEqual(beats[0]["runtime_profile"]["inference_timesteps"], 25)
-        self.assertTrue(payload["reference"].endswith("/clinician_a_voice_anchor_en_v1.wav"))
+        self.assertTrue(payload["reference"].endswith("/voice_anchor_en_v1.wav"))
         self.assertTrue(payload["prompt_wav_path"].endswith("/storyteller_anchor_v2.wav"))
         self.assertEqual(key_map["k1"], Path("/tmp/local/k1.wav"))
-        self.assertFalse(fcr.should_auto_route_fleet_cuda({"definition": "voxcpm_2", "model_root": "/nonexistent"}))
+        self.assertFalse(fcr.should_auto_route_fleet_cuda({"definition": "breeze_tts_2", "model_root": "/nonexistent"}))
 
-    def test_nanovllm_defaults_25_steps_daemon_health_and_router_heartbeat(self) -> None:
+    def test_breeze_daemon_health_and_router_heartbeat(self) -> None:
         import http.client as _hc
         import os
-        import types
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading
         from unittest import mock
-        import tts_backends as tb
+        import tts_daemon as td_mod
 
-        try:
-            import voxcpm_daemon as vd
-        except ModuleNotFoundError:
-            fake_fastapi = types.ModuleType("fastapi")
-            fake_fastapi.FastAPI = lambda *a, **kw: type("_App", (), {"get": lambda *x, **y: (lambda f: f), "post": lambda *x, **y: (lambda f: f)})()
-            fake_fastapi.HTTPException = Exception
-            fake_fastapi.Query = lambda default=None, **kw: default
-            fake_fastapi.Request = object
-            fake_resp = types.ModuleType("fastapi.responses")
-            fake_resp.JSONResponse = lambda data, **kw: data
-            fake_resp.Response = lambda content=b"", **kw: content
-            fake_uvicorn = types.ModuleType("uvicorn")
-            fake_uvicorn.run = lambda *a, **kw: None
-            with mock.patch.dict(
-                sys.modules,
-                {"fastapi": fake_fastapi, "fastapi.responses": fake_resp, "uvicorn": fake_uvicorn},
-            ):
-                import voxcpm_daemon as vd
-
-        captured_init: list[dict] = []
-
-        class _FakeSrv:
-            def __init__(self, kw):
-                captured_init.append(kw)
-                self.loop = None
-                self.server_pool = None
-
-            def get_model_info(self):
-                return {"sample_rate": 48000}
-
-            def stop(self):
-                pass
-
-        fake_mod = types.ModuleType("nanovllm_voxcpm")
-        fake_mod.VoxCPM = type("_FV", (), {"from_pretrained": staticmethod(lambda **kw: _FakeSrv(kw))})
-        with mock.patch.dict(sys.modules, {"nanovllm_voxcpm": fake_mod}):
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("OPL_NANOVLLM_INFERENCE_TIMESTEPS", None)
-                be_def = tb.NanoVllmTTSBackend("/tmp/m", device="cuda:0")
-                self.assertEqual(be_def.inference_timesteps, 25)
-                self.assertEqual(captured_init[-1]["inference_timesteps"], 25)
-                be_def.close()
-
-                be_exp = tb.NanoVllmTTSBackend("/tmp/m", device="cuda:0", inference_timesteps=8)
-                self.assertEqual(be_exp.inference_timesteps, 8)
-                self.assertEqual(captured_init[-1]["inference_timesteps"], 8)
-                be_exp.close()
-
-            with mock.patch.dict(os.environ, {"OPL_NANOVLLM_INFERENCE_TIMESTEPS": "16"}, clear=False):
-                be_env = tb.NanoVllmTTSBackend("/tmp/m", device="cuda:0")
-                self.assertEqual(be_env.inference_timesteps, 16)
-                self.assertEqual(captured_init[-1]["inference_timesteps"], 16)
-                be_env.close()
-
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("OPL_NANOVLLM_INFERENCE_TIMESTEPS", None)
-            self.assertEqual(vd._resolve_configured_inference_timesteps("cuda", "nano_vllm"), 25)
-            self.assertEqual(vd._resolve_configured_inference_timesteps("mps", "mlx"), 10)
         with tempfile.TemporaryDirectory() as td:
-            pool = vd.WorkerPool(
+            pool = td_mod.BreezeWorkerPool(
                 runtime_root=Path(td),
                 model_root=Path(td),
-                device="cuda",
-                requested_backend="nano_vllm",
+                worker_py=Path(td) / "tts_worker.py",
+                venv_py=Path(sys.executable),
                 max_workers=1,
-                optimize=False,
+                max_batch_size=24,
                 idle_unload_sec=60,
                 max_temp_c=82,
-                yield_foreign_vram_mib=4096,
-                reject_foreign_vram_mib=6144,
+                soft_throttle_temp_c=79,
+                soft_resume_temp_c=74,
+                runs_ttl_hours=24.0,
+                runs_max_gib=4.0,
+                device="cuda",
             )
             try:
                 snap = pool.health_snapshot_nonblocking()
-                self.assertEqual(snap["inference_timesteps"], 25)
-                self.assertEqual(snap["inference_timesteps_source"], "daemon_config")
+                self.assertEqual(snap["tts_backend"], "breeze_tts_2")
+                self.assertEqual(snap["voice_engine"], "3.0.0")
+                self.assertEqual(snap["max_batch_size"], 24)
             finally:
                 pool.shutdown()
 
@@ -257,10 +199,10 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                     ti.size = len(payload_wav)
                     tf.addfile(ti, _io.BytesIO(payload_wav))
                 tb_bytes = buf.getvalue()
-                hdr = _up.quote(json.dumps({"ok": True, "tts_backend": "nano_vllm", "inference_timesteps": 10, "rtf": 0.4}))
+                hdr = _up.quote(json.dumps({"ok": True, "tts_backend": "breeze_tts_2", "voice_engine": "3.0.0", "rtf": 0.08}))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-tar")
-                self.send_header("X-Opl-Voxcpm-Receipt", hdr)
+                self.send_header("X-Opl-Tts-Receipt", hdr)
                 self.send_header("Content-Length", str(len(tb_bytes)))
                 self.end_headers()
                 self.wfile.write(tb_bytes)
@@ -283,7 +225,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                 daemon_formats=("tar",),
                 max_shards=1,
             )
-            px = fcr.FleetCudaWholeEpisodeProxy(fake_node, min_cuda_timesteps=25)
+            px = fcr.FleetCudaWholeEpisodeProxy(fake_node)
             try:
                 with tempfile.TemporaryDirectory() as td2:
                     out_wav = Path(td2) / "k1.wav"
@@ -294,7 +236,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                     rdoc = json.loads(resp.read().decode("utf-8"))
                     conn.close()
                     self.assertEqual(resp.status, 200)
-                    self.assertEqual(rdoc["cuda_receipt"]["inference_timesteps"], 10)
+                    self.assertEqual(rdoc["cuda_receipt"]["tts_backend"], "breeze_tts_2")
             finally:
                 px.close()
         finally:
@@ -372,14 +314,14 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
             model_dir = Path(td) / "model"
             model_dir.mkdir()
             (model_dir / "model.safetensors").write_bytes(b"\x00" * (10 * 1024 * 1024 + 16))
-            settings = {"definition": "voxcpm_2", "model_root": str(model_dir)}
+            settings = {"definition": "breeze_tts_2", "model_root": str(model_dir)}
             base_env = {
                 "OPL_AUTO_FLEET_CUDA": "1",
-                "OPL_DISABLE_LOCAL_VOXCPM_DAEMON": "0",
+                "OPL_DISABLE_LOCAL_TTS_DAEMON": "0",
                 "OPL_FORCE_AUTO_FLEET_CUDA_IN_TESTS": "1",
                 "OPL_BILI_DUAL_CUDA_PROXY_ACTIVE": "0",
                 "OPL_FLEET_CUDA_PROXY_ACTIVE": "0",
-                "OPL_LOCAL_VOXCPM_PORT": "18940",
+                "OPL_LOCAL_TTS_PORT": "18940",
             }
             with mock.patch.object(fcp, "acquire_cuda_pool", side_effect=_fake_acquire), mock.patch.object(
                 fcr, "_probe_daemon_streams_max", return_value=2
@@ -399,15 +341,15 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             lock_dir = Path(td) / "locks"
-            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py = Path(td) / "tts_worker.py"
             worker_py.write_text("# stub\n", encoding="utf-8")
             nodes_meta = {
                 "ws-4090": {"approved": True, "labels": ["cuda", "wsl"], "scheduling": {"priority": 600}},
                 "ws-3090": {"approved": True, "labels": ["cuda", "wsl"], "scheduling": {"priority": 500}},
             }
             routes_map = {
-                "ws-4090": {"lan_ssh": "ws-4090", "voxcpm_daemon_url": "http://127.0.0.1:28941"},
-                "ws-3090": {"lan_ssh": "ws-3090", "voxcpm_daemon_url": "http://127.0.0.1:28942"},
+                "ws-4090": {"lan_ssh": "ws-4090", "tts_daemon_url": "http://127.0.0.1:28941"},
+                "ws-3090": {"lan_ssh": "ws-3090", "tts_daemon_url": "http://127.0.0.1:28942"},
             }
             cands = [{"node_id": "ws-4090", "score": 600}, {"node_id": "ws-3090", "score": 500}]
 
@@ -415,7 +357,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
             #    even when remote /healthz still reports streams_busy=0.
             def _probe_zero(node_id, route, timeout=1.5):
                 return (
-                    route["voxcpm_daemon_url"],
+                    route["tts_daemon_url"],
                     {
                         "total_vram_mib": 24576,
                         "foreign_vram_mib": 0,
@@ -425,7 +367,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                         "workers_max": 1,
                         "gpu_name": "RTX 4090" if node_id == "ws-4090" else "RTX 3090",
                         "formats": ["tar"],
-                        "sub_engines": {"voice_engine": "2.8.1"},
+                        "sub_engines": {"voice_engine": "3.0.0"},
                     },
                 )
 
@@ -439,7 +381,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
             ), mock.patch.object(
                 fcp, "_discover_cuda_candidates", return_value=(list(cands), "")
             ), mock.patch.object(fcp, "_fast_screen_lan_node", return_value=(True, True)), mock.patch.object(
-                fcp, "_probe_voxcpm_daemon", side_effect=_probe_zero
+                fcp, "_probe_tts_daemon", side_effect=_probe_zero
             ), mock.patch.object(fcp, "_sync_worker_and_anchors", return_value=None):
                 try:
                     for _ in range(4):
@@ -471,7 +413,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                         snap["streams_busy"] = 1
                     return url, snap
 
-                with mock.patch.object(fcp, "_probe_voxcpm_daemon", side_effect=_probe_4090_busy):
+                with mock.patch.object(fcp, "_probe_tts_daemon", side_effect=_probe_4090_busy):
                     p_idle = fcp.acquire_cuda_pool(
                         owner_prefix="lb-test-remote-busy",
                         local_worker_py=worker_py,
@@ -502,22 +444,22 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             lock_dir = Path(td) / "locks"
-            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py = Path(td) / "tts_worker.py"
             worker_py.write_text("# stub\n", encoding="utf-8")
             nodes_meta = {
                 "ws-4090": {"approved": True, "labels": ["cuda", "wsl"], "scheduling": {"priority": 600}},
                 "ws-3090": {"approved": True, "labels": ["cuda", "wsl"], "scheduling": {"priority": 500}},
             }
             routes_map = {
-                "ws-4090": {"lan_ssh": "ws-4090", "voxcpm_daemon_url": "http://127.0.0.1:28941"},
-                "ws-3090": {"lan_ssh": "ws-3090", "voxcpm_daemon_url": "http://127.0.0.1:28942"},
+                "ws-4090": {"lan_ssh": "ws-4090", "tts_daemon_url": "http://127.0.0.1:28941"},
+                "ws-3090": {"lan_ssh": "ws-3090", "tts_daemon_url": "http://127.0.0.1:28942"},
             }
             cands = [{"node_id": "ws-4090", "score": 600}, {"node_id": "ws-3090", "score": 500}]
             fleet_calls: list[list[str]] = []
 
             def _probe(node_id, route, timeout=1.5):
                 return (
-                    route["voxcpm_daemon_url"],
+                    route["tts_daemon_url"],
                     {
                         "total_vram_mib": 24576,
                         "foreign_vram_mib": 0,
@@ -527,7 +469,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                         "workers_max": 1,
                         "gpu_name": "RTX 4090" if node_id == "ws-4090" else "RTX 3090",
                         "formats": ["tar"],
-                        "sub_engines": {"voice_engine": "2.8.1"},
+                        "sub_engines": {"voice_engine": "3.0.0"},
                     },
                 )
 
@@ -550,7 +492,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
             ), mock.patch.object(
                 fcp, "_discover_cuda_candidates", return_value=(list(cands), "")
             ), mock.patch.object(fcp, "_fast_screen_lan_node", return_value=(True, True)), mock.patch.object(
-                fcp, "_probe_voxcpm_daemon", side_effect=_probe
+                fcp, "_probe_tts_daemon", side_effect=_probe
             ), mock.patch.object(fcp, "_sync_worker_and_anchors", return_value=None), mock.patch.object(
                 fcp, "_run_fleet_json", side_effect=_fake_fleet
             ):

@@ -17,7 +17,18 @@ import one_take_continuity as _otc
 from narration_text_guard import validate_narration_beats
 
 
-VOXCPM_RUNTIME_PROFILE_KEYS = (
+BREEZE_RUNTIME_PROFILE_KEYS = (
+    "synthesis_mode",
+    "two_turn_anchor_pair",
+    "brand_anchor_pair",
+    "brand_mode",
+    "sampling_preset",
+    "brand_sampling_preset",
+    "guidance_scale",
+    "instruction",
+    "forbid_instruction_cfg",
+    "best_of_n",
+    "max_new_tokens",
     "prompt_only_continuation",
     "auto_lang_continuation",
     "rolling_beat_continuation",
@@ -36,34 +47,26 @@ VOXCPM_RUNTIME_PROFILE_KEYS = (
     "max_tilt_jump_db",
     "max_timbre_dist",
     "f0_max_retries",
-    "cfg_value",
-    "inference_timesteps",
-    "max_len",
     "trim_preroll_breath",
-    "retry_badcase",
-    "retry_badcase_max_times",
-    "retry_badcase_ratio_threshold",
-    "optimize",
-    "load_denoiser",
 )
 
 
-def _merge_voxcpm_runtime_profile(base_profile, *layers):
-    """Deterministically merge VoxCPM2 runtime_profile keys across backend < author.voice < style_profile < narration_doc."""
+def _merge_breeze_runtime_profile(base_profile, *layers):
+    """Deterministically merge Breeze TTS 2 runtime_profile keys across backend < author.voice < style_profile < narration_doc."""
     merged = dict(base_profile or {})
     for layer in layers:
         if not isinstance(layer, dict):
             continue
         nested = layer.get("runtime_profile")
         if isinstance(nested, dict):
-            for k in VOXCPM_RUNTIME_PROFILE_KEYS:
+            for k in BREEZE_RUNTIME_PROFILE_KEYS:
                 if k in nested and nested[k] is not None:
                     merged[k] = nested[k]
-        for k in VOXCPM_RUNTIME_PROFILE_KEYS:
+        for k in BREEZE_RUNTIME_PROFILE_KEYS:
             if k in layer and layer[k] is not None:
                 merged[k] = layer[k]
     for f_key in (
-        "cfg_value",
+        "guidance_scale",
         "target_voiced_cps",
         "max_cps_drift_ratio",
         "f0_min_median_hz",
@@ -75,14 +78,14 @@ def _merge_voxcpm_runtime_profile(base_profile, *layers):
         "max_intra_timbre_dist",
         "max_tilt_jump_db",
         "max_timbre_dist",
-        "retry_badcase_ratio_threshold",
     ):
         if f_key in merged and merged[f_key] is not None:
             merged[f_key] = float(merged[f_key])
-    for i_key in ("inference_timesteps", "max_len", "f0_max_retries", "retry_badcase_max_times"):
+    for i_key in ("best_of_n", "max_new_tokens", "f0_max_retries"):
         if i_key in merged and merged[i_key] is not None:
             merged[i_key] = int(merged[i_key])
     for b_key in (
+        "forbid_instruction_cfg",
         "prompt_only_continuation",
         "auto_lang_continuation",
         "rolling_beat_continuation",
@@ -90,9 +93,6 @@ def _merge_voxcpm_runtime_profile(base_profile, *layers):
         "pace_guard",
         "f0_guard",
         "trim_preroll_breath",
-        "retry_badcase",
-        "optimize",
-        "load_denoiser",
     ):
         if b_key in merged and merged[b_key] is not None:
             merged[b_key] = bool(merged[b_key])
@@ -111,30 +111,6 @@ def save(path, data):
 
 
 ANNOTATION = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
-VOXCPM_PINYIN = re.compile(r"^[a-zA-ZüÜvV]+[1-5]$")
-# Standard Mandarin syllables, independent of the retired model's vocabulary.
-PINYIN_SYLLABLES = set("""
-a ai an ang ao ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu
-ca cai can cang cao ce cen ceng cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo
-da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan dui dun duo
-e ei en eng er fa fan fang fei fen feng fo fou fu
-ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo
-ha hai han hang hao he hei hen heng hm hng hong hou hu hua huai huan huang hui hun huo
-ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun
-ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo
-la lai lan lang lao le lei leng li lia lian liang liao lie lin ling liu lo long lou lu luan lun luo lv lve
-m ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu
-n na nai nan nang nao ne nei nen neng ng ni nian niang niao nie nin ning niu nong nou nu nuan nuo nv nve
-o ou pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu
-qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun
-ran rang rao re ren reng ri rong rou ru ruan rui run ruo
-sa sai san sang sao se sen seng sha shai shan shang shao she shei shen sheng shi shou shu shua shuai shuan shuang shui shun shuo si song sou su suan sui sun suo
-ta tai tan tang tao te teng ti tian tiao tie ting tong tou tu tuan tui tun tuo
-wa wai wan wang wei wen weng wo wu xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun
-ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun za zai zan zang zao ze zei zen zeng zha zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo
-""".split())
-CMU_VOWELS = set("AA AE AH AO AW AY EH ER EY IH IY OW OY UH UW".split())
-CMU_CONSONANTS = set("B CH D DH F G HH JH K L M N NG P R S SH T TH V W Y Z ZH".split())
 
 
 def validate_annotations(value):
@@ -177,128 +153,30 @@ def pronunciation_controls(value):
     ]
 
 
-def _voxcpm_pinyin_token(token, word):
-    """Normalize one annotated syllable to VoxCPM's native brace syntax.
-
-    VoxCPM's public demo documents lowercase numbered pinyin inside braces,
-    for example ``{ni3}{hao3}``. The backend expects standard ``u`` after
-    ``j/q/x`` (``xue4``), while ``v`` remains the ASCII spelling of ``ü`` in
-    ``lü4``/``nü3``.
-    """
-    value = token.strip().replace("Ü", "ü").replace("V", "v")
-    if not VOXCPM_PINYIN.fullmatch(value):
-        raise ValueError(
-            f"VoxCPM 原生拼音控制格式无效 {token!r}（{word}）；"
-            "请使用带 1-5 声调的拼音，例如 HAI2"
-        )
-    value = value.lower().replace("ü", "v")
-    if value[:-1] not in PINYIN_SYLLABLES:
-        raise ValueError(f"VoxCPM 原生拼音音节无效 {token!r}（{word}）")
-    return value
-
-
-def _is_valid_cmu_arpabet_tokens(tokens):
-    if not tokens:
-        return False
-    has_vowel = False
-    for tok in tokens:
-        u = tok.strip().upper()
-        if u in CMU_CONSONANTS:
-            continue
-        if len(u) >= 3 and u[-1] in "012" and u[:-1] in CMU_VOWELS:
-            has_vowel = True
-            continue
-        return False
-    return has_vowel
-
-
-def _normalize_arpabet_brace_spacing(text):
-    """Ensure VoxCPM2 SentencePiece emits canonical `['▁{', ..., '}', '▁{', ...]` tokens without `'}{'` fusion."""
-    if "{" not in text:
-        return text
-    # Separate adjacent brace blocks whenever either block contains uppercase ARPAbet phones
-    out = re.sub(r"(\{[A-Z0-9 ]+\})\s*(\{[^}]+\})", r"\1 \2", text)
-    out = re.sub(r"(\{[^}]+\})\s*(\{[A-Z0-9 ]+\})", r"\1 \2", out)
-    # Prefix `{ARPABET}` with a single space after CJK or word characters so SentencePiece always tokenizes `'▁{'`
-    out = re.sub(r"(?<=[\u3400-\u9fffA-Za-z0-9}])(\{[A-Z0-9 ]+\})", r" \1", out)
-    # Collapse duplicate horizontal spaces around `{ARPABET}` and strip space before CJK punctuation
-    out = re.sub(r"[ \t]+(\{[A-Z0-9 ]+\})", r" \1", out)
-    out = re.sub(r"(\{[A-Z0-9 ]+\})[ \t]+", r"\1 ", out)
-    out = re.sub(r"[ \t]+(?=[，。！？；：、）】》])", "", out)
-    return out.strip() if text == text.strip() else out
-
-
-def voxcpm_text(value, *, lang=None):
-    """Convert editorial ``<词|拼音>`` and honorific ``<Dr.|D AA1 K T ER0>`` annotations to native VoxCPM2 input.
-
-    Chinese words map to one brace-wrapped numbered pinyin syllable per character (``{mie1}``), while
-    honorific abbreviations like ``<Dr.|D AA1 K T ER0>`` map to VoxCPM2's native space-separated CMUDict
-    ARPAbet brace block (``{D AA1 K T ER0}``), separated by a single space so SentencePiece never fuses ``}{``.
-    """
-    def replace(match):
-        word, phones = match.groups()
-        tokens = phones.split()
-        if not tokens:
-            raise ValueError(f"VoxCPM 原生拼音控制缺少读音（{word}）")
-        # Numbers and units may also carry an explicit Mandarin reading, while
-        # the editorial text retains the original digits (e.g. <5mg|WU3 HAO2 KE4>).
-        numbered = all(VOXCPM_PINYIN.fullmatch(token) for token in tokens)
-        if re.search(r"[\u3400-\u9fff]", word) or (
-            numbered
-            and all(
-                token.lower().replace("ü", "v")[:-1] in PINYIN_SYLLABLES
-                for token in tokens
-            )
-        ):
-            return "".join(f"{{{_voxcpm_pinyin_token(token, word)}}}" for token in tokens)
-        if re.fullmatch(r"(?i)dr\.?", word.strip()) and _is_valid_cmu_arpabet_tokens(tokens):
-            return "{" + " ".join(t.strip().upper() for t in tokens) + "}"
-        raise ValueError(
-            f"VoxCPM2 原生花括号 {{...}} 仅支持中文带调拼音（如 <茶|CHA2>、<5mg|WU3 HAO2 KE4>）及称谓缩写 <Dr.|D AA1 K T ER0>，"
-            f"不支持英文 CMU 音素 {phones!r}（{word}）；外语词汇请直接书写原语种拼写或使用 segments 分语种合成"
-        )
-
-    validate_annotations(value)
-    # Declarative brand pronunciation overrides from OPL_BRAND_RULES_JSON (empty by default).
-    from brand_rules import apply_tts_brand_pronunciations
-    pre_brand = apply_tts_brand_pronunciations(value, lang=lang)
-    converted = ANNOTATION.sub(replace, pre_brand)
-    converted = apply_tts_brand_pronunciations(converted, lang=lang)
-    if ANNOTATION.search(converted):
-        converted = ANNOTATION.sub(replace, converted)
-    converted = _normalize_arpabet_brace_spacing(converted)
-    # Preserve Latin contractions/elisions (don’t -> don't, l’osteria -> l'osteria) before stripping wrappers
-    converted = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])[’‘](?=[A-Za-zÀ-ÖØ-öø-ÿ])", "'", converted)
-    # Strip non-spoken orthographic quote/book-title wrappers so VoxCPM2 never stalls on 《...》 or “...”
-    converted = re.sub(r"[《》“”‘’「」『』]", "", converted)
-    if re.search(r"[\u3400-\u9fff]", converted):
-        # Clean malformed dash-comma collisions & accidental detached-enclitic commas before synthesis
-        converted = re.sub(r"—+\s*，\s*—+", "——", converted)
-        converted = re.sub(r"([吗呢])；", r"\1？", converted)
-        converted = re.sub(r"，\s*(?=的(?!(?:确|士|卢))|[了着](?!(?:解|不起|结|断|然|却|手|陆|重|想|迷|急|落|眼|力|实))|[吗呢吧啊呀嘛])", "", converted)
-        # Normalize em-dashes and mid-sentence colons to natural comma breath pauses in CJK model_text
-        converted = re.sub(r"—+|：", "，", converted)
-        converted = re.sub(r"，{2,}", "，", converted)
-        converted = re.sub(r"，([。！？；])", r"\1", converted)
-    else:
-        converted = re.sub(r"\s*—+\s*", ", ", converted)
-        converted = re.sub(r",\s*,+", ", ", converted)
-    return _normalize_arpabet_brace_spacing(converted)
-
-
 def prepare_model_text(value, definition, model_root=None, *, lang=None):
-    """Resolve model input while keeping the original annotated text in the receipt.
+    """Compile editorial or legacy-annotated narration text for Breeze TTS 2 (`3.0.0`).
 
-    VoxCPM2's upstream demo documents native phoneme input as numbered pinyin
-    inside braces (``{ni3}{hao3}``).  Editorial annotations stay in ``tts_text``;
-    only the backend-specific ``model_text`` is converted to that syntax.
+    Uses `breeze_homophone_compiler` (exact-tone Mandarin homophones + broken-comma healing +
+    verbatim `Dr.咩` / Cantonese `咩医生` + legacy `<词|PINYIN>` / `{...}` unwrap).
     """
-    if definition == "voxcpm_2":
-        return voxcpm_text(value, lang=lang)
+    _ = model_root
+    if definition != "breeze_tts_2":
+        raise ValueError(
+            f"已停用旧配音后端 {definition!r}；当前唯一生产后端为 breeze_tts_2 (voice_engine=3.0.0)"
+        )
     validate_annotations(value)
-    if ANNOTATION.search(value):
-        raise ValueError("当前后端不支持此原生发音控制；请使用 VoxCPM2，不会静默去掉注音")
-    return value
+    from brand_rules import apply_tts_brand_pronunciations
+    import breeze_homophone_compiler as _bhc
+
+    pre_brand = apply_tts_brand_pronunciations(value, lang=lang)
+    compiled = _bhc.compile_for_breeze(
+        pre_brand,
+        lang=str(lang or "zh"),
+        use_homophones=True,
+        heal_commas=True,
+        sanitize_punct=True,
+    )
+    return compiled["tts_text"]
 
 
 def resolve_voice_style_profile(author, style_id=None, format_mode=None):
@@ -470,16 +348,16 @@ def _read_pcm_wav_mono(path_obj):
     return arr, int(sr)
 
 
-def audit_episode_voice_consistency_v28(records, composite_plans, settings):
-    """Post-splice whole-episode F0, intra-beat stability, and timbre consistency audit (`voice_engine 2.8.1`)."""
+def audit_episode_voice_consistency_v30(records, composite_plans, settings):
+    """Post-splice whole-episode F0, intra-beat stability, and timbre consistency audit (`voice_engine 3.0.0`)."""
     import math
     try:
         import numpy as np
-        import voxcpm_worker as _vw
+        import tts_worker as _vw
     except Exception as exc:
         return {
             "schema": "opl_voice_consistency_audit/v1",
-            "voice_engine": "2.8.1",
+            "voice_engine": "3.0.0",
             "prompt_anchored": bool(settings.get("prompt_text")),
             "passed": True,
             "skipped_reason": repr(exc),
@@ -606,11 +484,14 @@ def audit_episode_voice_consistency_v28(records, composite_plans, settings):
         tracks_summary[f"{spk}:{lcode}"] = trk_entry
     return {
         "schema": "opl_voice_consistency_audit/v1",
-        "voice_engine": "2.8.1",
+        "voice_engine": "3.0.0",
         "prompt_anchored": bool(settings.get("prompt_text")),
         "passed": all_passed,
         "tracks": tracks_summary,
     }
+
+
+audit_episode_voice_consistency_v28 = audit_episode_voice_consistency_v30
 
 
 def synthesize(
@@ -697,15 +578,22 @@ def synthesize(
         settings["baseline_id"] = style_profile["baseline_id"]
     elif voice.get("baseline_id"):
         settings["baseline_id"] = voice["baseline_id"]
-    if spec["definition"] == "voxcpm_2":
-        runtime = Path(locate(spec["root"]))
-        model = Path(locate(spec["model_root"]))
-        rt_profile = _merge_voxcpm_runtime_profile(
+    if spec["definition"] == "breeze_tts_2":
+        runtime = Path(locate(spec["root"])) if spec.get("root") else (Path.home() / "ai/breeze-tts-prod")
+        model = Path(locate(spec["model_root"])) if spec.get("model_root") else (runtime / "checkpoints/Breeze-TTS-2")
+        rt_profile = _merge_breeze_runtime_profile(
             spec.get("runtime_profile", {}),
             voice,
             style_profile,
             narration_doc.get("runtime_profile") if isinstance(narration_doc.get("runtime_profile"), dict) else None,
         )
+        for pair_key in ("two_turn_anchor_pair", "brand_anchor_pair"):
+            raw_pair = rt_profile.get(pair_key)
+            if isinstance(raw_pair, list) and raw_pair:
+                rt_profile[pair_key] = [
+                    {**it, "wav": locate(it["wav"])} if isinstance(it, dict) and it.get("wav") else it
+                    for it in raw_pair
+                ]
         pitch_shift_ratio = (
             float(style_profile.get("pitch_shift_ratio", 1.0))
             if style_profile
@@ -730,14 +618,13 @@ def synthesize(
             )
         )
         style_lang = (style_profile.get("language") if style_profile else None) or voice.get("language", "zh")
+        is_breeze_xling = str(rt_profile.get("synthesis_mode") or "").lower() == "cross_lingual_edit"
         if (
             not explicit_prompt_text
+            and not is_breeze_xling
             and prompt_text_val
             and not prompt_matches_language(prompt_text_val, settings.get("language", "zh"), style_lang)
         ):
-            # Cross-lingual continuation guard: clear mismatched prompt_text (e.g. Mandarin prompt
-            # on an English track without an English anchor), while preserving matching target-language
-            # prompt anchors (e.g. English voice_anchor_en_v1.wav on `papercut_theatre_en`).
             prompt_text_val = ""
             rt_profile["prompt_only_continuation"] = False
             rt_profile["pace_guard"] = False
@@ -758,38 +645,27 @@ def synthesize(
             reference=locate(ref_val),
             model_root=str(model),
             runtime_root=str(runtime),
-            device=spec.get("device", "mps" if sys.platform == "darwin" else "cpu"),
+            device=spec.get("device", "cuda"),
             runtime_profile=rt_profile,
-            pronunciation_control="voxcpm_native_pinyin_braces_with_required_listening",
+            pronunciation_control="breeze_homophone_and_two_turn_anchor_v3",
         )
         if prompt_text_val and str(prompt_text_val).strip():
             p_wav = locate(prompt_wav_val) if prompt_wav_val else settings["reference"]
             settings["prompt_text"] = str(prompt_text_val).strip()
             settings["prompt_wav_path"] = p_wav
-            settings["prompt_wav_sha256"] = sha256_file(Path(p_wav))
-        settings["reference_sha256"] = sha256_file(Path(settings["reference"]))
-        settings["model_config_sha256"] = sha256_file(model / "config.json")
-        settings["worker_sha256"] = sha256_file(Path(__file__).with_name("voxcpm_worker.py"))
-        settings["model_files"] = {
-            name: {"size": (model / name).stat().st_size, "mtime_ns": (model / name).stat().st_mtime_ns}
-            for name in ("model.safetensors", "audiovae.pth") if (model / name).is_file()
-        }
-        settings["runtime_metadata"] = {
-            str(p.relative_to(runtime)): sha256_file(p)
-            for p in sorted(runtime.glob(".venv/lib/python*/site-packages/voxcpm-*.dist-info/METADATA"))
-        }
-        if settings["runtime_profile"].get("normalize", False):
-            raise ValueError("VoxCPM2 使用审定配音输入，必须 normalize=false，避免破坏原生音素")
+            if Path(p_wav).is_file():
+                settings["prompt_wav_sha256"] = sha256_file(Path(p_wav))
+        if Path(settings["reference"]).is_file():
+            settings["reference_sha256"] = sha256_file(Path(settings["reference"]))
+        if (model / "config.json").is_file():
+            settings["model_config_sha256"] = sha256_file(model / "config.json")
+        settings["worker_sha256"] = sha256_file(Path(__file__).with_name("tts_worker.py"))
+        settings["homophone_compiler_sha256"] = sha256_file(Path(__file__).with_name("breeze_homophone_compiler.py"))
         python = os.path.abspath(os.path.expanduser(spec.get("python", str(runtime / ".venv/bin/python"))))
-    elif spec["definition"] == "edge_tts":
-        settings.update(
-            voice=spec.get("voice", "zh-CN-XiaoyiNeural"),
-            rate=voice.get("rate", "-8%"),
-            pitch=voice.get("pitch", "+0Hz"),
-        )
-        python = sys.executable
     else:
-        raise ValueError("当前统一旁白入口仅支持已登记的 VoxCPM2 或 Edge；不会静默回退")
+        raise ValueError(
+            f"当前唯一支持已登记的 breeze_tts_2 (voice_engine=3.0.0) 后端，拒绝旧后端 {spec.get('definition')!r}"
+        )
     norm_enabled = bool((settings.get("runtime_profile") or {}).get("normalize", False))
     text_guard = validate_narration_beats(
         rows, normalize=norm_enabled, language=str(settings.get("language", "zh"))
@@ -808,7 +684,7 @@ def synthesize(
     else:
         # voice_engine 2.8.0 default: enable bounded dual-anchor rolling prosody continuation for all Chinese
         # & mixed-language Chinese (`zh`, `zh-ja`, `zh-en`, etc.) episodes — foreign segments stay track-isolated.
-        eff_rolling = (prim_lang in ("zh", "cmn")) and (spec["definition"] == "voxcpm_2")
+        eff_rolling = (prim_lang in ("zh", "cmn")) and (spec["definition"] == "breeze_tts_2")
     if eff_rolling:
         rt_p = dict(settings.get("runtime_profile") or {})
         rt_p["rolling_beat_continuation"] = True
@@ -929,7 +805,7 @@ def synthesize(
                 s_eff_settings = {**settings, "direction": s_dir, "language": s_lang}
                 s_rt_override = None
                 if isinstance(b.get("runtime_profile"), dict) or isinstance(seg.get("runtime_profile"), dict):
-                    s_eff_rt = _merge_voxcpm_runtime_profile(
+                    s_eff_rt = _merge_breeze_runtime_profile(
                         settings.get("runtime_profile", {}),
                         b.get("runtime_profile") if isinstance(b.get("runtime_profile"), dict) else None,
                         seg.get("runtime_profile") if isinstance(seg.get("runtime_profile"), dict) else None,
@@ -962,21 +838,32 @@ def synthesize(
                     else None
                 )
                 if s_brand_rule is not None:
-                    s_rt_override = {
-                        **(s_rt_override if isinstance(s_rt_override, dict) else dict(s_eff_settings.get("runtime_profile") or {})),
-                        "rolling_beat_continuation": False,
-                    }
+                    s_cur_rt = dict(s_rt_override if isinstance(s_rt_override, dict) else (s_eff_settings.get("runtime_profile") or {}))
+                    s_cur_rt["rolling_beat_continuation"] = False
+                    s_brand_pair = s_cur_rt.get("brand_anchor_pair") or s_cur_rt.get("two_turn_anchor_pair")
+                    has_two_turn_pair = isinstance(s_brand_pair, list) and len(s_brand_pair) == 2
+                    if has_two_turn_pair and not s_cur_rt.get("synthesis_mode"):
+                        s_cur_rt["synthesis_mode"] = "two_turn"
+                        s_cur_rt["two_turn_anchor_pair"] = s_brand_pair
+                        if s_cur_rt.get("brand_sampling_preset"):
+                            s_cur_rt["sampling_preset"] = s_cur_rt["brand_sampling_preset"]
+                    s_rt_override = s_cur_rt
                     s_eff_settings["runtime_profile"] = s_rt_override
-                    if s_brand_rule.get("apply_anchor_override", True) and s_brand_rule.get("prompt_wav_path"):
+                    if (not has_two_turn_pair) and s_brand_rule.get("apply_anchor_override", True) and s_brand_rule.get("prompt_wav_path"):
                         s_eff_settings["prompt_wav_path"] = s_brand_rule["prompt_wav_path"]
                         s_eff_settings["prompt_wav_sha256"] = s_brand_rule["prompt_wav_sha256"]
                         s_eff_settings["prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
                 s_cache_in = {
                     "text": seg_obj["text"],
                     "settings": s_eff_settings,
-                    "voice_engine_series": "2.8",
+                    "voice_engine_series": "3.0",
                 }
-                if s_brand_rule is not None and s_brand_rule.get("apply_anchor_override", True) and s_brand_rule.get("prompt_wav_sha256"):
+                if (
+                    s_brand_rule is not None
+                    and not (isinstance(s_eff_settings.get("runtime_profile"), dict) and s_eff_settings["runtime_profile"].get("two_turn_anchor_pair"))
+                    and s_brand_rule.get("apply_anchor_override", True)
+                    and s_brand_rule.get("prompt_wav_sha256")
+                ):
                     s_cache_in["brand_anchor_sha256"] = s_brand_rule["prompt_wav_sha256"]
                     s_cache_in["brand_anchor_prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
                 if eff_rolling and s_lang_prim in ("zh", "cmn") and s_brand_rule is None:
@@ -1013,7 +900,8 @@ def synthesize(
                 if s_clear_mismatched_prompt:
                     cand_job_row["prompt_text"] = ""
                 if s_brand_rule is not None:
-                    if s_brand_rule.get("apply_anchor_override", True) and s_brand_rule.get("prompt_wav_path"):
+                    _s_has_2t = isinstance((s_rt_override or {}).get("two_turn_anchor_pair"), list) and len((s_rt_override or {}).get("two_turn_anchor_pair")) == 2
+                    if (not _s_has_2t) and s_brand_rule.get("apply_anchor_override", True) and s_brand_rule.get("prompt_wav_path"):
                         cand_job_row["prompt_wav_path"] = s_brand_rule["prompt_wav_path"]
                         cand_job_row["prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
                     brand_jobs_meta[s_key] = s_brand_rule
@@ -1086,7 +974,7 @@ def synthesize(
         eff_settings = {**settings, "direction": b_dir} if b_dir != settings["direction"] else settings
         b_rt_override = None
         if isinstance(b.get("runtime_profile"), dict):
-            b_rt_override = _merge_voxcpm_runtime_profile(settings.get("runtime_profile", {}), b["runtime_profile"])
+            b_rt_override = _merge_breeze_runtime_profile(settings.get("runtime_profile", {}), b["runtime_profile"])
             eff_settings = {**eff_settings, "runtime_profile": b_rt_override}
         b_brand_rule = _bpg.match_brand_anchor_rule(
             actual,
@@ -1096,24 +984,35 @@ def synthesize(
             current_prompt_text=eff_settings.get("prompt_text"),
         )
         if b_brand_rule is not None:
-            b_rt_override = {
-                **(b_rt_override if isinstance(b_rt_override, dict) else dict(eff_settings.get("runtime_profile") or {})),
-                "rolling_beat_continuation": False,
-            }
+            b_cur_rt = dict(b_rt_override if isinstance(b_rt_override, dict) else (eff_settings.get("runtime_profile") or {}))
+            b_cur_rt["rolling_beat_continuation"] = False
+            b_brand_pair = b_cur_rt.get("brand_anchor_pair") or b_cur_rt.get("two_turn_anchor_pair")
+            b_has_two_turn_pair = isinstance(b_brand_pair, list) and len(b_brand_pair) == 2
+            if b_has_two_turn_pair and not b_cur_rt.get("synthesis_mode"):
+                b_cur_rt["synthesis_mode"] = "two_turn"
+                b_cur_rt["two_turn_anchor_pair"] = b_brand_pair
+                if b_cur_rt.get("brand_sampling_preset"):
+                    b_cur_rt["sampling_preset"] = b_cur_rt["brand_sampling_preset"]
+            b_rt_override = b_cur_rt
             eff_settings = {
                 **eff_settings,
                 "runtime_profile": b_rt_override,
             }
-            if b_brand_rule.get("apply_anchor_override", True) and b_brand_rule.get("prompt_wav_path"):
+            if (not b_has_two_turn_pair) and b_brand_rule.get("apply_anchor_override", True) and b_brand_rule.get("prompt_wav_path"):
                 eff_settings["prompt_wav_path"] = b_brand_rule["prompt_wav_path"]
                 eff_settings["prompt_wav_sha256"] = b_brand_rule["prompt_wav_sha256"]
                 eff_settings["prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
         cache_input = {
             "text": b["text"],
             "settings": eff_settings,
-            "voice_engine_series": "2.8",
+            "voice_engine_series": "3.0",
         }
-        if b_brand_rule is not None and b_brand_rule.get("apply_anchor_override", True) and b_brand_rule.get("prompt_wav_sha256"):
+        if (
+            b_brand_rule is not None
+            and not (isinstance(eff_settings.get("runtime_profile"), dict) and eff_settings["runtime_profile"].get("two_turn_anchor_pair"))
+            and b_brand_rule.get("apply_anchor_override", True)
+            and b_brand_rule.get("prompt_wav_sha256")
+        ):
             cache_input["brand_anchor_sha256"] = b_brand_rule["prompt_wav_sha256"]
             cache_input["brand_anchor_prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
         if eff_rolling and b_lang_prim in ("zh", "cmn") and b_brand_rule is None:
@@ -1144,7 +1043,8 @@ def synthesize(
             )
         cand_b_job = {**b, "direction": b_dir, "lang": b_lang, "model_text": actual, "output": str(target), "key": key}
         if b_brand_rule is not None:
-            if b_brand_rule.get("apply_anchor_override", True) and b_brand_rule.get("prompt_wav_path"):
+            _b_has_2t = isinstance((b_rt_override or {}).get("two_turn_anchor_pair"), list) and len((b_rt_override or {}).get("two_turn_anchor_pair")) == 2
+            if (not _b_has_2t) and b_brand_rule.get("apply_anchor_override", True) and b_brand_rule.get("prompt_wav_path"):
                 cand_b_job["prompt_wav_path"] = b_brand_rule["prompt_wav_path"]
                 cand_b_job["prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
             brand_jobs_meta[key] = b_brand_rule
@@ -1203,20 +1103,20 @@ def synthesize(
             originals = {b["key"]: Path(b["output"]) for b in jobs}
             for b in jobs:
                 b["output"] = str(Path(staging.name) / (b["key"] + ".wav"))
-            if spec["definition"] == "voxcpm_2":
+            if spec["definition"] == "breeze_tts_2":
                 import fleet_cuda_router as _fcr
                 with _fcr.auto_fleet_cuda_proxy_scope(root, settings) as _auto_router:
                     used_local_daemon = False
                     _local_daemon_err = ""
-                    _daemon_disabled = os.environ.get("OPL_DISABLE_LOCAL_VOXCPM_DAEMON", "0").strip() == "1"
-                    _lport = int(os.environ.get("OPL_LOCAL_VOXCPM_PORT", "18940") or "18940")
+                    _daemon_disabled = os.environ.get("OPL_DISABLE_LOCAL_TTS_DAEMON", "0").strip() == "1"
+                    _lport = int(os.environ.get("OPL_LOCAL_TTS_PORT", "18940") or "18940")
                     _explicit_proxy_active = (not _daemon_disabled) and (
                         (_lport != 18940)
                         or (os.environ.get("OPL_BILI_DUAL_CUDA_PROXY_ACTIVE") == "1")
                         or (os.environ.get("OPL_FLEET_CUDA_PROXY_ACTIVE") == "1")
                     )
                     _no_subprocess_fallback = (
-                        os.environ.get("OPL_VOXCPM_NO_SUBPROCESS_FALLBACK", "0").strip().lower() in ("1", "true", "yes", "on")
+                        os.environ.get("OPL_TTS_NO_SUBPROCESS_FALLBACK", "0").strip().lower() in ("1", "true", "yes", "on")
                         or _explicit_proxy_active
                     )
                     if not _daemon_disabled:
@@ -1313,7 +1213,12 @@ def synthesize(
                                                     _base_rt = dict(_bjb.get("runtime_profile") or settings.get("runtime_profile") or {})
                                                     _base_rt["rolling_beat_continuation"] = False
                                                     _base_rt["f0_guard"] = False
-                                                    _use_ov = bool(_brule.get("apply_anchor_override", True)) and bool(_brule.get("prompt_wav_path"))
+                                                    _retry_pair = _base_rt.get("two_turn_anchor_pair") or _base_rt.get("brand_anchor_pair")
+                                                    _has_retry_2t = isinstance(_retry_pair, list) and len(_retry_pair) == 2
+                                                    if _has_retry_2t:
+                                                        _base_rt["synthesis_mode"] = "two_turn"
+                                                        _base_rt["two_turn_anchor_pair"] = _retry_pair
+                                                    _use_ov = (not _has_retry_2t) and bool(_brule.get("apply_anchor_override", True)) and bool(_brule.get("prompt_wav_path"))
                                                     _w_pwav = _brule["prompt_wav_path"] if _use_ov else (_bjb.get("prompt_wav_path") or settings.get("prompt_wav_path"))
                                                     _w_ptxt = (
                                                         str(_brule.get("prompt_text") or "")
@@ -1332,6 +1237,7 @@ def synthesize(
                                                             "seed": _sd,
                                                             "output": str(_cand_tmp / _cname),
                                                             "runtime_profile": _base_rt,
+                                                            **({"synthesis_mode": "two_turn", "two_turn_anchor_pair": _retry_pair} if _has_retry_2t else {}),
                                                         }
                                                         if _w_pwav:
                                                             _wb_row["prompt_wav_path"] = _w_pwav
@@ -1425,7 +1331,7 @@ def synthesize(
                                 raise
                             if _no_subprocess_fallback:
                                 raise RuntimeError(
-                                    f"VoxCPM proxy/daemon synthesis failed (local subprocess fallback blocked; port={_lport}): "
+                                    f"Breeze TTS 2 proxy/daemon synthesis failed (local subprocess fallback blocked; port={_lport}): "
                                     f"{type(_daemon_exc).__name__}: {_daemon_exc}"
                                 ) from _daemon_exc
                             _local_daemon_err = f"{type(_daemon_exc).__name__}: {_daemon_exc}"
@@ -1443,51 +1349,20 @@ def synthesize(
                             )
                         if _no_subprocess_fallback:
                             raise RuntimeError(
-                                f"VoxCPM proxy/daemon synthesis failed (local subprocess fallback blocked; port={_lport}): "
+                                f"Breeze TTS 2 proxy/daemon synthesis failed (local subprocess fallback blocked; port={_lport}): "
                                 f"{_local_daemon_err or 'unknown_daemon_error'}"
                             )
                         with tempfile.TemporaryDirectory(prefix="mac-narration-") as tmp:
                             job = Path(tmp) / "job.json"
                             save(job, {**settings, "beats": jobs})
                             subprocess.run(
-                                [python, str(Path(__file__).with_name("voxcpm_worker.py")), "--job", str(job)],
+                                [python, str(Path(__file__).with_name("tts_worker.py")), "--job", str(job)],
                                 cwd=settings["runtime_root"],
                                 check=True,
                                 timeout=3600,
                             )
             else:
-                import asyncio
-                raise ValueError("edge_tts backend has been retired; configure voxcpm or openai_compat")  # edge retired
-
-                for b in jobs:
-                    raw = Path(b["output"]).with_suffix(".mp3")
-                    asyncio.run(
-                        edge(
-                            b["text"],
-                            settings["voice"],
-                            raw,
-                            settings["rate"],
-                            settings["pitch"],
-                            "+0%",
-                        )
-                    )
-                    subprocess.run(
-                        [
-                            "ffmpeg",
-                            "-y",
-                            "-v",
-                            "error",
-                            "-i",
-                            str(raw),
-                            "-ar",
-                            "24000",
-                            "-ac",
-                            "1",
-                            b["output"],
-                        ],
-                        check=True,
-                        timeout=120,
-                    )
+                raise ValueError(f"Unsupported legacy backend {spec.get('definition')!r}; configure breeze_tts_2 (voice_engine=3.0.0)")
             for b in jobs:
                 out_p = Path(b["output"])
                 wav_ok = False
@@ -1825,13 +1700,13 @@ def synthesize(
         raw.replace(output / "narration.wav")
         normalized.replace(output / "narration-normalized.wav")
     normalized = output / "narration-normalized.wav"
-    voice_consistency_audit = audit_episode_voice_consistency_v28(records, composite_plans, settings)
+    voice_consistency_audit = audit_episode_voice_consistency_v30(records, composite_plans, settings)
     if (
         bool((settings.get("runtime_profile") or {}).get("enforce_voice_consistency_gate", False))
         and not voice_consistency_audit.get("passed", True)
     ):
         raise ValueError(
-            f"整集音色一致性声学门禁未通过 (voice_engine 2.8.1): {json.dumps(voice_consistency_audit, ensure_ascii=False)}"
+            f"整集音色一致性声学门禁未通过 (voice_engine 3.0.0): {json.dumps(voice_consistency_audit, ensure_ascii=False)}"
         )
     generated_job_keys = {j["key"] for j in jobs}
     generated_beat_ids = [
@@ -1847,11 +1722,13 @@ def synthesize(
         "source": str(Path(narration).resolve()),
         "author_profile": str(profile),
         "backend": backend,
-        "voice_engine": "2.8.1",
+        "voice_engine": "3.0.0",
+        "tts_backend": "breeze_tts_2",
         "sample_rate": rate,
         **({"cuda_routing": cuda_routing_receipt} if cuda_routing_receipt is not None else {}),
         "voice_rolling_continuation_v27": eff_rolling,
         "voice_consistency_v28": True,
+        "voice_consistency_v30": True,
         "voice_consistency_audit": voice_consistency_audit,
         "baseline": settings,
         "duration": round(actual_duration, 6),

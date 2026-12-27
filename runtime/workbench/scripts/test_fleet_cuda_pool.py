@@ -15,7 +15,7 @@ import fleet_cuda_pool as fcp
 class FleetCudaPoolTests(unittest.TestCase):
     def test_cooling_gate_blocks_node_when_fancontrol_stopped(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py = Path(td) / "tts_worker.py"
             worker_py.write_text("# stub worker\n", encoding="utf-8")
 
             nodes_meta = {
@@ -62,7 +62,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                     "_ssh_run",
                     return_value=mock.Mock(returncode=0, stdout=b"", stderr=b""),
                 ),
-                mock.patch.object(fcp, "_probe_voxcpm_daemon", return_value=(None, {})),
+                mock.patch.object(fcp, "_probe_tts_daemon", return_value=(None, {})),
                 mock.patch.object(fcp, "_collect_live_remote_inventory", return_value=stopped_inv),
             ):
                 with self.assertRaisesRegex(RuntimeError, "cooling_fancontrol_not_running"):
@@ -76,7 +76,7 @@ class FleetCudaPoolTests(unittest.TestCase):
 
     def test_acquires_dual_cuda_leases_and_balances_contiguous_episodes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py = Path(td) / "tts_worker.py"
             worker_py.write_text("# stub worker\n", encoding="utf-8")
             dl_dir = Path(td) / "dl"
 
@@ -157,7 +157,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                     pool=pool,
                     wave_slug="test_wave",
                     episode_groups=ep_groups,
-                    remote_wav_mapper=lambda p: f"{fcp.REMOTE_VOXCPM_ROOT}/voice_reference_prosody_v2.wav",
+                    remote_wav_mapper=lambda p: f"{fcp.REMOTE_TTS_ROOT}/voice_reference_prosody_v2.wav",
                     download_dir=dl_dir,
                 )
 
@@ -175,7 +175,7 @@ class FleetCudaPoolTests(unittest.TestCase):
 
     def test_backfills_approved_gpu_node_when_select_is_stale(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py = Path(td) / "tts_worker.py"
             worker_py.write_text("# stub worker\n", encoding="utf-8")
 
             nodes_meta = {
@@ -221,11 +221,11 @@ class FleetCudaPoolTests(unittest.TestCase):
                     "_probe_remote_gpu_and_runtime",
                     return_value=(True, "ok", {"gpu_name": "NVIDIA GeForce RTX 4090", "vram_total_mib": 24564}),
                 ),
-                mock.patch.object(fcp, "_probe_voxcpm_daemon", return_value=("http://127.0.0.1:18941", {"ok": True})),
+                mock.patch.object(fcp, "_probe_tts_daemon", return_value=("http://127.0.0.1:18941", {"ok": True})),
                 mock.patch.object(fcp, "_sync_worker_and_anchors"),
                 mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
                 mock.patch.object(fcp, "_stop_lease_keepawake"),
-                mock.patch.object(fcp, "_unload_voxcpm_daemon") as unload_mock,
+                mock.patch.object(fcp, "_unload_tts_daemon") as unload_mock,
             ):
                 with fcp.acquire_cuda_pool(
                     owner_prefix="test-backfill",
@@ -240,7 +240,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                 # Default close() keeps compiled daemon workers warm (watchdog handles idle/gaming VRAM yield).
                 unload_mock.assert_not_called()
 
-                with mock.patch.dict(fcp.os.environ, {"OPL_VOXCPM_UNLOAD_ON_CLOSE": "1"}):
+                with mock.patch.dict(fcp.os.environ, {"OPL_TTS_UNLOAD_ON_CLOSE": "1"}):
                     with fcp.acquire_cuda_pool(
                         owner_prefix="test-backfill-unload",
                         local_worker_py=worker_py,
@@ -300,7 +300,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                     remote_wav_mapper=lambda p: "/home/u/ref.wav",
                     download_dir=dl_dir,
                 )
-            self.assertEqual(rec["shards"][0]["transport"], "voxcpm_daemon_http")
+            self.assertEqual(rec["shards"][0]["transport"], "tts_daemon_http")
             self.assertTrue((dl_dir / "k1.wav").is_file())
             ssh_mock.assert_not_called()
 
@@ -309,7 +309,7 @@ class FleetCudaPoolTests(unittest.TestCase):
 
         fcp._FAST_LAN_SCREEN_CACHE.clear()
         with tempfile.TemporaryDirectory() as td:
-            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py = Path(td) / "tts_worker.py"
             worker_py.write_text("# stub worker\n", encoding="utf-8")
             cooldown_p = Path(td) / "wake_cooldown.json"
 
@@ -367,7 +367,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                 mock.patch.object(fcp, "_ssh_run", side_effect=fake_ssh),
                 mock.patch.object(fcp, "_collect_live_remote_inventory", return_value=live_inv),
                 mock.patch.object(fcp, "_probe_remote_gpu_and_runtime", return_value=(True, "ok", {"gpu_name": "NVIDIA GeForce RTX 3090", "vram_total_mib": 24576})),
-                mock.patch.object(fcp, "_probe_voxcpm_daemon", return_value=(None, {})),
+                mock.patch.object(fcp, "_probe_tts_daemon", return_value=(None, {})),
                 mock.patch.object(fcp, "_sync_worker_and_anchors"),
                 mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
                 mock.patch.object(fcp, "_stop_lease_keepawake"),
@@ -443,7 +443,7 @@ class FleetCudaPoolTests(unittest.TestCase):
 
     def test_daemon_slot_fast_path_allows_concurrent_micro_batches(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py = Path(td) / "tts_worker.py"
             worker_py.write_text("# stub worker\n", encoding="utf-8")
             lock_dir = Path(td) / "locks"
             nodes_meta = {
@@ -476,7 +476,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                 mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)),
                 mock.patch.object(fcp, "_run_fleet_json", return_value=(0, {"nodes": [{"node_id": "cuda-workstation-01", "score": 900}]}, "")),
                 mock.patch.object(fcp, "_tcp_reachable", return_value=True),
-                mock.patch.object(fcp, "_probe_voxcpm_daemon", return_value=("http://127.0.0.1:18941", daemon_snap)),
+                mock.patch.object(fcp, "_probe_tts_daemon", return_value=("http://127.0.0.1:18941", daemon_snap)),
                 mock.patch.object(fcp, "_sync_worker_and_anchors"),
                 mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
             ):
@@ -495,7 +495,7 @@ class FleetCudaPoolTests(unittest.TestCase):
         import time as _time
 
         with tempfile.TemporaryDirectory() as td:
-            worker_py = Path(td) / "voxcpm_worker.py"
+            worker_py = Path(td) / "tts_worker.py"
             worker_py.write_text("# stub worker\n", encoding="utf-8")
             nodes_meta = {
                 "ws-4090": {
@@ -540,7 +540,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                 mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)),
                 mock.patch.object(fcp, "_read_cached_lease_snapshot", return_value={"leases": []}),
                 mock.patch.object(fcp, "_fast_screen_lan_node", return_value=(True, True)),
-                mock.patch.object(fcp, "_probe_voxcpm_daemon", return_value=("http://127.0.0.1:18940", daemon_snap)),
+                mock.patch.object(fcp, "_probe_tts_daemon", return_value=("http://127.0.0.1:18940", daemon_snap)),
                 mock.patch.object(fcp, "_sync_worker_and_anchors"),
                 mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
                 mock.patch.object(fcp, "_stop_lease_keepawake"),

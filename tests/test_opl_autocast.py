@@ -195,9 +195,13 @@ class TestOplAutocast(unittest.TestCase):
         import render_narration as rn
         import zero_split_guard as zsg
 
-        with self.assertRaisesRegex(ValueError, "不支持英文 CMU 音素"):
-            rn.voxcpm_text("<hello|HH AH0 L OW1>")
-        self.assertEqual(rn.voxcpm_text("<茶|CHA2>"), "{cha2}")
+        # Breeze TTS 2 rejects/strips legacy CMU braces and compiles Chinese pinyin annotations cleanly
+        compiled_cmu = rn.prepare_model_text("<hello|HH AH0 L OW1>", "breeze_tts_2", lang="en")
+        self.assertNotIn("{", compiled_cmu)
+        self.assertNotIn("HH AH0", compiled_cmu)
+        compiled_zh = rn.prepare_model_text("<茶|CHA2>", "breeze_tts_2", lang="zh")
+        self.assertNotIn("{", compiled_zh)
+        self.assertIn("茶", compiled_zh)
 
         bilingual_srt = (
             "1\n00:00:00,000 --> 00:00:04,200\n"

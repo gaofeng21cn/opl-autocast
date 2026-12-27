@@ -578,7 +578,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
         # Verify Whisper Do+ctor sub-token duration & cross-speaker / style-anchor guards
         with tempfile.TemporaryDirectory() as td2:
             td2_p = Path(td2)
-            fake_anchor = td2_p / "mie_storyteller_anchor_v3.wav"
+            fake_anchor = td2_p / "breeze_dr_mie_01_storyteller_brand.wav"
             _write_tone_wav(fake_anchor, 240.0, 200.0)
             do_ctor_asr = {
                 "text": "我是Doctor咩，今天聊聊。",
@@ -590,13 +590,13 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
                 ]}],
             }
             arp_rule = {
-                "match_regex": r"\{D AA1 K T ER0\}\s*\{mie1\}",
+                "match_regex": r"Dr\.\s*咩",
                 "speaker_ref_regex": r"dr_mie",
                 "prompt_wav_rel": str(fake_anchor),
-                "prompt_text": "话说我是 {D AA1 K T ER0} {mie1}，今天聊聊。",
+                "prompt_text": "话说我是Dr.咩，今天聊聊。",
                 "languages": ["zh", "cmn"],
                 "expected_asr_regex": r"(?i)(?:dr\.?|doctor|doc\.?)\s*[-·]?\s*(?:mie|咩)",
-                "brand_token_regex": r"(?i)^(?:me+|mie|mia|咩|咪|米)[，,。!！?？]*$",
+                "brand_token_regex": r"(?i)^(?:me+|mie|mia|咩)[，,。!！?？]*$",
                 "max_doctor_dur_sec": 0.43,
                 "min_delta_st": 0.0,
                 "min_slope_st": -1.2,
@@ -611,7 +611,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             try:
                 # 1. Cross-IP guest speaker (guest_scholar): verify gate runs WITHOUT hijacking reference WAV
                 m_guest = bpg.match_brand_anchor_rule(
-                    "今天和 {D AA1 K T ER0} {mie1} 一起拆解",
+                    "今天和Dr.咩一起拆解",
                     "zh",
                     td2_p,
                     reference_path="/assets/authors/guest_scholar/voice_ref.wav",
@@ -620,23 +620,23 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
                 self.assertIsNotNone(m_guest)
                 self.assertFalse(m_guest["apply_anchor_override"])
 
-                # 2. Same speaker (dr_mie) with style-specific v3 prompt already anchored: preserve style prompt WAV
+                # 2. Same speaker (dr_mie) with style-specific Breeze prompt already anchored: preserve style prompt WAV
                 m_standup = bpg.match_brand_anchor_rule(
-                    "说真的，我是 {D AA1 K T ER0} {mie1}",
+                    "说真的，我是Dr.咩",
                     "zh",
                     td2_p,
-                    reference_path="/assets/authors/dr_mie/mie_voice_reference_prosody_v2.wav",
-                    current_prompt_text="说真的，我是 {D AA1 K T ER0} {mie1}，咱们今天聊聊石器时代肉身！",
+                    reference_path="/assets/authors/dr_mie/breeze_dr_mie_02_explainer_clean.wav",
+                    current_prompt_text="说真的，我是Dr.咩，咱们今天聊聊石器时代肉身！",
                 )
                 self.assertIsNotNone(m_standup)
                 self.assertFalse(m_standup["apply_anchor_override"])
 
-                # 3. Same speaker (dr_mie) without brand in current_prompt_text: apply fallback v3 anchor override
+                # 3. Same speaker (dr_mie) without brand in current_prompt_text: apply fallback brand anchor override
                 m_unanchored = bpg.match_brand_anchor_rule(
-                    "我是 {D AA1 K T ER0} {mie1}",
+                    "我是Dr.咩",
                     "zh",
                     td2_p,
-                    reference_path="/assets/authors/dr_mie/mie_voice_reference_prosody_v2.wav",
+                    reference_path="/assets/authors/dr_mie/breeze_dr_mie_02_explainer_clean.wav",
                     current_prompt_text="一八四七年维也纳大产房里接连发生离奇迷案。",
                 )
                 self.assertIsNotNone(m_unanchored)
@@ -647,8 +647,8 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
                 else:
                     os.environ["OPL_BRAND_RULES_JSON"] = prev_env
 
-        import voxcpm_worker as vw
-        self.assertAlmostEqual(vw.estimate_spoken_units("我是 {D AA1 K T ER0} {mie1}"), 5.0, places=2)
+        import tts_worker as tw
+        self.assertAlmostEqual(tw.estimate_spoken_units("我是Dr.咩"), 4.0, places=1)
 
         rn_src = (WB_SCRIPTS / "render_narration.py").read_text(encoding="utf-8")
         self.assertIn('"key": f"{_bjb[\'key\']}_bw{_w_idx}_{_ci}"', rn_src)

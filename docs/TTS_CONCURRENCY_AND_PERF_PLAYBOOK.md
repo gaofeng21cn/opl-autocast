@@ -1,6 +1,6 @@
 # TTS 并发、性能优化与声学压测经验手册
 
-> 沉淀自 VoxCPM2（`nano_vllm`）生产调优与双卡实测（2026-12），按**后端无关**视角整理，供后续接入并优化 **Breeze TTS2** 或任意新 `TTSBackend` 时直接复用，避免重复踩坑。
+> **历史存档（2026-12 已全面切换至 Breeze TTS 2 `3.0.0`）**：以下保留自退役引擎 VoxCPM2（`nano_vllm`）的并发控制面设计方法论与横向对标基线；现行唯一生产声音引擎已切至 **`Breeze TTS 2`（`tts_daemon.py` / `tts_worker.py` / `tts_backends.py`，WS-4090 + WS-3090 各 `--workers 1 --max-batch-size 24`，`~23.8× RT`）**，最新压测见 `opl-ops-content-matrix/docs/BREEZE_TTS2_BENCHMARK_AND_PRODUCTION_REPORT.md`。
 > 相关文档：[架构说明](architecture.md) · [制作与交付 SOP](delivery-sop.md) · [当前能力与验证范围](status.md)
 
 ---

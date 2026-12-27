@@ -51,18 +51,20 @@ definitions:
         network_required: true
         reference_voice: false
       implementation_docs: docs/12_JS动画默认技术路线.md
-    voxcpm_2:
-      label: VoxCPM2
-      provider: openbmb
-      kind: voxcpm
-      protocol: voxcpm_python_api
+    breeze_tts_2:
+      label: Breeze TTS 2
+      provider: breezeblue
+      kind: breeze_tts_2
+      protocol: breeze_tts_2_daemon_http
       selection: author_profile
       role: primary_narration
-      models: [VoxCPM2]
+      models: [Breeze-TTS-2]
       capabilities:
         reference_voice: true
         chinese: true
+        cantonese: true
+        english: true
         style_instruction: true
         sample_rate_hz: 48000
-        pronunciation_control: native_pinyin_braces_from_editorial_annotations_with_required_listening
-      implementation_docs: backends/voxcpm/README.md
+        pronunciation_control: deterministic_homophone_compiler_and_two_turn_brand_anchor
+      implementation_docs: backends/breeze_tts_2/README.md

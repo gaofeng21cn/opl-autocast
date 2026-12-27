@@ -21,8 +21,8 @@ persona:
   tone: [clear, calm, trustworthy]
   medical_claim_owner: reviewed_narration_and_subtitles
 voice:
-  mode: auto  # 推荐 reference；用户明确跳过专用声线时设置 edge，保留原 reference_audio
-  preferred_backend_definition: voxcpm_2
+  mode: reference  # 唯一生产声音路线 Breeze TTS 2 (3.0.0)
+  preferred_backend_definition: breeze_tts_2
   reference_audio: assets/authors/example_author/voice_reference.wav
   delivery_style: structured_explanation
   direction: Professional medical education narration, warm and composed, measured steady pace, precise articulation, clear sentence boundaries, deliberate pauses, subtle emphasis on key facts and logical distinctions, restrained pitch variation.

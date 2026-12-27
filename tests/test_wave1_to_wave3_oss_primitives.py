@@ -20,7 +20,7 @@ for p in (str(WB_SCRIPTS), str(NATIVE_HELPERS)):
 import audio_baseline  # noqa: E402
 import chinese_prosody_lexicon  # noqa: E402
 import narration_text_guard  # noqa: E402
-import voxcpm_daemon  # noqa: E402
+import tts_daemon  # noqa: E402
 
 
 class TestWave1ToWave3Primitives(unittest.TestCase):
@@ -100,7 +100,7 @@ class TestWave1ToWave3Primitives(unittest.TestCase):
 
         tokens = chinese_prosody_lexicon._segment_cjk_run("为什么血压会在清晨突然升高", set())
         self.assertTrue(isinstance(tokens, list) and len(tokens) >= 3)
-        pinyin_str = chinese_prosody_lexicon.infer_voxcpm_pinyin("血压")
+        pinyin_str = chinese_prosody_lexicon.infer_numbered_pinyin("血压")
         self.assertTrue(isinstance(pinyin_str, str) and "XUE" in pinyin_str)
 
         srt_sample = "1\n00:00:00,000 --> 00:00:02,100\n清晨血压波动\n\n2\n00:00:02,200 --> 00:00:04,500\n需要连续监测\n"
@@ -151,9 +151,10 @@ class TestWave1ToWave3Primitives(unittest.TestCase):
         ):
             self.assertTrue(hasattr(audio_baseline, fn_name), fn_name)
 
-    def test_voxcpm_daemon_gpu_telemetry_helper(self) -> None:
-        info = voxcpm_daemon._query_gpu_memory_info() if hasattr(voxcpm_daemon, "_query_gpu_memory_info") else {}
+    def test_tts_daemon_gpu_telemetry_helper(self) -> None:
+        info = tts_daemon._query_gpu_telemetry(set(), device="mps")
         self.assertIsInstance(info, dict)
+        self.assertIn("cpu_load1", info)
 
 
 if __name__ == "__main__":

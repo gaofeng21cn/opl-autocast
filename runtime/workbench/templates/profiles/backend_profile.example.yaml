@@ -43,25 +43,19 @@ video:
     capability: optional_candidate
     workflow: user_supplied_comfyui_api_workflow_required
 audio:
-  edge_tts_local:
-    definition: edge_tts
-    label: Edge TTS XiaoyiNeural 本地保底
-    kind: edge_tts
-    mode: network_client
-    device: cpu
-    voice: zh-CN-XiaoyiNeural
-    capability: configured_requires_network_verification
-  voxcpm_reference:
-    definition: voxcpm_2
-    label: User-configured VoxCPM2 reference voice
-    kind: voxcpm
-    root: ${VOXCPM_ROOT:-$HOME/.local/share/med-autocast/voxcpm2}
-    python: ${VOXCPM_PYTHON:-$HOME/.local/share/med-autocast/voxcpm2/.venv/bin/python}
-    model_root: ${VOXCPM_MODEL_ROOT:-$HOME/.local/share/med-autocast/voxcpm2/models/VoxCPM2}
+  breeze_tts_2_reference:
+    definition: breeze_tts_2
+    label: Breeze TTS 2 (3.0.0) 48 kHz reference voice
+    kind: breeze_tts_2
+    root: ${OPL_TTS_ROOT:-$HOME/ai/breeze-tts-prod}
+    python: ${OPL_TTS_PYTHON:-$HOME/ai/breeze-tts-prod/.venv/bin/python}
+    model_root: ${OPL_TTS_MODEL_ROOT:-$HOME/ai/breeze-tts-prod/checkpoints/Breeze-TTS-2}
     runtime_profile:
-      normalize: false
-      inference_timesteps: 10
-    capability: candidate
+      backend: breeze_tts_2
+      cfg_scale: 1.0
+      attn_implementation: sdpa
+      max_batch_size: 24
+    capability: production_ready
 policy:
   default_video: js_animation_local
-  default_audio: edge_tts_local
+  default_audio: breeze_tts_2_reference
