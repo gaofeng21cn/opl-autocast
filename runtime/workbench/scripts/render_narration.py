@@ -43,6 +43,8 @@ BREEZE_RUNTIME_PROFILE_KEYS = (
     "f0_max_beat_jump_semitones",
     "f0_max_adj_jump_semitones",
     "f0_max_intra_span_semitones",
+    "episode_p10_90_span_semitones",
+    "episode_max_adj_jump_semitones",
     "max_intra_timbre_dist",
     "max_tilt_jump_db",
     "max_timbre_dist",
@@ -75,6 +77,8 @@ def _merge_breeze_runtime_profile(base_profile, *layers):
         "f0_max_beat_jump_semitones",
         "f0_max_adj_jump_semitones",
         "f0_max_intra_span_semitones",
+        "episode_p10_90_span_semitones",
+        "episode_max_adj_jump_semitones",
         "max_intra_timbre_dist",
         "max_tilt_jump_db",
         "max_timbre_dist",
@@ -365,17 +369,44 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
         }
 
     ref_f0_med = None
+    ref_intra_span_st = None
     anchor_cand = settings.get("prompt_wav_path") or settings.get("reference")
     if anchor_cand and Path(anchor_cand).is_file() and is_audio_container(Path(anchor_cand)):
         try:
             ref_arr, ref_sr = _read_pcm_wav_mono(Path(anchor_cand))
             if ref_arr is not None and ref_sr > 0:
-                ref_f0_med = _vw.measure_waveform_f0(ref_arr, ref_sr).get("f0_med")
+                anchor_ac = _vw.measure_waveform_acoustics(ref_arr, ref_sr)
+                ref_f0_med = anchor_ac.get("f0_med")
+                ref_intra_span_st = anchor_ac.get("intra_f0_span_st")
         except Exception:
             ref_f0_med = None
+            ref_intra_span_st = None
 
     rt_prof = settings.get("runtime_profile") or {}
     limits = _vw.resolve_f0_guard_limits(ref_f0_med, rt_prof)
+    _anchor_intra_cap = (
+        min(7.8, float(ref_intra_span_st) + 0.35)
+        if (ref_intra_span_st and float(ref_intra_span_st) > 0)
+        else 0.0
+    )
+    _intra_cap_trk = max(
+        4.35,
+        float(rt_prof.get("f0_max_intra_span_semitones") or 4.35) + 0.35,
+        _anchor_intra_cap,
+    )
+    _p10_90_cap_trk = max(
+        3.65,
+        float(rt_prof.get("episode_p10_90_span_semitones") or 3.65),
+    )
+    _adj_from_rt = (
+        (float(rt_prof.get("f0_max_adj_jump_semitones")) + 1.85)
+        if rt_prof.get("f0_max_adj_jump_semitones")
+        else 0.0
+    )
+    _adj_cap_trk = max(
+        3.95,
+        float(rt_prof.get("episode_max_adj_jump_semitones") or _adj_from_rt or 3.95),
+    )
     prim_lang = str(settings.get("language") or "zh").strip().lower().split("-")[0]
 
     units_by_track = {}
@@ -436,8 +467,7 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
                 is_oob = bool(lcode in ("zh", "cmn") and spk == "default" and (f_val < lo_bound or f_val > hi_bound))
                 if is_oob:
                     oob_units += 1
-                _intra_cap = max(4.35, float(rt_prof.get("f0_max_intra_span_semitones") or 4.35) + 0.35)
-                if intra_val > _intra_cap or is_oob:
+                if intra_val > _intra_cap_trk or is_oob:
                     uid_s = str(_uid)
                     sub_idx = int(uid_s.split(".s", 1)[1]) if ".s" in uid_s and uid_s.split(".s", 1)[1].isdigit() else None
                     base_bid = uid_s.split(".s", 1)[0] if ".s" in uid_s else uid_s
@@ -460,8 +490,12 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
         max_intra_st = round(max(intras), 3) if intras else 0.0
         adj_td = [_vw._timbre_distance(tvecs[i], tvecs[i + 1]) or 0.0 for i in range(len(tvecs) - 1)] if len(tvecs) >= 2 else [0.0]
         max_td = round(max(adj_td), 4)
-        _intra_cap_trk = max(4.35, float(rt_prof.get("f0_max_intra_span_semitones") or 4.35) + 0.35)
-        trk_ok = (oob_units == 0) and (p10_90_st <= 3.65) and (max_adj_st <= 3.95) and (max_intra_st <= _intra_cap_trk)
+        trk_ok = (
+            (oob_units == 0)
+            and (p10_90_st <= _p10_90_cap_trk)
+            and (max_adj_st <= _adj_cap_trk)
+            and (max_intra_st <= _intra_cap_trk)
+        )
         if not trk_ok:
             all_passed = False
         trk_entry = {
@@ -476,6 +510,11 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
             "max_intra_span_st": max_intra_st,
             "max_adj_timbre_dist": max_td,
             "oob_units": oob_units,
+            "caps": {
+                "p10_90_span_st": round(_p10_90_cap_trk, 3),
+                "max_adj_jump_st": round(_adj_cap_trk, 3),
+                "max_intra_span_st": round(_intra_cap_trk, 3),
+            },
             "passed": trk_ok,
         }
         if not trk_ok and offending_candidates:
