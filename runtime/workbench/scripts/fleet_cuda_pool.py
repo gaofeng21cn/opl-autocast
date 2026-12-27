@@ -16,6 +16,7 @@ import concurrent.futures as cf
 import fcntl
 import getpass
 import hashlib
+import ipaddress
 import json
 import os
 import signal
@@ -71,6 +72,37 @@ def _effective_lease_ttl(requested_ttl: int, *, shared_node: bool = True) -> int
 
 def _effective_keepawake_seconds(requested_ttl: int) -> int:
     return max(int(requested_ttl or DEFAULT_LEASE_TTL_SECONDS) + 300, 1800)
+
+
+def select_daemon_wire_format(daemon_url: str, daemon_formats: tuple[str, ...] | None) -> str:
+    """Use lossless raw `tar` on LAN/loopback to skip FLAC encode/decode overhead; keep `tar-flac` on WAN/Tailscale."""
+    fmts = {str(x).lower() for x in (daemon_formats or ())}
+    allow_lan_raw = os.environ.get("OPL_VOXCPM_LAN_RAW_TAR", "1").strip() != "0"
+    host = ""
+    try:
+        import urllib.parse as _up
+
+        host = (_up.urlparse(str(daemon_url or "")).hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    is_lan = False
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+        is_lan = True
+    elif host:
+        try:
+            ip_obj = ipaddress.ip_address(host)
+            is_cgnat = ip_obj.version == 4 and ip_obj.packed[0] == 100 and (64 <= ip_obj.packed[1] <= 127)
+            if ip_obj.is_loopback:
+                is_lan = True
+            elif ip_obj.version == 4 and ip_obj.is_private and not is_cgnat:
+                is_lan = True
+        except ValueError:
+            is_lan = False
+    if allow_lan_raw and is_lan and (not fmts or "tar" in fmts):
+        return "tar"
+    if "tar-flac" in fmts:
+        return "tar-flac"
+    return "tar"
 
 
 def _release_all_active_pools(*, fast_signal_path: bool = False) -> None:
@@ -1911,7 +1943,7 @@ def dispatch_episode_buckets_across_pool(
 
             p = urllib.parse.urlparse(eff_url)
             body = json.dumps(payload_doc, ensure_ascii=False).encode("utf-8")
-            req_fmt = "tar-flac" if "tar-flac" in (node.daemon_formats or ()) else "tar"
+            req_fmt = select_daemon_wire_format(eff_url, node.daemon_formats)
             conn: http.client.HTTPConnection | None = None
             t_d0 = time.perf_counter()
             try:

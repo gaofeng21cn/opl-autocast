@@ -313,7 +313,17 @@ class FleetCudaWholeEpisodeProxy:
                     )
                     d_url = str(outer.node.daemon_url or "").rstrip("/")
                     parsed = urllib.parse.urlparse(d_url)
-                    req_fmt = "tar-flac" if "tar-flac" in (outer.node.daemon_formats or ()) else "tar"
+                    req_fmt = _fcp.select_daemon_wire_format(d_url, outer.node.daemon_formats)
+                    q_params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    q_wait_raw = (q_params.get("queue_wait_sec") or [""])[0].strip()
+                    q_wait_suffix = ""
+                    if q_wait_raw:
+                        try:
+                            q_wait_val = float(q_wait_raw)
+                            if q_wait_val > 0.0:
+                                q_wait_suffix = f"&queue_wait_sec={q_wait_val:g}"
+                        except ValueError:
+                            pass
                     out_raw = json.dumps(remote_payload, ensure_ascii=False).encode("utf-8")
 
                     with outer._hw_sem:
@@ -331,7 +341,7 @@ class FleetCudaWholeEpisodeProxy:
                             try:
                                 conn.request(
                                     "POST",
-                                    f"/synthesize-shard?format={req_fmt}",
+                                    f"/synthesize-shard?format={req_fmt}{q_wait_suffix}",
                                     body=out_raw,
                                     headers={
                                         "Content-Type": "application/json",
@@ -347,6 +357,8 @@ class FleetCudaWholeEpisodeProxy:
                                     break
                                 err_text = tar_raw[:400].decode("utf-8", errors="replace")
                                 last_err = f"http_{status_code}:{err_text}"
+                                if status_code == 503 and q_wait_suffix and "daemon_streams_busy" in err_text:
+                                    break
                                 if _is_deterministic_worker_error(status_code, err_text):
                                     break
                             except Exception as net_exc:
@@ -356,6 +368,15 @@ class FleetCudaWholeEpisodeProxy:
                             if att < 3:
                                 time.sleep(1.5 * att)
                         hw_elapsed_s = round(time.perf_counter() - t0, 2)
+
+                    if status_code == 503 and q_wait_suffix and "daemon_streams_busy" in last_err:
+                        busy_bytes = json.dumps({"ok": False, "detail": "daemon_streams_busy", "error": last_err}).encode("utf-8")
+                        self.send_response(503)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(busy_bytes)))
+                        self.end_headers()
+                        self.wfile.write(busy_bytes)
+                        return
 
                     if status_code != 200 or not tar_raw:
                         raise RuntimeError(f"fleet_cuda_daemon_failed({outer.short_id}):{last_err}")
@@ -488,37 +509,65 @@ class DualCudaRoundRobinRouter:
                 with outer._lock:
                     start_i = outer._idx
                     outer._idx = (outer._idx + 1) % len(outer.proxies)
-                last_status = 502
-                last_raw = b'{"ok":false,"error":"all_cuda_backends_failed"}'
-                for off in range(len(outer.proxies)):
-                    px = outer.proxies[(start_i + off) % len(outer.proxies)]
-                    conn = http.client.HTTPConnection("127.0.0.1", px.port, timeout=1800)
+                def _append_queue_wait(path_s: str, q_sec: float) -> str:
+                    sep = "&" if "?" in path_s else "?"
+                    return f"{path_s}{sep}queue_wait_sec={q_sec:g}"
+
+                def _try_proxy(px_obj: FleetCudaWholeEpisodeProxy, req_path: str) -> tuple[int, bytes]:
+                    conn = http.client.HTTPConnection("127.0.0.1", px_obj.port, timeout=1800)
                     try:
                         conn.request(
                             "POST",
-                            self.path,
+                            req_path,
                             body=body,
                             headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
                         )
                         resp = conn.getresponse()
-                        last_raw = resp.read()
-                        last_status = resp.status
-                        if last_status == 200:
-                            try:
-                                rdoc = json.loads(last_raw.decode("utf-8"))
-                                if isinstance(rdoc.get("cuda_receipt"), dict):
-                                    with outer._lock:
-                                        outer.last_receipt = dict(rdoc["cuda_receipt"])
-                            except Exception:
-                                pass
-                            break
-                        if _is_deterministic_worker_error(last_status, last_raw.decode("utf-8", errors="replace")):
-                            break
+                        return resp.status, resp.read()
                     except Exception as exc:
-                        last_raw = json.dumps({"ok": False, "error": repr(exc)}).encode("utf-8")
-                        last_status = 502
+                        return 502, json.dumps({"ok": False, "error": repr(exc)}).encode("utf-8")
                     finally:
                         conn.close()
+
+                last_status = 502
+                last_raw = b'{"ok":false,"error":"all_cuda_backends_failed"}'
+                use_fast_failover = len(outer.proxies) >= 2 and "queue_wait_sec=" not in self.path
+                try:
+                    q_wait_cfg = max(0.0, float(os.environ.get("OPL_CUDA_ROUTER_QUEUE_WAIT_SEC", "12") or "12"))
+                except ValueError:
+                    q_wait_cfg = 12.0
+                all_busy = True if use_fast_failover and q_wait_cfg > 0 else False
+                for off in range(len(outer.proxies)):
+                    px = outer.proxies[(start_i + off) % len(outer.proxies)]
+                    eff_path = _append_queue_wait(self.path, q_wait_cfg) if (use_fast_failover and q_wait_cfg > 0) else self.path
+                    last_status, last_raw = _try_proxy(px, eff_path)
+                    if last_status == 200:
+                        all_busy = False
+                        try:
+                            rdoc = json.loads(last_raw.decode("utf-8"))
+                            if isinstance(rdoc.get("cuda_receipt"), dict):
+                                with outer._lock:
+                                    outer.last_receipt = dict(rdoc["cuda_receipt"])
+                        except Exception:
+                            pass
+                        break
+                    raw_txt = last_raw.decode("utf-8", errors="replace")
+                    if last_status == 503 and "daemon_streams_busy" in raw_txt:
+                        continue
+                    all_busy = False
+                    if _is_deterministic_worker_error(last_status, raw_txt):
+                        break
+                if all_busy and use_fast_failover:
+                    px_fb = outer.proxies[start_i]
+                    last_status, last_raw = _try_proxy(px_fb, self.path)
+                    if last_status == 200:
+                        try:
+                            rdoc = json.loads(last_raw.decode("utf-8"))
+                            if isinstance(rdoc.get("cuda_receipt"), dict):
+                                with outer._lock:
+                                    outer.last_receipt = dict(rdoc["cuda_receipt"])
+                        except Exception:
+                            pass
                 self.send_response(last_status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(last_raw)))

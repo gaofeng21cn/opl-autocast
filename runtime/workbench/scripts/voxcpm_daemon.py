@@ -738,16 +738,32 @@ def _resolve_auto_streams_per_worker(
     effective_backend: str,
     *,
     total_vram_mib: int | None = None,
+    gpu_name: str | None = None,
 ) -> int:
     if not (device.startswith("cuda") and effective_backend in ("nano_vllm", "vllm_omni", "openai_compat")):
         return 1
     vram_mib = total_vram_mib
-    if vram_mib is None:
+    eff_gpu_name = str(gpu_name or "")
+    if vram_mib is None or (gpu_name is None and total_vram_mib is None):
         try:
-            vram_mib = int((_query_gpu_telemetry(device, set(), min_interval_sec=60.0) or {}).get("total_vram_mib") or 0)
+            tel = _query_gpu_telemetry(device, set(), min_interval_sec=60.0) or {}
+            if vram_mib is None:
+                vram_mib = int(tel.get("total_vram_mib") or 0)
+            if not eff_gpu_name:
+                eff_gpu_name = str(tel.get("gpu_name") or "")
         except Exception:
-            vram_mib = 0
-    return 3 if int(vram_mib) >= 20480 else 2
+            if vram_mib is None:
+                vram_mib = 0
+    if int(vram_mib) >= 20480:
+        g_low = eff_gpu_name.lower()
+        if "4090" in g_low or "5090" in g_low or int(vram_mib) >= 30000:
+            raw_4090 = os.environ.get("OPL_VOXCPM_4090_AUTO_STREAMS", "4").strip()
+            try:
+                return max(1, int(raw_4090 or "4"))
+            except ValueError:
+                return 4
+        return 3
+    return 2
 
 
 class WorkerPool:
@@ -1357,15 +1373,19 @@ def gc_runs_endpoint(grace_sec: float = Query(default=1800.0)) -> JSONResponse:
 
 
 @APP.post("/synthesize-shard")
-async def synthesize_shard(request: Request, format: str = Query(default="json")) -> Response:
+async def synthesize_shard(
+    request: Request,
+    format: str = Query(default="json"),
+    queue_wait_sec: float = Query(default=0.0),
+) -> Response:
     assert POOL is not None
     job = await request.json()
     if not isinstance(job, dict) or not job.get("beats"):
         raise HTTPException(status_code=400, detail="missing beats")
-    return await asyncio.to_thread(_synthesize_shard_sync, job, format)
+    return await asyncio.to_thread(_synthesize_shard_sync, job, format, queue_wait_sec)
 
 
-def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
+def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: float = 0.0) -> Response:
     assert POOL is not None
 
     req_sub = job.get("required_sub_engines")
@@ -1424,7 +1444,12 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str) -> Response:
     job["beats"] = patched_beats
     POOL.mark_run_dirs_active(active_dirs)
 
-    slot, spawned = POOL.acquire_slot()
+    try:
+        eff_wait = float(queue_wait_sec) if float(queue_wait_sec) > 0.0 else 3600.0
+        slot, spawned = POOL.acquire_slot(wait_timeout=eff_wait)
+    except TimeoutError as exc:
+        POOL.unmark_run_dirs_active(active_dirs)
+        raise HTTPException(status_code=503, detail="daemon_streams_busy") from exc
     failed = False
     t0 = time.perf_counter()
     try:

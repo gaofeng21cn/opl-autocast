@@ -271,10 +271,20 @@ def measure_waveform_f0(audio: np.ndarray, sample_rate: int) -> dict[str, float 
 
     med5 = np.empty_like(raw)
     n_raw = raw.size
-    for j in range(n_raw):
-        lo = 0 if j < 2 else j - 2
-        hi = n_raw if j + 3 > n_raw else j + 3
-        med5[j] = np.median(raw[lo:hi])
+    if n_raw >= 5:
+        wins5 = np.lib.stride_tricks.as_strided(
+            raw, shape=(n_raw - 4, 5), strides=(raw.strides[0], raw.strides[0])
+        )
+        med5[2 : n_raw - 2] = np.median(wins5, axis=1)
+        for j in (0, 1, n_raw - 2, n_raw - 1):
+            lo = 0 if j < 2 else j - 2
+            hi = n_raw if j + 3 > n_raw else j + 3
+            med5[j] = np.median(raw[lo:hi])
+    else:
+        for j in range(n_raw):
+            lo = 0 if j < 2 else j - 2
+            hi = n_raw if j + 3 > n_raw else j + 3
+            med5[j] = np.median(raw[lo:hi])
 
     return {
         "voiced_frames": int(n_raw),
@@ -285,6 +295,129 @@ def measure_waveform_f0(audio: np.ndarray, sample_rate: int) -> dict[str, float 
         "f0_max": round(float(np.max(med5)), 1),
         "pct_gt300": round(float(np.mean(med5 >= 300.0) * 100.0), 2),
     }
+
+
+def _median_filter_5_vec(raw: np.ndarray) -> np.ndarray:
+    med5 = np.empty_like(raw)
+    n_raw = raw.size
+    if n_raw >= 5:
+        wins5 = np.lib.stride_tricks.as_strided(
+            raw, shape=(n_raw - 4, 5), strides=(raw.strides[0], raw.strides[0])
+        )
+        med5[2 : n_raw - 2] = np.median(wins5, axis=1)
+        for j in (0, 1, n_raw - 2, n_raw - 1):
+            lo = 0 if j < 2 else j - 2
+            hi = n_raw if j + 3 > n_raw else j + 3
+            med5[j] = np.median(raw[lo:hi])
+    else:
+        for j in range(n_raw):
+            lo = 0 if j < 2 else j - 2
+            hi = n_raw if j + 3 > n_raw else j + 3
+            med5[j] = np.median(raw[lo:hi])
+    return med5
+
+
+def _precompute_f0_frames(audio: np.ndarray, sample_rate: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int] | None:
+    """Compute per-10ms RMS, autocorrelation peak, and interpolated F0 once so sliding windows reuse them identically."""
+    arr = np.asarray(audio, dtype=np.float64)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=-1)
+    arr = arr.reshape(-1)
+    if arr.size == 0 or sample_rate <= 0:
+        return None
+    stride = max(1, int(sample_rate // 16000))
+    x = arr[::stride]
+    sr = float(sample_rate) / float(stride)
+    win = max(64, int(round(0.040 * sr)))
+    hop = max(16, int(round(0.010 * sr)))
+    if len(x) < win * 2:
+        return None
+    min_lag = max(8, int(sr / 520.0))
+    max_lag = min(win - 2, int(sr / 85.0))
+    if max_lag <= min_lag + 2:
+        return None
+    x_c = np.ascontiguousarray(x, dtype=np.float64)
+    n_frames = (x_c.size - win) // hop + 1
+    frames = np.lib.stride_tricks.as_strided(
+        x_c, shape=(n_frames, win), strides=(x_c.strides[0] * hop, x_c.strides[0])
+    )
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    peak_val = np.zeros(n_frames, dtype=np.float64)
+    f0_vals = np.zeros(n_frames, dtype=np.float64)
+    # Only run FFT on frames that could pass any window's minimum active RMS threshold (>= 0.012)
+    cand_idx = np.nonzero(rms >= 0.012)[0]
+    if cand_idx.size > 0:
+        centered = frames[cand_idx] - np.mean(frames[cand_idx], axis=1, keepdims=True)
+        n_fft = 1 << (2 * win - 1).bit_length()
+        spec = np.fft.rfft(centered, n=n_fft, axis=1)
+        ac = np.fft.irfft(spec * np.conj(spec), n=n_fft, axis=1)[:, :win]
+        ac0 = ac[:, 0]
+        valid_e = ac0 > 1e-9
+        if np.any(valid_e):
+            v_pos = cand_idx[valid_e]
+            sub = ac[valid_e, min_lag : max_lag + 1] / ac0[valid_e][:, None]
+            if sub.shape[1] > 0:
+                pk_idx = np.argmax(sub, axis=1)
+                row_i = np.arange(sub.shape[0])
+                pk_v = sub[row_i, pk_idx]
+                lag = (min_lag + pk_idx).astype(np.float64)
+                im = (pk_idx > 0) & (pk_idx < (sub.shape[1] - 1))
+                if np.any(im):
+                    ri = np.nonzero(im)[0]
+                    kk = pk_idx[im]
+                    ym1 = sub[ri, kk - 1]
+                    y0 = sub[ri, kk]
+                    yp1 = sub[ri, kk + 1]
+                    denom = ym1 - 2.0 * y0 + yp1
+                    safe = np.abs(denom) > 1e-9
+                    delta = np.zeros_like(denom)
+                    delta[safe] = 0.5 * (ym1[safe] - yp1[safe]) / denom[safe]
+                    lag[im] = lag[im] + delta
+                peak_val[v_pos] = pk_v
+                f0_vals[v_pos] = sr / np.maximum(1.0, lag)
+    return rms, peak_val, f0_vals, win, hop
+
+
+def _window_f0_med_from_frames(
+    rms: np.ndarray,
+    peak_val: np.ndarray,
+    f0_vals: np.ndarray,
+    start_f: int,
+    end_f: int,
+) -> tuple[float | None, int]:
+    w_rms = rms[start_f:end_f]
+    if w_rms.size == 0 or float(np.max(w_rms)) < 1e-5:
+        return None, 0
+    thr = max(0.012, float(np.percentile(w_rms, 85)) * 0.22)
+    act = w_rms >= thr
+    if int(np.sum(act)) < 5:
+        return None, 0
+    w_pk = peak_val[start_f:end_f][act]
+    w_f0 = f0_vals[start_f:end_f][act]
+    voiced = w_f0[w_pk >= 0.45]
+    raw = voiced[(voiced >= 85.0) & (voiced <= 520.0)]
+    if raw.size < 5:
+        return None, int(raw.size)
+    med5 = _median_filter_5_vec(raw)
+    return round(float(np.median(med5)), 1), int(raw.size)
+
+
+def _timbre_vec_from_psd(psd: np.ndarray, freqs: np.ndarray, sample_rate: int) -> list[float] | None:
+    f_hi = min(7200.0, float(sample_rate) * 0.46)
+    edges = np.geomspace(110.0, max(1200.0, f_hi), 17)
+    band_logs: list[float] = []
+    for bi in range(16):
+        b_mask = (freqs >= edges[bi]) & (freqs < edges[bi + 1])
+        if np.any(b_mask):
+            band_logs.append(math.log10(max(1e-14, float(np.mean(psd[b_mask])))))
+        else:
+            band_logs.append(-14.0)
+    vec = np.asarray(band_logs, dtype=np.float64)
+    vec = vec - float(np.mean(vec))
+    norm = float(np.linalg.norm(vec))
+    if norm <= 1e-8:
+        return None
+    return [round(float(v / norm), 5) for v in vec]
 
 
 def _measure_subslice_timbre_vec(arr: np.ndarray, sample_rate: int) -> list[float] | None:
@@ -380,7 +513,8 @@ def measure_waveform_acoustics(
 
     voiced = frames[active_mask]
     window = np.hanning(win)
-    psd = np.mean(np.abs(np.fft.rfft(voiced * window, axis=1)) ** 2, axis=0)
+    voiced_psd_frames = np.abs(np.fft.rfft(voiced * window, axis=1)) ** 2
+    psd = np.mean(voiced_psd_frames, axis=0)
     freqs = np.fft.rfftfreq(win, d=1.0 / float(sample_rate))
 
     lo_mask = (freqs >= 120.0) & (freqs <= 1000.0)
@@ -390,36 +524,67 @@ def measure_waveform_acoustics(
         e_hi = float(np.mean(psd[hi_mask]))
         if e_lo > 1e-12 and e_hi > e_lo * 1e-7:
             base["spectral_tilt_db"] = round(10.0 * math.log10(e_hi / e_lo), 2)
-            f_hi = min(7200.0, float(sample_rate) * 0.46)
-            edges = np.geomspace(110.0, max(1200.0, f_hi), 17)
-            band_logs: list[float] = []
-            for bi in range(16):
-                b_mask = (freqs >= edges[bi]) & (freqs < edges[bi + 1])
-                if np.any(b_mask):
-                    band_logs.append(math.log10(max(1e-14, float(np.mean(psd[b_mask])))))
-                else:
-                    band_logs.append(-14.0)
-            vec = np.asarray(band_logs, dtype=np.float64)
-            vec = vec - float(np.mean(vec))
-            norm = float(np.linalg.norm(vec))
-            if norm > 1e-8:
-                base["timbre_vec"] = [round(float(v / norm), 5) for v in vec]
+            base["timbre_vec"] = _timbre_vec_from_psd(psd, freqs, sample_rate)
 
-    # Sliding-window intra-segment F0 & timbre stability check (catches mid-sentence AR pitch/timbre collapse)
+    # Sliding-window intra-segment F0 & timbre stability check (reuses precomputed frames for zero redundant FFTs)
     sub_win_n = int(round(2.2 * sample_rate))
     sub_hop_n = int(round(1.1 * sample_rate))
     if arr.size >= int(round(3.1 * sample_rate)) and sub_win_n > 0 and sub_hop_n > 0:
         win_f0s: list[float] = []
         win_tvecs: list[list[float]] = []
+        f0_cache = _precompute_f0_frames(arr, sample_rate)
+        stride_f0 = max(1, int(sample_rate // 16000))
+        active_indices = np.nonzero(active_mask)[0]
+        # Precompute 16-band power per active 25ms frame once so sliding timbre windows avoid repeating rfft
+        f_hi_tb = min(7200.0, float(sample_rate) * 0.46)
+        edges_tb = np.geomspace(110.0, max(1200.0, f_hi_tb), 17)
+        band_masks = [(freqs >= edges_tb[bi]) & (freqs < edges_tb[bi + 1]) for bi in range(16)]
         pos = 0
         while pos + int(round(1.5 * sample_rate)) <= arr.size:
-            chunk = arr[pos : min(arr.size, pos + sub_win_n)]
-            wf = measure_waveform_f0(chunk, sample_rate)
-            if wf.get("f0_med") is not None and int(wf.get("voiced_frames") or 0) >= 16:
-                win_f0s.append(float(wf["f0_med"]))
-                tv = _measure_subslice_timbre_vec(chunk, sample_rate)
-                if tv is not None:
-                    win_tvecs.append(tv)
+            end_pos = min(arr.size, pos + sub_win_n)
+            wf_med = None
+            wf_cnt = 0
+            if f0_cache is not None:
+                f_rms, f_pk, f_f0, f_win, f_hop = f0_cache
+                p0_ds = pos // stride_f0
+                p1_ds = end_pos // stride_f0
+                n_ds = max(0, p1_ds - p0_ds)
+                if n_ds >= f_win * 2:
+                    s_f = p0_ds // f_hop
+                    w_nf = (n_ds - f_win) // f_hop + 1
+                    e_f = min(f_rms.size, s_f + w_nf)
+                    if e_f > s_f:
+                        wf_med, wf_cnt = _window_f0_med_from_frames(f_rms, f_pk, f_f0, s_f, e_f)
+            else:
+                wf = measure_waveform_f0(arr[pos:end_pos], sample_rate)
+                wf_med = wf.get("f0_med")
+                wf_cnt = int(wf.get("voiced_frames") or 0)
+            if wf_med is not None and wf_cnt >= 16:
+                win_f0s.append(float(wf_med))
+                s_tb = pos // hop
+                n_tb = max(0, (end_pos - pos - win) // hop + 1)
+                e_tb = min(n_frames, s_tb + n_tb)
+                if e_tb > s_tb and n_tb >= 4:
+                    w_rms_tb = rms[s_tb:e_tb]
+                    if w_rms_tb.size > 0 and float(np.max(w_rms_tb)) >= 1e-4:
+                        w_thr_tb = max(0.010, float(np.percentile(w_rms_tb, 85)) * 0.24)
+                        sel_global = (active_indices >= s_tb) & (active_indices < e_tb) & (rms[active_indices] >= w_thr_tb)
+                        if int(np.sum(sel_global)) >= 4:
+                            w_psd = np.mean(voiced_psd_frames[sel_global], axis=0)
+                            band_logs = [
+                                math.log10(max(1e-14, float(np.mean(w_psd[bm])))) if np.any(bm) else -14.0
+                                for bm in band_masks
+                            ]
+                            tv_arr = np.asarray(band_logs, dtype=np.float64)
+                            tv_arr = tv_arr - float(np.mean(tv_arr))
+                            tv_norm = float(np.linalg.norm(tv_arr))
+                            if tv_norm > 1e-8:
+                                win_tvecs.append([round(float(v / tv_norm), 5) for v in tv_arr])
+                        elif w_thr_tb < thr:
+                            # Fallback only if window threshold drops below global active threshold
+                            tv = _measure_subslice_timbre_vec(arr[pos:end_pos], sample_rate)
+                            if tv is not None:
+                                win_tvecs.append(tv)
             if pos + sub_win_n >= arr.size:
                 break
             pos += sub_hop_n
@@ -962,6 +1127,7 @@ def synthesize_job_with_model(
     emit_fn: Callable[[dict[str, Any]], None] | None = None,
     load_seconds: float = 0.0,
     optimized: bool = False,
+    active_streams_fn: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     """Synthesize all beats in `job` using an already-loaded VoxCPM2 model & bounded prompt_cache LRU."""
     import soundfile as sf
@@ -1068,7 +1234,9 @@ def synthesize_job_with_model(
     outputs_written: list[str] = []
 
     cb_backend = backend.backend_id in ("nano_vllm", "vllm_omni")
-    wave0_width_cfg = max(1, int(os.environ.get("OPL_NANOVLLM_WAVE0_WIDTH", "2") or 2)) if cb_backend else 1
+    wave0_env_raw = os.environ.get("OPL_NANOVLLM_WAVE0_WIDTH", "").strip()
+    adaptive_wave0 = os.environ.get("OPL_NANOVLLM_ADAPTIVE_WAVE0", "1").strip() != "0"
+    wave0_width_cfg = max(1, int(wave0_env_raw or "2")) if cb_backend else 1
     microbatch_cap = (
         max(1, int(os.environ.get("OPL_NANOVLLM_BEAT_MICROBATCH", "4") or 4))
         if (cb_backend and hasattr(backend, "generate_multi_beat_candidates_batch"))
@@ -1173,7 +1341,14 @@ def synthesize_job_with_model(
         if beat_rt.get("eager_parallel_wave0"):
             call_base_settings["eager_parallel_wave0"] = True
         if cb_backend:
-            call_base_settings["wave0_width"] = max(1, min(beat_max_attempts, int(beat_rt.get("wave0_width") or wave0_width_cfg)))
+            if beat_rt.get("wave0_width") is not None:
+                eff_w0 = int(beat_rt["wave0_width"])
+            elif wave0_env_raw:
+                eff_w0 = wave0_width_cfg
+            else:
+                live_streams = int(active_streams_fn()) if callable(active_streams_fn) else 1
+                eff_w0 = 1 if (adaptive_wave0 and live_streams >= 2) else 2
+            call_base_settings["wave0_width"] = max(1, min(beat_max_attempts, eff_w0))
 
         # Anchor-ready means this beat won't mint a new dynamic/rolling cache needed by the next beat.
         anchor_locked = (
@@ -1400,8 +1575,10 @@ def synthesize_job_with_model(
                     spk_dynamic_caches[trk_key] = merged_cache
 
             if bool(beat_rt.get("trim_preroll_breath", False)):
+                pre_trim_size = int(best_audio.size)
                 best_audio = trim_waveform_breath_edges(best_audio, sample_rate)
-                best_ac = measure_waveform_acoustics(best_audio, sample_rate, spoken_units=spoken_units)
+                if abs(int(best_audio.size) - pre_trim_size) > int(0.15 * sample_rate):
+                    best_ac = measure_waveform_acoustics(best_audio, sample_rate, spoken_units=spoken_units)
 
             if best_ac.get("f0_med") is not None and best_penalty <= 18.0:
                 spk_accepted_medians.setdefault(trk_key, []).append(float(best_ac["f0_med"]))
@@ -1456,6 +1633,7 @@ def synthesize_job_with_model(
                 "spectral_tilt_db": best_ac.get("spectral_tilt_db"),
                 "active_rms_db": best_ac.get("active_rms_db"),
                 "attempts": attempts_used,
+                "wave0_width": call_base_settings.get("wave0_width"),
                 "candidate_waves": waves_used,
                 "microbatch_size": len(group_ctxs),
                 "tts_backend": backend.backend_id,
@@ -1599,6 +1777,10 @@ def _run_daemon_worker_loop(
     inflight_lock = threading.Lock()
     inflight_count = 0
 
+    def _current_inflight_streams() -> int:
+        with inflight_lock:
+            return inflight_count
+
     def _exec_synth(req_id_val: Any, job_doc: dict[str, Any]) -> None:
         nonlocal inflight_count
         try:
@@ -1610,6 +1792,7 @@ def _run_daemon_worker_loop(
                 emit_fn=None,
                 load_seconds=0.0,
                 optimized=use_opt,
+                active_streams_fn=_current_inflight_streams,
             )
             send({"event": "done", "req_id": req_id_val, "receipt": receipt})
         except Exception as exc:
