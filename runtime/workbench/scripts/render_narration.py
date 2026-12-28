@@ -1009,8 +1009,12 @@ def synthesize(
             f"当前唯一支持已登记的 breeze_tts_2 (voice_engine=3.0.0) 后端，拒绝旧后端 {spec.get('definition')!r}"
         )
     norm_enabled = bool((settings.get("runtime_profile") or {}).get("normalize", False))
+    _eff_comp_prof = str(narration_doc.get("compliance_profile") or os.environ.get("OPL_COMPLIANCE_PROFILE") or "").strip() or None
     text_guard = validate_narration_beats(
-        rows, normalize=norm_enabled, language=str(settings.get("language", "zh"))
+        rows,
+        normalize=norm_enabled,
+        language=str(settings.get("language", "zh")),
+        compliance_profile=_eff_comp_prof,
     )
     if text_guard["errors"] and not skip_text_guard:
         details = "; ".join(f"{e.get('beat')}: [{e['code']}] {e['message']}" for e in text_guard["errors"][:5])
@@ -1070,6 +1074,42 @@ def synthesize(
                 expanded.append((ps, ts))
         return expanded if changed else []
 
+    def _compute_baseline_rolling_tails(b_raw: dict, default_prim_lang: str) -> dict[tuple[str, str], tuple[str, str]]:
+        """Compute Pass-0 (comma_split_override=None) last Chinese TTS text per (speaker, lang_prim) track."""
+        tails: dict[tuple[str, str], tuple[str, str]] = {}
+        raw_segs = b_raw.get("segments")
+        b_lang_raw = str(b_raw.get("lang") or default_prim_lang).strip()
+        b_spk_default = str(b_raw.get("speaker") or "default")
+        if isinstance(raw_segs, list) and raw_segs:
+            for orig_si, seg in enumerate(raw_segs):
+                s_lang_raw = str(seg.get("lang") or b_lang_raw).strip()
+                s_lang_prim = s_lang_raw.lower().split("-")[0]
+                if s_lang_prim not in ("zh", "cmn"):
+                    continue
+                s_txt = str(seg.get("text") or "").strip()
+                s_tts = tts_text({
+                    "id": f"{b_raw['id']}_{seg.get('id') or f's{orig_si + 1}'}",
+                    "text": s_txt,
+                    "tts_text": str(seg.get("tts_text", s_txt)).strip(),
+                })
+                base_pairs = _expand_zh_with_brand_splits(
+                    s_txt, s_tts, s_lang_raw, comma_split_override=None
+                )
+                tail_tts = base_pairs[-1][1] if base_pairs else s_tts
+                s_spk = str(seg.get("speaker") or b_spk_default)
+                tails[(s_spk, s_lang_prim)] = (s_lang_raw, tail_tts)
+            return tails
+        b_prim = b_lang_raw.lower().split("-")[0]
+        if b_prim in ("zh", "cmn"):
+            b_txt = str(b_raw.get("text") or "")
+            b_tts = tts_text(b_raw)
+            base_pairs = _expand_zh_with_brand_splits(
+                b_txt, b_tts, b_lang_raw, comma_split_override=None
+            )
+            tail_tts = base_pairs[-1][1] if base_pairs else b_tts
+            tails[(b_spk_default, b_prim)] = (b_lang_raw, tail_tts)
+        return tails
+
     effective_rows = []
     for b in rows:
         segs_orig = b.get("segments")
@@ -1115,18 +1155,10 @@ def synthesize(
             b_copy = dict(b)
             if any_subsplit and "intra_gap_seconds" in b:
                 b_copy["intra_gap_seconds"] = float(b["intra_gap_seconds"])
-            if any_subsplit and comma_ovr is not None and segs_orig:
-                _last_seg = segs_orig[-1]
-                _tl_lang = str(_last_seg.get("lang") or b.get("lang") or prim_lang).strip()
-                _tl_txt = str(_last_seg.get("text") or "").strip()
-                _tl_tts = tts_text({
-                    "id": f"{b['id']}_{_last_seg.get('id') or f's{len(segs_orig)}'}",
-                    "text": _tl_txt,
-                    "tts_text": str(_last_seg.get("tts_text", _tl_txt)).strip(),
-                })
-                _tl_spk = str(_last_seg.get("speaker") or b.get("speaker") or "default")
-                if _tl_lang.lower().split("-")[0] in ("zh", "cmn"):
-                    b_copy["_orig_rolling_tail_spec"] = (_tl_lang, _tl_tts, _tl_spk)
+            if comma_ovr is not None:
+                _base_tails = _compute_baseline_rolling_tails(b, prim_lang)
+                if _base_tails:
+                    b_copy["_orig_rolling_tails"] = _base_tails
             b_copy["segments"] = expanded_segs
             b_copy["_had_explicit_segments"] = True
             effective_rows.append(b_copy)
@@ -1140,11 +1172,9 @@ def synthesize(
                 if "intra_gap_seconds" in b:
                     b_copy["intra_gap_seconds"] = float(b["intra_gap_seconds"])
                 if comma_ovr is not None:
-                    b_copy["_orig_rolling_tail_spec"] = (
-                        prim_lang,
-                        tts_text(b),
-                        str(b.get("speaker") or "default"),
-                    )
+                    _base_tails = _compute_baseline_rolling_tails(b, prim_lang)
+                    if _base_tails:
+                        b_copy["_orig_rolling_tails"] = _base_tails
                 b_copy["_had_explicit_segments"] = False
                 b_copy["segments"] = [
                     {"id": f"s{si + 1}", "text": ps, "tts_text": ts, "lang": prim_lang}
@@ -1342,10 +1372,10 @@ def synthesize(
                     "audio": str(s_target),
                     "cache_key": s_key,
                 })
-            if eff_rolling and b.get("_orig_rolling_tail_spec") is not None:
-                _tl_lang, _tl_tts, _tl_spk = b["_orig_rolling_tail_spec"]
-                _tl_actual = prepare_model_text(_tl_tts, spec["definition"], locals().get("model"), lang=_tl_lang)
-                rolling_prev_by_track[(_tl_spk, _tl_lang.lower().split("-")[0])] = _tl_actual
+            if eff_rolling and isinstance(b.get("_orig_rolling_tails"), dict):
+                for _trk, (_tl_lang, _tl_tts) in b["_orig_rolling_tails"].items():
+                    _tl_actual = prepare_model_text(_tl_tts, spec["definition"], locals().get("model"), lang=_tl_lang)
+                    rolling_prev_by_track[_trk] = _tl_actual
             sub_boundary_kinds, sub_gap_before_ms = _compute_sub_boundary_gaps(
                 sub_entries, str(spec.get("definition") or "breeze_tts_2")
             )
@@ -2237,7 +2267,7 @@ def synthesize(
             last_written_result = result
             best_rank = _voice_audit_rank(voice_consistency_audit)
             cur_audit = voice_consistency_audit
-            patched_bids = set()
+            beat_patch_by_id: dict[str, tuple[int, dict]] = {}
             saved_best_to_bak = False
             tmp_nar_paths = []
             with tempfile.TemporaryDirectory(prefix="vc-best-", dir=output) as best_dir_s:
@@ -2257,7 +2287,6 @@ def synthesize(
                         rep_bids, med_hz = _extract_repair_beats_from_audit(cur_audit, orig_doc_snapshot.get("beats") or [])
                         if not rep_bids:
                             break
-                        patched_bids.update(rep_bids)
                         band_st = 2.1 if rep_pass == 1 else 1.7
                         intra_lim = 5.7 if rep_pass == 1 else 5.2
                         lo_hz = round(max(96.0, med_hz * (2.0 ** (-band_st / 12.0))), 1)
@@ -2265,10 +2294,12 @@ def synthesize(
                         patched_doc = json.loads(json.dumps(orig_doc_snapshot))
                         rep_seed = int(settings.get("seed", 1601)) + rep_pass * 7919
                         for b_item in (patched_doc.get("beats") or []):
-                            if isinstance(b_item, dict) and str(b_item.get("id") or "") in patched_bids:
+                            if not isinstance(b_item, dict):
+                                continue
+                            b_id = str(b_item.get("id") or "")
+                            if b_id in rep_bids:
                                 prev_brt = b_item.get("runtime_profile") if isinstance(b_item.get("runtime_profile"), dict) else {}
-                                b_item["seed"] = rep_seed
-                                b_item["runtime_profile"] = {
+                                new_rt = {
                                     **prev_brt,
                                     "sampling_preset": "tight",
                                     "f0_guard": True,
@@ -2280,6 +2311,11 @@ def synthesize(
                                     "strict_repair": True,
                                     "split_long_comma_clauses_min_cjk": 18,
                                 }
+                                beat_patch_by_id[b_id] = (rep_seed, new_rt)
+                            if b_id in beat_patch_by_id:
+                                p_seed, p_rt = beat_patch_by_id[b_id]
+                                b_item["seed"] = p_seed
+                                b_item["runtime_profile"] = dict(p_rt)
                         tmp_nar_p = output / f"_autorepair_pass{rep_pass}.narration.json"
                         tmp_nar_paths.append(tmp_nar_p)
                         tmp_nar_p.write_text(json.dumps(patched_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

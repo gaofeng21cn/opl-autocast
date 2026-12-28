@@ -276,6 +276,7 @@ def audit_platform_compliance_text(
     surface: str = "text",
     pack_path: Path | str | None = None,
     compliance_profile: str | None = None,
+    is_subtitle_or_spoken: bool = False,
 ) -> list[dict[str, Any]]:
     """Scan copy, narration, subtitles, or stage TypeScript/JSON OCR strings using shared compliance_packs SSOT."""
     if not text:
@@ -397,7 +398,7 @@ def audit_platform_compliance_text(
             _record(extra_code, m_ex.group(0), f"[{surface}] {extra_msg}（{ctx!r}）", matched=m_ex.group(0))
 
     if eff_profile == "medical-science":
-        is_sub_surface = surface.startswith("subtitle/") or surface.endswith(".sub")
+        is_sub_surface = bool(is_subtitle_or_spoken) or surface.startswith("subtitle/") or surface.endswith(".sub")
         if not is_sub_surface:
             for med_code, med_re, cap_g in rules.get("med_non_subtitle_rules") or ():
                 for m_med in med_re.finditer(cleaned):
@@ -748,6 +749,7 @@ def validate_narration_beats(
     normalize: bool = False,
     language: str = "zh",
     protected_terms: list[str] | None = None,
+    compliance_profile: str | None = None,
 ) -> dict[str, Any]:
     """Validate narration beats for broken splits, typo punctuation, and unnormalized tokens.
 
@@ -782,7 +784,12 @@ def validate_narration_beats(
             *(str(x.get("subtext") or "") for x in (beat.get("cues_spec") or []) if isinstance(x, dict)),
         ]
         for b_meta in beat_meta_texts:
-            for comp_err in audit_platform_compliance_text(b_meta, surface=f"{bid}.meta"):
+            for comp_err in audit_platform_compliance_text(
+                b_meta,
+                surface=f"{bid}.meta",
+                compliance_profile=compliance_profile,
+                is_subtitle_or_spoken=True,
+            ):
                 errors.append({"beat": bid, **comp_err})
             for typo_hit in detect_common_typos(b_meta)[:2]:
                 errors.append({
@@ -828,7 +835,12 @@ def validate_narration_beats(
                     *(str(x.get("subtext") or "") for x in (seg.get("cues_spec") or []) if isinstance(x, dict)),
                 ]
                 for s_sub in seg_subs:
-                    for comp_err in audit_platform_compliance_text(s_sub, surface=f"{s_id}.sub"):
+                    for comp_err in audit_platform_compliance_text(
+                        s_sub,
+                        surface=f"{s_id}.sub",
+                        compliance_profile=compliance_profile,
+                        is_subtitle_or_spoken=True,
+                    ):
                         errors.append({"beat": s_id, **comp_err})
                     for typo_hit in detect_common_typos(s_sub)[:2]:
                         errors.append({
@@ -883,7 +895,12 @@ def validate_narration_beats(
                             break
                 seg_allow_non_verb = bool(beat.get("allow_non_verbatim_cues") or seg.get("allow_non_verbatim_cues") or s_is_yue)
                 if not s_lang.startswith("zh") and not s_is_yue:
-                    for comp_err in audit_platform_compliance_text(s_raw, surface=s_id):
+                    for comp_err in audit_platform_compliance_text(
+                        s_raw,
+                        surface=s_id,
+                        compliance_profile=compliance_profile,
+                        is_subtitle_or_spoken=True,
+                    ):
                         errors.append({"beat": s_id, **comp_err})
                     for fb in get_forbidden_aliases():
                         if (fb["regex"].search(s_raw) or fb["regex"].search(s_tts)) and not any(
@@ -926,6 +943,7 @@ def validate_narration_beats(
                         normalize=normalize,
                         language="yue" if s_is_yue else "zh",
                         protected_terms=protected_terms,
+                        compliance_profile=compliance_profile,
                     )
                     errors.extend(sub_rep["errors"])
                     warnings.extend(
@@ -944,7 +962,12 @@ def validate_narration_beats(
             errors.append({"beat": bid, "code": "empty_text", "message": f"{bid} 旁白正文为空"})
             continue
 
-        for comp_err in audit_platform_compliance_text(raw_text, surface=bid):
+        for comp_err in audit_platform_compliance_text(
+            raw_text,
+            surface=bid,
+            compliance_profile=compliance_profile,
+            is_subtitle_or_spoken=True,
+        ):
             errors.append({"beat": bid, **comp_err})
 
         for typo_hit in detect_common_typos(raw_text)[:3]:
@@ -1775,7 +1798,19 @@ def main() -> None:
         doc = json.loads(args.narration.read_text(encoding="utf-8"))
         beats = doc.get("beats", [])
         lang = args.language or doc.get("language", "zh")
-        report = validate_narration_beats(beats, normalize=args.normalize, language=lang)
+        eff_doc_profile = str(doc.get("compliance_profile") or "").strip()
+        if not eff_doc_profile and (
+            str(doc.get("account_id") or "").strip() in {"dr-mie", "clinician-pro", "dr_mie"}
+            or str(doc.get("author_id") or "").strip() in {"dr-mie", "clinician-pro", "dr_mie"}
+            or str(doc.get("domain_pack") or "").strip().lower() == "medical"
+        ):
+            eff_doc_profile = "medical-science"
+        report = validate_narration_beats(
+            beats,
+            normalize=args.normalize,
+            language=lang,
+            compliance_profile=eff_doc_profile or None,
+        )
         ev_rep = validate_narration_evidence_contract(doc, require_evidence=bool(args.require_evidence))
         if ev_rep["errors"]:
             report["errors"].extend(ev_rep["errors"])
@@ -1784,13 +1819,6 @@ def main() -> None:
         report["stats"]["error_count"] = len(report["errors"])
         report["stats"]["warning_count"] = len(report["warnings"])
         failed = bool(report["errors"]) or (args.strict_warnings and bool(report["warnings"]))
-        eff_doc_profile = str(doc.get("compliance_profile") or "").strip()
-        if not eff_doc_profile and (
-            str(doc.get("account_id") or "").strip() in {"dr-mie", "clinician-pro", "dr_mie"}
-            or str(doc.get("author_id") or "").strip() in {"dr-mie", "clinician-pro", "dr_mie"}
-            or str(doc.get("domain_pack") or "").strip().lower() == "medical"
-        ):
-            eff_doc_profile = "medical-science"
         for t_field in ("title", "title_zh"):
             ep_title = str(doc.get(t_field) or "")
             if ep_title:
