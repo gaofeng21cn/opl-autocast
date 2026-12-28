@@ -2211,6 +2211,7 @@ def synthesize(
                                     "f0_max_intra_span_semitones": intra_lim,
                                     "f0_max_adj_jump_semitones": 2.3,
                                     "f0_max_retries": 6 + rep_pass * 2,
+                                    "strict_repair": True,
                                 }
                         tmp_nar_p = output / f"_autorepair_pass{rep_pass}.narration.json"
                         tmp_nar_paths.append(tmp_nar_p)
