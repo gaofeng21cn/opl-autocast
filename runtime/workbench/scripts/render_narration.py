@@ -380,7 +380,146 @@ def split_zh_natural_sentences(
     return expanded_pairs
 
 
-def classify_sub_boundary_gap_ms(prev_text: str, backend_def: str = "breeze_tts_2") -> tuple[str, int]:
+_EN_ABBREV_TAILS: tuple[str, ...] = (
+    "dr.", "mr.", "mrs.", "ms.", "prof.", "st.", "jr.", "sr.",
+    "vs.", "etc.", "fig.", "no.", "approx.", "min.", "max.",
+    "mg.", "ml.", "mmhg.", "e.g.", "i.e.", "a.m.", "p.m.", "u.s.", "u.k.",
+)
+
+
+def _en_word_n(text: str) -> int:
+    return len(re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", text or ""))
+
+
+def _is_en_abbrev_ending(chunk: str) -> bool:
+    s = (chunk or "").rstrip().rstrip("\"'”’)]")
+    if not s or not s.endswith("."):
+        return False
+    if s.endswith("..."):
+        return True
+    low = s.lower()
+    if any(low.endswith(ab) and (len(low) == len(ab) or not low[-(len(ab) + 1)].isalpha()) for ab in _EN_ABBREV_TAILS):
+        return True
+    # Single-letter dotted initial / acronym like `A.` or `U.S.`
+    if re.search(r"(?:^|[\s(\"'“‘])[A-Za-z]\.$", s):
+        return True
+    if re.search(r"(?:[A-Za-z]\.){2,}$", s):
+        return True
+    return False
+
+
+def split_en_natural_sentences(
+    text: str,
+    tts_text_val: str | None = None,
+    *,
+    min_total_words: int = 24,
+    max_sentence_words: int = 24,
+    min_coalesce_words: int = 6,
+) -> list[tuple[str, str]] | None:
+    """Split overlong English narration beats into natural sentences for batched `cross_lingual_edit` synthesis.
+
+    Kill switch: `OPL_EN_SENTENCE_SPLIT=0`. Preserves 1:1 `text`/`tts_text` parity.
+    """
+    flag = os.environ.get("OPL_EN_SENTENCE_SPLIT", "1").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return None
+    plain = (text or "").strip()
+    tts_s = (tts_text_val if tts_text_val is not None else plain).strip()
+    if not tts_s:
+        tts_s = plain
+    if _en_word_n(plain) < int(min_total_words):
+        return None
+
+    def _split_en_sentences(src: str) -> list[str]:
+        parts: list[str] = []
+        start = 0
+        n = len(src)
+        for m in re.finditer(r"([.!?]+[\"'”’)\]]*)(\s+)", src):
+            end_punct = m.end(1)
+            punct_str = m.group(1)
+            if punct_str.startswith(".") and ".." in punct_str:
+                continue
+            cand = src[start:end_punct].strip()
+            if not cand:
+                continue
+            if _is_en_abbrev_ending(cand):
+                continue
+            # Avoid splitting right after a numeric decimal token if followed by a digit (defensive)
+            nxt_pos = m.end(2)
+            if nxt_pos < n and src[nxt_pos].isdigit() and punct_str == "." and re.search(r"\d\.$", cand):
+                continue
+            parts.append(cand)
+            start = nxt_pos
+        tail = src[start:].strip()
+        if tail:
+            parts.append(tail)
+        return parts
+
+    def _subsplit_overlong_en(sent: str) -> list[str]:
+        wc = _en_word_n(sent)
+        if wc < 32:
+            return [sent]
+        delim_groups = [r"\s+[—–]\s+", r";\s+", r":\s+"]
+        if wc >= 36:
+            delim_groups.append(r",\s+")
+        target_half = wc / 2.0
+        for pat in delim_groups:
+            best_pair: tuple[str, str] | None = None
+            best_dist = 1e9
+            for m in re.finditer(pat, sent):
+                left = sent[: m.start()].strip() if ("—" in m.group(0) or "–" in m.group(0)) else sent[: m.end()].strip()
+                right = sent[m.end() :].strip()
+                lw, rw = _en_word_n(left), _en_word_n(right)
+                if lw < 10 or rw < 10:
+                    continue
+                dist = abs(lw - target_half)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_pair = (left, right)
+            if best_pair is not None:
+                return _subsplit_overlong_en(best_pair[0]) + _subsplit_overlong_en(best_pair[1])
+        return [sent]
+
+    def _coalesce_short_en(items: list[str]) -> list[str]:
+        work = list(items)
+        merged: list[str] = []
+        cap = int(max_sentence_words) + 6
+        i = 0
+        while i < len(work):
+            cur = work[i]
+            cw = _en_word_n(cur)
+            if cw < int(min_coalesce_words):
+                if merged and (_en_word_n(merged[-1]) + cw <= cap):
+                    merged[-1] = f"{merged[-1]} {cur}"
+                elif i + 1 < len(work) and (_en_word_n(work[i + 1]) + cw <= cap):
+                    work[i + 1] = f"{cur} {work[i + 1]}"
+                elif merged:
+                    merged[-1] = f"{merged[-1]} {cur}"
+                else:
+                    merged.append(cur)
+            else:
+                merged.append(cur)
+            i += 1
+        return merged
+
+    def _expand_one(src: str) -> list[str]:
+        out: list[str] = []
+        for piece in _split_en_sentences(src):
+            out.extend(_subsplit_overlong_en(piece))
+        return _coalesce_short_en(out)
+
+    p_sents = _expand_one(plain)
+    if len(p_sents) < 2:
+        return None
+    if tts_s == plain:
+        return [(s, s) for s in p_sents]
+    t_sents = _expand_one(tts_s)
+    if len(t_sents) != len(p_sents):
+        return None
+    return list(zip(p_sents, t_sents))
+
+
+def classify_sub_boundary_gap_ms(prev_text: str, backend_def: str = "breeze_tts_2", *, lang: str = "zh") -> tuple[str, int]:
     """Return `(boundary_kind, target_audible_gap_ms)` calibrated so sentence stops exceed intra-clause commas."""
     tail = (prev_text or "").rstrip()
     # Strip trailing closing quote/bracket to inspect the true terminal punctuation
@@ -388,6 +527,12 @@ def classify_sub_boundary_gap_ms(prev_text: str, backend_def: str = "breeze_tts_
         tail = tail[:-1]
     last_ch = tail[-1] if tail else ""
     is_breeze = str(backend_def or "breeze_tts_2").strip().lower() == "breeze_tts_2"
+    if str(lang or "zh").strip().lower().split("-")[0] == "en":
+        if last_ch in ".!?" and not _is_en_abbrev_ending(tail):
+            return "sentence_stop", (360 if is_breeze else 280)
+        if last_ch in ":;":
+            return "colon_semicolon", (300 if is_breeze else 220)
+        return "comma", (240 if is_breeze else 160)
     if last_ch in "。！？!?":
         return "sentence_stop", (480 if is_breeze else 320)
     if last_ch in "：；:":
@@ -400,8 +545,9 @@ def _compute_sub_boundary_gaps(sub_entries: list[dict], backend_def: str) -> tup
     gaps_ms: list[int | None] = [None]
     for idx in range(1, len(sub_entries)):
         prev_txt = str(sub_entries[idx - 1].get("text") or sub_entries[idx - 1].get("tts_text") or "")
+        prev_lang = str(sub_entries[idx - 1].get("lang") or "zh")
         explicit_ms = sub_entries[idx].get("pause_before_ms")
-        b_kind, default_ms = classify_sub_boundary_gap_ms(prev_txt, backend_def=backend_def)
+        b_kind, default_ms = classify_sub_boundary_gap_ms(prev_txt, backend_def=backend_def, lang=prev_lang)
         kinds.append(b_kind)
         gaps_ms.append(int(explicit_ms) if explicit_ms is not None else default_ms)
     return kinds, gaps_ms
@@ -501,6 +647,7 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
     for (spk, lcode), items in units_by_track.items():
         if lcode not in ("zh", "cmn", "en") or len(items) < 3:
             continue
+        _track_intra_cap = max(_intra_cap_trk, 5.8) if lcode == "en" else _intra_cap_trk
         f0s = []
         unit_rows_f0 = []
         intras = []
@@ -548,7 +695,7 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
                 is_oob = bool(lcode in ("zh", "cmn") and spk == "default" and (f_val < lo_bound or f_val > hi_bound))
                 if is_oob:
                     oob_units += 1
-                if intra_val > _intra_cap_trk or is_oob:
+                if intra_val > _track_intra_cap or is_oob:
                     sub_idx = int(uid_s.split(".s", 1)[1]) if ".s" in uid_s and uid_s.split(".s", 1)[1].isdigit() else None
                     base_bid = uid_s.split(".s", 1)[0] if ".s" in uid_s else uid_s
                     offending_candidates.append({
@@ -576,7 +723,7 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
             (oob_units == 0)
             and (p10_90_st <= _p10_90_cap_trk)
             and (max_adj_st <= _adj_cap_trk)
-            and (max_intra_st <= _intra_cap_trk)
+            and (max_intra_st <= _track_intra_cap)
         )
         if not trk_ok:
             all_passed = False
@@ -595,7 +742,7 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
             "caps": {
                 "p10_90_span_st": round(_p10_90_cap_trk, 3),
                 "max_adj_jump_st": round(_adj_cap_trk, 3),
-                "max_intra_span_st": round(_intra_cap_trk, 3),
+                "max_intra_span_st": round(_track_intra_cap, 3),
             },
             "passed": trk_ok,
         }
@@ -641,7 +788,7 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
                 offending_candidates.sort(
                     key=lambda x: (
                         bool(x.get("is_oob")),
-                        x.get("intra_f0_span_st", 0.0) if x.get("intra_f0_span_st", 0.0) > _intra_cap_trk else 0.0,
+                        x.get("intra_f0_span_st", 0.0) if x.get("intra_f0_span_st", 0.0) > _track_intra_cap else 0.0,
                         abs(float(x.get("f0_med") or med_hz_trk) - med_hz_trk),
                     ),
                     reverse=True,
@@ -1111,12 +1258,13 @@ def synthesize(
         return tails
 
     effective_rows = []
+    _is_breeze_backend = str(spec.get("definition") or "") == "breeze_tts_2"
     for b in rows:
         segs_orig = b.get("segments")
         b_rt = b.get("runtime_profile") if isinstance(b.get("runtime_profile"), dict) else {}
         raw_comma_ovr = b_rt.get("split_long_comma_clauses_min_cjk")
         comma_ovr = int(raw_comma_ovr) if raw_comma_ovr is not None and int(raw_comma_ovr) > 0 else None
-        if eff_rolling and isinstance(segs_orig, list) and segs_orig:
+        if isinstance(segs_orig, list) and segs_orig:
             expanded_segs = []
             any_subsplit = False
             for orig_si, seg in enumerate(segs_orig):
@@ -1128,25 +1276,28 @@ def synthesize(
                     "text": s_txt,
                     "tts_text": str(seg.get("tts_text", s_txt)).strip(),
                 })
-                if s_lang_prim in ("zh", "cmn"):
+                sent_pairs = None
+                if eff_rolling and s_lang_prim in ("zh", "cmn"):
                     sent_pairs = _expand_zh_with_brand_splits(
                         s_txt, s_tts, s_lang_raw, comma_split_override=comma_ovr
                     )
-                    if sent_pairs:
-                        any_subsplit = True
-                        base_sid = str(seg.get("id") or f"s{orig_si + 1}")
-                        for p_i, (ps, ts) in enumerate(sent_pairs):
-                            sub_seg = {
-                                **seg,
-                                "id": f"{base_sid}_p{p_i + 1}",
-                                "text": ps,
-                                "tts_text": ts,
-                                "lang": s_lang_raw,
-                                "_orig_seg_idx": orig_si,
-                                "_orig_seg_meta": dict(seg),
-                            }
-                            expanded_segs.append(sub_seg)
-                        continue
+                elif _is_breeze_backend and s_lang_prim == "en":
+                    sent_pairs = split_en_natural_sentences(s_txt, s_tts)
+                if sent_pairs:
+                    any_subsplit = True
+                    base_sid = str(seg.get("id") or f"s{orig_si + 1}")
+                    for p_i, (ps, ts) in enumerate(sent_pairs):
+                        sub_seg = {
+                            **seg,
+                            "id": f"{base_sid}_p{p_i + 1}",
+                            "text": ps,
+                            "tts_text": ts,
+                            "lang": s_lang_raw,
+                            "_orig_seg_idx": orig_si,
+                            "_orig_seg_meta": dict(seg),
+                        }
+                        expanded_segs.append(sub_seg)
+                    continue
                 expanded_segs.append({
                     **seg,
                     "_orig_seg_idx": orig_si,
@@ -1155,7 +1306,7 @@ def synthesize(
             b_copy = dict(b)
             if any_subsplit and "intra_gap_seconds" in b:
                 b_copy["intra_gap_seconds"] = float(b["intra_gap_seconds"])
-            if comma_ovr is not None:
+            if eff_rolling and comma_ovr is not None:
                 _base_tails = _compute_baseline_rolling_tails(b, prim_lang)
                 if _base_tails:
                     b_copy["_orig_rolling_tails"] = _base_tails
@@ -1163,7 +1314,9 @@ def synthesize(
             b_copy["_had_explicit_segments"] = True
             effective_rows.append(b_copy)
             continue
-        if eff_rolling and not segs_orig and prim_lang in ("zh", "cmn") and str(b.get("lang") or prim_lang).strip().lower().split("-")[0] in ("zh", "cmn"):
+        b_lang_raw = str(b.get("lang") or prim_lang).strip()
+        b_lang_prim = b_lang_raw.lower().split("-")[0]
+        if eff_rolling and not segs_orig and prim_lang in ("zh", "cmn") and b_lang_prim in ("zh", "cmn"):
             sent_pairs = _expand_zh_with_brand_splits(
                 str(b.get("text") or ""), tts_text(b), prim_lang, comma_split_override=comma_ovr
             )
@@ -1178,6 +1331,19 @@ def synthesize(
                 b_copy["_had_explicit_segments"] = False
                 b_copy["segments"] = [
                     {"id": f"s{si + 1}", "text": ps, "tts_text": ts, "lang": prim_lang}
+                    for si, (ps, ts) in enumerate(sent_pairs)
+                ]
+                effective_rows.append(b_copy)
+                continue
+        if _is_breeze_backend and not segs_orig and b_lang_prim == "en":
+            sent_pairs = split_en_natural_sentences(str(b.get("text") or ""), tts_text(b))
+            if sent_pairs:
+                b_copy = dict(b)
+                if "intra_gap_seconds" in b:
+                    b_copy["intra_gap_seconds"] = float(b["intra_gap_seconds"])
+                b_copy["_had_explicit_segments"] = False
+                b_copy["segments"] = [
+                    {"id": f"s{si + 1}", "text": ps, "tts_text": ts, "lang": b_lang_raw}
                     for si, (ps, ts) in enumerate(sent_pairs)
                 ]
                 effective_rows.append(b_copy)
@@ -2299,18 +2465,21 @@ def synthesize(
                             b_id = str(b_item.get("id") or "")
                             if b_id in rep_bids:
                                 prev_brt = b_item.get("runtime_profile") if isinstance(b_item.get("runtime_profile"), dict) else {}
+                                b_is_en = str(b_item.get("lang") or prim_lang).strip().lower().split("-")[0] == "en"
+                                intra_lim_b = (6.0 if rep_pass == 1 else 5.6) if b_is_en else intra_lim
                                 new_rt = {
                                     **prev_brt,
                                     "sampling_preset": "tight",
                                     "f0_guard": True,
                                     "f0_min_median_hz": lo_hz,
                                     "f0_max_median_hz": hi_hz,
-                                    "f0_max_intra_span_semitones": intra_lim,
+                                    "f0_max_intra_span_semitones": intra_lim_b,
                                     "f0_max_adj_jump_semitones": 2.3,
                                     "f0_max_retries": 6 + rep_pass * 2,
                                     "strict_repair": True,
-                                    "split_long_comma_clauses_min_cjk": 18,
                                 }
+                                if not b_is_en:
+                                    new_rt["split_long_comma_clauses_min_cjk"] = 18
                                 beat_patch_by_id[b_id] = (rep_seed, new_rt)
                             if b_id in beat_patch_by_id:
                                 p_seed, p_rt = beat_patch_by_id[b_id]
