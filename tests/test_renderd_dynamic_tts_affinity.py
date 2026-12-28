@@ -536,6 +536,85 @@ class TestRenderdDynamicTtsAffinity(unittest.TestCase):
             with mock.patch.dict(rcc.os.environ, {"OPL_RENDER_VT_LONG_SLOTS": "1"}):
                 self.assertEqual(rcc._compute_effective_render_slots(vt_node, vt_caps, is_long_episode=True), 1)
 
+    def test_11_single_worker_breeze_free_vram_nvenc_cohost_vs_voxcpm_and_low_vram(self) -> None:
+        import json
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self, doc: dict) -> None:
+                self._raw = json.dumps(doc).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        with tempfile.TemporaryDirectory(prefix="opl_aff_cohost_") as td:
+            nodes = self._load_five_nodes(Path(td))
+            cuda_a = next(n for n in nodes if n["node_id"] == "cuda-gpu-a")
+            cuda_caps = {"_encoder": "h264_nvenc", "_max_jobs": 2}
+
+            # 1) 1w Breeze TTS 2 with ~14 GiB free VRAM -> NOT saturated, 1 safe NVENC slot co-hosted in Pass 1
+            breeze_1w = {
+                "ok": True,
+                "device": "cuda",
+                "active_backend": "breeze_tts_2",
+                "streams_max": 1,
+                "streams_busy": 1,
+                "workers_loaded": 1,
+                "used_vram_mib": 10200,
+                "total_vram_mib": 24564,
+                "thermal_throttled": False,
+            }
+            rcc.reset_affinity_caches_for_tests()
+            with (
+                mock.patch.object(rcc, "_fast_tcp_online", return_value=True),
+                mock.patch.object(rcc.urllib.request, "urlopen", return_value=_FakeResp(breeze_1w)),
+            ):
+                snap_ok = rcc._probe_node_tts_load(cuda_a)
+            self.assertFalse(snap_ok["saturated"])
+            self.assertTrue(snap_ok["nvenc_cohost_single_slot"])
+            self.assertEqual(snap_ok["free_vram_mib"], 14364)
+            self.assertEqual(
+                rcc._compute_effective_render_slots(cuda_a, cuda_caps, is_long_episode=True, tts_load=snap_ok),
+                1,
+            )
+
+            # Verify Pass-1 ordering spreads across 1w co-host CUDA AND VideoToolbox even for long episodes
+            def _probe_rd(nd):
+                if nd["node_id"] in ("cuda-gpu-a", "cuda-gpu-b"):
+                    return True, f"http://{nd['node_id']}:18930", {"_encoder": "h264_nvenc", "_max_jobs": 2}
+                if nd["node_id"] in ("apple-vt-hub", "apple-vt-mobile"):
+                    return True, f"http://{nd['node_id']}:18930", {"_encoder": "h264_videotoolbox", "_max_jobs": 3}
+                return True, f"http://{nd['node_id']}:18930", {"_encoder": "libx264", "_max_jobs": 2}
+
+            with (
+                mock.patch.object(rcc, "_probe_node_renderd", side_effect=_probe_rd),
+                mock.patch.object(rcc, "_probe_node_tts_load", return_value=snap_ok),
+            ):
+                plan = rcc.select_ordered_render_candidates(nodes, "ep_long_01", is_long_episode=True)
+            prim_ids = [n["node_id"] for n in plan["primary_ordered"]]
+            self.assertEqual(set(prim_ids), {"cuda-gpu-a", "cuda-gpu-b", "apple-vt-hub", "apple-vt-mobile"})
+
+            # 2) voxcpm_2 or low free VRAM (< 8 GiB) MUST stay fail-closed (`saturated=True`)
+            for bad_doc in (
+                {**breeze_1w, "active_backend": "voxcpm_2", "used_vram_mib": 16100},
+                {**breeze_1w, "used_vram_mib": 18000},
+            ):
+                rcc.reset_affinity_caches_for_tests()
+                with (
+                    mock.patch.object(rcc, "_fast_tcp_online", return_value=True),
+                    mock.patch.object(rcc.urllib.request, "urlopen", return_value=_FakeResp(bad_doc)),
+                ):
+                    snap_bad = rcc._probe_node_tts_load(cuda_a)
+                self.assertTrue(snap_bad["saturated"], bad_doc)
+                self.assertFalse(snap_bad["nvenc_cohost_single_slot"], bad_doc)
+
     def test_run_fleet_json_catches_timeout_expired_and_oserror(self) -> None:
         import subprocess
         import fleet_cuda_pool as fcp
