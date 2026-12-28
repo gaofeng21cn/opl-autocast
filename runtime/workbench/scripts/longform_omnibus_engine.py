@@ -218,6 +218,26 @@ def verify_mp4_3point_decode(mp4_path: Path, duration_sec: float) -> bool:
     return True
 
 
+def _is_video_copy_stderr_acceptable(stderr: str, clip_count: int) -> tuple[bool, int]:
+    """Allow bounded seam-only ffmpeg Non-monotonic DTS adjustments from mixed B-frame depth."""
+    fatal_tokens = ("reserved bit", "channel element", "corrupt", "invalid data", "error")
+    non_mono_count = 0
+    for raw_line in (stderr or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if any(tok in low for tok in fatal_tokens):
+            return False, non_mono_count
+        if "non-monotonic dts" in low:
+            non_mono_count += 1
+            continue
+        if "incorrect timestamps" in low:
+            return False, non_mono_count
+    max_allowed = max(6, 3 * max(1, int(clip_count)))
+    return non_mono_count <= max_allowed, non_mono_count
+
+
 def trim_video_and_srt(
     src_mp4: Path,
     src_srt_text: str,
@@ -408,10 +428,12 @@ def concat_segments_robust(
                 capture_output=True, text=True, timeout=300,
             )
             v_dur = probe_dur(master_video_p) if (rv.returncode == 0 and master_video_p.is_file()) else 0.0
+            ok_stderr, non_mono_cnt = _is_video_copy_stderr_acceptable(rv.stderr or "", len(clip_paths))
             if (
                 rv.returncode == 0
-                and not any(tok in (rv.stderr or "") for tok in ("Non-monotonic DTS", "incorrect timestamps"))
+                and ok_stderr
                 and abs(v_dur - expected_dur) <= 1.2
+                and (non_mono_cnt == 0 or verify_mp4_3point_decode(master_video_p, v_dur))
             ):
                 v_ok = True
 
