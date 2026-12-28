@@ -161,6 +161,25 @@ class TestVoiceStudioOnboarding(unittest.TestCase):
             self.assertFalse(rep_muffled["passed"])
             self.assertTrue(any("sibilance_over_suppressed" in f for f in rep_muffled["failures"]))
 
+            # Unnormalized genuine iPhone dynamic range: p90 in [-28, -18), p10 in (-63, -60], SNR >= 38 dB -> pass with warnings
+            iphone_wav = td / "breeze_host_a_iphone_raw.wav"
+            _write_pcm16_wav(iphone_wav, _synth_studio_dry_voice(7.2, f0_hz=170.0, speech_amp=0.065, floor_amp=0.0005))
+            rep_iphone = audit_anchor_wav(iphone_wav)
+            self.assertTrue(rep_iphone["passed"], f"Expected unnormalized iPhone-range WAV to pass with warnings: {rep_iphone}")
+            self.assertTrue(any("speech_level_slightly_low" in w for w in rep_iphone["warnings"]))
+
+            too_quiet_wav = td / "breeze_host_a_too_quiet.wav"
+            _write_pcm16_wav(too_quiet_wav, _synth_studio_dry_voice(7.2, f0_hz=170.0, speech_amp=0.025, floor_amp=0.00005))
+            rep_quiet = audit_anchor_wav(too_quiet_wav)
+            self.assertFalse(rep_quiet["passed"])
+            self.assertTrue(any("speech_level_too_low" in f for f in rep_quiet["failures"]))
+
+            high_floor_wav = td / "breeze_host_a_high_floor.wav"
+            _write_pcm16_wav(high_floor_wav, _synth_studio_dry_voice(7.2, f0_hz=170.0, speech_amp=0.35, floor_amp=0.0015))
+            rep_hf = audit_anchor_wav(high_floor_wav)
+            self.assertFalse(rep_hf["passed"])
+            self.assertTrue(any("pause_floor_too_high" in f for f in rep_hf["failures"]))
+
             for bad_name in (
                 "voice_guide_01.wav",
                 "yue_prosody_primer_host_a_warm_v1.wav",
