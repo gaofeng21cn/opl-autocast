@@ -33,7 +33,7 @@ BUILTIN_CONLANG_PROXIES: dict[str, dict[str, Any]] = {
             {"id": "02_lh_to_ll", "pattern": "lh", "replacement": "ll", "flags": ["IGNORECASE"], "preserve_case": True},
             {
                 "id": "03_nonfinal_f_to_ff",
-                "pattern": r"(?<![fF])f(?=\w)",
+                "pattern": r"(?<![fF])f(?![fF])(?=\w)",
                 "replacement": "ff",
                 "flags": ["IGNORECASE"],
                 "preserve_case": True,
@@ -45,15 +45,15 @@ BUILTIN_CONLANG_PROXIES: dict[str, dict[str, Any]] = {
                 "flags": ["IGNORECASE"],
                 "preserve_case": True,
             },
+            {"id": "05_diphthong_au_to_aw", "pattern": "au", "replacement": "aw", "flags": ["IGNORECASE"], "preserve_case": True},
             {
-                "id": "05_close_back_u_to_w",
+                "id": "06_close_back_u_to_w",
                 "pattern": "[uû]",
                 "replacement": "w",
                 "charmap": {"u": "w", "û": "ŵ"},
                 "flags": ["IGNORECASE"],
                 "preserve_case": True,
             },
-            {"id": "06_diphthong_au_to_aw", "pattern": "au", "replacement": "aw", "flags": ["IGNORECASE"], "preserve_case": True},
         ],
     },
     "qya": {

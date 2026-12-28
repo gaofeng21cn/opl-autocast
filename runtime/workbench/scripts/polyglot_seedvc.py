@@ -101,10 +101,10 @@ _FALLBACK_CONLANG_PROXIES: dict[str, dict[str, Any]] = {
         "rules": [
             {"id": "01_dh_to_dd", "pattern": "dh", "replacement": "dd", "flags": ["IGNORECASE"], "preserve_case": True},
             {"id": "02_lh_to_ll", "pattern": "lh", "replacement": "ll", "flags": ["IGNORECASE"], "preserve_case": True},
-            {"id": "03_nonfinal_f_to_ff", "pattern": r"(?<![fF])f(?=\w)", "replacement": "ff", "flags": ["IGNORECASE"], "preserve_case": True},
+            {"id": "03_nonfinal_f_to_ff", "pattern": r"(?<![fF])f(?![fF])(?=\w)", "replacement": "ff", "flags": ["IGNORECASE"], "preserve_case": True},
             {"id": "04_final_f_or_any_v_to_f", "pattern": r"(?:(?<![fF])f(?!\w)|v)", "replacement": "f", "flags": ["IGNORECASE"], "preserve_case": True},
-            {"id": "05_close_back_u_to_w", "pattern": "[uû]", "replacement": "w", "charmap": {"u": "w", "û": "ŵ"}, "flags": ["IGNORECASE"], "preserve_case": True},
-            {"id": "06_diphthong_au_to_aw", "pattern": "au", "replacement": "aw", "flags": ["IGNORECASE"], "preserve_case": True},
+            {"id": "05_diphthong_au_to_aw", "pattern": "au", "replacement": "aw", "flags": ["IGNORECASE"], "preserve_case": True},
+            {"id": "06_close_back_u_to_w", "pattern": "[uû]", "replacement": "w", "charmap": {"u": "w", "û": "ŵ"}, "flags": ["IGNORECASE"], "preserve_case": True},
         ],
     },
     "qya": {
@@ -404,19 +404,33 @@ def _decode_mp3_to_wav(mp3_path: Path, wav_path: Path, target_sr: int = 22050) -
         raise RuntimeError(f"ffmpeg decode failed ({res.returncode}): {err}")
 
 
-async def _edge_save_mp3_async(text: str, voice: str, out_mp3: Path, timeout_sec: float = 20.0) -> None:
+async def _edge_save_mp3_async(text: str, voice: str, out_mp3: Path, timeout_sec: float = 20.0, rate_pct: int = 0) -> None:
     import edge_tts  # type: ignore
 
-    comm = edge_tts.Communicate(text=text, voice=voice)
+    kwargs: dict[str, Any] = {"text": text, "voice": voice}
+    if int(rate_pct or 0) != 0:
+        kwargs["rate"] = f"{int(rate_pct):+d}%"
+    comm = edge_tts.Communicate(**kwargs)
     await asyncio.wait_for(comm.save(str(out_mp3)), timeout=timeout_sec)
 
 
-def _edge_synthesize_to_wav(text: str, voice: str, out_wav: Path, *, target_sr: int = 22050, timeout_sec: float = 20.0) -> None:
+def _edge_synthesize_to_wav(
+    text: str,
+    voice: str,
+    out_wav: Path,
+    *,
+    target_sr: int = 22050,
+    timeout_sec: float = 20.0,
+    rate_pct: int = 0,
+) -> None:
     last_exc: Exception | None = None
     for attempt in range(2):
         mp3_tmp = out_wav.with_suffix(f".edge_{attempt}_{os.getpid()}.mp3")
         try:
-            asyncio.run(_edge_save_mp3_async(text, voice, mp3_tmp, timeout_sec=timeout_sec))
+            if int(rate_pct or 0) != 0:
+                asyncio.run(_edge_save_mp3_async(text, voice, mp3_tmp, timeout_sec=timeout_sec, rate_pct=int(rate_pct)))
+            else:
+                asyncio.run(_edge_save_mp3_async(text, voice, mp3_tmp, timeout_sec=timeout_sec))
             if not mp3_tmp.is_file() or mp3_tmp.stat().st_size < 128:
                 raise RuntimeError("edge_tts emitted empty audio")
             _decode_mp3_to_wav(mp3_tmp, out_wav, target_sr=target_sr)
@@ -501,9 +515,13 @@ def synthesize_native_source_wav(
     )
 
     edge_err: str | None = None
+    rate_pct = int(entry.get("rate_pct") or 0)
     if not use_mms_only and edge_voice:
         try:
-            _edge_synthesize_to_wav(spoken_text, str(edge_voice), out_wav, target_sr=target_sr, timeout_sec=edge_timeout_sec)
+            edge_kw: dict[str, Any] = {"target_sr": target_sr, "timeout_sec": edge_timeout_sec}
+            if rate_pct != 0:
+                edge_kw["rate_pct"] = rate_pct
+            _edge_synthesize_to_wav(spoken_text, str(edge_voice), out_wav, **edge_kw)
             return {
                 "wav_path": str(out_wav),
                 "source_engine": "edge_tts",

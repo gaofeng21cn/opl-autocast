@@ -14,8 +14,19 @@ import unittest
 from unittest import mock
 import wave
 
-import numpy as np
-import yaml
+try:
+    import numpy as np  # type: ignore
+    HAS_NUMPY = True
+except ModuleNotFoundError:
+    np = None  # type: ignore
+    HAS_NUMPY = False
+
+try:
+    import yaml  # type: ignore
+    HAS_YAML = True
+except ModuleNotFoundError:
+    yaml = None  # type: ignore
+    HAS_YAML = False
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "runtime" / "workbench" / "scripts"
@@ -109,6 +120,7 @@ class TestVoiceStudioOnboarding(unittest.TestCase):
         self.assertIn("示例主播", fallback_card["takes"][0]["text"])
         self.assertEqual(fallback_card["gender"], "male")
 
+    @unittest.skipUnless(HAS_NUMPY, "numpy required")
     def test_audit_anchor_wav_passes_healthy_and_intercepts_bad_anchors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
@@ -162,6 +174,7 @@ class TestVoiceStudioOnboarding(unittest.TestCase):
                 self.assertTrue(rep_syn["forbidden_synthetic_name"])
                 self.assertIn("forbidden_synthetic_anchor_name", rep_syn["failures"])
 
+    @unittest.skipUnless(HAS_NUMPY, "numpy required")
     def test_denoise_with_deepfilternet3_raises_helpful_error_when_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
@@ -180,6 +193,7 @@ class TestVoiceStudioOnboarding(unittest.TestCase):
                 if old_env is not None:
                     os.environ["OPL_DEEPFILTER_BIN"] = old_env
 
+    @unittest.skipUnless(HAS_NUMPY and HAS_YAML, "numpy and PyYAML required")
     def test_ingest_host_recordings_with_fake_ffmpeg_and_non_destructive_yaml(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
@@ -257,6 +271,7 @@ class TestVoiceStudioOnboarding(unittest.TestCase):
             self.assertTrue(updated["voice"]["reference_audio"].endswith("breeze_host_a_01_storyteller_brand.wav"))
             self.assertEqual(len(updated["voice"]["brand_anchor_pair"]), 2)
 
+    @unittest.skipUnless(HAS_NUMPY, "numpy required")
     def test_dialect_primer_scoring_and_dual_slot_bootstrap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
@@ -314,6 +329,7 @@ class TestVoiceStudioOnboarding(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bootstrap_dialect_primer("host_a", bad_assets, synthesize_fn=_fake_synth)
 
+    @unittest.skipUnless(HAS_NUMPY and HAS_YAML, "numpy and PyYAML required")
     def test_build_voice_audition_pack_and_configure_voice_guard(self) -> None:
         import configure_voice as cv
 
@@ -447,6 +463,90 @@ class TestVoiceStudioOnboarding(unittest.TestCase):
         card_doc = json.loads(cp_card.stdout)
         self.assertEqual(card_doc["host_id"], "demo_host")
         self.assertEqual(len(card_doc["takes"]), 4)
+
+    @unittest.skipUnless(HAS_NUMPY and HAS_YAML, "numpy and PyYAML required")
+    def test_daemon_http_payload_contract_direction_and_yue_prompt_isolation(self) -> None:
+        from runtime.voice_studio import audition as aud_mod
+        from runtime.voice_studio import dialect_bootstrap as db_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ws = td / "ws"
+            assets_dir = ws / "assets"
+            assets_dir.mkdir(parents=True)
+            slot1 = assets_dir / "breeze_host_a_01_storyteller_brand.wav"
+            _write_pcm16_wav(slot1, _synth_studio_dry_voice(6.8, f0_hz=170.0))
+
+            author_file = ws / "profiles" / "authors" / "host_a.yaml"
+            author_file.parent.mkdir(parents=True)
+            author_file.write_text(
+                yaml.safe_dump(
+                    {
+                        "schema": "medical_video_author_profile/v1",
+                        "profile_id": "host_a",
+                        "display_name": "示例主播",
+                        "voice": {
+                            "mode": "reference",
+                            "gender": "female",
+                            "reference_audio": "assets/breeze_host_a_01_storyteller_brand.wav",
+                            "prompt_text": "这是普通话锚点文本，严禁漏入无引子粤语请求。",
+                        },
+                    },
+                    allow_unicode=True,
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # 1) dialect_bootstrap.py HTTP job must carry top-level direction + explicit empty prompt_text
+            boot_jobs: list[dict] = []
+
+            def _mock_boot_http(*, daemon_url: str, job_payload: dict, out_wav: Path, **kw) -> dict:
+                boot_jobs.append(job_payload)
+                _write_pcm16_wav(out_wav, _synth_studio_dry_voice(6.8, f0_hz=170.0, high_sharp_boost=0.01))
+                return {"ok": True}
+
+            with mock.patch.object(db_mod, "_synthesize_via_daemon_http", side_effect=_mock_boot_http):
+                res_boot = bootstrap_dialect_primer("host_a", assets_dir, lang="yue", gender="female", candidates=1, dry_run=True)
+            self.assertTrue(res_boot["ok"])
+            self.assertEqual(len(boot_jobs), 1)
+            self.assertTrue(str(boot_jobs[0].get("direction") or "").strip())
+            self.assertEqual(boot_jobs[0].get("prompt_text"), "")
+
+            # 2) audition.py without Slot-2 primer: yue MUST send empty prompt_text + non-empty top-level direction
+            aud_jobs_no_primer: list[dict] = []
+
+            def _mock_aud_http_no_primer(*, daemon_url: str, job_payload: dict, out_wav: Path, **kw) -> dict:
+                aud_jobs_no_primer.append(job_payload)
+                _write_pcm16_wav(out_wav, _synth_studio_dry_voice(1.5, f0_hz=170.0))
+                return {"ok": True}
+
+            with mock.patch.object(aud_mod, "_synthesize_via_daemon_http", side_effect=_mock_aud_http_no_primer):
+                build_voice_audition_pack("host_a", author_file, td / "aud_no_primer", langs=("yue", "zh"))
+            yue_no = next(j for j in aud_jobs_no_primer if j["language"] == "yue")
+            zh_no = next(j for j in aud_jobs_no_primer if j["language"] == "zh")
+            self.assertEqual(yue_no["prompt_text"], "")
+            self.assertTrue(str(yue_no.get("direction") or "").strip())
+            self.assertIn("普通话锚点文本", zh_no["prompt_text"])
+
+            # 3) audition.py with Slot-2 primer: yue MUST send primer wav + primer text
+            primer_wav = assets_dir / "yue_prosody_primer_host_a_warm_v1.wav"
+            primer_txt = primer_wav.with_suffix(".txt")
+            _write_pcm16_wav(primer_wav, _synth_studio_dry_voice(6.2, f0_hz=170.0))
+            primer_txt.write_text("各位街坊今日一齐慢慢倾偈。", encoding="utf-8")
+
+            aud_jobs_with_primer: list[dict] = []
+
+            def _mock_aud_http_with_primer(*, daemon_url: str, job_payload: dict, out_wav: Path, **kw) -> dict:
+                aud_jobs_with_primer.append(job_payload)
+                _write_pcm16_wav(out_wav, _synth_studio_dry_voice(1.5, f0_hz=170.0))
+                return {"ok": True}
+
+            with mock.patch.object(aud_mod, "_synthesize_via_daemon_http", side_effect=_mock_aud_http_with_primer):
+                build_voice_audition_pack("host_a", author_file, td / "aud_with_primer", langs=("yue",))
+            self.assertEqual(len(aud_jobs_with_primer), 1)
+            self.assertEqual(aud_jobs_with_primer[0]["prompt_text"], "各位街坊今日一齐慢慢倾偈。")
+            self.assertEqual(Path(aud_jobs_with_primer[0]["prompt_wav_path"]).name, primer_wav.name)
 
 
 if __name__ == "__main__":

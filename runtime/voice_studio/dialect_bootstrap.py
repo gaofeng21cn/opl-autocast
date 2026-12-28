@@ -451,6 +451,8 @@ def bootstrap_dialect_primer(
                     "language": norm_lang,
                     "seed": seed,
                     "reference": str(slot1_wav),
+                    "prompt_text": "",
+                    "direction": fallback_dir,
                     "runtime_profile": {
                         "tts_backend": "voxcpm_2",
                         "gender": norm_gender,

@@ -61,6 +61,10 @@ class TestConlangProxyAndRouting(unittest.TestCase):
             "galvorn": "galforn",
             "elloth": "elloth",
             "alf": "alf",
+            "eff": "eff",
+            "aff": "aff",
+            "OFF": "OFF",
+            "nefn": "neffn",
             "fíriel": "ffíriel",
             "Fíriel": "Ffíriel",
             "daur": "dawr",
@@ -211,6 +215,50 @@ class TestConlangProxyAndRouting(unittest.TestCase):
             payload = json.loads(cp.stdout.strip().splitlines()[-1])
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["spoken"], "galforn dadd llŵg dawr")
+
+    def test_sjn_rules_parity_and_nonzero_rate_pct_passthrough(self) -> None:
+        from runtime.voice_studio.conlang import BUILTIN_CONLANG_PROXIES
+
+        reg_path = REPO_ROOT / "runtime" / "workbench" / "data" / "conlang_proxies.json"
+        json_rules = json.loads(reg_path.read_text(encoding="utf-8"))["proxies"]["sjn"]["rules"]
+        json_sig = [(r["id"], r["pattern"], r["replacement"]) for r in json_rules]
+        builtin_sig = [(r["id"], r["pattern"], r["replacement"]) for r in BUILTIN_CONLANG_PROXIES["sjn"]["rules"]]
+        fallback_sig = [(r["id"], r["pattern"], r["replacement"]) for r in psv._FALLBACK_CONLANG_PROXIES["sjn"]["rules"]]
+        self.assertEqual(json_sig, builtin_sig)
+        self.assertEqual(json_sig, fallback_sig)
+        ids = [r[0] for r in json_sig]
+        self.assertLess(ids.index("05_diphthong_au_to_aw"), ids.index("06_close_back_u_to_w"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_wav = Path(tmp) / "slow.wav"
+            seen_edge_kw: dict = {}
+
+            def _fake_edge_kw(spoken_txt: str, voice: str, dst: Path, **kwargs) -> None:
+                seen_edge_kw.update(kwargs)
+                dst.write_bytes(b"RIFF")
+
+            custom_entry = {**psv.get_polyglot_voice_entry("sjn"), "rate_pct": -10}
+            with mock.patch.object(psv, "get_polyglot_voice_entry", return_value=custom_entry), mock.patch.object(
+                psv, "_edge_synthesize_to_wav", side_effect=_fake_edge_kw
+            ):
+                psv.synthesize_native_source_wav("daur", "sjn", gender="female", out_wav=out_wav)
+            self.assertEqual(seen_edge_kw.get("rate_pct"), -10)
+
+            comm_kwargs: dict = {}
+
+            class _FakeComm:
+                def __init__(self, **kw) -> None:
+                    comm_kwargs.update(kw)
+
+                async def save(self, path_str: str) -> None:
+                    Path(path_str).write_bytes(b"X" * 256)
+
+            fake_edge_mod = mock.MagicMock(Communicate=_FakeComm)
+            with mock.patch.dict(sys.modules, {"edge_tts": fake_edge_mod}), mock.patch.object(
+                psv, "_decode_mp3_to_wav", side_effect=lambda _src, dst, **_kw: Path(dst).write_bytes(b"RIFF")
+            ):
+                psv._edge_synthesize_to_wav("dawr", "cy-GB-NiaNeural", out_wav, rate_pct=-10)
+            self.assertEqual(comm_kwargs.get("rate"), "-10%")
 
 
 if __name__ == "__main__":
