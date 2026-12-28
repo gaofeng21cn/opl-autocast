@@ -716,10 +716,93 @@ def _unload_tts_daemon(daemon_url: str | None) -> None:
                 pass
 
 
+def try_cooperative_comfy_vram_yield(
+    node_id: str,
+    route: dict[str, Any] | None = None,
+    *,
+    lease_snap: dict[str, Any] | None = None,
+    comfy_port: int = 28189,
+    wait_sec: float = 2.5,
+    max_wait_sec: float = 16.0,
+) -> bool:
+    """Ask an unleased, queue-idle ComfyUI server on `node_id` to unload cached models via `POST /free`."""
+    import http.client
+
+    if os.environ.get("OPL_FLEET_COOPERATIVE_COMFY_YIELD", "1").strip() == "0":
+        return False
+    if not node_id:
+        return False
+    if isinstance(lease_snap, dict) and _lease_list_blocks_gpu_node(lease_snap.get("leases") or [], node_id):
+        return False
+    if not _node_confirmed_unleased_gpu(node_id):
+        return False
+
+    rt = route or {}
+    hosts: list[str] = []
+    for key in ("lan_host", "tailscale_host"):
+        val = str(rt.get(key) or "").strip()
+        if val and val not in hosts:
+            hosts.append(val)
+    if not hosts:
+        return False
+
+    freed_host: str | None = None
+    for host in hosts:
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection(host, int(comfy_port), timeout=1.5)
+            conn.request("GET", "/queue")
+            qresp = conn.getresponse()
+            qraw = qresp.read()
+            if qresp.status != 200:
+                continue
+            qdoc = json.loads(qraw.decode("utf-8"))
+            if not isinstance(qdoc, dict) or qdoc.get("queue_running") or qdoc.get("queue_pending"):
+                return False
+            conn.close()
+            conn = http.client.HTTPConnection(host, int(comfy_port), timeout=3.0)
+            body = json.dumps({"unload_models": True, "free_memory": True}).encode("utf-8")
+            conn.request("POST", "/free", body=body, headers={"Content-Type": "application/json"})
+            fresp = conn.getresponse()
+            fresp.read()
+            if fresp.status == 200:
+                freed_host = host
+                break
+        except Exception:
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if not freed_host:
+        return False
+    print(
+        f"[FLEET CUDA COOP-YIELD] Requested idle ComfyUI /free on {node_id} ({freed_host}:{int(comfy_port)})",
+        flush=True,
+    )
+    if wait_sec <= 0:
+        return True
+    deadline = time.monotonic() + max(wait_sec, max_wait_sec)
+    first_sleep = True
+    while time.monotonic() < deadline:
+        time.sleep(min(wait_sec if first_sleep else 1.5, max(0.1, deadline - time.monotonic())))
+        first_sleep = False
+        _du, dsnap = _probe_tts_daemon(node_id, rt, timeout=1.5)
+        if not isinstance(dsnap, dict) or "foreign_vram_mib" not in dsnap:
+            break
+        if int(dsnap.get("foreign_vram_mib") or 0) <= MAX_PREEXISTING_VRAM_MIB:
+            break
+    return True
+
+
 def _probe_remote_gpu_and_runtime(
     ssh_alias: str,
     *,
     node_id: str = "",
+    route: dict[str, Any] | None = None,
     _reap_attempted: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     probe_py = (
@@ -813,6 +896,13 @@ def _probe_remote_gpu_and_runtime(
         return False, f"unleased_tts_worker_active({info.get('active_tts_workers')})", info
     foreign_vram = int(info.get("foreign_vram_mib") if info.get("foreign_vram_mib") is not None else info.get("vram_used_mib") or 0)
     if foreign_vram > MAX_PREEXISTING_VRAM_MIB:
+        if not _reap_attempted and node_id and try_cooperative_comfy_vram_yield(node_id, route):
+            return _probe_remote_gpu_and_runtime(
+                ssh_alias,
+                node_id=node_id,
+                route=route,
+                _reap_attempted=True,
+            )
         return False, f"gpu_vram_busy({foreign_vram}MiB)", info
     return True, "ok", info
 
@@ -1388,8 +1478,12 @@ def acquire_cuda_pool(
                             skip_reasons.append(f"{node_id}:gpu_temp_high({d_temp}C)")
                             continue
                         if d_foreign > MAX_PREEXISTING_VRAM_MIB:
-                            skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
-                            continue
+                            if (not is_mps_spill) and try_cooperative_comfy_vram_yield(node_id, route, lease_snap=lease_snap):
+                                fast_d_url, fast_d_snap = _probe_tts_daemon(node_id, route, timeout=3.0)
+                                d_foreign = int((fast_d_snap or {}).get("foreign_vram_mib") or 0)
+                            if (not fast_d_url) or d_foreign > MAX_PREEXISTING_VRAM_MIB:
+                                skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
+                                continue
                         raw_smax = fast_d_snap.get("streams_max")
                         d_wmax = max(
                             1,
@@ -1626,7 +1720,7 @@ def acquire_cuda_pool(
                             skip_reasons.append(f"{node_id}:cooling_fancontrol_not_running")
                             continue
 
-                gpu_ok, gpu_reason, gpu_info = _probe_remote_gpu_and_runtime(ssh_alias, node_id=node_id)
+                gpu_ok, gpu_reason, gpu_info = _probe_remote_gpu_and_runtime(ssh_alias, node_id=node_id, route=route)
                 if not gpu_ok:
                     _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
                     local_lock_fh.close()
