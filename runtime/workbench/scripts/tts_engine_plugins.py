@@ -230,6 +230,138 @@ def resolve_plugin_runtime(
     return None
 
 
+def _infer_host_gender(author_voice: dict[str, Any] | None, style_profile: dict[str, Any] | None = None) -> str:
+    for src in (style_profile or {}, author_voice or {}):
+        raw_g = str(src.get("gender") or "").strip().lower()
+        if raw_g in ("female", "woman", "f"):
+            return "female"
+        if raw_g in ("male", "man", "m"):
+            return "male"
+    text_probe = " ".join(
+        str((src or {}).get("direction") or "") + " " + str((src or {}).get("instruction") or "")
+        for src in (style_profile, author_voice)
+    ).lower()
+    if any(tok in text_probe for tok in ("female", "woman", "mezzo", "soprano", "女医生", "女声", "女性")):
+        return "female"
+    return "male"
+
+
+def _is_forbidden_synthetic_anchor_name(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    return any(tok in low for tok in ("_guide", "primer", "anchor_v", "cantonese_anchor"))
+
+
+def resolve_unified_language_route(
+    target_lang: str | None,
+    *,
+    author_voice: dict[str, Any],
+    style_profile: dict[str, Any] | None = None,
+    author_assets_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Host-agnostic authoritative 4-route multilingual TTS policy (2026-12-28).
+
+    Routes ANY host (Dr. Mie, Traveling Anthropologist, or future zero-boilerplate hosts):
+      - `zh` / `cmn`  -> `breeze_tts_2` (1st-gen studio-dry Mandarin anchor & brand pair)
+      - `en`          -> `breeze_tts_2` (`cross_lingual_edit`, `cfg=4.0`, gender-matched native English instruction)
+      - `yue`         -> `voxcpm_2` (`nano_vllm`, 25 steps, `cfg=1.82`, Dual-Slot Separation:
+                          Slot 1 = warmest 1st-gen human storyteller anchor,
+                          Slot 2 = auto-discovered `yue_prosody_primer_*_warm_v*.wav` + `.txt` sidecar)
+      - `ja/fr/es/ar` & 30+ others -> `breeze_tts_2` host envelope delegating beats to `polyglot_seedvc`
+                                      (`Edge-TTS >= 7.4.3` + `Seed-VC DiT` 48 kHz timbre transfer)
+    """
+    raw_lang = str(target_lang or "zh").strip().lower().replace("_", "-")
+    prim = "zh" if raw_lang in ("", "cmn") else ("yue" if raw_lang in ("yue", "zh-yue", "cantonese") else raw_lang.split("-", 1)[0])
+    gender = _infer_host_gender(author_voice, style_profile)
+    base_ref = str((style_profile or {}).get("reference_audio") or author_voice.get("reference_audio") or "").strip()
+
+    if prim == "zh":
+        return {"route": "zh_mandarin_breeze", "tts_backend": "breeze_tts_2", "gender": gender}
+
+    if prim == "en":
+        default_en_ins = (
+            "Warm, articulate female physician narrator, fluent natural native English pronunciation, crisp mezzo-soprano"
+            if gender == "female"
+            else "Warm, articulate male documentary host, fluent natural native English pronunciation, crisp baritone"
+        )
+        return {
+            "route": "en_breeze_xling",
+            "tts_backend": "breeze_tts_2",
+            "synthesis_mode": "cross_lingual_edit",
+            "guidance_scale": 4.0,
+            "instruction": default_en_ins,
+            "gender": gender,
+            "gap_seconds": 0.30,
+        }
+
+    if prim == "yue":
+        slot1_ref = base_ref
+        if author_assets_dir and author_assets_dir.is_dir():
+            # Prefer host's warmest 1st-gen studio-dry storyteller anchor for Cantonese chest resonance
+            story_cands = [
+                p for p in sorted(author_assets_dir.glob("breeze_*_01_storyteller*.wav"))
+                if p.is_file() and not _is_forbidden_synthetic_anchor_name(p.name)
+            ]
+            if story_cands:
+                slot1_ref = str(story_cands[0])
+        primer_wav = ""
+        primer_txt = ""
+        if author_assets_dir and author_assets_dir.is_dir():
+            primer_cands = sorted(author_assets_dir.glob("yue_prosody_primer_*_warm_v*.wav"))
+            if primer_cands:
+                pw = primer_cands[-1]
+                sidecar = pw.with_suffix(".txt")
+                if sidecar.is_file():
+                    pt_val = sidecar.read_text(encoding="utf-8").strip()
+                    if pt_val:
+                        primer_wav = str(pw)
+                        primer_txt = pt_val
+        if primer_wav and primer_txt:
+            return {
+                "route": "yue_voxcpm2_dual_slot_warm",
+                "tts_backend": "voxcpm_2",
+                "reference_audio": slot1_ref,
+                "prompt_wav_path": primer_wav,
+                "prompt_text": primer_txt,
+                "disable_direction_prefix": True,
+                "rolling_beat_continuation": True,
+                "auto_lang_continuation": True,
+                "inference_timesteps": 25,
+                "cfg_value": 1.82,
+                "best_of_n": 1,
+                "gap_seconds": 0.34,
+                "gender": gender,
+            }
+        fallback_dir = (
+            "沉稳温润的中低音广州女医生，地道广州白话，温和笃定慢声细语，胸腔共鸣厚实，自然口语聊天"
+            if gender == "female"
+            else "沉稳温厚的广州男声讲地道粤语，低沉有磁性的纪录片说书男中音，胸腔共鸣厚实，语速平缓自然，似真人面对面倾计"
+        )
+        return {
+            "route": "yue_voxcpm2_refonly_warm_fallback",
+            "tts_backend": "voxcpm_2",
+            "reference_audio": slot1_ref,
+            "prompt_wav_path": "",
+            "prompt_text": "",
+            "direction": fallback_dir,
+            "disable_direction_prefix": False,
+            "rolling_beat_continuation": True,
+            "auto_lang_continuation": True,
+            "inference_timesteps": 25,
+            "cfg_value": 1.82,
+            "best_of_n": 1,
+            "gap_seconds": 0.34,
+            "gender": gender,
+        }
+
+    return {
+        "route": "polyglot_seedvc_48k",
+        "tts_backend": "breeze_tts_2",
+        "delegated_plugin": "polyglot_seedvc",
+        "gender": gender,
+        "gap_seconds": 0.30,
+    }
+
+
 def probe_plugins_readiness(
     runtime_root: Path,
     *,

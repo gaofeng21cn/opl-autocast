@@ -150,6 +150,53 @@ class TestTtsEnginePlugins(unittest.TestCase):
             self.assertFalse(was_san, f"Expected Do-No-Harm guard to skip regression: {meta}")
             self.assertEqual(eff, str(wp))
 
+    def test_host_agnostic_unified_language_routing(self) -> None:
+        import tts_engine_plugins as tep  # type: ignore
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Dr. Mie (female) with warm primer sidecar
+            dm_dir = Path(td) / "dr_mie"
+            dm_dir.mkdir()
+            dm_s1 = dm_dir / "breeze_dr_mie_01_storyteller_brand.wav"
+            dm_s2 = dm_dir / "yue_prosody_primer_dr_mie_warm_v1.wav"
+            dm_t2 = dm_dir / "yue_prosody_primer_dr_mie_warm_v1.txt"
+            dm_s1.write_bytes(b"RIFF")
+            dm_s2.write_bytes(b"RIFF")
+            dm_t2.write_text("阿公阿婆饮汤食药", encoding="utf-8")
+            dm_voice = {"reference_audio": str(dm_dir / "breeze_dr_mie_02_explainer_clean.wav"), "gender": "female"}
+
+            self.assertEqual(tep.resolve_unified_language_route("zh", author_voice=dm_voice, author_assets_dir=dm_dir)["tts_backend"], "breeze_tts_2")
+            en_r = tep.resolve_unified_language_route("en", author_voice=dm_voice, author_assets_dir=dm_dir)
+            self.assertEqual(en_r["synthesis_mode"], "cross_lingual_edit")
+            self.assertEqual(en_r["guidance_scale"], 4.0)
+            self.assertEqual(en_r["gender"], "female")
+            ja_r = tep.resolve_unified_language_route("ja", author_voice=dm_voice, author_assets_dir=dm_dir)
+            self.assertEqual(ja_r["delegated_plugin"], "polyglot_seedvc")
+            self.assertEqual(ja_r["gender"], "female")
+            yue_r = tep.resolve_unified_language_route("yue", author_voice=dm_voice, author_assets_dir=dm_dir)
+            self.assertEqual(yue_r["tts_backend"], "voxcpm_2")
+            self.assertEqual(yue_r["reference_audio"], str(dm_s1))
+            self.assertEqual(yue_r["prompt_wav_path"], str(dm_s2))
+            self.assertEqual(yue_r["prompt_text"], "阿公阿婆饮汤食药")
+            self.assertTrue(yue_r["disable_direction_prefix"])
+            self.assertEqual(yue_r["cfg_value"], 1.82)
+
+            # 2) Hypothetical 3rd male host with ZERO style_profiles & NO primer wav yet
+            h3_dir = Path(td) / "host3"
+            h3_dir.mkdir()
+            h3_s1 = h3_dir / "breeze_h3_01_storyteller_clean.wav"
+            h3_s1.write_bytes(b"RIFF")
+            h3_voice = {"reference_audio": str(h3_s1), "gender": "male"}
+            h3_yue = tep.resolve_unified_language_route("yue", author_voice=h3_voice, author_assets_dir=h3_dir)
+            self.assertEqual(h3_yue["tts_backend"], "voxcpm_2")
+            self.assertEqual(h3_yue["reference_audio"], str(h3_s1))
+            self.assertEqual(h3_yue["prompt_wav_path"], "")
+            self.assertFalse(h3_yue["disable_direction_prefix"])
+            self.assertEqual(h3_yue["gender"], "male")
+            h3_fr = tep.resolve_unified_language_route("fr", author_voice=h3_voice, author_assets_dir=h3_dir)
+            self.assertEqual(h3_fr["delegated_plugin"], "polyglot_seedvc")
+            self.assertEqual(h3_fr["gender"], "male")
+
 
 if __name__ == "__main__":
     unittest.main()

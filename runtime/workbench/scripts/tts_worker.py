@@ -662,10 +662,15 @@ def synthesize_job_with_backend(
         for idx in idxs:
             r = resolved[idx]
             anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or {}
-            gender = _polyglot_seedvc.infer_anchor_gender(
-                r["ref_audio_path"],
-                str(r["beat"].get("speaker") or ""),
-                anc_stats.get("f0_med"),
+            explicit_g = str(r["rt"].get("gender") or "").strip().lower()
+            gender = (
+                explicit_g
+                if explicit_g in ("male", "female")
+                else _polyglot_seedvc.infer_anchor_gender(
+                    r["ref_audio_path"],
+                    str(r["beat"].get("speaker") or ""),
+                    anc_stats.get("f0_med"),
+                )
             )
             for c_i in range(n_cand):
                 reqs.append({

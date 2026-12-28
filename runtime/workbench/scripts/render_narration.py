@@ -834,12 +834,35 @@ def synthesize(
             style_profile,
             narration_doc.get("runtime_profile") if isinstance(narration_doc.get("runtime_profile"), dict) else None,
         )
-        eff_tts_backend = str(
+        # Host-agnostic unified multilingual auto-routing (2026-12-28):
+        # zh -> breeze_tts_2; en -> breeze cross_lingual_edit cfg=4.0;
+        # yue -> voxcpm_2 (nano_vllm) Dual-Slot warm separation;
+        # ja/fr/es/ar & 30+ others -> breeze host delegating beats to polyglot_seedvc.
+        import tts_engine_plugins as _tep  # type: ignore
+
+        _eff_doc_lang = str(settings.get("language", "zh") or "zh").strip().lower()
+        _base_author_ref = str(voice.get("reference_audio") or "").strip()
+        _author_assets_dir = Path(locate(_base_author_ref)).parent if _base_author_ref else None
+        _auto_route = _tep.resolve_unified_language_route(
+            _eff_doc_lang,
+            author_voice=voice,
+            style_profile=style_profile,
+            author_assets_dir=_author_assets_dir,
+        )
+        rt_profile["unified_lang_route"] = _auto_route["route"]
+        rt_profile["gender"] = _auto_route["gender"]
+
+        _explicit_backend_raw = (
             narration_doc.get("tts_backend")
             or (style_profile.get("tts_backend") if style_profile else None)
             or rt_profile.get("tts_backend")
-            or "breeze_tts_2"
-        ).strip().lower()
+        )
+        # Only honor explicit `chatterbox` (experimental) or explicit policy-matching backend;
+        # for `yue`, auto-upgrade legacy/unconfigured breeze_tts_2 entries to `voxcpm_2`.
+        if _eff_doc_lang.split("-", 1)[0] in ("yue", "cantonese") or _eff_doc_lang == "zh-yue":
+            eff_tts_backend = "chatterbox" if str(_explicit_backend_raw or "").strip().lower() in ("chatterbox", "chatterbox_mtl", "chatterbox-multilingual") else "voxcpm_2"
+        else:
+            eff_tts_backend = str(_explicit_backend_raw or _auto_route["tts_backend"] or "breeze_tts_2").strip().lower()
         if eff_tts_backend in ("voxcpm2", "voxcpm"):
             eff_tts_backend = "voxcpm_2"
         elif eff_tts_backend in ("chatterbox_mtl", "chatterbox-multilingual"):
@@ -848,16 +871,25 @@ def synthesize(
             eff_tts_backend = "breeze_tts_2"
         rt_profile["tts_backend"] = eff_tts_backend
         settings["tts_backend"] = eff_tts_backend
+
+        # Apply unified route defaults for English (`cross_lingual_edit cfg=4.0`) & Cantonese (`voxcpm_2` dual-slot)
+        if _auto_route["route"] == "en_breeze_xling" and eff_tts_backend == "breeze_tts_2":
+            rt_profile.setdefault("synthesis_mode", _auto_route["synthesis_mode"])
+            rt_profile.setdefault("guidance_scale", _auto_route["guidance_scale"])
+            rt_profile.setdefault("instruction", _auto_route["instruction"])
         if eff_tts_backend == "voxcpm_2":
             # Full VoxCPM2 plugin uses single reference+prompt continuation (no Breeze two_turn pair)
             rt_profile.pop("two_turn_anchor_pair", None)
             rt_profile.pop("brand_anchor_pair", None)
             rt_profile.pop("synthesis_mode", None)
             rt_profile.pop("forbid_instruction_cfg", None)
-            rt_profile.setdefault("inference_timesteps", 25)
-            rt_profile.setdefault("cfg_value", 1.88)
-            rt_profile.setdefault("best_of_n", 1)
+            rt_profile.setdefault("inference_timesteps", _auto_route.get("inference_timesteps", 25))
+            rt_profile.setdefault("cfg_value", _auto_route.get("cfg_value", 1.82))
+            rt_profile.setdefault("best_of_n", _auto_route.get("best_of_n", 1))
             rt_profile.setdefault("auto_lang_continuation", True)
+            rt_profile.setdefault("rolling_beat_continuation", _auto_route.get("rolling_beat_continuation", True))
+            if "disable_direction_prefix" in _auto_route:
+                rt_profile.setdefault("disable_direction_prefix", _auto_route["disable_direction_prefix"])
         elif eff_tts_backend == "chatterbox":
             rt_profile.pop("two_turn_anchor_pair", None)
             rt_profile.pop("brand_anchor_pair", None)
@@ -890,12 +922,19 @@ def synthesize(
             else (
                 style_profile.get("prompt_text")
                 if style_profile and "prompt_text" in style_profile
-                else voice.get("prompt_text")
+                else (
+                    _auto_route["prompt_text"]
+                    if "prompt_text" in _auto_route
+                    else voice.get("prompt_text")
+                )
             )
         )
         prompt_from_style = bool(style_profile and "prompt_text" in style_profile)
+        prompt_from_auto = (not explicit_prompt_text) and (not prompt_from_style) and ("prompt_text" in _auto_route)
         prompt_src_lang = (
-            (style_profile.get("language") if prompt_from_style else None)
+            _eff_doc_lang
+            if prompt_from_auto
+            else (style_profile.get("language") if prompt_from_style else None)
             or voice.get("language", "zh")
         )
         eff_doc_lang_prim = str(settings.get("language", "zh") or "zh").strip().lower().split("-", 1)[0]
@@ -920,12 +959,19 @@ def synthesize(
             else (
                 style_profile.get("prompt_wav_path")
                 if style_profile and "prompt_wav_path" in style_profile
-                else voice.get("prompt_wav_path")
+                else (
+                    _auto_route["prompt_wav_path"]
+                    if "prompt_wav_path" in _auto_route
+                    else voice.get("prompt_wav_path")
+                )
             )
         )
+        if _auto_route.get("direction") and not (style_profile and style_profile.get("direction")) and not narration_doc.get("direction"):
+            settings["direction"] = _auto_route["direction"]
         ref_val = (
             reference_override
             or (style_profile.get("reference_audio") if style_profile else None)
+            or _auto_route.get("reference_audio")
             or voice["reference_audio"]
         )
         if not (prompt_text_val and str(prompt_text_val).strip()):
