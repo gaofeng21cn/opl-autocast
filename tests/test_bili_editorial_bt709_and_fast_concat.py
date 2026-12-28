@@ -27,14 +27,16 @@ def _has_cjk_fonts() -> bool:
     return all((rbes.DEFAULT_FONT_DIR / fn).is_file() for _fam, _wt, fn in rbes.FONT_SPECS)
 
 
-def _make_clip(path: Path, *, width: int = 1280, height: int = 720, fps: int = 24, dur: float = 1.5, color: str = "navy", ab: str = "192k") -> None:
+def _make_clip(path: Path, *, width: int = 1280, height: int = 720, fps: int = 24, dur: float = 1.5, color: str = "navy", ab: str = "192k", bf: int | None = None) -> None:
+    preset = "veryfast" if bf is not None else "ultrafast"
+    bf_args = ["-bf", str(bf)] if bf is not None else []
     subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error",
             "-f", "lavfi", "-i", f"color=c={color}:s={width}x{height}:r={fps}:d={dur}",
             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
             "-t", str(dur),
-            "-c:v", "libx264", "-profile:v", "high", "-level:v", "3.1", "-preset", "ultrafast",
+            "-c:v", "libx264", "-profile:v", "high", "-level:v", "3.1", "-preset", preset, *bf_args,
             "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-video_track_timescale", "12288",
             "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", ab,
@@ -65,6 +67,35 @@ class TestBiliEditorialBt709AndFastConcat(unittest.TestCase):
                 [c1, c2], master, tdir, target_w=1280, target_h=720, target_fps=24, target_sample_rate=48000,
             )
             self.assertIn(mode, ("lossless_copy", "video_copy_audio_normalized"))
+
+    def test_is_video_copy_stderr_acceptable_policy(self) -> None:
+        self.assertEqual(loe._is_video_copy_stderr_acceptable("", 10), (True, 0))
+        seam_msg = (
+            "[vost#0:0/copy] Non-monotonic DTS; previous: 100, current: 99; changing to 101. "
+            "This may result in incorrect timestamps in the output file.\n"
+        )
+        self.assertEqual(loe._is_video_copy_stderr_acceptable(seam_msg * 5, 14), (True, 5))
+        self.assertEqual(loe._is_video_copy_stderr_acceptable(seam_msg * 100, 14), (False, 100))
+        self.assertEqual(loe._is_video_copy_stderr_acceptable("corrupt bitstream detected\n", 14)[0], False)
+        self.assertEqual(loe._is_video_copy_stderr_acceptable("incorrect timestamps in stream\n", 14)[0], False)
+
+    def test_mixed_bframes_clips_hit_video_copy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="t_bf_mix_") as td:
+            tdir = Path(td)
+            c1 = tdir / "c1.mp4"
+            c2 = tdir / "c2.mp4"
+            c3 = tdir / "c3.mp4"
+            _make_clip(c1, width=1280, height=720, fps=24, dur=1.2, color="navy", ab="192k", bf=2)
+            _make_clip(c2, width=1280, height=720, fps=24, dur=1.2, color="darkgreen", ab="192k", bf=0)
+            _make_clip(c3, width=1280, height=720, fps=24, dur=1.2, color="maroon", ab="192k", bf=2)
+            master = tdir / "master.mp4"
+            mode = loe.concat_segments_robust(
+                [c1, c2, c3], master, tdir, target_w=1280, target_h=720, target_fps=24, target_sample_rate=48000,
+            )
+            self.assertIn(mode, ("lossless_copy", "video_copy_audio_normalized"))
+            self.assertNotIn("videotoolbox", mode)
+            dur = loe._probe_media_duration_sec(master)
+            self.assertTrue(loe.verify_mp4_3point_decode(master, dur))
 
     @unittest.skipUnless(_has_cjk_fonts(), "Local CJK fonts required for headless Chromium render")
     def test_render_segment_emits_limited_bt709_yuv420p(self) -> None:
