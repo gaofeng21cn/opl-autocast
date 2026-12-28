@@ -340,14 +340,16 @@ def _extract_bg_diff_fg_mask(
     max_kept_ratio: float = 0.72,
     noise_cap: float | None = None,
     close_iters: int = 0,
+    max_hole_ratio: float | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Extract foreground/midground alpha from `|src - ref|` using hysteresis connected components.
 
     Recovers secondary characters, animals, mic stands, tables, and held props removed in
     `bg_clean` even when Apple Vision misses or drops them as non-primary instances. For
     dense architectural midground diffs (`bg_clean` vs `bg_far`), callers pass a lower
-    `noise_percentile` (e.g. `18.0`) and higher coverage ceilings so `p65` does not land
-    inside the midground structure itself.
+    `noise_percentile` (e.g. `18.0`), higher coverage ceilings, and `max_hole_ratio` so
+    `p65` does not land inside the midground structure and enclosed window/arch sky
+    openings remain transparent.
     """
     h, w, _ = rgb_arr.shape
     diff_l2 = np.sqrt(np.mean((rgb_arr.astype(np.float32) - bg_arr.astype(np.float32)) ** 2, axis=2))
@@ -383,7 +385,24 @@ def _extract_bg_diff_fg_mask(
 
     if close_iters > 0:
         kept_bool = ndi.binary_closing(kept_bool, iterations=int(close_iters))
-    diff_bool = ndi.binary_fill_holes(kept_bool)
+    if max_hole_ratio is None:
+        diff_bool = ndi.binary_fill_holes(kept_bool)
+    else:
+        diff_bool = kept_bool.copy()
+        hlab, hnum = ndi.label(~diff_bool)
+        if hnum > 0:
+            border_ids = (
+                set(np.unique(hlab[0, :]))
+                | set(np.unique(hlab[-1, :]))
+                | set(np.unique(hlab[:, 0]))
+                | set(np.unique(hlab[:, -1]))
+            )
+            hareas = np.bincount(hlab.ravel(), minlength=hnum + 1)
+            fill_lut = hareas <= int(float(max_hole_ratio) * h * w)
+            for bid in border_ids:
+                fill_lut[bid] = False
+            fill_lut[0] = False
+            diff_bool = diff_bool | fill_lut[hlab]
     soft = np.clip((diff_s - lo_thr * 0.75) / max(8.0, hi_thr - lo_thr * 0.75), 0.0, 1.0)
     core = ndi.binary_erosion(diff_bool, iterations=1)
     support = ndi.binary_dilation(diff_bool, iterations=2)
@@ -600,8 +619,8 @@ def decompose_parallax_plate(
             noise_percentile=18.0,
             max_seed_ratio=0.82,
             max_kept_ratio=0.88,
-            noise_cap=18.0,
             close_iters=2,
+            max_hole_ratio=0.006,
         )
         if diff_mid_a is not None:
             # Remove tiny overlap under dilated foreground to avoid doubled shadows/edges

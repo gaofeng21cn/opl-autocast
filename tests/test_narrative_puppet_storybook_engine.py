@@ -1418,31 +1418,35 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
         h, w = 180, 320
         far = np.full((h, w, 3), (228, 214, 188), dtype=np.uint8)
         mid = far.copy()
-        # Dense midground architecture occupying ~68% of the canvas with a thin bright slit
+        # Dense midground architecture occupying ~68% of the canvas with a thin bright slit (<0.6%)
+        # AND a large enclosed window cutout (>1.5%) showing distant sky behind an arch/roof frame.
         mid[int(h * 0.30) :, int(w * 0.02) : int(w * 0.98)] = (92, 68, 52)
-        mid[int(h * 0.55) : int(h * 0.56), int(w * 0.40) : int(w * 0.60)] = (228, 214, 188)
+        mid[int(h * 0.55) : int(h * 0.56), int(w * 0.15) : int(w * 0.30)] = (228, 214, 188)
+        mid[int(h * 0.38) : int(h * 0.58), int(w * 0.62) : int(w * 0.80)] = (228, 214, 188)
 
         # Default foreground p65 rejects/collapses dense architecture
         fg_default, _ = nps._extract_bg_diff_fg_mask(mid, far)
         self.assertIsNone(fg_default)
 
-        # Midground parameters recover full architecture cleanly and close thin slits
+        # Midground parameters recover architecture, seal thin slits, and keep enclosed windows transparent
         mid_alpha, mid_bool = nps._extract_bg_diff_fg_mask(
             mid,
             far,
             noise_percentile=18.0,
             max_seed_ratio=0.82,
             max_kept_ratio=0.88,
-            noise_cap=18.0,
             close_iters=2,
+            max_hole_ratio=0.006,
         )
         self.assertIsNotNone(mid_alpha)
         self.assertIsNotNone(mid_bool)
         ratio = float(mid_bool.mean())
-        self.assertGreater(ratio, 0.60)
-        self.assertLess(ratio, 0.78)
-        # Thin internal slit should be sealed by binary_closing/fill_holes
-        self.assertGreater(float(mid_alpha[int(h * 0.555), int(w * 0.50)]), 0.95)
+        self.assertGreater(ratio, 0.56)
+        self.assertLess(ratio, 0.74)
+        # Thin internal slit (<0.6%) sealed by binary_closing / small-hole fill
+        self.assertGreater(float(mid_alpha[int(h * 0.555), int(w * 0.22)]), 0.95)
+        # Large enclosed window cutout (>1.5%) stays transparent
+        self.assertLess(float(mid_alpha[int(h * 0.48), int(w * 0.71)]), 0.05)
 
 
 if __name__ == "__main__":
