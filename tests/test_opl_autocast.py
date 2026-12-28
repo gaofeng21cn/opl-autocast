@@ -23,7 +23,7 @@ class TestOplAutocast(unittest.TestCase):
         res = json.loads(cp.stdout)
         self.assertEqual(res["status"], "passed")
         self.assertEqual(res["stages"], 8)
-        self.assertEqual(res["professional_skills"], 8)
+        self.assertEqual(res["professional_skills"], 9)
 
     def test_doctor_and_unconstrained_episode_audit(self) -> None:
         cp = subprocess.run([sys.executable, str(CTL), "doctor"], capture_output=True, text=True, check=True)

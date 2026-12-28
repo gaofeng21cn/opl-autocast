@@ -63,6 +63,7 @@ _SYNC_FILES = (
     "narration_text_guard.py",
     "one_take_continuity.py",
     "voice_noise_guard.py",
+    "conlang_proxies.json",
 )
 
 
@@ -668,6 +669,7 @@ class BreezeWorkerPool:
             "voxcpm_2_variant": plug_map["voxcpm_2"]["variant"],
             "chatterbox_ready": bool(plug_map["chatterbox"]["ready"]),
             "polyglot_seedvc_ready": poly_ready,
+            "conlang_proxies": _polyglot_seedvc.list_registered_conlang_codes(self.runtime_root),
             "sub_engines": _load_worker_sub_engines(self.runtime_root),
             "workers_loaded": loaded,
             "workers_busy": busy,

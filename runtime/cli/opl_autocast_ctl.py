@@ -47,8 +47,6 @@ def atomic_write_json(target: Path, payload: Any) -> None:
         except OSError as exc:
             if exc.errno != errno.EBUSY:
                 raise
-            # macOS smbfs raises EBUSY (Errno 16) on rename-over-existing when SMB lease is cached;
-            # unlink-then-replace or direct in-place write+fsync cleanly updates the file on NAS.
             try:
                 target.unlink(missing_ok=True)
                 os.replace(tmp, target)
@@ -379,7 +377,6 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
             "surfaces_checked": len(comp_rep["surfaces_checked"]),
         }
 
-    # Fail-closed Anti-PPT & Authentic 50-Point Visual/Motion Verification (Abolishes hardcoded 49.8/49.9)
     src_video = src_dir / "video.mp4"
     if not src_video.is_file():
         raise FileNotFoundError(f"Missing required delivery artifact: {src_video}")
@@ -532,6 +529,208 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ensure_voice_studio_import_path() -> None:
+    if str(AGENT_ROOT) not in sys.path:
+        sys.path.insert(0, str(AGENT_ROOT))
+
+
+def _emit_voice_output(payload: dict[str, Any], *, as_json: bool, plain_text: str | None = None) -> None:
+    if as_json or plain_text is None:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(plain_text.rstrip())
+
+
+def cmd_voice_script_card(args: argparse.Namespace) -> int:
+    _ensure_voice_studio_import_path()
+    from runtime.voice_studio.script_cards import generate_recording_script_card
+
+    card = generate_recording_script_card(
+        args.host,
+        args.name,
+        brand_name=args.brand,
+        gender=args.gender,
+        include_dialects=True,
+    )
+    if args.out is not None:
+        out_p = args.out.resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(str(card["markdown"]), encoding="utf-8")
+        card["saved_to"] = str(out_p)
+    _emit_voice_output(card, as_json=bool(args.json), plain_text=str(card["markdown"]))
+    return 0
+
+
+def cmd_voice_ingest(args: argparse.Namespace) -> int:
+    _ensure_voice_studio_import_path()
+    from runtime.voice_studio.ingest import ingest_host_recordings
+
+    res = ingest_host_recordings(
+        args.input_dir.resolve(),
+        args.out_dir.resolve(),
+        args.host,
+        args.name,
+        args.gender,
+        brand_name=args.brand,
+        denoiser=args.denoiser,
+        author_yaml_path=args.author_yaml.resolve() if args.author_yaml else None,
+        dry_run=bool(args.dry_run),
+    )
+    _emit_voice_output(res, as_json=True)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_voice_audit_anchors(args: argparse.Namespace) -> int:
+    _ensure_voice_studio_import_path()
+    from runtime.voice_studio.ingest import audit_anchor_wav
+
+    target_dir = args.dir.resolve()
+    if not target_dir.is_dir():
+        raise FileNotFoundError(f"Anchor directory not found: {target_dir}")
+    raw_dir = args.raw_dir.resolve() if args.raw_dir else None
+    wavs = sorted(p for p in target_dir.glob("*.wav") if p.is_file())
+    if not wavs:
+        raise FileNotFoundError(f"No .wav files found in {target_dir}")
+
+    items: list[dict[str, Any]] = []
+    for wp in wavs:
+        raw_match = (raw_dir / wp.name) if (raw_dir and (raw_dir / wp.name).is_file()) else None
+        items.append(audit_anchor_wav(wp, raw_wav_path=raw_match))
+    all_ok = all(bool(x["passed"]) for x in items)
+    payload = {
+        "ok": all_ok,
+        "directory": str(target_dir),
+        "count": len(items),
+        "anchors": items,
+    }
+    _emit_voice_output(payload, as_json=True)
+    return 0 if all_ok else 1
+
+
+def cmd_voice_bootstrap_dialect(args: argparse.Namespace) -> int:
+    _ensure_voice_studio_import_path()
+    from runtime.voice_studio.dialect_bootstrap import bootstrap_dialect_primer
+
+    res = bootstrap_dialect_primer(
+        args.host,
+        args.assets_dir.resolve(),
+        lang=args.lang,
+        gender=args.gender,
+        daemon_url=args.daemon_url,
+        candidates=int(args.candidates),
+        dry_run=bool(args.dry_run),
+    )
+    _emit_voice_output(res, as_json=True)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_voice_audition(args: argparse.Namespace) -> int:
+    _ensure_voice_studio_import_path()
+    from runtime.voice_studio.audition import build_voice_audition_pack
+
+    langs = [tok.strip().lower() for tok in str(args.langs or "zh,en,yue,ja,sjn").split(",") if tok.strip()]
+    res = build_voice_audition_pack(
+        args.host,
+        args.author_yaml.resolve(),
+        args.out_dir.resolve(),
+        langs=langs,
+        daemon_url=args.daemon_url,
+    )
+    _emit_voice_output(res, as_json=True)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_voice_list_languages(args: argparse.Namespace) -> int:
+    _ensure_voice_studio_import_path()
+    scripts_dir = str(WORKBENCH_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from runtime.voice_studio.conlang import list_conlang_proxies
+    import polyglot_seedvc as _psv
+
+    native_routes = [
+        {
+            "lang": "zh",
+            "aliases": ["cmn", "zh-CN"],
+            "display_name": "普通话 · Mandarin",
+            "tts_backend": "breeze_tts_2",
+            "route": "zh_mandarin_breeze",
+            "strategy": "cfg=1.0 + deterministic homophone compiler + two_turn brand_anchor_pair",
+        },
+        {
+            "lang": "en",
+            "aliases": ["en-US", "en-GB"],
+            "display_name": "英语 · English",
+            "tts_backend": "breeze_tts_2",
+            "route": "en_breeze_xling",
+            "strategy": "cross_lingual_edit (cfg=4.0, gender-matched native English instruction)",
+        },
+        {
+            "lang": "yue",
+            "aliases": ["zh-yue", "cantonese"],
+            "display_name": "粤语 · Cantonese",
+            "tts_backend": "voxcpm_2",
+            "route": "yue_voxcpm2_dual_slot_warm",
+            "strategy": "nano_vllm 25 steps cfg=1.82 Dual-Slot Warm Separation + Do-No-Harm noise guard",
+        },
+    ]
+
+    polyglot_languages: list[dict[str, Any]] = []
+    for code in sorted(_psv.POLYGLOT_VOICE_MAP.keys()):
+        entry = _psv.POLYGLOT_VOICE_MAP[code]
+        polyglot_languages.append({
+            "lang": code,
+            "tts_backend": "breeze_tts_2",
+            "delegated_plugin": "polyglot_seedvc",
+            "edge_female": entry.get("edge_female"),
+            "edge_male": entry.get("edge_male"),
+            "mms_repo": entry.get("mms_repo"),
+        })
+
+    conlang_map = list_conlang_proxies()
+    conlang_list: list[dict[str, Any]] = []
+    for code in sorted(conlang_map.keys()):
+        spec = conlang_map[code]
+        conlang_list.append({
+            "lang": code,
+            "display_name": spec.get("display_name", code),
+            "endonym": spec.get("endonym", code),
+            "proxy_lang": spec.get("proxy_lang"),
+            "delegated_plugin": "polyglot_seedvc",
+            "edge_female": spec.get("edge_female"),
+            "edge_male": spec.get("edge_male"),
+            "mms_repo": spec.get("mms_repo"),
+            "rule_set_id": spec.get("rule_set_id"),
+            "rule_count": len(spec.get("rules") or []),
+        })
+
+    payload = {
+        "ok": True,
+        "voice_engine": "3.0.0",
+        "native_routes": native_routes,
+        "polyglot_languages": polyglot_languages,
+        "conlang_proxies": conlang_list,
+        "counts": {
+            "native_routes": len(native_routes),
+            "polyglot_languages": len(polyglot_languages),
+            "conlang_proxies": len(conlang_list),
+            "total": len(native_routes) + len(polyglot_languages) + len(conlang_list),
+        },
+    }
+    if bool(args.json):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        lines = [
+            f"OPL AutoCast Voice Studio (voice_engine = 3.0.0) — total {payload['counts']['total']} routes:",
+            f"  Native routes ({len(native_routes)}): " + ", ".join(r["lang"] for r in native_routes),
+            f"  PolyglotSeedVC languages ({len(polyglot_languages)}): " + ", ".join(r["lang"] for r in polyglot_languages),
+            f"  Declarative conlang proxies ({len(conlang_list)}): "
+            + ", ".join(f"{r['lang']}->{r['proxy_lang']}" for r in conlang_list),
+        ]
+        print("\n".join(lines))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -655,6 +854,61 @@ def main() -> int:
     p_sm.add_argument("--work-root", type=Path, default=None)
     p_sm.add_argument("--digest-only", action="store_true")
     p_sm.set_defaults(func=cmd_run_season_manifest)
+
+    p_voice = sub.add_parser("voice", help="0->1 Voice Studio onboarding, dialect primer bootstrap, and conlang audition wizard")
+    voice_sub = p_voice.add_subparsers(dest="voice_cmd", required=True)
+
+    pv_sc = voice_sub.add_parser("script-card", help="Generate 4-take 6-10s Mandarin smartphone recording script card")
+    pv_sc.add_argument("--host", required=True, help="Host identifier (e.g. host_a)")
+    pv_sc.add_argument("--name", required=True, help="Host display name (e.g. 示例主播)")
+    pv_sc.add_argument("--brand", default=None, help="Optional spoken brand persona (e.g. Dr. Lin)")
+    pv_sc.add_argument("--gender", choices=("female", "male"), default="female")
+    pv_sc.add_argument("--out", type=Path, default=None, help="Optional Markdown file path to save")
+    pv_sc.add_argument("--json", action="store_true")
+    pv_sc.set_defaults(func=cmd_voice_script_card)
+
+    pv_in = voice_sub.add_parser("ingest", help="Denoise, acoustically audit, and ingest 1st-gen human recordings")
+    pv_in.add_argument("--input-dir", type=Path, required=True)
+    pv_in.add_argument("--host", required=True)
+    pv_in.add_argument("--name", required=True)
+    pv_in.add_argument("--gender", choices=("female", "male"), required=True)
+    pv_in.add_argument("--out-dir", type=Path, required=True)
+    pv_in.add_argument("--brand", default=None)
+    pv_in.add_argument("--denoiser", choices=("deepfilternet3", "none"), default="deepfilternet3")
+    pv_in.add_argument("--author-yaml", type=Path, default=None)
+    pv_in.add_argument("--dry-run", action="store_true")
+    pv_in.add_argument("--json", action="store_true")
+    pv_in.set_defaults(func=cmd_voice_ingest)
+
+    pv_aa = voice_sub.add_parser("audit-anchors", help="Run Section 2.2 hard acoustic gates on an anchor WAV directory")
+    pv_aa.add_argument("--dir", type=Path, required=True)
+    pv_aa.add_argument("--raw-dir", type=Path, default=None)
+    pv_aa.add_argument("--json", action="store_true")
+    pv_aa.set_defaults(func=cmd_voice_audit_anchors)
+
+    pv_bd = voice_sub.add_parser("bootstrap-dialect", help="Bootstrap Slot-2 warm dialect prosody primer without modifying Slot 1")
+    pv_bd.add_argument("--host", required=True)
+    pv_bd.add_argument("--assets-dir", type=Path, required=True)
+    pv_bd.add_argument("--lang", default="yue")
+    pv_bd.add_argument("--gender", choices=("female", "male"), default="female")
+    pv_bd.add_argument("--daemon-url", default="http://127.0.0.1:18940")
+    pv_bd.add_argument("--candidates", type=int, default=6)
+    pv_bd.add_argument("--dry-run", action="store_true")
+    pv_bd.add_argument("--json", action="store_true")
+    pv_bd.set_defaults(func=cmd_voice_bootstrap_dialect)
+
+    pv_au = voice_sub.add_parser("audition", help="Build multi-language & conlang blind audition pack")
+    pv_au.add_argument("--host", required=True)
+    pv_au.add_argument("--author-yaml", type=Path, required=True)
+    pv_au.add_argument("--out-dir", type=Path, required=True)
+    pv_au.add_argument("--langs", default="zh,en,yue,ja,sjn")
+    pv_au.add_argument("--daemon-url", default="http://127.0.0.1:18940")
+    pv_au.add_argument("--json", action="store_true")
+    pv_au.set_defaults(func=cmd_voice_audition)
+
+    pv_ll = voice_sub.add_parser("list-languages", help="List native routes, 30+ polyglot languages, and conlang proxies")
+    pv_ll.add_argument("--json", action="store_true")
+    pv_ll.set_defaults(func=cmd_voice_list_languages)
 
     args = ap.parse_args()
     return int(args.func(args))

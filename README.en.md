@@ -34,7 +34,8 @@ OPL AutoCast is a standalone `opl.package.v2` programmatic storytelling agent fo
 
 - **Unconstrained Narrative Duration**: Built-in [duration_profiles.json](contracts/duration_profiles.json) supports `short_explainer` (40–75s), `narrative_chapter` (105–240s multi-act chapters), and `deep_documentary` (240–900s+), enforcing brisk `6.5–12.8s` per-shot pacing (`< 13.0s` hard ceiling) and seamless FFmpeg `-stream_loop -1` sidechain-ducked score mastering.
 - **Standalone 2.5D Papercut Theatre Engine**: Ships the full deterministic HTML5 Canvas2D TypeScript stage kit (`window.__seek(t_seconds)`), featuring `measureText` auto-fitted headings, unobtrusive upper-right primary-source micro-captions (`drawTopScholarlyNote`), `0.99+ IoU` silhouette-locked 1:1 cross-dissolves, and 2.5-head articulated cardstock puppet rigs.
-- **3-Layer Proper-Noun & Guillemet Zero-Split Lock**: Aligns `VoxCPM2` `<term|PIN1 YIN2>` prosody tags, `zero_split_guard.py` SRT cue & guillemet (`《...》`) boundary protection, and Canvas2D V8 `Intl.Segmenter` `PROTECTED_ZH_TERMS`.
+- **Unified 5-Route Multilingual & Conlang Voice Studio (`voice_engine = 3.0.0`)**: From 4 short (6–10s) smartphone Mandarin takes denoised via `DeepFilterNet3`, the `:18940` multi-plugin scheduler routes `breeze_tts_2` (`zh` + `cross_lingual_edit` `en`), `voxcpm_2` `nano_vllm` Dual-Slot Warm Separation (`yue`), and `polyglot_seedvc` (30+ foreign languages plus declarative Sindarin `sjn` & Quenya `qya` phonetic proxies in [conlang_proxies.json](runtime/workbench/data/conlang_proxies.json) with original-orthography subtitles). See [0->1 Voice Cloning Quickstart](docs/VOICE_CLONING_QUICKSTART.md).
+- **3-Layer Proper-Noun & Guillemet Zero-Split Lock**: Aligns `breeze_homophone_compiler.py` deterministic homophone & `<term|PIN1 YIN2>` compilation, `zero_split_guard.py` SRT cue & guillemet (`《...》`) boundary protection, and Canvas2D V8 `Intl.Segmenter` `PROTECTED_ZH_TERMS`.
 - **Interactive Media-Review MCP App & Standard Bundles**: Includes an OPL Workbench Chrome `media-review` MCP App (`ui://opl-autocast/media-review.html`) and emits SHA-256-verified `opl.content_bundle.v1` packages.
 - **Longform Editorial Suite**: Adds per-format `voice.track_profiles` layering in author YAML profiles, Simplified Noto CJK SC cover font & lossless wrapping helpers, the dynamic `paper_theatre/bili_editorial` intro/chapter stage renderer, and pure-stdlib acoustic silence-valley trim snapping, zero-bleed tail verification, and seam LUFS continuity checks in `audio_baseline.py`.
 
@@ -50,7 +51,7 @@ python3 runtime/cli/opl_autocast_ctl.py scaffold-episode \
   --asset-id pandora_pithos_hope
 ```
 
-[Installation](docs/installation.md) · [Architecture](docs/architecture.md) · [Production & Delivery SOP](docs/delivery-sop.md)
+[Installation](docs/installation.md) · [Voice Cloning Quickstart](docs/VOICE_CLONING_QUICKSTART.md) · [Architecture](docs/architecture.md) · [Production & Delivery SOP](docs/delivery-sop.md)
 
 ## Companion Library: OPL AutoCast Assets
 

@@ -222,8 +222,8 @@
       "stage_id": "media-production",
       "stage_kind": "creation",
       "title": "Voice, Score & Papercut Render",
-      "summary": "执行 VoxCPM2 合成、Whisper+Jieba 零断词对齐、循环配乐侧链混音，并按分镜走单引擎 papercut_theatre 渲染或 v3 多引擎分层合成（preproduction/scenes/*.py|*.mjs + render_hybrid_episode.py + stage_chrome.mjs + opl-renderd）。",
-      "goal": "执行 VoxCPM2 合成、Whisper+Jieba 零断词对齐、循环配乐侧链混音，并完成确定性单引擎 papercut_theatre 或 v3 多引擎分层合成与 50 分质检出片。",
+      "summary": "执行统一多引擎语音合成（breeze_tts_2 普通话/英语 + voxcpm_2 双槽暖引子粤语 + polyglot_seedvc 30+ 外语与声明式人造语代理）、Whisper+Jieba 零断词对齐、循环配乐侧链混音，并按分镜走单引擎 papercut_theatre 渲染或 v3 多引擎分层合成（preproduction/scenes/*.py|*.mjs + render_hybrid_episode.py + stage_chrome.mjs + opl-renderd）。",
+      "goal": "执行统一多引擎语音合成（voice_engine = 3.0.0）、Whisper+Jieba 零断词对齐、循环配乐侧链混音，并完成确定性单引擎 papercut_theatre 或 v3 多引擎分层合成与 50 分质检出片。",
       "policy_ref": "agent/stages/media-production.md",
       "prompt_ref": "agent/prompts/media-production.md",
       "knowledge_refs": [
@@ -232,7 +232,9 @@
         "docs/workspace-adapter.md",
         "docs/MULTI_ENGINE_ANIMATION_ARCHITECTURE_SSOT.md",
         "runtime/workbench/docs/02_立体剪纸剧场代码动画技法.md",
-        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md"
+        "runtime/workbench/docs/03_三层专名不断词与声学门禁SOP.md",
+        "docs/VOICE_CLONING_QUICKSTART.md",
+        "docs/VOICE_STUDIO_MODULE_AND_ONBOARDING_SSOT.md"
       ],
       "quality_gate_refs": [
         "agent/quality_gates/media-production.md"
@@ -246,7 +248,8 @@
         "skill-ref:agent/professional_skills/general-video-backends/SKILL.md",
         "skill-ref:agent/professional_skills/general-video-animation-craft/SKILL.md",
         "skill-ref:agent/professional_skills/general-video-director/SKILL.md",
-        "skill-ref:agent/professional_skills/general-video-asset-curator/SKILL.md"
+        "skill-ref:agent/professional_skills/general-video-asset-curator/SKILL.md",
+        "skill-ref:agent/professional_skills/general-video-voice-studio/SKILL.md"
       ],
       "ensures": [
         "media-production_artifacts",
@@ -269,7 +272,8 @@
         "agent/professional_skills/general-video-backends/SKILL.md",
         "agent/professional_skills/general-video-animation-craft/SKILL.md",
         "agent/professional_skills/general-video-director/SKILL.md",
-        "agent/professional_skills/general-video-asset-curator/SKILL.md"
+        "agent/professional_skills/general-video-asset-curator/SKILL.md",
+        "agent/professional_skills/general-video-voice-studio/SKILL.md"
       ],
       "policy_refs": [
         "agent/policies/production-policy.md"

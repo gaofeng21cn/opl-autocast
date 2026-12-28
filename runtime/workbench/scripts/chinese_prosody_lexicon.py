@@ -1966,7 +1966,7 @@ LATIN_VERBATIM_LANGS: frozenset[str] = frozenset({
     "fr", "fr-fr", "de", "de-de", "es", "es-es", "it", "it-it",
     "pt", "pt-br", "pt-pt", "nl", "id", "ms", "tl", "sv", "no", "nb", "nn",
     "da", "pl", "tr", "ro", "cs", "hu", "fi", "et", "lv", "lt", "sw", "vi",
-    "la", "eu", "ca", "gl", "af", "is", "cy", "ga", "mt", "sq", "hr", "sl",
+    "la", "eu", "ca", "gl", "af", "is", "cy", "sjn", "qya", "ga", "mt", "sq", "hr", "sl",
 })
 _NON_LATIN_FOREIGN_SCRIPT_RE = re.compile(
     r"[\u0370-\u03ff\u0400-\u04ff\u0590-\u06ff\u0900-\u0dff\u0e00-\u109f\u10a0-\u10ff\u1200-\u137f\u3040-\u30ff\uac00-\ud7af]"
@@ -1988,6 +1988,7 @@ _SPECIAL_LATIN_FOLD_MAP = str.maketrans({
 # lang_code -> (zh_display_name, native_endonym, iso_label)
 LANGUAGE_BADGE_REGISTRY: dict[str, tuple[str, str, str]] = {
     "ar": ("阿拉伯语", "العربية", "AR"),
+    "cy": ("威尔士语", "Cymraeg", "CY"),
     "da": ("丹麦语", "Dansk", "DA"),
     "de": ("德语", "Deutsch", "DE"),
     "de-de": ("德语", "Deutsch", "DE"),
@@ -2034,6 +2035,8 @@ LANGUAGE_BADGE_REGISTRY: dict[str, tuple[str, str, str]] = {
     "la": ("拉丁语", "Latina", "LA"),
     "sa": ("梵语", "संस्कृतम्", "SA"),
     "fa": ("波斯语", "فارسی", "FA"),
+    "sjn": ("辛达语", "Sindarin", "SJN"),
+    "qya": ("昆雅语", "Quenya", "QYA"),
 }
 
 # Closed whitelist of legacy inline subtitle language prefixes (`"xxx语："` / `"xx文："`),
@@ -2049,6 +2052,7 @@ KNOWN_INLINE_LANG_PREFIX_NAMES: tuple[str, ...] = tuple(
             "葡萄牙语", "葡语", "俄语", "俄文", "瑞典语", "斯瓦希里语",
             "泰语", "泰文", "他加禄语", "塔加洛语", "土耳其语", "越南语",
             "拉丁语", "梵语", "波斯语", "粤语",
+            "威尔士语", "辛达语", "昆雅语", "精灵语",
         },
         key=lambda s: (-len(s), s),
     )
