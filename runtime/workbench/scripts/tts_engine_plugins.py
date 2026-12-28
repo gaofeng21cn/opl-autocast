@@ -255,11 +255,12 @@ def probe_plugins_readiness(
             "variant": spec.variant if spec else None,
             "supports_multi_worker": bool(spec.supports_multi_worker) if spec else False,
             "worker_py": spec.worker_py.name if spec else ENGINE_PLUGINS[pid].worker_script_name,
+            **({"experimental": True} if pid == "chatterbox" else {}),
         }
     out["polyglot_seedvc"] = {
         "ready": bool(polyglot_ready),
         "variant": "edge_seedvc_dit" if polyglot_ready else None,
         "supports_multi_worker": False,
-        "audition_only": os.environ.get("OPL_POLYGLOT_AUDITION_MODE", "0").strip() != "1",
+        "audition_only": False,
     }
     return out

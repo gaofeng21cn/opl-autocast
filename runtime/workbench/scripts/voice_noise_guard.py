@@ -491,6 +491,17 @@ def sanitize_anchor_wav_file(
     else:
         cleaned, _ = _read_wav_f32(out_path)
     after = measure_pause_noise_floor(cleaned, sr)
+    improved_p12 = float(before.get("pause_p12_dbfs", -99.0)) - float(after.get("pause_p12_dbfs", -99.0))
+    improved_mid = float(before.get("pause_mid_250_4200_db", -99.0)) - float(after.get("pause_mid_250_4200_db", -99.0))
+    if improved_p12 < 1.5 and improved_mid < 1.5:
+        # Do-No-Harm guard: never keep a spectral-subtracted clip that fails to lower pause floor
+        # (prevents crushing 4-12 kHz sibilance on clean, tight-padded speech clips).
+        out_path.unlink(missing_ok=True)
+        meta_out = {"before": before, "after": after, "reverted_no_gain": True}
+        res = (str(p), False, meta_out)
+        with _ANCHOR_CACHE_LOCK:
+            _ANCHOR_MEMO[sig] = res
+        return res[0], res[1], dict(res[2])
     meta_out = {"before": before, "after": after}
     res = (str(out_path), True, meta_out)
     with _ANCHOR_CACHE_LOCK:
