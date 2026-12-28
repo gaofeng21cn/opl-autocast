@@ -32,15 +32,16 @@ python3 runtime/cli/opl_autocast_ctl.py voice script-card \
 
 ### 安装 `DeepFilterNet3`（推荐，消除室内底噪且保全 48 kHz 齿音）
 
-在独立 Python `3.10–3.12` 虚拟环境中安装 `DeepFilterNet3`（严禁对 `.venv/bin/python` 软链调用 `Path.resolve()`，保持虚拟环境隔离）：
+在独立 **Python 3.11** 虚拟环境中安装兼容的 `deepfilternet==0.5.6` + `torch==2.1.2` + `torchaudio==2.1.2`（注意：`torchaudio >= 2.2` 已移除 `deepfilternet==0.5.6` 依赖的 `torchaudio.backend.common.AudioMetaData`，且严禁对 `.venv/bin/python` 软链调用 `Path.resolve()`）：
 
 ```bash
-python3 -m venv "$HOME/ai/.venv-deepfilter"
-"$HOME/ai/.venv-deepfilter/bin/pip" install deepfilternet
+uv venv --python 3.11 "$HOME/ai/.venv-deepfilter"
+uv pip install --python "$HOME/ai/.venv-deepfilter/bin/python" \
+  "deepfilternet==0.5.6" "torch==2.1.2" "torchaudio==2.1.2" soundfile "numpy<2"
 export OPL_DEEPFILTER_BIN="$HOME/ai/.venv-deepfilter/bin/deepFilter"
 ```
 
-> 若在专业声学棚内录制且原始停顿底噪已满足 `<= -63.0 dBFS`，也可显式传入 `--denoiser none`（仅执行 `ffmpeg` `48 kHz` 单声道 `PCM_16` + `80 Hz` 高通滤波）。
+> 若在专业声学棚内录制且原始停顿底噪已满足 `<= -60.0 dBFS`（推荐 `<= -63.0 dBFS`），也可显式传入 `--denoiser none`（仅执行 `ffmpeg` `48 kHz` 单声道 `PCM_16` + `80 Hz` 高通滤波）。
 
 ### 执行入库与 `author.yaml` 非破坏绑定
 
@@ -71,8 +72,8 @@ python3 runtime/cli/opl_autocast_ctl.py voice audit-anchors \
 | :--- | :--- | :--- |
 | 采样率 / 格式 | `48000 Hz` · 单声道 · `PCM_16` | 由 `voice ingest` 调用 `ffmpeg` 自动对齐 |
 | 单条有效时长 | `5.0s <= duration_sec <= 12.0s`（推荐 `6–10s`） | 过短音色不足，过长易带喘气；整条重录至 6–10s |
-| 停顿底噪 `p10_floor_db` | `<= -63.0 dBFS`（推荐 `<= -65.0 dBFS`） | 关空调/风扇，确认 `DeepFilterNet3` 生效或换软装房间 |
-| 活跃人声 `p90_speech_db` | `>= -18.0 dBFS` | 手机拉近至 15–20 cm 斜 45°，保持日常面对面讲述音量 |
+| 停顿底噪 `p10_floor_db` | `<= -63.0 dBFS` 绿灯；`-63.0～-60.0 dBFS` 警告；`> -60.0 dBFS` 拦截 | 关空调/风扇，确认 `DeepFilterNet3` 生效或换软装房间 |
+| 活跃人声 `p90_speech_db` | `>= -18.0 dBFS` 绿灯；`-28.0～-18.0 dBFS` 警告（未归一化手机原声常见区间，SNR 达标可放行）；`< -28.0 dBFS` 拦截 | 手机拉近至 15–20 cm 斜 45°，保持日常面对面讲述音量 |
 | 干声信噪比 `snr_db` | `>= 38.0 dB` 绿灯；`35–38 dB` 警告；`< 35 dB` 拦截 | 减少房间混响与电器底噪后重录 |
 | 齿音保留率 `sibilance_retention_6_12k` | `>= 90%`（`< 80%` 判定过度降噪闷罐音） | 检查手机是否误开了通话降噪 |
 | 峰值与削波 | `clipping_samples == 0` 且 `peak_dbfs <= -0.5 dBFS` | 稍微拉远手机距离或放缓爆破音重录 |

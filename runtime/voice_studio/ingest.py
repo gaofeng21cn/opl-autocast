@@ -276,15 +276,19 @@ def audit_anchor_wav(
         failures.append(f"duration_out_of_range:{duration_sec}s")
         suggestions.append("单条锚点有效时长须在 5.0–12.0 秒之间（推荐 6–10 秒）：过短音色特征不足，过长易混入换气，请重录或在句间静音谷底裁切。")
 
-    if p10_floor_db > -63.0:
+    if p10_floor_db > -60.0:
         failures.append(f"pause_floor_too_high:{p10_floor_db}dBFS")
-        suggestions.append("停顿底噪高于 -63.0 dBFS：请关闭空调/风扇/净化器，确认已执行 DeepFilterNet3 去噪，或更换更安静的软装小房间重录。")
-    elif p10_floor_db > -65.0:
-        warnings.append(f"pause_floor_above_recommended:{p10_floor_db}dBFS")
+        suggestions.append("停顿底噪高于 -60.0 dBFS：请关闭空调/风扇/净化器，确认已执行 DeepFilterNet3 去噪，或更换更安静的软装小房间重录。")
+    elif p10_floor_db > -63.0:
+        warnings.append(f"pause_floor_borderline:{p10_floor_db}dBFS")
+        suggestions.append("停顿底噪处于 -63.0～-60.0 dBFS 临界区（推荐 <= -63.0 dBFS）：若听感有轻微房间底噪，可换更安静房间重录。")
 
-    if p90_speech_db < -18.0:
+    if p90_speech_db < -28.0:
         failures.append(f"speech_level_too_low:{p90_speech_db}dBFS")
-        suggestions.append("活跃人声电平低于 -18.0 dBFS：请将手机麦克风保持在距嘴约 15–20 cm 斜 45° 收音，避免声音过轻导致后期放大底噪。")
+        suggestions.append("活跃人声电平低于 -28.0 dBFS：请将手机麦克风保持在距嘴约 15–20 cm 斜 45° 收音，避免声音过轻导致后期放大底噪。")
+    elif p90_speech_db < -18.0:
+        warnings.append(f"speech_level_slightly_low:{p90_speech_db}dBFS")
+        suggestions.append("活跃人声电平处于 -28.0～-18.0 dBFS（未归一化手机原声常见范围，只要 SNR 达标可直接入库；重录时可适当靠近麦克风至 15–20 cm）。")
 
     if snr_db < 35.0:
         failures.append(f"snr_too_low:{snr_db}dB")
@@ -448,9 +452,11 @@ def _probe_deepfilternet3_backend(
         return ("inproc_python", os.path.abspath(sys.executable))
 
     raise RuntimeError(
-        "DeepFilterNet3 runtime not found. Install DeepFilterNet3 in an isolated Python 3.10–3.12 venv "
-        "(`python3 -m pip install deepfilternet` and pass `--df-bin` / export `OPL_DEEPFILTER_BIN=/path/to/deepFilter`), "
-        "or pass `--denoiser none` if your studio recording is already ultra-dry (`p10_floor_db <= -63 dBFS`)."
+        "DeepFilterNet3 runtime not found. Install DeepFilterNet3 in an isolated Python 3.11 venv "
+        "(`uv venv --python 3.11 \"$HOME/ai/.venv-deepfilter\" && uv pip install --python \"$HOME/ai/.venv-deepfilter/bin/python\" "
+        "\"deepfilternet==0.5.6\" \"torch==2.1.2\" \"torchaudio==2.1.2\" soundfile \"numpy<2\"` — "
+        "avoid torchaudio>=2.2 which removed `torchaudio.backend.common.AudioMetaData`), then pass `--df-bin` / export "
+        "`OPL_DEEPFILTER_BIN=$HOME/ai/.venv-deepfilter/bin/deepFilter`, or pass `--denoiser none` if your studio recording is already ultra-dry."
     )
 
 
