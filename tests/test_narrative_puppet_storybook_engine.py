@@ -1409,6 +1409,41 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             rep = anti_ppt_gate.audit_project_anti_ppt(ep)
             self.assertTrue(rep["ok"], rep["violations"])
 
+    def test_extract_bg_diff_midground_handles_dense_architecture(self) -> None:
+        if not _HAS_AUDIO_DEPS:
+            self.skipTest("numpy/scipy unavailable")
+        import numpy as np
+        import narrative_plate_studio as nps
+
+        h, w = 180, 320
+        far = np.full((h, w, 3), (228, 214, 188), dtype=np.uint8)
+        mid = far.copy()
+        # Dense midground architecture occupying ~68% of the canvas with a thin bright slit
+        mid[int(h * 0.30) :, int(w * 0.02) : int(w * 0.98)] = (92, 68, 52)
+        mid[int(h * 0.55) : int(h * 0.56), int(w * 0.40) : int(w * 0.60)] = (228, 214, 188)
+
+        # Default foreground p65 rejects/collapses dense architecture
+        fg_default, _ = nps._extract_bg_diff_fg_mask(mid, far)
+        self.assertIsNone(fg_default)
+
+        # Midground parameters recover full architecture cleanly and close thin slits
+        mid_alpha, mid_bool = nps._extract_bg_diff_fg_mask(
+            mid,
+            far,
+            noise_percentile=18.0,
+            max_seed_ratio=0.82,
+            max_kept_ratio=0.88,
+            noise_cap=18.0,
+            close_iters=2,
+        )
+        self.assertIsNotNone(mid_alpha)
+        self.assertIsNotNone(mid_bool)
+        ratio = float(mid_bool.mean())
+        self.assertGreater(ratio, 0.60)
+        self.assertLess(ratio, 0.78)
+        # Thin internal slit should be sealed by binary_closing/fill_holes
+        self.assertGreater(float(mid_alpha[int(h * 0.555), int(w * 0.50)]), 0.95)
+
 
 if __name__ == "__main__":
     unittest.main()

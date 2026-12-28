@@ -334,22 +334,33 @@ def _fallback_salience_masks(rgb_arr: np.ndarray) -> tuple[np.ndarray, np.ndarra
 def _extract_bg_diff_fg_mask(
     rgb_arr: np.ndarray,
     bg_arr: np.ndarray,
+    *,
+    noise_percentile: float = 65.0,
+    max_seed_ratio: float = 0.62,
+    max_kept_ratio: float = 0.72,
+    noise_cap: float | None = None,
+    close_iters: int = 0,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Extract foreground alpha from `|orig - bg_clean|` using hysteresis connected components.
+    """Extract foreground/midground alpha from `|src - ref|` using hysteresis connected components.
 
     Recovers secondary characters, animals, mic stands, tables, and held props removed in
-    `bg_clean` even when Apple Vision misses or drops them as non-primary instances.
+    `bg_clean` even when Apple Vision misses or drops them as non-primary instances. For
+    dense architectural midground diffs (`bg_clean` vs `bg_far`), callers pass a lower
+    `noise_percentile` (e.g. `18.0`) and higher coverage ceilings so `p65` does not land
+    inside the midground structure itself.
     """
     h, w, _ = rgb_arr.shape
     diff_l2 = np.sqrt(np.mean((rgb_arr.astype(np.float32) - bg_arr.astype(np.float32)) ** 2, axis=2))
     diff_s = ndi.gaussian_filter(diff_l2, sigma=1.0)
-    bg_noise = float(np.percentile(diff_s, 65))
-    hi_thr = max(22.0, bg_noise * 3.0 + 10.0)
-    lo_thr = max(13.0, bg_noise * 2.1 + 5.5)
+    bg_noise = float(np.percentile(diff_s, noise_percentile))
+    if noise_cap is not None:
+        bg_noise = min(bg_noise, float(noise_cap))
+    hi_thr = max(18.0 if noise_percentile < 40.0 else 22.0, bg_noise * 3.0 + 10.0)
+    lo_thr = max(11.0 if noise_percentile < 40.0 else 13.0, bg_noise * 2.1 + 5.5)
 
     seed = diff_s > hi_thr
     seed_ratio = float(seed.mean())
-    if seed_ratio < 0.010 or seed_ratio > 0.62:
+    if seed_ratio < 0.010 or seed_ratio > max_seed_ratio:
         return None, None
 
     cand = diff_s > lo_thr
@@ -367,9 +378,11 @@ def _extract_bg_diff_fg_mask(
     kept_bool = keep_lut[labeled]
 
     kept_ratio = float(kept_bool.mean())
-    if kept_ratio < 0.015 or kept_ratio > 0.72:
+    if kept_ratio < 0.015 or kept_ratio > max_kept_ratio:
         return None, None
 
+    if close_iters > 0:
+        kept_bool = ndi.binary_closing(kept_bool, iterations=int(close_iters))
     diff_bool = ndi.binary_fill_holes(kept_bool)
     soft = np.clip((diff_s - lo_thr * 0.75) / max(8.0, hi_thr - lo_thr * 0.75), 0.0, 1.0)
     core = ndi.binary_erosion(diff_bool, iterations=1)
@@ -581,7 +594,15 @@ def decompose_parallax_plate(
         fg_mask = fg_final
         fg_im = _apply_papercut_rgba(rgb_arr, fg_final, rim_highlight=False)
 
-        diff_mid_a, _diff_mid_b = _extract_bg_diff_fg_mask(mid_bg_arr, bg_far_arr)
+        diff_mid_a, _diff_mid_b = _extract_bg_diff_fg_mask(
+            mid_bg_arr,
+            bg_far_arr,
+            noise_percentile=18.0,
+            max_seed_ratio=0.82,
+            max_kept_ratio=0.88,
+            noise_cap=18.0,
+            close_iters=2,
+        )
         if diff_mid_a is not None:
             # Remove tiny overlap under dilated foreground to avoid doubled shadows/edges
             fg_excl = ndi.binary_dilation(fg_final > 0.45, iterations=2)
