@@ -11,6 +11,7 @@ Reuses existing workbench primitives (`chinese_prosody_lexicon`, `audio_baseline
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -287,8 +288,9 @@ def trim_video_and_srt(
     if af_parts:
         ff_cmd += ["-af", ",".join(af_parts)]
     ff_cmd += [
-        "-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19",
-        "-pix_fmt", "yuv420p", "-r", str(target_fps),
+        "-c:v", "libx264", "-profile:v", "high", "-level:v", "3.1", "-preset", "fast", "-crf", "19",
+        "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-r", str(target_fps),
         "-video_track_timescale", str(target_timescale),
         "-c:a", "aac", "-ar", str(target_sample_rate), "-ac", "2", "-b:a", "192k",
         "-movflags", "+faststart",
@@ -371,17 +373,25 @@ def concat_segments_robust(
                 return "lossless_copy"
             tmp_mp4.unlink(missing_ok=True)
 
-        wav_lines: list[str] = []
-        for idx, cp in enumerate(clip_paths):
+        def _extract_wav(pair: tuple[int, Path]) -> tuple[int, Path]:
+            idx, cp = pair
             seg_wav = work_dir / f"seg_a_{idx:03d}.wav"
-            cleanup_paths.append(seg_wav)
             subprocess.run(
                 ["ffmpeg", "-y", "-v", "error", "-i", str(cp),
                  "-vn", "-ar", str(target_sample_rate), "-ac", "2", "-c:a", "pcm_s16le", str(seg_wav)],
                 check=True, timeout=180,
             )
-            esc_w = str(seg_wav.resolve()).replace("'", "'\\''")
-            wav_lines.append(f"file '{esc_w}'")
+            return idx, seg_wav
+
+        extracted_wavs: dict[int, Path] = {}
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(clip_paths)))) as ex:
+            for idx, seg_wav in ex.map(_extract_wav, enumerate(clip_paths)):
+                extracted_wavs[idx] = seg_wav
+                cleanup_paths.append(seg_wav)
+        wav_lines = [
+            f"file '{str(extracted_wavs[idx].resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+            for idx in range(len(clip_paths))
+        ]
         audio_list_p.write_text("\n".join(wav_lines) + "\n", encoding="utf-8")
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(audio_list_p),
@@ -407,28 +417,49 @@ def concat_segments_robust(
 
         if not v_ok:
             master_video_p.unlink(missing_ok=True)
-            v_lines: list[str] = []
-            for idx, cp in enumerate(clip_paths):
+            target_v_sig = ("h264", int(target_w), int(target_h), "yuv420p", f"{int(target_fps)}/1")
+            if not all_v_uniform:
+                to_reencode = [(idx, cp) for idx, cp in enumerate(clip_paths) if v_sigs[idx] != target_v_sig]
+            else:
+                to_reencode = list(enumerate(clip_paths))
+
+            def _reencode_video(pair: tuple[int, Path]) -> tuple[int, Path]:
+                idx, cp = pair
                 seg_v = work_dir / f"seg_v_{idx:03d}.mp4"
-                cleanup_paths.append(seg_v)
                 subprocess.run(
                     [
                         "ffmpeg", "-y", "-v", "error", "-i", str(cp), "-an",
-                        "-vf", f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2",
-                        "-c:v", "h264_videotoolbox", "-b:v", "5500k", "-pix_fmt", "yuv420p", "-r", str(target_fps),
+                        "-vf", f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,scale=out_range=limited:out_color_matrix=bt709,format=yuv420p",
+                        "-c:v", "h264_videotoolbox", "-b:v", "5500k", "-pix_fmt", "yuv420p",
+                        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                        "-r", str(target_fps), "-video_track_timescale", str(TARGET_TIMESCALE),
                         str(seg_v),
                     ],
                     check=True, timeout=300,
                 )
-                esc_v = str(seg_v.resolve()).replace("'", "'\\''")
-                v_lines.append(f"file '{esc_v}'")
+                return idx, seg_v
+
+            reencoded_map: dict[int, Path] = {}
+            if to_reencode:
+                with ThreadPoolExecutor(max_workers=min(3, max(1, len(to_reencode)))) as ex:
+                    for idx, seg_v in ex.map(_reencode_video, to_reencode):
+                        reencoded_map[idx] = seg_v
+                        cleanup_paths.append(seg_v)
+            v_lines = [
+                f"file '{str((reencoded_map.get(idx) or cp).resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+                for idx, cp in enumerate(clip_paths)
+            ]
             video_norm_list_p.write_text("\n".join(v_lines) + "\n", encoding="utf-8")
             subprocess.run(
                 ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(video_norm_list_p),
                  "-an", "-c:v", "copy", str(master_video_p)],
                 check=True, timeout=300,
             )
-            mode = "h264_videotoolbox_audio_normalized"
+            mode = (
+                "h264_videotoolbox_selective_audio_normalized"
+                if (not all_v_uniform and len(to_reencode) < len(clip_paths))
+                else "h264_videotoolbox_audio_normalized"
+            )
 
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", str(master_video_p), "-i", str(master_audio_p),
