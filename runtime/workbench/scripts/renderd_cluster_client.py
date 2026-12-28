@@ -340,6 +340,9 @@ def _empty_tts_load_snapshot() -> dict[str, Any]:
         "thermal_throttled": False,
         "saturated": False,
         "busy_ratio": 0.0,
+        "free_vram_mib": -1,
+        "active_backend": "",
+        "nvenc_cohost_single_slot": False,
     }
 
 
@@ -415,8 +418,41 @@ def _probe_node_tts_load(node: dict[str, Any]) -> dict[str, Any]:
                         (raw_wloaded is not None and w_loaded >= 2)
                         or (raw_wloaded is not None and s_max >= 2 and s_busy >= 1 and w_loaded >= 1)
                     )
+                    active_backend = str(doc.get("active_backend") or doc.get("tts_backend") or "").strip().lower()
+                    raw_used_vram = doc.get("used_vram_mib")
+                    raw_total_vram = doc.get("total_vram_mib")
+                    free_vram_mib = -1
+                    if raw_used_vram is not None and raw_total_vram is not None:
+                        try:
+                            used_v = int(raw_used_vram)
+                            total_v = int(raw_total_vram)
+                            if total_v > 0 and used_v >= 0:
+                                free_vram_mib = max(0, total_v - used_v)
+                        except (TypeError, ValueError):
+                            free_vram_mib = -1
+                    try:
+                        min_free_vram_mib = max(
+                            0,
+                            int(os.environ.get("OPL_RENDER_NVENC_MIN_FREE_VRAM_MIB", "8192") or 8192),
+                        )
+                    except ValueError:
+                        min_free_vram_mib = 8192
                     throttled = bool(doc.get("thermal_throttled") is True)
-                    saturated = bool((s_max > 0 and s_busy >= s_max) or throttled or vram_tts_loaded)
+                    # A single-worker (`1w`) Breeze TTS 2 GPU with generous free VRAM keeps its dedicated
+                    # hardware NVENC silicon idle — allow 1 safe concurrent NVENC slot alongside TTS.
+                    # Stay fail-closed (`saturated=True`) for `voxcpm_2`, multi-worker TTS, low VRAM, or throttling.
+                    nvenc_cohost_safe = bool(
+                        s_max == 1
+                        and w_loaded <= 1
+                        and not throttled
+                        and active_backend != "voxcpm_2"
+                        and free_vram_mib >= min_free_vram_mib
+                    )
+                    saturated = bool(
+                        ((s_max > 0 and s_busy >= s_max) and not nvenc_cohost_safe)
+                        or throttled
+                        or vram_tts_loaded
+                    )
                     ratio = (float(s_busy) / float(s_max)) if s_max > 0 else 0.0
                     snap = {
                         "reachable": True,
@@ -427,6 +463,9 @@ def _probe_node_tts_load(node: dict[str, Any]) -> dict[str, Any]:
                         "thermal_throttled": throttled,
                         "saturated": saturated,
                         "busy_ratio": round(ratio, 4),
+                        "free_vram_mib": free_vram_mib,
+                        "active_backend": active_backend,
+                        "nvenc_cohost_single_slot": bool(nvenc_cohost_safe and s_busy >= 1),
                     }
                     break
             except Exception:
@@ -492,6 +531,7 @@ def _compute_effective_render_slots(
     *,
     is_long_episode: bool = False,
     for_shot: bool = False,
+    tts_load: dict[str, Any] | None = None,
 ) -> int:
     tier = classify_render_hardware_tier(node, rd_caps)
     cfg_slots = max(1, int(node.get("max_slots") or 1))
@@ -507,7 +547,9 @@ def _compute_effective_render_slots(
     if tier == "software_fallback":
         daemon_cap = min(int(raw_daemon_max), 2) if raw_daemon_max is not None else (3 if for_shot else 2)
         return max(1, min(cfg_slots, daemon_cap))
-    # CUDA NVENC tier
+    # CUDA NVENC tier: cap to 1 safe NVENC job while co-hosting 1w Breeze TTS 2
+    if bool((tts_load or {}).get("nvenc_cohost_single_slot")):
+        return 1
     default_cuda_cap = 3 if for_shot else 2
     daemon_cap = min(int(raw_daemon_max), 3) if raw_daemon_max is not None else default_cuda_cap
     return max(1, min(cfg_slots, daemon_cap))
@@ -595,9 +637,10 @@ def select_ordered_render_candidates(
     bucket_sw = _rotate_by_rank_groups(software_nodes, seed_label)
 
     if bucket_idle_cuda:
-        if is_long_episode or (coretext_lane_active and not require_coretext):
+        if cuda_zero_busy and (is_long_episode or (coretext_lane_active and not require_coretext)):
             primary_ordered = list(bucket_idle_cuda)
         else:
+            # Spread across 1w NVENC co-host nodes AND VideoToolbox in Pass 1 for max aggregate throughput
             primary_ordered = [*bucket_idle_cuda, *bucket_vt]
         backfill_ordered = [*bucket_idle_cuda, *bucket_vt, *bucket_sat_cuda]
         full_ordered = [*bucket_idle_cuda, *bucket_vt, *bucket_sat_cuda, *bucket_sw, *offline_nodes]
@@ -1210,6 +1253,7 @@ def render_shot_on_cluster(
         )
         capability_skipped_nodes.update(plan["capability_skipped_nodes"])
         probed_map: dict[str, tuple[str, dict[str, Any]]] = plan["probed_map"]
+        tts_load_by_node: dict[str, dict[str, Any]] = plan.get("tts_load_by_node") or {}
         if wait_s >= 30.0:
             cur_ordered = plan["full_ordered"]
         elif wait_s >= 12.0 or allow_overflow:
@@ -1238,7 +1282,9 @@ def render_shot_on_cluster(
                     continue
 
             capable_online += 1
-            eff_slots = _compute_effective_render_slots(node, rd_caps, for_shot=True)
+            eff_slots = _compute_effective_render_slots(
+                node, rd_caps, for_shot=True, tts_load=tts_load_by_node.get(nid)
+            )
             slot_fh = _try_acquire_node_slot(nid, max(1, eff_slots), wait_sec=per_node_wait)
             if slot_fh is None:
                 any_busy_only = True
@@ -1421,6 +1467,7 @@ def render_episode_on_cluster(
                 capability_filter=lambda nid, caps: is_node_fleet_aligned(nid, caps, trigger_sync=True)[0],
             )
             probed_map: dict[str, tuple[str, dict[str, Any]]] = plan["probed_map"]
+            tts_load_by_node: dict[str, dict[str, Any]] = plan.get("tts_load_by_node") or {}
             if wait_s >= 35.0 or allow_full_overflow:
                 cur_ordered = plan["full_ordered"]
             elif wait_s >= 14.0 or allow_backfill_overflow:
@@ -1454,6 +1501,7 @@ def render_episode_on_cluster(
                     rd_caps,
                     is_long_episode=is_long_episode,
                     for_shot=False,
+                    tts_load=tts_load_by_node.get(nid),
                 )
                 slot_fh = _try_acquire_node_slot(nid, max(1, eff_slots), wait_sec=per_node_wait)
                 if slot_fh is None:
