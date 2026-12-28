@@ -62,6 +62,7 @@
           "aspect_ratio": { "type": "string" },
           "prompt_en": { "type": "string" },
           "bg_clean_prompt_en": { "type": "string" },
+          "bg_far_prompt_en": { "type": "string" },
           "panel_prompts_en": {
             "type": "array",
             "items": { "type": "string" }
@@ -104,6 +105,40 @@
           "evidence_metric": { "type": "string" },
           "metric_label": { "type": "string" },
           "atmosphere": { "type": "string", "enum": ["dust", "snow", "mist", "sparks", "none"] },
+          "camera": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "preset": {
+                "type": "string",
+                "enum": [
+                  "push_in",
+                  "pull_back",
+                  "pan_follow",
+                  "rack_focus",
+                  "comic_sweep",
+                  "punch_in",
+                  "impact_shake",
+                  "tabletop_drift"
+                ]
+              },
+              "zoom": { "type": "number", "minimum": 1.0, "maximum": 1.48 },
+              "zoom_to": { "type": "number", "minimum": 1.0, "maximum": 1.48 },
+              "focus_x_ratio": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
+              "focus_y_ratio": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
+              "drift_x": { "type": "number" },
+              "punch_at": { "type": "number", "minimum": 0.0 }
+            }
+          },
+          "transition_in": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "kind": { "type": "string", "enum": ["none", "page_turn", "curtain_wipe", "origami_cut"] },
+              "duration": { "type": "number", "minimum": 0.18, "maximum": 0.5 },
+              "direction": { "type": "string", "enum": ["left", "right"] }
+            }
+          },
           "foley": {
             "type": "array",
             "items": {

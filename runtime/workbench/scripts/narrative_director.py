@@ -92,6 +92,17 @@ ALLOWED_FOLEY_KINDS = frozenset({
 })
 ALLOWED_PLATE_KINDS = frozenset({"story_plate", "comic_triptych", "comic_panel_set", "parallax_diorama"})
 ALLOWED_ATMOSPHERES = frozenset({"dust", "snow", "mist", "sparks", "none"})
+ALLOWED_CAMERA_PRESETS = frozenset({
+    "push_in",
+    "pull_back",
+    "pan_follow",
+    "rack_focus",
+    "comic_sweep",
+    "punch_in",
+    "impact_shake",
+    "tabletop_drift",
+})
+ALLOWED_TRANSITIONS = frozenset({"none", "page_turn", "curtain_wipe", "origami_cut"})
 
 _LEAD_ORPHAN_RE = re.compile(r"^[的了着把被在而却但也又就才让给这那个条枚只件位名段句项种款次份]+(?=.{3,})")
 
@@ -445,6 +456,51 @@ def load_and_validate_director_plan(
                 if isinstance(co, dict) and str(co.get("label") or "").strip()
             ]
 
+        # Normalize optional camera override (Fail-Open)
+        cam_raw = sh.get("camera")
+        if isinstance(cam_raw, dict):
+            cam_preset = str(cam_raw.get("preset") or "").strip()
+            if cam_preset in ALLOWED_CAMERA_PRESETS:
+                cam_out: dict[str, Any] = {"preset": cam_preset}
+                for num_k, lo, hi in (
+                    ("zoom", 1.0, 1.48),
+                    ("zoom_to", 1.0, 1.48),
+                    ("focus_x_ratio", 0.05, 0.95),
+                    ("focus_y_ratio", 0.05, 0.95),
+                    ("punch_at", 0.0, 30.0),
+                    ("drift_x", 0.0, 80.0),
+                ):
+                    if cam_raw.get(num_k) is not None:
+                        try:
+                            cam_out[num_k] = max(lo, min(hi, float(cam_raw[num_k])))
+                        except (TypeError, ValueError):
+                            pass
+                entry["camera"] = cam_out
+            elif cam_preset:
+                warnings.append(f"unknown_camera_preset:{sid}:{cam_preset}")
+                entry.pop("camera", None)
+            else:
+                entry.pop("camera", None)
+
+        # Normalize optional transition_in override (Fail-Open)
+        tr_raw = sh.get("transition_in")
+        if isinstance(tr_raw, dict):
+            tr_kind = str(tr_raw.get("kind") or "none").strip()
+            if tr_kind in ALLOWED_TRANSITIONS:
+                tr_out: dict[str, Any] = {"kind": tr_kind}
+                if tr_raw.get("duration") is not None:
+                    try:
+                        tr_out["duration"] = max(0.18, min(0.50, float(tr_raw["duration"])))
+                    except (TypeError, ValueError):
+                        pass
+                tr_dir = str(tr_raw.get("direction") or "").strip()
+                if tr_dir in ("left", "right"):
+                    tr_out["direction"] = tr_dir
+                entry["transition_in"] = tr_out
+            else:
+                warnings.append(f"unknown_transition_kind:{sid}:{tr_kind}")
+                entry.pop("transition_in", None)
+
         # Normalize foley cues
         if isinstance(sh.get("foley"), list):
             entry["foley"] = [
@@ -545,8 +601,15 @@ def suggest_story_plates_from_director(
                 if bg_p
                 else f"Edit the reference image to REMOVE all foreground characters, boats, and close foreground objects completely, reconstructing the clean uninterrupted background architecture, sky, and water/ground behind them. Maintain IDENTICAL framing, lighting, colors, and perspective. {no_text_guard}"
             )
+            bg_far_p = str(pl.get("bg_far_prompt_en") or "").strip()
+            spec["bg_far_prompt_en"] = (
+                f"{bg_far_p}. Maintain IDENTICAL framing, lighting, horizon line, palette, and cotton paper texture. {no_text_guard}"
+                if bg_far_p
+                else f"Edit the reference image to REMOVE ONLY all midground buildings, pillars, furniture, trees, lamps, arches, and secondary props completely, reconstructing ONLY the clean distant background sky, horizon, distant hills, or far room wall behind them. Maintain IDENTICAL framing, lighting, palette, and paper texture. {no_text_guard}"
+            )
             spec["raw_path"] = f"preproduction/story_plates/raw/{pid}.png"
             spec["bg_clean_raw_path"] = f"preproduction/story_plates/raw/{pid}_bg_clean.png"
+            spec["bg_far_raw_path"] = f"preproduction/story_plates/raw/{pid}_bg_far.png"
             spec["target_assets"] = [f"{pid}_bg", f"{pid}_mid", f"{pid}_fg"]
         else:
             spec["raw_path"] = f"preproduction/story_plates/raw/{pid}.png"

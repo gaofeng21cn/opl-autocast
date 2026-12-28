@@ -127,6 +127,12 @@ export type ShotContext = {
   actingProfiles: Record<string, ActingProfile>;
   clean: boolean;
 };
+export type PaperTransitionKind = "none" | "page_turn" | "curtain_wipe" | "origami_cut";
+export type ShotTransitionSpec = {
+  kind: PaperTransitionKind;
+  duration?: number;
+  direction?: "left" | "right";
+};
 export type Shot = {
   id: string;
   render: (ctx: ShotContext) => void;
@@ -136,6 +142,11 @@ export type Shot = {
    * subject; `flat` keeps the legacy single-plane framing; a number scales it.
    */
   depth?: "theatre" | "flat" | number;
+  /**
+   * Optional deterministic paper-craft transition played on the stage area (y=0..562)
+   * when entering this shot from the previous shot. Bottom walnut subtitle apron stays steady.
+   */
+  transitionIn?: ShotTransitionSpec;
 };
 export type Brand = {
   text: string;
