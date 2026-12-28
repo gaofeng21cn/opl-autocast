@@ -893,7 +893,11 @@ def synthesize(
                 else voice.get("prompt_text")
             )
         )
-        style_lang = (style_profile.get("language") if style_profile else None) or voice.get("language", "zh")
+        prompt_from_style = bool(style_profile and "prompt_text" in style_profile)
+        prompt_src_lang = (
+            (style_profile.get("language") if prompt_from_style else None)
+            or voice.get("language", "zh")
+        )
         eff_doc_lang_prim = str(settings.get("language", "zh") or "zh").strip().lower().split("-", 1)[0]
         is_breeze_xling = (
             str(rt_profile.get("synthesis_mode") or "").lower() == "cross_lingual_edit"
@@ -903,16 +907,21 @@ def synthesize(
             not explicit_prompt_text
             and not is_breeze_xling
             and prompt_text_val
-            and not prompt_matches_language(prompt_text_val, settings.get("language", "zh"), style_lang)
+            and not prompt_matches_language(prompt_text_val, settings.get("language", "zh"), prompt_src_lang)
         ):
             prompt_text_val = ""
             rt_profile["prompt_only_continuation"] = False
             rt_profile["pace_guard"] = False
         prompt_wav_val = (
             prompt_wav_override
-            or narration_doc.get("prompt_wav_path")
-            or (style_profile.get("prompt_wav_path") if style_profile else None)
-            or voice.get("prompt_wav_path")
+            if prompt_wav_override is not None
+            else narration_doc.get("prompt_wav_path")
+            if "prompt_wav_path" in narration_doc
+            else (
+                style_profile.get("prompt_wav_path")
+                if style_profile and "prompt_wav_path" in style_profile
+                else voice.get("prompt_wav_path")
+            )
         )
         ref_val = (
             reference_override
