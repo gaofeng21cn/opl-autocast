@@ -42,12 +42,16 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import polyglot_seedvc as _polyglot_seedvc  # noqa: E402
 import tts_backends as _tts_backends  # noqa: E402
+import tts_engine_plugins as _plugins  # noqa: E402
 
-APP = FastAPI(title="OPL Breeze TTS 2 Daemon", version="3.0.0")
+APP = FastAPI(title="OPL Unified Multi-Plugin TTS Daemon", version="3.0.0")
 _MANIFEST_CACHE: dict[str, Any] = {"sig": None, "files": {}, "anchors": {}, "digest": ""}
 _SYNC_FILES = (
     "tts_worker.py",
-    "voxcpm_sidecar.py",
+    "tts_engine_plugins.py",
+    "voxcpm_plugin_worker.py",
+    "voxcpm_plugin_backends.py",
+    "chatterbox_plugin_worker.py",
     "tts_daemon.py",
     "tts_backends.py",
     "polyglot_seedvc.py",
@@ -339,28 +343,24 @@ class BreezeWorkerPool:
         self._wd = threading.Thread(target=self._watchdog_loop, daemon=True, name="breeze-watchdog")
         self._wd.start()
 
-    def _resolve_voxcpm_sidecar_paths(self) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path] | None:
-        env_root = os.environ.get("OPL_VOXCPM_ROOT", "").strip()
-        cands = [
-            pathlib.Path(env_root).expanduser() if env_root else None,
-            pathlib.Path.home() / "ai/voxcpm-remote.retired-20261227",
-            pathlib.Path.home() / "ai/voxcpm-remote",
-            pathlib.Path.home() / "ai/voxcpm-test",
-        ]
-        sidecar_py = self.runtime_root / "voxcpm_sidecar.py"
-        if not sidecar_py.is_file():
-            sidecar_py = SCRIPT_DIR / "voxcpm_sidecar.py"
-        for root in cands:
-            if root is None:
-                continue
-            vpy = pathlib.Path(os.path.abspath(str(root / ".venv/bin/python")))
-            mroot = root / "models/VoxCPM2"
-            if vpy.is_file() and mroot.is_dir() and sidecar_py.is_file():
-                return vpy, mroot, sidecar_py
-        return None
+    def _resolve_plugin(self, plugin_id: str) -> _plugins.ResolvedPluginRuntime | None:
+        return _plugins.resolve_plugin_runtime(
+            plugin_id,
+            runtime_root=self.runtime_root,
+            device=self.device,
+            breeze_model_root=self.model_root,
+            breeze_worker_py=self.worker_py,
+            breeze_venv_py=self.venv_py,
+            max_batch_size=self.max_batch_size,
+        )
 
-    def _effective_max_workers(self) -> int:
-        return 1 if self._thermal_throttled else self.max_workers
+    def _effective_max_workers(self, backend: str | None = None) -> int:
+        if self._thermal_throttled:
+            return 1
+        eff_be = _plugins.canonicalize_plugin_id(backend or self._active_backend)
+        if not _plugins.ENGINE_PLUGINS[eff_be].supports_multi_worker:
+            return 1
+        return self.max_workers
 
     def _publish_state_locked(self) -> None:
         alive = [s for s in self._slots if s.alive()]
@@ -385,32 +385,25 @@ class BreezeWorkerPool:
             free_pool = [i for i in range(self.max_workers) if i not in used_ids]
             sid = free_pool[0] if free_pool else self._next_id
         self._next_id = max(self._next_id, sid + 1)
-        if backend == "voxcpm_2":
-            vp = self._resolve_voxcpm_sidecar_paths()
-            if vp is None:
-                raise RuntimeError("VoxCPM2 sidecar runtime not found (expected ~/ai/voxcpm-remote.retired-20261227/{.venv,models/VoxCPM2} and voxcpm_sidecar.py)")
-            vpy, mroot, sidecar_py = vp
-            cmd = [
-                os.path.abspath(str(vpy)),
-                "-u",
-                os.path.abspath(str(sidecar_py)),
-                "--daemon-worker",
-                "--model-root", str(mroot),
-                "--device", self.device,
-            ]
-        else:
-            cmd = [
-                os.path.abspath(str(self.venv_py)),
-                "-u",
-                os.path.abspath(str(self.worker_py)),
-                "--daemon-worker",
-                "--model-root", str(self.model_root),
-                "--device", self.device,
-                "--max-batch-size", str(self.max_batch_size),
-            ]
+        req_be = _plugins.canonicalize_plugin_id(backend)
+        spec = self._resolve_plugin(req_be)
+        if spec is None:
+            raise RuntimeError(f"TTS engine plugin runtime not found: {req_be!r}")
+        cmd = [
+            os.path.abspath(str(spec.venv_py)),
+            "-u",
+            os.path.abspath(str(spec.worker_py)),
+            "--daemon-worker",
+            *(("--model-root", str(spec.model_root)) if spec.model_root is not None else ()),
+            "--device", self.device,
+            *spec.extra_args,
+        ]
         child_env = dict(os.environ)
         child_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-        for ek, ev in self.worker_env_overrides.items():
+        if req_be == "breeze_tts_2":
+            for ek, ev in self.worker_env_overrides.items():
+                child_env[str(ek)] = str(ev)
+        for ek, ev in spec.env_overrides.items():
             child_env[str(ek)] = str(ev)
         proc = subprocess.Popen(
             cmd,
@@ -423,7 +416,7 @@ class BreezeWorkerPool:
             start_new_session=True,
         )
         slot = WorkerSlot(sid, proc, manifest_sha256)
-        slot.backend = backend  # type: ignore[attr-defined]
+        slot.backend = req_be  # type: ignore[attr-defined]
         return slot
 
     def _wait_ready(self, slot: WorkerSlot, timeout: float = 180.0) -> None:
@@ -455,7 +448,7 @@ class BreezeWorkerPool:
         backend: str = "breeze_tts_2",
         prefer_slot_id: int | None = None,
     ) -> tuple[WorkerSlot, bool]:
-        req_backend = "voxcpm_2" if str(backend or "").strip().lower() in ("voxcpm_2", "voxcpm2", "voxcpm") else "breeze_tts_2"
+        req_backend = _plugins.canonicalize_plugin_id(backend)
         deadline = time.monotonic() + max(0.05, wait_timeout)
         _, _, live_sha = _compute_runtime_manifest(self.runtime_root)
         stale: list[WorkerSlot] = []
@@ -480,10 +473,10 @@ class BreezeWorkerPool:
                 self._slots = keep
                 self._publish_state_locked()
 
-                # Never co-load breeze_tts_2 and voxcpm_2 simultaneously (mutually exclusive VRAM safety)
+                # Never co-load different engine plugins simultaneously (mutually exclusive VRAM safety)
                 other_busy = any(getattr(s, "backend", "breeze_tts_2") != req_backend for s in self._slots)
                 if not other_busy:
-                    eff_max = self._effective_max_workers()
+                    eff_max = self._effective_max_workers(req_backend)
                     eff_pref = (
                         min(int(prefer_slot_id), eff_max - 1)
                         if (prefer_slot_id is not None and eff_max > 1 and req_backend == "breeze_tts_2")
@@ -652,17 +645,29 @@ class BreezeWorkerPool:
         loaded, busy, s_busy, s_max = self._atomic_state
         files_sha, anchors_sha, digest = _compute_runtime_manifest(self.runtime_root)
         tel = dict(self._telemetry_cache)
+        poly_ready = _polyglot_seedvc.is_polyglot_runtime_ready(self.runtime_root)
+        plug_map = _plugins.probe_plugins_readiness(
+            self.runtime_root,
+            device=self.device,
+            breeze_model_root=self.model_root,
+            breeze_worker_py=self.worker_py,
+            breeze_venv_py=self.venv_py,
+            polyglot_ready=poly_ready,
+        )
         return {
             "ok": True,
             "status": "ok",
-            "engine": "breeze_tts_2",
+            "engine": "unified_multi_plugin_tts",
             "tts_backend": self._active_backend,
             "active_backend": self._active_backend,
             "voice_engine": "3.0.0",
             "device": self.device,
             "runtime_root": str(self.runtime_root),
-            "voxcpm_2_ready": self._resolve_voxcpm_sidecar_paths() is not None,
-            "polyglot_seedvc_ready": _polyglot_seedvc.is_polyglot_runtime_ready(self.runtime_root),
+            "plugins": plug_map,
+            "voxcpm_2_ready": bool(plug_map["voxcpm_2"]["ready"]),
+            "voxcpm_2_variant": plug_map["voxcpm_2"]["variant"],
+            "chatterbox_ready": bool(plug_map["chatterbox"]["ready"]),
+            "polyglot_seedvc_ready": poly_ready,
             "sub_engines": _load_worker_sub_engines(self.runtime_root),
             "workers_loaded": loaded,
             "workers_busy": busy,
@@ -738,20 +743,20 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
         key = str(bc.get("key") or bc.get("id") or f"b{i:03d}")
         bc["output"] = str(run_dir / f"{key}.wav")
         patched_beats.append(bc)
-    job = {**job, "beats": patched_beats, "runtime_root": str(POOL.runtime_root), "model_root": str(POOL.model_root)}
+    req_backend = _plugins.canonicalize_plugin_id(
+        job.get("tts_backend") or (job.get("runtime_profile") or {}).get("tts_backend") or "breeze_tts_2"
+    )
+    job = {**job, "beats": patched_beats, "runtime_root": str(POOL.runtime_root), "tts_backend": req_backend}
+    if req_backend == "breeze_tts_2":
+        job["model_root"] = str(POOL.model_root)
 
-    needs_polyglot_slot = any(
+    needs_polyglot_slot = (req_backend == "breeze_tts_2") and any(
         _polyglot_seedvc.is_polyglot_seedvc_lang(str(bc.get("lang") or bc.get("language") or job.get("language") or "zh"))
         for bc in patched_beats
     )
     pref_slot = POOL.polyglot_slot_id if needs_polyglot_slot else None
     with POOL._lock:
         POOL._active_run_dirs[str(run_dir)] = POOL._active_run_dirs.get(str(run_dir), 0) + 1
-    req_backend = str(job.get("tts_backend") or (job.get("runtime_profile") or {}).get("tts_backend") or "breeze_tts_2").strip().lower()
-    if req_backend in ("voxcpm2", "voxcpm"):
-        req_backend = "voxcpm_2"
-    elif req_backend not in ("voxcpm_2",):
-        req_backend = "breeze_tts_2"
     try:
         eff_wait = float(queue_wait_sec) if float(queue_wait_sec) > 0.0 else 3600.0
         slot, spawned = POOL.acquire_slot(wait_timeout=eff_wait, backend=req_backend, prefer_slot_id=pref_slot)

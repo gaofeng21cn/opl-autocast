@@ -52,6 +52,7 @@ BREEZE_RUNTIME_PROFILE_KEYS = (
     "f0_max_retries",
     "trim_preroll_breath",
     "tts_backend",
+    "delivery_style",
     "inference_timesteps",
     "cfg_value",
     "disable_direction_prefix",
@@ -841,19 +842,27 @@ def synthesize(
         ).strip().lower()
         if eff_tts_backend in ("voxcpm2", "voxcpm"):
             eff_tts_backend = "voxcpm_2"
-        elif eff_tts_backend != "voxcpm_2":
+        elif eff_tts_backend in ("chatterbox_mtl", "chatterbox-multilingual"):
+            eff_tts_backend = "chatterbox"
+        elif eff_tts_backend not in ("voxcpm_2", "chatterbox"):
             eff_tts_backend = "breeze_tts_2"
         rt_profile["tts_backend"] = eff_tts_backend
         settings["tts_backend"] = eff_tts_backend
         if eff_tts_backend == "voxcpm_2":
-            # VoxCPM2 Cantonese/audition sidecar uses single reference+prompt anchor (no Breeze two_turn pair)
+            # Full VoxCPM2 plugin uses single reference+prompt continuation (no Breeze two_turn pair)
             rt_profile.pop("two_turn_anchor_pair", None)
             rt_profile.pop("brand_anchor_pair", None)
             rt_profile.pop("synthesis_mode", None)
             rt_profile.pop("forbid_instruction_cfg", None)
             rt_profile.setdefault("inference_timesteps", 25)
-            rt_profile.setdefault("cfg_value", 2.0)
+            rt_profile.setdefault("cfg_value", 1.88)
             rt_profile.setdefault("best_of_n", 1)
+            rt_profile.setdefault("auto_lang_continuation", True)
+        elif eff_tts_backend == "chatterbox":
+            rt_profile.pop("two_turn_anchor_pair", None)
+            rt_profile.pop("brand_anchor_pair", None)
+            rt_profile.pop("synthesis_mode", None)
+            rt_profile.pop("forbid_instruction_cfg", None)
         for pair_key in ("two_turn_anchor_pair", "brand_anchor_pair"):
             raw_pair = rt_profile.get(pair_key)
             if isinstance(raw_pair, list) and raw_pair:

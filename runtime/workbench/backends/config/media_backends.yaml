@@ -69,16 +69,33 @@ definitions:
         pronunciation_control: deterministic_homophone_compiler_and_two_turn_brand_anchor
       implementation_docs: backends/breeze_tts_2/README.md
     voxcpm_2:
-      label: VoxCPM2 Cantonese Sidecar
+      label: VoxCPM2 Full Engine Plugin (NanoVLLM / PyTorch)
       provider: local
       kind: voxcpm_2
-      protocol: breeze_tts_2_daemon_http
+      protocol: unified_tts_daemon_http
       selection: language_profile
-      role: cantonese_and_audition_sidecar
+      role: cantonese_and_multilingual_plugin
       models: [VoxCPM2]
       capabilities:
         reference_voice: true
         cantonese: true
+        multilingual_auto_lang_continuation: true
+        rolling_beat_continuation: true
+        acoustic_guard_4d_6d_and_rescue: true
+        nano_vllm_acceleration: true
         sample_rate_hz: 48000
         inference_timesteps: 25
-        cfg_value: 2.0
+        cfg_value: 1.88
+    chatterbox:
+      label: Chatterbox Multilingual Plugin (Offline)
+      provider: resemble_ai
+      kind: chatterbox
+      protocol: unified_tts_daemon_http
+      selection: explicit
+      role: multilingual_plugin
+      models: [ChatterboxMultilingualTTS]
+      capabilities:
+        reference_voice: true
+        multilingual: true
+        offline_cache_required: true
+        sample_rate_hz: 48000

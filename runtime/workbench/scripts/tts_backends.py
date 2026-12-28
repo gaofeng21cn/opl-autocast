@@ -190,15 +190,17 @@ def resolve_effective_tts_backend(
     device: str = "cuda",
     probe: dict[str, Any] | None = None,
 ) -> tuple[str, str, str | None]:
-    """Route Mandarin/English to `breeze_tts_2` and allow `voxcpm_2` strictly for Cantonese (`yue`) / audition sidecar."""
+    """Route to unified daemon engine plugins: `breeze_tts_2`, `voxcpm_2`, or `chatterbox`."""
     _ = (device, probe)
     req = str(requested or DEFAULT_TTS_BACKEND).strip().lower()
     if req in ("", "auto", "breeze", "breeze_tts_2", "breeze-tts-2"):
         return ("breeze_tts_2", "breeze_tts_2", None)
     if req in ("voxcpm_2", "voxcpm2", "voxcpm"):
         return ("voxcpm_2", "voxcpm_2", None)
+    if req in ("chatterbox", "chatterbox_mtl", "chatterbox-multilingual"):
+        return ("chatterbox", "chatterbox", None)
     raise ValueError(
-        f"Unsupported TTS backend {req!r}: use 'breeze_tts_2' (Mandarin/English) or 'voxcpm_2' (Cantonese/audition sidecar)."
+        f"Unsupported TTS backend {req!r}: use 'breeze_tts_2', 'voxcpm_2', or 'chatterbox'."
     )
 
 
