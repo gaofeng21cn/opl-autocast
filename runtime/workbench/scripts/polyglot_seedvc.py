@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Unified zero-degradation 30+ language companion (`PolyglotSeedVC`) for Breeze TTS 2 (`voice_engine = 3.0.0`).
+"""Unified zero-degradation 30+ language & declarative conlang companion (`PolyglotSeedVC`, `voice_engine = 3.0.0`).
 
-Architecture (verified on WS-4090 12-language A/B benchmark):
-- Mandarin / English / Cantonese (`zh`, `cmn`, `en`, `yue`) stay on `Breeze TTS 2`.
-- All other 30+ languages in `chinese_prosody_lexicon.LANGUAGE_BADGE_REGISTRY` route to `PolyglotSeedVC`:
+Architecture:
+- Mandarin (`zh`/`cmn`) & English (`en`) run on `Breeze TTS 2`; Cantonese (`yue`) runs on `VoxCPM2` (`nano_vllm` Dual-Slot Warm Separation).
+- All other 30+ languages in `chinese_prosody_lexicon.LANGUAGE_BADGE_REGISTRY` plus declarative constructed/classical
+  languages (`sjn` Sindarin -> Welsh `cy`, `qya` Quenya -> Finnish `fi`, etc. in `conlang_proxies.json`) route to `PolyglotSeedVC`:
   1. Source native prosody TTS:
+     - Constructed languages apply ordered orthography rules ONLY to `spoken_proxy_text` sent to source TTS (subtitles keep original spelling).
      - P0: `Edge-TTS >= 7.4.3` native neural voice matched to host gender (`male` / `female`).
      - P1 offline fallback: local `Meta MMS-TTS` (`facebook/mms-tts-*`, LRU-cached max 4 models) on any Edge error or `OPL_POLYGLOT_FORCE_MMS=1`.
   2. Target timbre transfer:
      - Persistent warm local `Seed-VC DiT` worker (`DiT_seed_v2_uvit_whisper_small_wavenet_bigvgan_pruned.pth`, `~1.5 GiB` VRAM).
-     - Caches per-anchor `(S_ori, mel2, style2, f0_med)` across clips in the shard.
-     - Optional gentle source F0 pre-alignment (`±3.0 st` max when `|src_f0 - anc_f0| > 2.2 st`) so high-pitched native voices (e.g. Spanish) stay within 4D continuity bounds.
      - Polyphase-upsampled to `48 kHz PCM_16` to match Breeze TTS 2 seamlessly.
 - Lazy-loaded subprocess sidecar running inside `.venv-polyglot` (auto-unloaded after idle timeout so Mandarin/English waves pay 0 extra VRAM).
+- Supports remote flat-directory GPU node sync without requiring `runtime/voice_studio/` directory tree (`ModuleNotFoundError`-free).
 - Never calls `Path.resolve()` on `.venv-polyglot/bin/python` symlinks (preserves `pyvenv.cfg`).
 """
 from __future__ import annotations
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import OrderedDict
+from copy import deepcopy
 import hashlib
 import json
 import math
@@ -34,6 +36,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import unicodedata
 import uuid
 
 OUTPUT_SAMPLE_RATE: int = 48000
@@ -42,9 +45,10 @@ _LEGACY_BRACES_RE = re.compile(r"\{\s*(?:[A-Z0-9 ]+|[a-züv]+[1-5])\s*\}")
 _QUOTE_WRAP_RE = re.compile(r"[《》“”‘’「」『』]")
 _FEMALE_HINT_RE = re.compile(r"(?:^|[^a-z])(female|woman|girl|lady|she|her|soprano|alto)(?:[^a-z]|$)|女", re.IGNORECASE)
 
-# Full 30+ language voice registry covering EVERY non-zh/en/yue language in `LANGUAGE_BADGE_REGISTRY`.
+# Full 30+ language voice registry covering EVERY non-zh/en/yue language in `LANGUAGE_BADGE_REGISTRY` (including Welsh `cy`).
 POLYGLOT_VOICE_MAP: dict[str, dict[str, str | None]] = {
     "ar": {"edge_male": "ar-SA-HamedNeural", "edge_female": "ar-SA-ZariyahNeural", "mms_repo": "facebook/mms-tts-ara"},
+    "cy": {"edge_male": "cy-GB-AledNeural", "edge_female": "cy-GB-NiaNeural", "mms_repo": "facebook/mms-tts-cym"},
     "da": {"edge_male": "da-DK-JeppeNeural", "edge_female": "da-DK-ChristelNeural", "mms_repo": "facebook/mms-tts-dan"},
     "de": {"edge_male": "de-DE-ConradNeural", "edge_female": "de-DE-KatjaNeural", "mms_repo": "facebook/mms-tts-deu"},
     "el": {"edge_male": "el-GR-NestorasNeural", "edge_female": "el-GR-AthinaNeural", "mms_repo": "facebook/mms-tts-ell"},
@@ -81,13 +85,189 @@ POLYGLOT_VOICE_MAP: dict[str, dict[str, str | None]] = {
     "vi": {"edge_male": "vi-VN-NamMinhNeural", "edge_female": "vi-VN-HoaiMyNeural", "mms_repo": "facebook/mms-tts-vie"},
 }
 
+# Built-in minimal fallback so remote GPU flat-directory deployments work even without `runtime/voice_studio/`.
+_FALLBACK_CONLANG_PROXIES: dict[str, dict[str, Any]] = {
+    "sjn": {
+        "display_name": "Sindarin",
+        "zh_name": "辛达语",
+        "endonym": "辛达语 · Sindarin",
+        "proxy_lang": "cy",
+        "edge_female": "cy-GB-NiaNeural",
+        "edge_male": "cy-GB-AledNeural",
+        "mms_repo": "facebook/mms-tts-cym",
+        "rate_pct": 0,
+        "gap_seconds": 0.36,
+        "rule_set_id": "sindarin_to_welsh_v1",
+        "rules": [
+            {"id": "01_dh_to_dd", "pattern": "dh", "replacement": "dd", "flags": ["IGNORECASE"], "preserve_case": True},
+            {"id": "02_lh_to_ll", "pattern": "lh", "replacement": "ll", "flags": ["IGNORECASE"], "preserve_case": True},
+            {"id": "03_nonfinal_f_to_ff", "pattern": r"(?<![fF])f(?=\w)", "replacement": "ff", "flags": ["IGNORECASE"], "preserve_case": True},
+            {"id": "04_final_f_or_any_v_to_f", "pattern": r"(?:(?<![fF])f(?!\w)|v)", "replacement": "f", "flags": ["IGNORECASE"], "preserve_case": True},
+            {"id": "05_close_back_u_to_w", "pattern": "[uû]", "replacement": "w", "charmap": {"u": "w", "û": "ŵ"}, "flags": ["IGNORECASE"], "preserve_case": True},
+            {"id": "06_diphthong_au_to_aw", "pattern": "au", "replacement": "aw", "flags": ["IGNORECASE"], "preserve_case": True},
+        ],
+    },
+    "qya": {
+        "display_name": "Quenya",
+        "zh_name": "昆雅语",
+        "endonym": "昆雅语 · Quenya",
+        "proxy_lang": "fi",
+        "edge_female": "fi-FI-NooraNeural",
+        "edge_male": "fi-FI-HarriNeural",
+        "mms_repo": "facebook/mms-tts-fin",
+        "rate_pct": 0,
+        "gap_seconds": 0.34,
+        "rule_set_id": "quenya_to_finnish_v1",
+        "rules": [
+            {"id": "01_qu_to_kv", "pattern": "qu", "replacement": "kv", "flags": ["IGNORECASE"], "preserve_case": True},
+            {"id": "02_c_to_k", "pattern": "c", "replacement": "k", "flags": ["IGNORECASE"], "preserve_case": True},
+        ],
+    },
+}
+
 _BREEZE_NATIVE_PRIMS: frozenset[str] = frozenset({"zh", "cmn", "yue", "cantonese", "en"})
 _MMS_CACHE: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
 _MMS_CACHE_MAX = 4
+_CONLANG_MOD_CACHE: Any | None = False
 
 
 class PolyglotSeedVCUnavailableError(RuntimeError):
     """Raised when a polyglot foreign segment arrives on a node missing `.venv-polyglot` or `seed-vc`."""
+
+
+def _load_conlang_module() -> Any | None:
+    """Lazy-load `runtime.voice_studio.conlang` if present; return None cleanly in flat remote directories."""
+    global _CONLANG_MOD_CACHE
+    if _CONLANG_MOD_CACHE is not False:
+        return _CONLANG_MOD_CACHE
+    here = Path(__file__).resolve()
+    # Repo layout: <repo>/runtime/workbench/scripts/polyglot_seedvc.py -> parents[3] is <repo>
+    if len(here.parents) >= 4:
+        repo_cand = here.parents[3]
+        if (repo_cand / "runtime" / "voice_studio" / "conlang.py").is_file():
+            if str(repo_cand) not in sys.path:
+                sys.path.insert(0, str(repo_cand))
+    try:
+        from runtime.voice_studio import conlang as _cmod  # type: ignore
+
+        _CONLANG_MOD_CACHE = _cmod
+        return _cmod
+    except Exception:
+        _CONLANG_MOD_CACHE = None
+        return None
+
+
+def _candidate_flat_conlang_json_paths(runtime_root: Path | None = None) -> list[Path]:
+    here = Path(__file__).resolve().parent
+    cands: list[Path] = [here / "conlang_proxies.json"]
+    if len(here.parents) >= 1:
+        cands.append(here.parent / "data" / "conlang_proxies.json")
+    if runtime_root is not None:
+        cands.append(Path(runtime_root) / "conlang_proxies.json")
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in cands:
+        key = str(p)
+        if key not in seen and p.is_file():
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _fallback_preserve_case(m: re.Match[str], replacement: str) -> str:
+    matched = m.group(0)
+    if not matched or not replacement or matched.islower():
+        return replacement
+    if len(matched) >= 2:
+        if matched.isupper():
+            return replacement.upper()
+        if matched[0].isupper():
+            return replacement[0].upper() + replacement[1:].lower()
+        return replacement
+    if matched.isupper():
+        if len(replacement) == 1:
+            return replacement.upper()
+        src = m.string
+        nxt = src[m.end()] if m.end() < len(src) else ""
+        prv = src[m.start() - 1] if m.start() > 0 else ""
+        if (nxt.isalpha() and nxt.isupper()) or (prv.isalpha() and prv.isupper()):
+            return replacement.upper()
+        return replacement[0].upper() + replacement[1:].lower()
+    return replacement
+
+
+def _fallback_apply_rules(text: str, rules: list[dict[str, Any]]) -> str:
+    out = unicodedata.normalize("NFC", str(text or ""))
+    for rule in rules:
+        if not isinstance(rule, dict) or not rule.get("pattern"):
+            continue
+        rep = str(rule.get("replacement", ""))
+        cmap = rule.get("charmap") if isinstance(rule.get("charmap"), dict) else None
+        pcase = bool(rule.get("preserve_case", False))
+        raw_flags = rule.get("flags") or []
+        flags = 0
+        if isinstance(raw_flags, (list, tuple)):
+            for f in raw_flags:
+                if str(f).upper() in ("IGNORECASE", "I"):
+                    flags |= re.IGNORECASE
+        rx = re.compile(str(rule["pattern"]), flags)
+
+        def _sub(
+            m: re.Match[str],
+            _rep: str = rep,
+            _cmap: dict[str, Any] | None = cmap,
+            _pcase: bool = pcase,
+        ) -> str:
+            eff = str(_cmap[m.group(0).lower()]) if (_cmap and m.group(0).lower() in _cmap) else _rep
+            return _fallback_preserve_case(m, eff) if _pcase else eff
+
+        out = rx.sub(_sub, out)
+    return out
+
+
+def _list_effective_conlang_proxies(runtime_root: Path | None = None) -> dict[str, dict[str, Any]]:
+    extra_paths = _candidate_flat_conlang_json_paths(runtime_root)
+    cmod = _load_conlang_module()
+    if cmod is not None:
+        return cmod.list_conlang_proxies(extra_registry_paths=extra_paths)
+    merged: dict[str, dict[str, Any]] = deepcopy(_FALLBACK_CONLANG_PROXIES)
+    for jp in extra_paths:
+        try:
+            doc = json.loads(jp.read_text(encoding="utf-8"))
+            raw_map = doc.get("proxies") if isinstance(doc, dict) and isinstance(doc.get("proxies"), dict) else doc
+            if isinstance(raw_map, dict):
+                for k, v in raw_map.items():
+                    if isinstance(v, dict) and v.get("proxy_lang"):
+                        merged[str(k).strip().lower()] = deepcopy(v)
+        except Exception:
+            continue
+    return merged
+
+
+def list_registered_conlang_codes(runtime_root: Path | None = None) -> list[str]:
+    return sorted(_list_effective_conlang_proxies(runtime_root).keys())
+
+
+def _lookup_conlang_proxy(lang: str | None) -> dict[str, Any] | None:
+    raw = str(lang or "").strip().lower().replace("_", "-")
+    if not raw:
+        return None
+    prim = normalize_lang_key(raw)
+    proxies = _list_effective_conlang_proxies()
+    entry = proxies.get(raw) or proxies.get(prim)
+    return deepcopy(entry) if entry is not None else None
+
+
+def _transliterate_conlang_text(text: str, lang: str) -> str:
+    extra_paths = _candidate_flat_conlang_json_paths()
+    cmod = _load_conlang_module()
+    if cmod is not None:
+        return cmod.transliterate_conlang(text, lang, extra_registry_paths=extra_paths)
+    spec = _lookup_conlang_proxy(lang)
+    if spec is None:
+        return text
+    rules = spec.get("rules") if isinstance(spec.get("rules"), list) else []
+    return _fallback_apply_rules(text, rules)
 
 
 def normalize_lang_key(lang: str | None) -> str:
@@ -96,21 +276,49 @@ def normalize_lang_key(lang: str | None) -> str:
         return "zh"
     if raw == "zh-yue":
         return "yue"
+    if raw.startswith("art-x-"):
+        return raw[6:]
+    if raw.startswith("x-"):
+        return raw[2:]
     return raw.split("-", 1)[0]
 
 
 def is_polyglot_seedvc_lang(lang: str | None) -> bool:
-    """Return True when `lang` should route through `PolyglotSeedVC` instead of Breeze TTS 2 (`zh`/`en`/`yue`)."""
+    """Return True when `lang` should route through `PolyglotSeedVC` (30+ foreign languages + declarative conlangs)."""
     raw = str(lang or "zh").strip().lower().replace("_", "-")
     if not raw or raw == "zh-yue":
         return False
-    prim = raw.split("-", 1)[0]
-    return prim not in _BREEZE_NATIVE_PRIMS
+    prim = normalize_lang_key(raw)
+    if prim in _BREEZE_NATIVE_PRIMS:
+        return False
+    if _lookup_conlang_proxy(raw) is not None:
+        return True
+    return True
 
 
-def get_polyglot_voice_entry(lang: str | None) -> dict[str, str | None]:
+def get_polyglot_voice_entry(lang: str | None) -> dict[str, Any]:
     raw = str(lang or "").strip().lower().replace("_", "-")
     prim = normalize_lang_key(raw)
+    conlang_spec = _lookup_conlang_proxy(raw)
+    if conlang_spec is not None:
+        proxy_lang = normalize_lang_key(str(conlang_spec.get("proxy_lang") or ""))
+        base = POLYGLOT_VOICE_MAP.get(proxy_lang) or {}
+        edge_male = conlang_spec.get("edge_male") or base.get("edge_male")
+        edge_female = conlang_spec.get("edge_female") or base.get("edge_female")
+        mms_repo = conlang_spec.get("mms_repo") if "mms_repo" in conlang_spec else base.get("mms_repo")
+        return {
+            "edge_male": edge_male,
+            "edge_female": edge_female,
+            "mms_repo": mms_repo,
+            "conlang_proxy": True,
+            "proxy_lang": proxy_lang,
+            "display_name": conlang_spec.get("display_name", prim),
+            "endonym": conlang_spec.get("endonym", prim),
+            "rule_set_id": conlang_spec.get("rule_set_id", ""),
+            "rate_pct": int(conlang_spec.get("rate_pct", 0) or 0),
+            "gap_seconds": float(conlang_spec.get("gap_seconds", 0.34) or 0.34),
+        }
+
     entry = POLYGLOT_VOICE_MAP.get(raw) or POLYGLOT_VOICE_MAP.get(prim)
     if entry is None:
         raise ValueError(f"Unsupported polyglot language code for PolyglotSeedVC: {lang!r}")
@@ -261,11 +469,28 @@ def synthesize_native_source_wav(
     target_sr: int = 22050,
     edge_timeout_sec: float = 20.0,
 ) -> dict[str, Any]:
-    """Synthesize native-pronunciation source WAV (`edge_tts` P0 -> `mms_tts` offline fallback)."""
+    """Synthesize native-pronunciation source WAV (`edge_tts` P0 -> `mms_tts` offline fallback).
+
+    For constructed languages (`conlang_proxy == True`), applies orthography rules ONLY to
+    `spoken_proxy_text` sent to the TTS frontend, leaving caller subtitle strings untouched.
+    """
     clean_text = sanitize_foreign_text(text)
     if not clean_text:
         raise ValueError("empty foreign text after sanitization")
     entry = get_polyglot_voice_entry(lang)
+    is_conlang = bool(entry.get("conlang_proxy"))
+    spoken_text = _transliterate_conlang_text(clean_text, lang) if is_conlang else clean_text
+    conlang_meta: dict[str, Any] = (
+        {
+            "conlang_proxy_applied": True,
+            "proxy_lang": entry.get("proxy_lang"),
+            "original_text": clean_text,
+            "spoken_proxy_text": spoken_text,
+        }
+        if is_conlang
+        else {}
+    )
+
     voice_key = "edge_female" if str(gender).lower() == "female" else "edge_male"
     edge_voice = entry.get(voice_key) or entry.get("edge_male")
     mms_repo = entry.get("mms_repo")
@@ -278,14 +503,24 @@ def synthesize_native_source_wav(
     edge_err: str | None = None
     if not use_mms_only and edge_voice:
         try:
-            _edge_synthesize_to_wav(clean_text, str(edge_voice), out_wav, target_sr=target_sr, timeout_sec=edge_timeout_sec)
-            return {"wav_path": str(out_wav), "source_engine": "edge_tts", "voice": str(edge_voice)}
+            _edge_synthesize_to_wav(spoken_text, str(edge_voice), out_wav, target_sr=target_sr, timeout_sec=edge_timeout_sec)
+            return {
+                "wav_path": str(out_wav),
+                "source_engine": "edge_tts",
+                "voice": str(edge_voice),
+                **conlang_meta,
+            }
         except Exception as exc:
             edge_err = repr(exc)
 
     if mms_repo:
-        _mms_synthesize_to_wav(clean_text, str(mms_repo), out_wav, target_sr=target_sr)
-        out: dict[str, Any] = {"wav_path": str(out_wav), "source_engine": "mms_tts", "voice": str(mms_repo)}
+        _mms_synthesize_to_wav(spoken_text, str(mms_repo), out_wav, target_sr=target_sr)
+        out: dict[str, Any] = {
+            "wav_path": str(out_wav),
+            "source_engine": "mms_tts",
+            "voice": str(mms_repo),
+            **conlang_meta,
+        }
         if edge_err:
             out["edge_fallback_reason"] = edge_err
         return out
@@ -358,7 +593,6 @@ def _maybe_prealign_source_f0(
     diff_st = 12.0 * math.log2(float(anchor_f0_med) / float(src_f0))
     if abs(diff_st) <= trigger_st:
         return arr, 0.0
-    # Pull gently to within 0.5 st of anchor, clamped at ±max_shift_st to preserve natural formants
     target_shift = diff_st - math.copysign(0.5, diff_st)
     shift = max(-max_shift_st, min(max_shift_st, target_shift))
     if abs(shift) < 0.25:
@@ -644,6 +878,9 @@ def _run_worker_loop(seed_vc_root: Path, device_arg: str) -> None:
                         "source_engine": src_info["source_engine"],
                         "voice": src_info["voice"],
                         "edge_fallback_reason": src_info.get("edge_fallback_reason"),
+                        "conlang_proxy_applied": bool(src_info.get("conlang_proxy_applied", False)),
+                        "proxy_lang": src_info.get("proxy_lang"),
+                        "spoken_proxy_text": src_info.get("spoken_proxy_text"),
                         "wall_seconds": round(time.perf_counter() - t1, 3),
                         **res,
                     })
@@ -713,8 +950,6 @@ class PolyglotSeedVCClient:
     def _ensure_started_locked(self) -> subprocess.Popen[str]:
         if self._closed:
             raise RuntimeError("PolyglotSeedVCClient is closed")
-        if os.environ.get("OPL_POLYGLOT_DISABLE", "0").strip().lower() in ("1", "true", "yes", "on"):
-            raise RuntimeError("PolyglotSeedVC is disabled via OPL_POLYGLOT_DISABLE=1.")
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         if not is_polyglot_runtime_ready(self.runtime_root):
@@ -826,7 +1061,6 @@ class PolyglotSeedVCClient:
             assert proc.stdin is not None and proc.stdout is not None
             proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             proc.stdin.flush()
-            # Read with wall-clock deadline via thread so stdout blocking cannot hang past SE-R1 deadline
             result_box: list[dict[str, Any] | BaseException] = []
 
             def _reader() -> None:
@@ -927,7 +1161,6 @@ def _run_self_test(runtime_root: Path, ref_wav: Path, device: str) -> int:
     ok_all = True
     try:
         with tempfile.TemporaryDirectory(prefix="opl-polyglot-selftest-") as td:
-            # First call warms up the persistent worker
             for lang, txt in cases:
                 out_p = Path(td) / f"edge_{lang}.wav"
                 res = client.convert_to_wav(
@@ -994,7 +1227,7 @@ def main() -> None:
         _run_worker_loop(sv_root, args.device)
         return
     if args.self_test:
-        ref_p = args.ref_wav or (args.runtime_root / "anchors" / "breeze_ta_01_storyteller_clean.wav")
+        ref_p = args.ref_wav or (args.runtime_root / "anchors" / "breeze_host_a_01_storyteller_brand.wav")
         raise SystemExit(_run_self_test(args.runtime_root, ref_p, args.device))
     raise SystemExit("Specify --worker or --self-test")
 

@@ -1,0 +1,136 @@
+{
+  "schema_version": "opl.conlang_proxies.v1",
+  "notes": "5 分钟扩展自定义人造语或古语：在 proxies 下新增语言代码条目，指定音系最接近的现实母语 proxy_lang、同性别 Edge-TTS 神经声源（edge_female / edge_male）、离线 MMS 兜底模型（mms_repo）及按顺序执行的正字法转写 rules。转写仅生成送往 TTS 前端的 spoken_proxy_text，屏幕主/副字幕始终保留原始正字法拼写。",
+  "extension_example": {
+    "description": "按以下约 10 行 JSON 即可声明克林贡语 (tlh)、高等瓦雷利亚语 (mis-hva)、世界语 (epo) 或古典语代理：指定 proxy_lang、edge_female、edge_male、mms_repo 与 rules 正则列表即可自动接入 PolyglotSeedVC 48 kHz 声纹迁移。",
+    "sample_entry": {
+      "epo": {
+        "display_name": "Esperanto",
+        "endonym": "世界语 · Esperanto",
+        "proxy_lang": "it",
+        "edge_female": "it-IT-ElsaNeural",
+        "edge_male": "it-IT-DiegoNeural",
+        "mms_repo": "facebook/mms-tts-epo",
+        "rate_pct": 0,
+        "gap_seconds": 0.32,
+        "rule_set_id": "esperanto_to_italian_v1",
+        "rules": [
+          {
+            "id": "cx_to_ci",
+            "pattern": "ĉ",
+            "replacement": "ci",
+            "flags": ["IGNORECASE"],
+            "preserve_case": true
+          },
+          {
+            "id": "sx_to_sci",
+            "pattern": "ŝ",
+            "replacement": "sci",
+            "flags": ["IGNORECASE"],
+            "preserve_case": true
+          }
+        ]
+      }
+    }
+  },
+  "proxies": {
+    "sjn": {
+      "display_name": "Sindarin",
+      "zh_name": "辛达语",
+      "endonym": "辛达语 · Sindarin",
+      "proxy_lang": "cy",
+      "edge_female": "cy-GB-NiaNeural",
+      "edge_male": "cy-GB-AledNeural",
+      "mms_repo": "facebook/mms-tts-cym",
+      "rate_pct": 0,
+      "gap_seconds": 0.36,
+      "rule_set_id": "sindarin_to_welsh_v1",
+      "description": "托尔金辛达语（灰精灵语）天生以威尔士语音系为蓝本：通过 6 条有序正字法规则对齐威尔士语 dd(/ð/)、ll(/ɬ/)、词中词首 ff(/f/)、词尾与浊擦音 f(/v/)、闭后元音 w/ŵ 及双元音 aw，保留 ch/th/rh 与 â/ê/î/ô。",
+      "rules": [
+        {
+          "id": "01_dh_to_dd",
+          "pattern": "dh",
+          "replacement": "dd",
+          "flags": ["IGNORECASE"],
+          "preserve_case": true,
+          "comment": "浊齿擦音 /ð/ 对齐威尔士语 dd"
+        },
+        {
+          "id": "02_lh_to_ll",
+          "pattern": "lh",
+          "replacement": "ll",
+          "flags": ["IGNORECASE"],
+          "preserve_case": true,
+          "comment": "清边擦音 /ɬ/ 对齐威尔士语 ll"
+        },
+        {
+          "id": "03_nonfinal_f_to_ff",
+          "pattern": "(?<![fF])f(?=\\w)",
+          "replacement": "ff",
+          "flags": ["IGNORECASE"],
+          "preserve_case": true,
+          "comment": "非词尾 f (/f/) 先转为威尔士语 ff，避免后续 v->f 被二次改写"
+        },
+        {
+          "id": "04_final_f_or_any_v_to_f",
+          "pattern": "(?:(?<![fF])f(?!\\w)|v)",
+          "replacement": "f",
+          "flags": ["IGNORECASE"],
+          "preserve_case": true,
+          "comment": "词尾 f 与任意位置 v (/v/) 统一对齐威尔士语单 f"
+        },
+        {
+          "id": "05_close_back_u_to_w",
+          "pattern": "[uû]",
+          "replacement": "w",
+          "charmap": {
+            "u": "w",
+            "û": "ŵ"
+          },
+          "flags": ["IGNORECASE"],
+          "preserve_case": true,
+          "comment": "闭后元音 u -> w 与长音 û -> ŵ 对齐威尔士语正字法"
+        },
+        {
+          "id": "06_diphthong_au_to_aw",
+          "pattern": "au",
+          "replacement": "aw",
+          "flags": ["IGNORECASE"],
+          "preserve_case": true,
+          "comment": "双元音 au -> aw 对齐威尔士语双元音拼写"
+        }
+      ]
+    },
+    "qya": {
+      "display_name": "Quenya",
+      "zh_name": "昆雅语",
+      "endonym": "昆雅语 · Quenya",
+      "proxy_lang": "fi",
+      "edge_female": "fi-FI-NooraNeural",
+      "edge_male": "fi-FI-HarriNeural",
+      "mms_repo": "facebook/mms-tts-fin",
+      "rate_pct": 0,
+      "gap_seconds": 0.34,
+      "rule_set_id": "quenya_to_finnish_v1",
+      "description": "托尔金昆雅语（高等精灵语）以芬兰语开音节、长短元音对立与双辅音节奏为原型：按大小写保真将 qu -> kv、c -> k，完整保留长元音与规则双辅音。",
+      "rules": [
+        {
+          "id": "01_qu_to_kv",
+          "pattern": "qu",
+          "replacement": "kv",
+          "flags": ["IGNORECASE"],
+          "preserve_case": true,
+          "comment": "唇化软腭塞音簇 qu 对齐芬兰语 kv（大小写保真）"
+        },
+        {
+          "id": "02_c_to_k",
+          "pattern": "c",
+          "replacement": "k",
+          "flags": ["IGNORECASE"],
+          "preserve_case": true,
+          "comment": "昆雅语硬腭/软腭塞音 c 恒读 /k/，对齐芬兰语 k"
+        }
+      ]
+    }
+  }
+}

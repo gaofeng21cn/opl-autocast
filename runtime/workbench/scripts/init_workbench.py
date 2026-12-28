@@ -129,7 +129,9 @@ baseline:
 persona:
   tone: [clear, calm, trustworthy]
 voice:
+  # 入库第 1 代真人干声（opl_autocast_ctl.py voice ingest）后切换为 mode: reference 与 preferred_backend_definition: breeze_tts_2（voice_engine: "3.0.0"）
   mode: edge
+  voice_engine: "3.0.0"
   preferred_backend_definition: edge_tts
   reference_audio: null
   delivery_style: structured_explanation
@@ -168,7 +170,7 @@ audio_mix:
     scale_contract = _ensure_scale_contract_authority(target)
     (target / 'README.md').write_text('''# 医学动画工作台
 
-先运行 `bash scripts/setup_workbench.sh --check`。告诉 Med Auto Cast 主题、受众和时长即可开始；首步先建立作者/医生形象、品牌识别和声音基线，再进入纸剧场分镜与素材准备。默认本机 JS 手绘拼贴；有授权参考声线时使用本机 VoxCPM2，Edge TTS 只在没有专用声线或用户明确跳过时保底。
+先运行 `bash scripts/setup_workbench.sh --check`。告诉 Med Auto Cast 主题、受众和时长即可开始；首步先建立作者/医生形象、品牌识别和声音基线，再进入纸剧场分镜与素材准备。默认立体剪纸剧场；有授权第 1 代棚级参考干声时启用统一多引擎语音架构（voice_engine = 3.0.0：breeze_tts_2 普通话/英语 + voxcpm_2 双槽暖引子粤语 + polyglot_seedvc 30+ 外语与声明式人造语代理），Edge TTS 只在没有专用声线或用户明确跳过时保底。
 
 - content：医学事实、患者问题地图、系列和单集故事包。
 - profiles：作者/医生、品牌、声线和部署档案。

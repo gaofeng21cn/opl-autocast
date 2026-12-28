@@ -13,8 +13,8 @@
       "en-US": "Universal general-science & humanities animation agent with unconstrained episode duration, 2.5D papercut theatre, 3-layer zero-split subtitles, and multimodal review."
     },
     "description": {
-      "zh-CN": "突破短视频 60 秒时长上限，面向神话文明、世界历史、工程机械、自然科学与通识博物的端到端代码动画智能体。内置完整独立的 2.5D 立体剪纸剧场（papercut_theatre）TypeScript 舞台组件库、VoxCPM2 神经语音合成与三层专名不断词对齐、自动循环侧链闪避配乐混音、50 分制多模态审片及 MCP 审看小应用。",
-      "en-US": "Standalone end-to-end programmatic storytelling animation agent for mythology, history, engineering, and general science without fixed 60-second duration caps. Bundles a 2.5D layered cardstock papercut theatre TypeScript Canvas2D stage kit, VoxCPM2 narration, 3-layer proper-noun zero-split alignment, looped sidechain-ducked BGM mastering, 50-point multimodal QA, and an interactive media-review MCP App."
+      "zh-CN": "突破短视频 60 秒时长上限，面向神话文明、世界历史、工程机械、自然科学与通识博物的端到端代码动画智能体。内置完整独立的 2.5D 立体剪纸剧场（papercut_theatre）TypeScript 舞台组件库、统一多引擎声音克隆工作室（breeze_tts_2 普通话/英语 + voxcpm_2 双槽暖引子粤语 + polyglot_seedvc 30+ 外语与声明式辛达语/昆雅语代理）及三层专名不断词对齐、自动循环侧链闪避配乐混音、50 分制多模态审片与 MCP 审看小应用。",
+      "en-US": "Standalone end-to-end programmatic storytelling animation agent for mythology, history, engineering, and general science without fixed 60-second duration caps. Bundles a 2.5D layered cardstock papercut theatre TypeScript Canvas2D stage kit, unified multi-plugin Voice Studio narration (breeze_tts_2 zh/en, voxcpm_2 Dual-Slot warm Cantonese, and polyglot_seedvc 30+ foreign & declarative Sindarin/Quenya conlang proxies), 3-layer proper-noun zero-split alignment, looped sidechain-ducked BGM mastering, 50-point multimodal QA, and an interactive media-review MCP App."
     },
     "publisher": "one-person-lab",
     "license": "Apache-2.0",

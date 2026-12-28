@@ -1,6 +1,6 @@
 # Stage: Media Production & 2.5D Canvas2D Animation
 
-Synthesize 4D-continuity VoxCPM2 narration, align zero-split cues (subdividing any `>= 12.6s` visual shot strictly at cue midpoints), implement deterministic `window.__seek(t)` TypeScript scenes passing `first_draft_preflight.py` and `paper_project.py build` (`anti_ppt_gate`), mix looped BGM, and render 24fps H.264 MP4.
+Synthesize 4D/6D-continuity unified `voice_engine = 3.0.0` narration (`breeze_tts_2` for `zh`/`en`, `voxcpm_2` `nano_vllm` Dual-Slot Warm Separation for `yue`, and `polyglot_seedvc` for 30+ foreign languages & declarative `sjn`/`qya` conlang proxies; 0->1 host onboarding via [general-video-voice-studio](../professional_skills/general-video-voice-studio/SKILL.md) and [VOICE_CLONING_QUICKSTART.md](../../docs/VOICE_CLONING_QUICKSTART.md)), align zero-split cues (subdividing any `>= 12.6s` visual shot strictly at cue midpoints), implement deterministic `window.__seek(t)` TypeScript scenes passing `first_draft_preflight.py` and `paper_project.py build` (`anti_ppt_gate`), mix looped BGM, and render 24fps H.264 MP4.
 
 ## 多引擎 v3 制作与统一分层合成路径（`autocast_storyboard/v3`）
 

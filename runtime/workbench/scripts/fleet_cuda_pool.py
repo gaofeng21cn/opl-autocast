@@ -834,6 +834,7 @@ RUNTIME_SYNC_MODULES: tuple[str, ...] = (
     "narration_text_guard.py",
     "one_take_continuity.py",
     "voice_noise_guard.py",
+    "conlang_proxies.json",
 )
 
 
@@ -852,6 +853,8 @@ def _sync_worker_and_anchors(
         if mod_name == "tts_worker.py":
             continue
         cand = local_worker_py.with_name(mod_name)
+        if not cand.is_file():
+            cand = local_worker_py.parent.parent / "data" / mod_name
         if cand.is_file():
             expected[f"{REMOTE_TTS_ROOT}/{mod_name}"] = (cand, _sha256_file(cand))
     se_cand = local_worker_py.parent.parent / "worker_sub_engines.json"
