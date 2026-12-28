@@ -111,10 +111,11 @@ class AntiPptGateTests(unittest.TestCase):
                 ],
             }
             (p / "preproduction/storyboard.json").write_text(json.dumps(sb), encoding="utf-8")
+            (p / "src/host-rig.json").write_text('{"version": 1, "actorId": "host"}', encoding="utf-8")
             (p / "src/episodeshots.ts").write_text(
                 """
                 export const shots = [
-                  { id: "S01", depth: "theatre", camera: cameraPushIn(680, 300), render(c) { drawOpenChronicleCodex(c, { leftAsset: "a", rightAsset: "b" }); } },
+                  { id: "S01", depth: "theatre", camera: cameraPushIn(680, 300), render(c) { drawOpenChronicleCodex(c, { leftAsset: "a", rightAsset: "b" }); actStagePuppet(c, {}); } },
                   { id: "S02", depth: "theatre", camera: cameraPanFollow({x:360,y:300}, {x:920,y:300}), render(c) { drawUnfoldingExpeditionMap(c, { waypoints: [] }); } },
                   { id: "S03", depth: "theatre", camera: cameraTwoPointRack({x:420,y:300}, {x:880,y:300}), render(c) { drawArticulatedBalanceScale(c, { leftAsset: "a", rightAsset: "b" }); } },
                   { id: "S04", depth: "theatre", camera: cameraPushIn(700, 302), render(c) { drawPeelingStrataCutaway(c, { surfaceAsset: "a", deepAsset: "b" }); } },
@@ -168,10 +169,11 @@ class AntiPptGateTests(unittest.TestCase):
                 ],
             }
             (p / "preproduction/storyboard.json").write_text(json.dumps(sb), encoding="utf-8")
+            (p / "src/host-rig.json").write_text('{"version": 1, "actorId": "host"}', encoding="utf-8")
             (p / "src/episodeshots.ts").write_text(
                 """
                 export const shots = [
-                  { id: "S01", depth: "theatre", camera: cameraPushIn(640, 280), render(c) { const g = c.stage.g; g.arc(640, 260, 40 + c.t * 18, 0, 6.28); } },
+                  { id: "S01", depth: "theatre", camera: cameraPushIn(640, 280), render(c) { const g = c.stage.g; g.arc(640, 260, 40 + c.t * 18, 0, 6.28); actStagePuppet(c, {}); } },
                   { id: "S02", depth: "theatre", camera: cameraPanFollow({x:380,y:295},{x:900,y:295}), render(c) { drawBespokeChacoPetroglyphWall(c); } },
                   { id: "S03", depth: "theatre", camera: cameraTabletopDrift(660, 300), render(c) { const g = c.stage.g; g.bezierCurveTo(10, 20, 40, 60, 90, 100); } },
                   { id: "S04", depth: "theatre", camera: cameraPullBack(640, 302), render(c) { drawCustomArmillarySighting(c); } },
@@ -289,10 +291,11 @@ class AntiPptGateTests(unittest.TestCase):
                 ],
             }
             (p / "preproduction/storyboard.json").write_text(json.dumps(sb), encoding="utf-8")
+            (p / "src/host-rig.json").write_text('{"version": 1, "actorId": "host"}', encoding="utf-8")
             (p / "src/episodeshots.ts").write_text(
                 """
                 export const shots = [
-                  { id: "S01", depth: "theatre", camera: cameraPushIn(680, 300), render(c) { drawOpenChronicleCodex(c, { leftAsset: "a", rightAsset: "b" }); } },
+                  { id: "S01", depth: "theatre", camera: cameraPushIn(680, 300), render(c) { drawOpenChronicleCodex(c, { leftAsset: "a", rightAsset: "b" }); actStagePuppet(c, {}); } },
                   { id: "S02", depth: "theatre", camera: cameraPanFollow({x:360,y:300},{x:920,y:300}), render(c) { drawUnfoldingExpeditionMap(c, { waypoints: [] }); } },
                   { id: "S03", depth: "theatre", camera: cameraTwoPointRack({x:420,y:300},{x:880,y:300}), render(c) { drawArticulatedBalanceScale(c, { leftAsset: "a", rightAsset: "b" }); } },
                   { id: "S04", depth: "theatre", camera: cameraPullBack(660, 298), render(c) { drawMagnifyingLoupeInspection(c, { primaryAsset: "a" }); } },

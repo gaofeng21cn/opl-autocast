@@ -566,7 +566,12 @@ impl EngineRegistry {
                     "{workbench_dir}/scripts/skia_raw_stream.mjs".into(),
                     "{config}".into(),
                 ],
-                styles: vec!["papercut_theatre".into(), "papercut_theatre_en".into()],
+                styles: vec![
+                    "papercut_theatre".into(),
+                    "papercut_theatre_en".into(),
+                    "papercut_theatre_yue".into(),
+                    "papercut_theatre_sjn".into(),
+                ],
                 required_capabilities: vec!["node".into(), "skia_canvas".into()],
                 optional_capabilities: vec![],
                 qa_profile: None,

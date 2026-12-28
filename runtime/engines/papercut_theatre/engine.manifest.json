@@ -7,7 +7,7 @@
   "protocol": "raw_rgba_stream",
   "uses_skia_warm_pool": true,
   "command": ["{node}", "{workbench_dir}/scripts/skia_raw_stream.mjs", "{config}"],
-  "styles": ["papercut_theatre", "papercut_theatre_en", "paper_collage"],
+  "styles": ["papercut_theatre", "papercut_theatre_en", "papercut_theatre_yue", "papercut_theatre_sjn", "paper_collage"],
   "required_capabilities": ["node", "skia_canvas"],
   "optional_capabilities": [],
   "qa_profile": "qa_profile.json",

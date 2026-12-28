@@ -196,7 +196,7 @@ def project_style_selection(project, config):
     style = score.get("style", {})
     style = style if isinstance(style, dict) else {}
     return {
-        "style_id": style.get("styleId") or style.get("style_id") or config.get("style_id") or "paper_collage",
+        "style_id": style.get("styleId") or style.get("style_id") or config.get("style_id") or "papercut_theatre",
         "renderer_id": style.get("renderer") or config.get("renderer_id") or "canvas2d",
         "style_profile_ref": (
             style.get("styleProfileRef")

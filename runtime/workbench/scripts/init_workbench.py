@@ -141,12 +141,12 @@ brand:
   enabled: false
   avatar_source: null
 visual_format:
-  requirement: hand_drawn_explainer_animation
-  style: hand_drawn_collage
+  requirement: papercut_theatre_skeletal_puppet_animation
+  style: papercut_theatre_skeletal_puppet
   style_id: papercut_theatre
   renderer: canvas2d
   style_profile_ref: runtime/engines/papercut_theatre/engine.manifest.json
-  animation_mode: hand_drawn_patient_explainer_animation
+  animation_mode: papercut_theatre_skeletal_puppet_animation
   precise_medical_visuals: reviewed_insert_only
   default_shot_seconds: [5, 10]
   simple_single_action_max_seconds: 14
