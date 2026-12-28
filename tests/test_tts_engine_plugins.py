@@ -126,6 +126,30 @@ class TestTtsEnginePlugins(unittest.TestCase):
         self.assertTrue(rn.prompt_matches_language("阿公阿婆饮茶汤水", "yue", "yue"))
         self.assertTrue(rn.prompt_matches_language("拿到检查报告时", "zh", "zh"))
 
+    def test_polyglot_unlocked_and_vng_do_no_harm_guard(self) -> None:
+        import numpy as np  # type: ignore
+        import soundfile as sf  # type: ignore
+        import tts_engine_plugins as tep  # type: ignore
+        import voice_noise_guard as vng  # type: ignore
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td)
+            plugs = tep.probe_plugins_readiness(rt, polyglot_ready=True)
+            self.assertFalse(plugs["polyglot_seedvc"]["audition_only"])
+            self.assertTrue(plugs["chatterbox"]["experimental"])
+
+            # Synthesize a tight-padded continuous voiced clip where pause_p12 looks falsely high
+            sr = 48000
+            t = np.arange(sr * 2, dtype=np.float32) / sr
+            sig = (0.18 * np.sin(2 * np.pi * 180 * t) + 0.06 * np.sin(2 * np.pi * 360 * t)) * (
+                0.75 + 0.25 * np.sin(2 * np.pi * 2.5 * t)
+            )
+            wp = rt / "tight_clean.wav"
+            sf.write(str(wp), sig.astype(np.float32), sr, subtype="PCM_16")
+            eff, was_san, meta = vng.sanitize_anchor_wav_file(wp, cache_dir=rt / "cache")
+            self.assertFalse(was_san, f"Expected Do-No-Harm guard to skip regression: {meta}")
+            self.assertEqual(eff, str(wp))
+
 
 if __name__ == "__main__":
     unittest.main()
