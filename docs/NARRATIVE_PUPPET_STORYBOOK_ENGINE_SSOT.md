@@ -107,19 +107,53 @@
 
 ### Layer 7（Phase C）：3 层 2.5D 立体书景深视差舞台
 
-1. **`drawParallaxDioramaStage`**：双层压纹立体盒内驱动 `bg`（`0.35×`）→ 体积光/雾带 → `mid` RGBA（`0.78×` + 软投影）→ 可选群演偶 → `fg` RGBA（`1.28×` + 深投影）→ 顶层矢量标注与印章；缺层逐级平滑降级。
-2. **三级分解策略（`decompose-parallax`）**：
-   - `native_layer_pair`（最高画质）：Nano Banana / `gpt-image-2.6` 图像编辑生成净底背板 + macOS Vision 锐利前景抠图，前景大幅横移零残影；
-   - `qwen_layered`（预留）：直接归一化 `Qwen-Image-Layered` 预拆 `_layer_0/1/2.png`；
-   - `vision_inpaint`（离线自动回落）：macOS Vision 掩码 + 10px 膨胀多尺度高斯归一化卷积修补背板（非 macOS CI 自动回落 `numpy/scipy` 软分层）。
+1. **`drawParallaxDioramaStage`**：双层压纹立体盒内驱动 `bg`（`0.28×`）→ 空气透视雾带 + 斜射体积光束（God-rays）→ `mid` RGBA（`0.78×` + 软投影）→ 可选群演偶 → `fg` RGBA（`1.34×` + 深投影）→ 近景剪纸舞台暗角框（Proscenium Parallax Frame，`1.52×`）→ 顶层矢量标注与印章；缺层逐级平滑降级。
+2. **四级分层策略（`decompose-parallax`，云端优先定案）**：
+   - **`native_layer_triple`（P0 云端旗舰首选，100% 走 Google AI Ultra 订阅）**：Nano Banana 连续两次图像编辑（`full` → Edit 1 去前景得 `mid_bg` → Edit 2 去中景得 `bg_far`）+ NumPy FFT 亚像素相位互相关刚体对齐 + 滞后差分提取真前景 `_fg` 与真语义中景 `_mid` + 远景 `_bg` 烘焙 `1.3px` 光学散焦（DoF）。分辨率 `1344×756`、零 4090 显存争抢、零 ComfyUI 运维；
+   - **`native_layer_pair_depth`（P1 存量双图包无损升级）**：针对已有 `full + bg_clean` 但无 `bg_far` 的资产包，废止旧版 `y=42%~56%` 水平直线假中景，改用基于局部高频纹理/Sobel 边缘、色彩饱和度/暗部反差与软高度先验的四维结构轮廓分割提取中景建筑/器物/树冠 `_mid`，配合空洞归一化卷积修补与远景 `1.3px` DoF，零重绘原地升级；
+   - **`qwen_layered`（P2 可选插拔位）**：保留预拆 `_layer_0/1/2.png` 自动摄入能力，仅用于极少数需要 4–8 层半透明贴纸拆解的特例，不强制本地 4090 部署；
+   - **`vision_inpaint`（离线自动回落）**：macOS Vision 掩码 + 10px 膨胀多尺度高斯归一化卷积修补背板。
+
+### Layer 8（v2.0）：导演级真运镜与安全夹紧窗口
+
+1. **`contracts/narrative_director.v1.schema.json` + `narrative_director.py`**：
+   - 新增可选 `visual_plates[].bg_far_prompt_en`（云端 `native_layer_triple` 第二次剥离提示词）；
+   - 新增可选 `shots[].camera`（`preset`: `push_in | pull_back | pan_follow | rack_focus | comic_sweep | punch_in | impact_shake | tabletop_drift`，含 `zoom / zoom_to / focus_x_ratio / focus_y_ratio / drift_x`）与 `shots[].transition_in`（`kind`: `none | page_turn | curtain_wipe | origami_cut`，`duration`、`direction`）。缺失时自动回落角色默认，100% 向前兼容。
+2. **`autocast_v2_rebuilder.py` 真运镜基线**：
+   - `comic_strip`：`cameraComicPanelSweep([{x:350,y:302},{x:640,y:302},{x:930,y:302}], {zoom:1.26, startAt:0.2, dwellRatio:0.56})` + `drawComicPanelStrip(..., focusSweep: true)`（当前格高亮微浮，非聚焦格柔和暖褐压暗 26%）；
+   - `map_route`：按首尾节点真实舞台坐标联动 `cameraPanFollow(..., {zoom:1.18})` 航线跟拍；
+   - `illustrated_stage`：`>=2` 处批注自动 `cameraTwoPointRack(pt0, pt1, {zoomA:1.18, zoomB:1.22})` 摇镜聚焦，单批注定向 `cameraPushIn(pt0, 1.20)`，无批注 `1.11×`；
+   - `parallax_diorama`：`cameraPushIn({x:640,y:304}, 1.10)` 与盒内 4 速视差联动。
+
+### Layer 9（v2.0）：确定性纸艺跨镜转场
+
+1. **`types.ts` + `player.ts`**：`Shot` 新增可选 `transitionIn?: ShotTransitionSpec`；导出纯函数 `resolveTransitionProgress(localT, shotDuration, spec)` 保障 100% 随机 seek 确定性。
+2. **三类零依赖纸艺转场**（严格裁剪舞台上区 `y=0..562`，底栏字幕 `y=556..720` 零闪烁；前镜绘制期间 `stage.tracking = false`，零布局框污染）：
+   - `page_turn`（绘本翻页）：切入 `comic_strip / illustrated_stage / map_route / parallax_diorama / artifact_ledger` 自动触发（微弧纸背卷边高光 + 投影）；
+   - `curtain_wipe`（丝绒幕布合拢再拉开）：跨幕换场与 `chapter_interlude` 自动触发；
+   - `origami_cut`（斜向手撕折纸切缝）：`puppet_skit` 与 `host_closeup / split_contrast` 互切触发。
+   - 拆分子镜（`subshot_index >= 1`）绝不插入转场，保持连续运镜与视差推进。
+
+### Layer 10（v2.0）：群演纸偶微生命力与动态密度门禁
+
+1. **`storyPuppets.ts` 生命力升级**：
+   - 12fps 双腿独立髋关节交替步态（男偶独立双裤腿枢轴旋转，女偶裙下双鞋交替迈步）；
+   - 3.6–4.8s 错峰确定性自然眨眼（`shocked / panicked` 情绪抑制眨眼）；
+   - 字幕静音感知嘴型（`c.score.cues` 无活动台词且无气泡时自然闭拢，杜绝气口空张嘴）。
+2. **`anti_ppt_gate.py` 镜内动态密度收紧**：
+   - 叙事模式下未拆子镜且非多拍子动态舞台（`drawStoryPuppetTheatreStage / drawComicPanelStrip / drawParallaxDioramaStage / drawStoryMapRoute`）的静态单镜阈值从 `> 16.0s` 收紧至 `> 12.0s`；
+   - 输出 `metrics.narrative_pacing`（`transition_count`、`dynamic_camera_ratio`）供 50-pt QA 与验收对账。
 
 ---
 
-## 4. 验收与后续试点流程
+## 4. 验收矩阵与落地闭环
 
-- **工程层验收（本阶段）**：
-  - `node --experimental-strip-types --test tests/*.test.ts`（含 `narrativePuppetTheatre.test.ts`）全绿。
-  - `tests/test_narrative_puppet_storybook_engine.py` 端到端覆盖 `solo_storyteller` / `solo_standup` 重建、严格隔离、拟音零未解析、门禁正反用例及 `esbuild` 打包验证。
-  - `bash scripts/verify.sh fast` 全绿。
-- **样板成片验收（下一阶段，用户确认后触发）**：
-  - 重建并实渲染 1 集评书样板（如 `s101-01`）与 1 集脱口秀样板（如 `s102-01`），对比审视节奏、群演表演、表情贴片位置与醒木/抖包袱拟音效果，确认满意后再批量推开四赛道。
+| 能力项 | 对应单测 | 实片验收指标 |
+| :--- | :--- | :--- |
+| 纸艺跨镜转场（`page_turn`/`curtain_wipe`/`origami_cut`） | `narrativePuppetTheatre.test.ts` + `test_narrative_puppet_storybook_engine.py` | 样片转场中间帧可见卷边/幕布/纸缝，底栏字幕零闪烁 |
+| 真运镜 + 导演 DSL `camera` + `focusSweep` | `narrativePuppetTheatre.test.ts` + `test_narrative_puppet_storybook_engine.py` | `comic_strip` 推至 `1.26×` 逐格聚焦、`map_route` 航线跟拍 |
+| 云端 `native_layer_triple` + 亚像素对齐 | `test_narrative_puppet_storybook_engine.py` | `01_semmelweis` 实跑 `native_layer_triple`、零鬼影、OCR 零漏字 |
+| 存量 `native_layer_pair_depth` 无损升级 | `test_narrative_puppet_storybook_engine.py` | 82 套 Stage 1 包 `mid` 占比随真实结构分布（不再恒为 `0.562`） |
+| 立体书光学景深（God-rays + DoF + Proscenium） | `narrativePuppetTheatre.test.ts` | 抽帧核查层次纵深与零黑边 |
+| 群演交替步态、眨眼与静音闭嘴 | `narrativePuppetTheatre.test.ts` | 走路帧双腿反向摆动、无字幕帧闭嘴 |
+| 动态密度门禁（`> 12s` + `narrative_pacing`） | `test_narrative_puppet_storybook_engine.py` | 样片 `anti_ppt_gate` 0 违规、`total_score_50 >= 45.0` |

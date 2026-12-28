@@ -731,3 +731,86 @@ test("drawEvidenceDossierCard matches fontStack during measure & wrap so wide La
     assert.ok(row.width <= availW + 0.5, `overflow: "${row.text}" width=${row.width.toFixed(1)} > availW=${availW} (${row.font})`);
   }
 });
+
+test("v2.0 resolveTransitionProgress, comic focusSweep, 4-layer diorama optics, and puppet lifelines", async (t) => {
+  const player = await bundleKitEntry("src/kit/player.ts");
+  if (!player) {
+    t.skip("缺少 esbuild，跳过 player 转场单测");
+    return;
+  }
+  assert.equal(player.resolveTransitionProgress(0.1, 6.0, undefined).active, false);
+  assert.equal(player.resolveTransitionProgress(0.1, 6.0, { kind: "none" }).active, false);
+  const trMid = player.resolveTransitionProgress(0.18, 6.0, { kind: "page_turn", duration: 0.36, direction: "left" });
+  assert.equal(trMid.active, true);
+  assert.equal(trMid.kind, "page_turn");
+  assert.equal(trMid.dir, 1);
+  assert.ok(Math.abs(trMid.u - 0.5) < 0.01, `expected smooth midpoint u~0.5, got ${trMid.u}`);
+  // Random seek determinism
+  assert.deepEqual(
+    player.resolveTransitionProgress(0.12, 6.0, { kind: "curtain_wipe", duration: 0.38 }),
+    player.resolveTransitionProgress(0.12, 6.0, { kind: "curtain_wipe", duration: 0.38 }),
+  );
+  assert.equal(player.resolveTransitionProgress(0.55, 6.0, { kind: "origami_cut", duration: 0.30 }).active, false);
+
+  const sp = await bundleKitEntry("src/kit/storyPuppets.ts");
+  const walkSpec = { id: "walker_1", archetype: "traveler_explorer", x: 640, y: 460, walkFromX: 400, facing: "right", mood: "neutral", action: "talk" };
+  const pWalk = sp.solveStoryPuppetPose(0.35, walkSpec, 6.0);
+  assert.equal(pWalk.isWalking, true);
+  assert.ok(Math.abs(pWalk.legNearRot) > 0.02, "walking puppet must swing near leg");
+  assert.ok(Math.abs(pWalk.legNearRot + pWalk.legFarRot) < 1e-6, "legs must counter-swing");
+
+  const pIdle = sp.solveStoryPuppetPose(2.5, { ...walkSpec, walkFromX: undefined, action: "idle" }, 6.0);
+  assert.equal(pIdle.legNearRot, 0);
+  assert.equal(pIdle.legFarRot, 0);
+
+  // Cue-silence mouth suppression
+  const pMuted = sp.solveStoryPuppetPose(1.0, { ...walkSpec, walkFromX: undefined }, 6.0, false);
+  assert.equal(pMuted.mouthOpen01, 0, "silent cue gap must close puppet mouth");
+
+  // Natural deterministic blink hits within 5.5s window while shocked suppresses blink
+  let sawBlink = false;
+  for (let tt = 0; tt < 5.5; tt += 1 / 12) {
+    if (sp.solveStoryPuppetPose(tt, { ...walkSpec, action: "idle", mood: "neutral" }, 6.0).blinkClosed01 === 1) {
+      sawBlink = true;
+      break;
+    }
+  }
+  assert.equal(sawBlink, true, "neutral puppet must blink at least once in 5.5s");
+  let sawShockBlink = false;
+  for (let tt = 0; tt < 5.5; tt += 1 / 12) {
+    if (sp.solveStoryPuppetPose(tt, { ...walkSpec, action: "idle", mood: "shocked" }, 6.0).blinkClosed01 === 1) {
+      sawShockBlink = true;
+    }
+  }
+  assert.equal(sawShockBlink, false, "shocked puppet must suppress blinking");
+
+  // 4-layer diorama + focusSweep comic strip execute cleanly without errors
+  const td = await bundleKitEntry("src/kit/theatreDirector.ts");
+  const mock = makeMockCtx();
+  const c: any = {
+    stage: mock.stage,
+    t: 2.2,
+    globalTime: 2.2,
+    beat: { id: "S04", title: "Diorama", start: 0, end: 8, events: {} },
+    score: { fps: 24, duration: 8, shots: [], cues: [], sounds: [] },
+    performanceStates: [],
+    actingProfiles: {},
+    clean: false,
+  };
+  td.drawComicPanelStrip(c, {
+    focusSweep: true,
+    panels: [
+      { id: "p1", title: "一格", backdropTheme: "harbor_bazaar", revealAt: 0 },
+      { id: "p2", title: "二格", backdropTheme: "harbor_bazaar", revealAt: 0.4 },
+      { id: "p3", title: "三格", backdropTheme: "harbor_bazaar", revealAt: 0.8 },
+    ],
+  });
+  td.drawParallaxDioramaStage(c, {
+    bgAssetId: "missing_bg",
+    fallbackTheme: "vienna_snow_street",
+    godRays: true,
+    prosceniumFrame: true,
+    atmosphere: "snow",
+  });
+  assert.equal(mock.stage.tracking, true);
+});

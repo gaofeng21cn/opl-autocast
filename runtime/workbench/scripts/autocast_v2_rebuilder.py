@@ -1831,6 +1831,70 @@ def _pick_complete_scroll_subtitle(shot_txt: str, fallback: str, *, exclude_text
     return ""
 
 
+def _resolve_director_camera_expr(d_shot: dict[str, Any] | None, default_expr: str, default_mode: str) -> tuple[str, str]:
+    """Honor optional `camera` directive in `opl.narrative_director.v1` with safe viewport bounds."""
+    cam_cfg = (d_shot or {}).get("camera")
+    if not isinstance(cam_cfg, dict):
+        return default_mode, default_expr
+    preset = str(cam_cfg.get("preset") or "").strip()
+    if not preset:
+        return default_mode, default_expr
+    fx = 160 + float(cam_cfg.get("focus_x_ratio", 0.5)) * 960
+    fy = 110 + float(cam_cfg.get("focus_y_ratio", 0.5)) * 388
+    zoom = float(cam_cfg.get("zoom", 1.18))
+    zoom_to = float(cam_cfg.get("zoom_to", zoom))
+    if preset == "push_in":
+        return "push_in", f"cameraPushIn({{ x: {fx:.0f}, y: {fy:.0f} }}, {zoom_to:.2f}, {{ startAt: 0.14 }})"
+    if preset == "pull_back":
+        return "pull_back", f"cameraPullBack({{ x: {fx:.0f}, y: {fy:.0f} }}, {max(1.12, zoom):.2f}, {{ startAt: 0.14 }})"
+    if preset == "pan_follow":
+        return "pan_follow", f"cameraPanFollow({{ x: {max(260, fx - 120):.0f}, y: {fy:.0f} }}, {{ x: {min(1020, fx + 120):.0f}, y: {fy:.0f} }}, {{ zoom: {zoom:.2f}, startAt: 0.18 }})"
+    if preset == "rack_focus":
+        return "two_point_rack", f"cameraTwoPointRack({{ x: {max(300, fx - 130):.0f}, y: {fy:.0f} }}, {{ x: {min(980, fx + 130):.0f}, y: {fy:.0f} }}, {{ zoom: {zoom:.2f}, switchRatio: 0.46 }})"
+    if preset == "comic_sweep":
+        return "comic_panel_sweep", f"cameraComicPanelSweep([{{ x: 350, y: 302 }}, {{ x: 640, y: 302 }}, {{ x: 930, y: 302 }}], {{ zoom: {max(1.18, zoom):.2f}, startAt: 0.2, dwellRatio: 0.56 }})"
+    if preset == "punch_in":
+        pat = float(cam_cfg.get("punch_at", 1.1))
+        return "punch_in", f"cameraPunchIn({{ x: {fx:.0f}, y: {fy:.0f} }}, {{ punchAt: {pat:.2f}, fromZoom: 1.02, toZoom: {max(1.16, zoom_to):.2f}, shakePx: 3 }})"
+    if preset == "impact_shake":
+        pat = float(cam_cfg.get("punch_at", 0.30))
+        return "impact_shake", f"cameraImpactShake({{ x: {fx:.0f}, y: {fy:.0f} }}, {{ impactAt: {pat:.2f}, zoom: {zoom:.2f}, amplitudePx: 8, duration: 0.26 }})"
+    if preset == "tabletop_drift":
+        dx = float(cam_cfg.get("drift_x", 36))
+        return "tabletop_drift", f"cameraTabletopDrift({fx:.0f}, {fy:.0f}, {zoom:.2f}, {dx:.0f})"
+    return default_mode, default_expr
+
+
+def _resolve_narrative_transition_in(
+    idx: int,
+    role: str,
+    act_id: str,
+    prev_act_id: str | None,
+    prev_role: str | None,
+    sub_idx: int,
+    d_shot: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Resolve deterministic paper-craft stage transition (`none` on opener and subdivided sub-shots)."""
+    if idx == 0 or sub_idx >= 1:
+        return None
+    tr_cfg = (d_shot or {}).get("transition_in")
+    if isinstance(tr_cfg, dict) and tr_cfg.get("kind"):
+        kind = str(tr_cfg["kind"])
+        if kind == "none":
+            return None
+        out: dict[str, Any] = {"kind": kind, "duration": round(float(tr_cfg.get("duration", 0.34)), 2)}
+        if tr_cfg.get("direction") in ("left", "right"):
+            out["direction"] = str(tr_cfg["direction"])
+        return out
+    if role == "chapter_interlude" or (prev_act_id and act_id != prev_act_id):
+        return {"kind": "curtain_wipe", "duration": 0.38}
+    if role in ("comic_strip", "illustrated_stage", "map_route", "parallax_diorama", "artifact_ledger"):
+        return {"kind": "page_turn", "duration": 0.34, "direction": "left"}
+    if prev_role and {role, prev_role} <= {"puppet_scene", "storyteller_commentary", "standup_commentary", "split_contrast"} and role != prev_role:
+        return {"kind": "origami_cut", "duration": 0.26, "direction": "left" if idx % 2 == 0 else "right"}
+    return None
+
+
 def _build_narrative_episode_shots(
     *,
     shots: list[dict[str, Any]],
@@ -1864,6 +1928,8 @@ def _build_narrative_episode_shots(
     ts_shot_entries: list[str] = []
     sounds: list[dict[str, Any]] = []
     score_changed = False
+    prev_act_id: str | None = None
+    prev_role: str | None = None
     n = len(shots)
 
     for idx, sh in enumerate(shots):
@@ -2015,7 +2081,7 @@ def _build_narrative_episode_shots(
                 has_fg = fg_aid and fg_aid in staged_set
                 blocking = "offstage"
                 cam_mode = "push_in"
-                cam_expr = 'cameraPushIn({ x: 640, y: 304 }, 1.04, { startAt: 0.12 })'
+                cam_expr = 'cameraPushIn({ x: 640, y: 304 }, 1.10, { startAt: 0.12 })'
                 if has_bg:
                     role = "parallax_diorama"
                     mech = "drawParallaxDioramaStage"
@@ -2053,7 +2119,19 @@ def _build_narrative_episode_shots(
                 aid = str(d_shot.get("plate_asset_id") or d_shot.get("plate_id") or "").strip()
                 blocking = "offstage"
                 cam_mode = "push_in"
-                cam_expr = 'cameraPushIn({ x: 640, y: 304 }, 1.05, { startAt: 0.14 })'
+                if len(d_callouts) >= 2:
+                    c0x = 156 + float(d_callouts[0]["xRatio"]) * 968
+                    c0y = 110 + float(d_callouts[0]["yRatio"]) * 388
+                    c1x = 156 + float(d_callouts[1]["xRatio"]) * 968
+                    c1y = 110 + float(d_callouts[1]["yRatio"]) * 388
+                    cam_mode = "two_point_rack"
+                    cam_expr = f'cameraTwoPointRack({{ x: {c0x:.0f}, y: {c0y:.0f} }}, {{ x: {c1x:.0f}, y: {c1y:.0f} }}, {{ zoomA: 1.18, zoomB: 1.22, switchRatio: 0.46 }})'
+                elif len(d_callouts) == 1:
+                    c0x = 156 + float(d_callouts[0]["xRatio"]) * 968
+                    c0y = 110 + float(d_callouts[0]["yRatio"]) * 388
+                    cam_expr = f'cameraPushIn({{ x: {c0x:.0f}, y: {c0y:.0f} }}, 1.20, {{ startAt: 0.16 }})'
+                else:
+                    cam_expr = 'cameraPushIn({ x: 640, y: 304 }, 1.11, { startAt: 0.14 })'
                 if aid and aid in staged_set:
                     role = "illustrated_stage"
                     mech = "drawIllustratedStoryStage"
@@ -2089,14 +2167,21 @@ def _build_narrative_episode_shots(
                 role = "map_route"
                 blocking = "offstage"
                 mech = "drawStoryMapRoute"
-                cam_mode = "tabletop_drift"
-                cam_expr = 'cameraTabletopDrift(640, 304, 1.04, 16)'
-                silent_read = "复古羊皮纸路线图渐进描绘迁徙/贸易航线，途经节点弹出火漆图钉与年份牌。"
                 nodes = d_shot.get("nodes") or [
                     {"id": "n1", "label": "起点", "xRatio": 0.22, "yRatio": 0.56},
                     {"id": "n2", "label": "中转", "xRatio": 0.52, "yRatio": 0.36},
                     {"id": "n3", "label": "抵达", "xRatio": 0.80, "yRatio": 0.48},
                 ]
+                if len(nodes) >= 2:
+                    n0x = 160 + float(nodes[0].get("xRatio", 0.22)) * 960
+                    n0y = 113 + float(nodes[0].get("yRatio", 0.52)) * 382
+                    n1x = 160 + float(nodes[-1].get("xRatio", 0.80)) * 960
+                    n1y = 113 + float(nodes[-1].get("yRatio", 0.48)) * 382
+                    cam_mode = "pan_follow"
+                    cam_expr = f'cameraPanFollow({{ x: {n0x:.0f}, y: {n0y:.0f} }}, {{ x: {n1x:.0f}, y: {n1y:.0f} }}, {{ zoom: 1.18, startAt: 0.2, holdTail: 0.9 }})'
+                else:
+                    cam_mode = "tabletop_drift"
+                    cam_expr = 'cameraTabletopDrift(640, 304, 1.08, 28)'
                 map_opts: dict[str, Any] = {
                     "title": str(d_shot.get("map_title") or heading),
                     "nodes": nodes,
@@ -2177,8 +2262,8 @@ def _build_narrative_episode_shots(
                     if "revealAt" not in pc:
                         pc["revealAt"] = round(min(pi * 0.68, span * 0.35), 2)
                     clean_panels.append(pc)
-                cam_expr = 'cameraComicPanelSweep([{ x: 584, y: 302 }, { x: 640, y: 302 }, { x: 696, y: 302 }], { zoom: 1.04, startAt: 0.2 })'
-                body_ts = f"drawComicPanelStrip(c, {{ cx: 640, cy: 302, w: 980, h: 326, panels: {json.dumps(clean_panels, ensure_ascii=False)}, dark: true }});"
+                cam_expr = 'cameraComicPanelSweep([{ x: 350, y: 302 }, { x: 640, y: 302 }, { x: 930, y: 302 }], { zoom: 1.26, startAt: 0.2, dwellRatio: 0.56 })'
+                body_ts = f"drawComicPanelStrip(c, {{ cx: 640, cy: 302, w: 980, h: 326, panels: {json.dumps(clean_panels, ensure_ascii=False)}, dark: true, focusSweep: true }});"
                 _append_director_foley([("panel_sweep", "whoosh_flip", 0.35, 0.92)])
             elif d_role == "host_closeup":
                 role = "storyteller_commentary" if is_storyteller else "standup_commentary"
@@ -2491,10 +2576,10 @@ def _build_narrative_episode_shots(
                 ],
                 ensure_ascii=False,
             )
-            cam_expr = 'cameraComicPanelSweep([{ x: 584, y: 302 }, { x: 640, y: 302 }, { x: 696, y: 302 }], { zoom: 1.04, startAt: 0.2 })'
-            silent_read = "三格剪纸连环画不透明预显并用暗幕区分未亮格，镜头温和横移保证三格四边完整。"
+            cam_expr = 'cameraComicPanelSweep([{ x: 350, y: 302 }, { x: 640, y: 302 }, { x: 930, y: 302 }], { zoom: 1.26, startAt: 0.2, dwellRatio: 0.56 })'
+            silent_read = "三格剪纸连环画依次点亮并伴随镜头逐格推近聚焦与非聚焦格压暗，呈现翻阅连环画节奏。"
             body_ts = (
-                f"drawComicPanelStrip(c, {{ cx: 640, cy: 302, w: 940, h: 316, panels: {panels_js}, dark: true }});"
+                f"drawComicPanelStrip(c, {{ cx: 640, cy: 302, w: 940, h: 316, panels: {panels_js}, dark: true, focusSweep: true }});"
             )
         else:
             role = "puppet_scene"
@@ -2556,7 +2641,21 @@ def _build_narrative_episode_shots(
         stage_heading = _strip_unbalanced_delimiters(stage_heading)
         metric_val = _strip_unbalanced_delimiters(metric_val)
 
-        storyboard_shots.append({
+        cur_sub_idx = int((d_shot or {}).get("subshot_index") or 0)
+        cam_mode, cam_expr = _resolve_director_camera_expr(d_shot, cam_expr, cam_mode)
+        transition_in = _resolve_narrative_transition_in(
+            idx,
+            role,
+            str(act["act_id"]),
+            prev_act_id,
+            prev_role,
+            cur_sub_idx,
+            d_shot,
+        )
+        prev_act_id = str(act["act_id"])
+        prev_role = role
+
+        sb_entry: dict[str, Any] = {
             "shot_id": sid,
             "act_id": act["act_id"],
             "narrative_role": role,
@@ -2570,12 +2669,16 @@ def _build_narrative_episode_shots(
             "props": [prop_ref] if prop_ref else [],
             "object_tags": [metric_val] if metric_val else [],
             "silent_read": silent_read,
-        })
+        }
+        if transition_in is not None:
+            sb_entry["transition_in"] = transition_in
+        storyboard_shots.append(sb_entry)
 
+        tr_ts = f"\n    transitionIn: {json.dumps(transition_in, ensure_ascii=False)}," if transition_in is not None else ""
         ts_shot_entries.append(
             f"""  {{
     id: {_ts_str(sid)},
-    depth: "theatre",
+    depth: "theatre",{tr_ts}
     camera: {cam_expr},
     render(c) {{
       {backdrop_ts}

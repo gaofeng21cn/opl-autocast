@@ -1106,7 +1106,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
                 res = narrative_plate_studio.decompose_parallax_plate(
                     orig_p, out_dir, "scene", bg_clean_path=bg_p, method="native_layer_pair"
                 )
-            self.assertEqual(res["method"], "native_layer_pair")
+            self.assertEqual(res["method"], "native_layer_pair_depth")
             fg = np.asarray(Image.open(res["fg"]).convert("RGBA"))
             self.assertGreater(int(fg[210, 170, 3]), 180, "main subject must remain opaque in _fg")
             self.assertGreater(int(fg[235, 460, 3]), 180, "secondary prop/companion must remain opaque in _fg")
@@ -1206,6 +1206,141 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
         self.assertEqual([s["subshot_index"] for s in shots], list(range(len(shots))))
         self.assertTrue(all(s["subshot_total"] == len(shots) for s in shots))
         self.assertTrue(all(s["parent_shot_id"] == "S03b" for s in shots))
+
+    def test_v2_triple_parallax_depth_split_camera_transitions_and_pacing_gate(self) -> None:
+        import numpy as np
+        from PIL import Image
+        import narrative_director as nd
+        import narrative_plate_studio as nps
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            h, w = 240, 420
+            rng = np.random.default_rng(7)
+            # Synthetic scene: smooth blue sky top (far), textured terracotta building band bottom (mid), bright red subject (fg)
+            bg_far = np.zeros((h, w, 3), dtype=np.uint8)
+            bg_far[:, :, 0] = 170
+            bg_far[:, :, 1] = 198
+            bg_far[:, :, 2] = 224
+            mid_bg = bg_far.copy()
+            # Textured architectural blocks in lower-left and center-right (non-flat contour!)
+            tex = rng.integers(0, 60, size=(120, 180, 3), dtype=np.uint8)
+            mid_bg[100:220, 20:200] = np.clip(np.array([120, 74, 52]) + tex, 0, 255)
+            mid_bg[60:220, 250:390] = np.clip(np.array([96, 82, 60]) + rng.integers(0, 65, size=(160, 140, 3)), 0, 255)
+            full = mid_bg.copy()
+            full[120:215, 165:255] = np.array([220, 42, 36], dtype=np.uint8)
+
+            # Simulate 3px cloud edit drift on mid_bg and test sub-pixel FFT alignment
+            mid_bg_shifted = np.roll(mid_bg, shift=(3, -2), axis=(0, 1))
+            aligned, shift_vec = nps._align_image_to_reference(mid_bg_shifted, full, max_shift=12)
+            self.assertAlmostEqual(shift_vec[0], -3.0, delta=1.0)
+            self.assertAlmostEqual(shift_vec[1], 2.0, delta=1.0)
+
+            p_full = root / "scene.png"
+            p_mid = root / "scene_bg_clean.png"
+            p_far = root / "scene_bg_far.png"
+            Image.fromarray(full).save(p_full)
+            Image.fromarray(mid_bg_shifted).save(p_mid)
+            Image.fromarray(bg_far).save(p_far)
+
+            out_triple = root / "out_triple"
+            with patch.object(nps, "_extract_vision_masks", return_value=(None, [])):
+                res3 = nps.decompose_parallax_plate(
+                    p_full, out_triple, "s01_diorama", bg_clean_path=p_mid, bg_far_path=p_far,
+                )
+            self.assertEqual(res3["method"], "native_layer_triple")
+            self.assertGreater(res3["fg_opaque_ratio"], 0.04)
+            self.assertGreater(res3["mid_opaque_ratio"], 0.15)
+            self.assertTrue(all(Path(res3[k]).is_file() for k in ("bg", "mid", "fg")))
+
+            out_pair = root / "out_pair"
+            with patch.object(nps, "_extract_vision_masks", return_value=(None, [])):
+                res2 = nps.decompose_parallax_plate(
+                    p_full, out_pair, "s01_pair", bg_clean_path=p_mid,
+                )
+            self.assertEqual(res2["method"], "native_layer_pair_depth")
+            mid_im = np.asarray(Image.open(res2["mid"]).convert("RGBA"))
+            # True structural depth mask keeps textured building silhouette active while smooth upper sky stays mostly transparent
+            sky_alpha = float((mid_im[5:45, 20:220, 3] / 255.0).mean())
+            bldg_alpha = float((mid_im[120:200, 40:180, 3] / 255.0).mean())
+            self.assertGreater(bldg_alpha, sky_alpha + 0.35, f"expected building alpha ({bldg_alpha}) > sky alpha ({sky_alpha})")
+
+            # Director camera/transition parsing + bg_far_prompt_en generation
+            ep_dir = root / "ep_v2"
+            (ep_dir / "preproduction").mkdir(parents=True)
+            (ep_dir / "preproduction/narrative_director.json").write_text(
+                json.dumps({
+                    "schema": "opl.narrative_director.v1",
+                    "visual_plates": [
+                        {"plate_id": "p_dio", "kind": "parallax_diorama", "prompt_en": "Vienna ward"},
+                    ],
+                    "shots": [
+                        {
+                            "shot_id": "S01",
+                            "role": "opener",
+                            "camera": {"preset": "push_in", "zoom_to": 1.18, "focus_x_ratio": 0.4},
+                            "transition_in": {"kind": "curtain_wipe", "duration": 0.38},
+                        }
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            doc = nd.load_and_validate_director_plan(ep_dir, [{"id": "S01"}], is_medical=True)
+            self.assertIsNotNone(doc)
+            self.assertEqual(doc["warnings"], [])
+            self.assertEqual(doc["shots_by_id"]["S01"]["camera"]["preset"], "push_in")
+            self.assertEqual(doc["shots_by_id"]["S01"]["transition_in"]["kind"], "curtain_wipe")
+            specs = nd.suggest_story_plates_from_director(doc)
+            self.assertIn("bg_far_prompt_en", specs[0])
+            self.assertTrue(specs[0]["bg_far_raw_path"].endswith("p_dio_bg_far.png"))
+
+            # Verify rebuilder camera liberation + transitionIn wiring + subshot suppression
+            mode_c, expr_c = autocast_v2_rebuilder._resolve_director_camera_expr(
+                {"camera": {"preset": "comic_sweep", "zoom": 1.28}}, "default", "push_in",
+            )
+            self.assertEqual(mode_c, "comic_panel_sweep")
+            self.assertIn("1.28", expr_c)
+            self.assertIsNone(autocast_v2_rebuilder._resolve_narrative_transition_in(0, "opener", "A1", None, None, 0, None))
+            self.assertIsNone(autocast_v2_rebuilder._resolve_narrative_transition_in(2, "parallax_diorama", "A1", "A1", "opener", 1, None))
+            self.assertEqual(
+                autocast_v2_rebuilder._resolve_narrative_transition_in(2, "chapter_interlude", "A2", "A1", "puppet_scene", 0, None)["kind"],
+                "curtain_wipe",
+            )
+            self.assertEqual(
+                autocast_v2_rebuilder._resolve_narrative_transition_in(2, "comic_strip", "A1", "A1", "puppet_scene", 0, None)["kind"],
+                "page_turn",
+            )
+            self.assertEqual(
+                autocast_v2_rebuilder._resolve_narrative_transition_in(3, "storyteller_commentary", "A1", "A1", "puppet_scene", 0, None)["kind"],
+                "origami_cut",
+            )
+
+            # Verify anti_ppt_gate narrative_pacing catches >12s unsplit static shot and emits metrics
+            ep_gate = _seed_narrative_episode(
+                root,
+                format_mode="solo_storyteller",
+                series_id="drmie_clinical_detective_storyteller_s01",
+                title="维也纳产房谜案",
+                lines=["第1句医院死亡率高。", "第2句双门产房对比。", "第3句医生洗手反转。", "第4句统计数据落地。", "第5句后世循证铭记。"],
+            )
+            with patch.object(autocast_v2_rebuilder, "get_med_curated_catalog", return_value=([], {}, [], {})):
+                autocast_v2_rebuilder.rebuild_episode_v2(ep_gate, compile_bundle=False)
+            # Simulate an unsplit 14.0s static narrative point card in score.json + storyboard.json
+            sc_p = ep_gate / "score.json"
+            sc_doc = json.loads(sc_p.read_text(encoding="utf-8"))
+            sc_doc["duration"] = 120.0
+            sc_doc["shots"][1]["start"] = 6.0
+            sc_doc["shots"][1]["end"] = 20.0
+            sc_doc["shots"][1].pop("subshot_index", None)
+            sc_p.write_text(json.dumps(sc_doc, ensure_ascii=False), encoding="utf-8")
+            sb_p = ep_gate / "preproduction/storyboard.json"
+            sb_doc = json.loads(sb_p.read_text(encoding="utf-8"))
+            sb_doc["shots"][1]["visual_mechanism"] = "drawNarrativePointCard"
+            sb_p.write_text(json.dumps(sb_doc, ensure_ascii=False), encoding="utf-8")
+            gate_rep = anti_ppt_gate.audit_project_anti_ppt(ep_gate)
+            self.assertIn("narrative_pacing", gate_rep["metrics"])
+            self.assertGreater(gate_rep["metrics"]["narrative_pacing"]["transition_count"], 0)
+            self.assertTrue(any(v["code"] == "act1_visual_stagnation" for v in gate_rep["violations"]), gate_rep["violations"])
 
 
 if __name__ == "__main__":

@@ -172,6 +172,9 @@ export type SolvedStoryPuppetPose = {
   armFarUpper: number;
   armFarFore: number;
   mouthOpen01: number;
+  legNearRot: number;
+  legFarRot: number;
+  blinkClosed01: number;
   isWalking: boolean;
   walkProgress: number;
   resolvedMood: StoryPuppetMood;
@@ -440,6 +443,7 @@ export function solveStoryPuppetPose(
   t: number,
   spec: StoryPuppetActorSpec,
   span = 6.0,
+  cueSpeakingOverride?: boolean,
 ): SolvedStoryPuppetPose {
   const enterAt = spec.enterAt ?? 0;
   if (t < enterAt) {
@@ -457,6 +461,9 @@ export function solveStoryPuppetPose(
       armFarUpper: -0.18,
       armFarFore: -0.15,
       mouthOpen01: 0,
+      legNearRot: 0,
+      legFarRot: 0,
+      blinkClosed01: 0,
       isWalking: false,
       walkProgress: 0,
       resolvedMood: spec.mood,
@@ -576,16 +583,30 @@ export function solveStoryPuppetPose(
     armNearUpper = clamp(angle - 1.35, -2.25, -0.25);
   }
 
-  const speakActive =
+  const rawSpeakActive =
     beatState.speaking ||
     beatState.action === "talk" ||
     beatState.action === "argue" ||
     Boolean(beatState.activeSpeechBubble);
+  const speakActive =
+    cueSpeakingOverride === false && !beatState.activeSpeechBubble
+      ? false
+      : rawSpeakActive;
   const mouthOpen01 = speakActive
     ? 0.2 + 0.8 * Math.abs(Math.sin(qT * 8.6 + seedPhase))
     : beatState.mood === "shocked" || beatState.mood === "panicked"
       ? 0.85
       : 0;
+  const legNearRot = isWalking ? walkSwing * 0.78 : 0;
+  const legFarRot = isWalking ? -walkSwing * 0.78 : 0;
+  const blinkPeriod = 3.6 + (stableHash(spec.id) % 13) * 0.1;
+  const blinkPhase = (qT + seedPhase * 0.7) % blinkPeriod;
+  const blinkClosed01 =
+    beatState.mood === "shocked" || beatState.mood === "panicked"
+      ? 0
+      : blinkPhase >= blinkPeriod - 0.16
+        ? 1
+        : 0;
 
   return {
     visible: true,
@@ -601,6 +622,9 @@ export function solveStoryPuppetPose(
     armFarUpper,
     armFarFore,
     mouthOpen01,
+    legNearRot,
+    legFarRot,
+    blinkClosed01,
     isWalking,
     walkProgress: walkU,
     resolvedMood: beatState.mood,
@@ -1584,14 +1608,21 @@ function drawStoryPuppetFace(
   g: CanvasRenderingContext2D,
   mood: StoryPuppetMood,
   mouthOpen01: number,
+  blinkClosed01 = 0,
 ): void {
   const ink = "#2e2017";
-  // Eyes
+  // Eyes (natural staggered blink suppresses wide-dot eyes briefly unless shocked/panicked)
   if (mood === "happy") {
     g.strokeStyle = ink;
     g.lineWidth = 2.6;
     g.beginPath();
     g.arc(7, -2, 4.5, Math.PI * 1.1, Math.PI * 1.9);
+    g.stroke();
+  } else if (blinkClosed01 > 0.5 && mood !== "shocked" && mood !== "panicked") {
+    g.strokeStyle = ink;
+    g.lineWidth = 2.4;
+    g.beginPath();
+    g.arc(7, -1, 4.0, Math.PI * 0.12, Math.PI * 0.88);
     g.stroke();
   } else if (mood === "shocked" || mood === "panicked") {
     g.fillStyle = "#fffaf0";
@@ -1673,7 +1704,12 @@ export function drawStoryPuppet(
 ): { headPt: Point; handPt: Point; footPt: Point } {
   const span = Math.max(2.0, c.beat.end - c.beat.start);
   const beatState = resolveStoryPuppetBeatState(c.t, spec);
-  const pose = solveStoryPuppetPose(c.t, spec, span);
+  const cues = c.score?.cues;
+  const cueActive =
+    cues && cues.length > 0
+      ? cues.some((q) => c.globalTime >= q.start - 0.08 && c.globalTime <= q.end + 0.08)
+      : undefined;
+  const pose = solveStoryPuppetPose(c.t, spec, span, cueActive);
   const sc = spec.scale ?? 1;
   const footPt: Point = { x: pose.curX, y: pose.footY };
   const headPt: Point = { x: pose.curX, y: pose.footY - 122 * sc };
@@ -1716,11 +1752,26 @@ export function drawStoryPuppet(
     g.shadowOffsetX = 2 * signX;
     g.shadowOffsetY = 4;
 
-    // 1. Lower body: A-line pleated skirt + apron for female archetypes, trousers otherwise
+    // 1. Lower body: articulated alternating papercut legs (hip-pivoted for walk gait) or skirt + stepping shoes
     g.save();
     g.translate(0, pose.lowerBodyY);
-    g.rotate(pose.lowerBodyRot);
     if (isFemale) {
+      g.save();
+      g.translate(-9, -46);
+      g.rotate(pose.legFarRot * 0.55);
+      roundedRect(g, -10, 36, 20, 9, 4);
+      g.fillStyle = "#261d18";
+      g.fill();
+      g.restore();
+      g.save();
+      g.translate(9, -46);
+      g.rotate(pose.legNearRot * 0.55);
+      roundedRect(g, -8, 36, 22, 9, 4);
+      g.fillStyle = "#261d18";
+      g.fill();
+      g.restore();
+
+      g.rotate(pose.lowerBodyRot);
       g.beginPath();
       g.moveTo(-22, -48);
       g.lineTo(22, -48);
@@ -1742,23 +1793,36 @@ export function drawStoryPuppet(
       g.fillStyle = "rgba(247, 239, 224, 0.72)";
       g.fill();
     } else {
-      roundedRect(g, -18, -48, 15, 46, 5);
+      // Far leg
+      g.save();
+      g.translate(-9, -46);
+      g.rotate(pose.legFarRot);
+      roundedRect(g, -7.5, -2, 15, 44, 5);
       g.fillStyle = pal.trousers;
       g.fill();
       g.strokeStyle = pal.cardBorder;
       g.lineWidth = 2.2;
       g.stroke();
-      roundedRect(g, 3, -48, 15, 46, 5);
+      roundedRect(g, -9, 36, 20, 9, 4);
+      g.fillStyle = "#261d18";
+      g.fill();
+      g.restore();
+      // Near leg
+      g.save();
+      g.translate(9, -46);
+      g.rotate(pose.legNearRot);
+      roundedRect(g, -7.5, -2, 15, 44, 5);
       g.fillStyle = pal.trousers;
       g.fill();
+      g.strokeStyle = pal.cardBorder;
+      g.lineWidth = 2.2;
       g.stroke();
+      roundedRect(g, -7, 36, 22, 9, 4);
+      g.fillStyle = "#261d18";
+      g.fill();
+      brassPin(g, 0, 2, 2.2);
+      g.restore();
     }
-    // Shoes
-    roundedRect(g, -19, -9, 20, 9, 4);
-    g.fillStyle = "#261d18";
-    g.fill();
-    roundedRect(g, 2, -9, 22, 9, 4);
-    g.fill();
     g.restore();
 
     // 2. Torso group
@@ -1897,7 +1961,7 @@ export function drawStoryPuppet(
     if (spec.facialHair && spec.facialHair !== "none") {
       drawFacialHairOverlay(g, spec.facialHair, pal.hair);
     }
-    drawStoryPuppetFace(g, pose.resolvedMood, pose.mouthOpen01);
+    drawStoryPuppetFace(g, pose.resolvedMood, pose.mouthOpen01, pose.blinkClosed01);
     if (spec.eyewear && spec.eyewear !== "none") {
       drawEyewearOverlay(g, spec.eyewear);
     }

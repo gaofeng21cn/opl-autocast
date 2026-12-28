@@ -2944,6 +2944,7 @@ export function drawComicPanelStrip(
     h?: number;
     panels: readonly ComicPanelSpec[];
     dark?: boolean;
+    focusSweep?: boolean;
   },
 ): { firstPt: Point; lastPt: Point; panelPts: Point[] } {
   const panels = opts.panels.slice(0, 3);
@@ -2956,6 +2957,15 @@ export function drawComicPanelStrip(
   const pw = (totalW - gap * (count - 1)) / count;
   const startX = cx - totalW * 0.5;
   const panelPts: Point[] = [];
+  const span = Math.max(2.0, c.beat.end - c.beat.start);
+  const focusActiveDur = Math.max(0.8, span - 0.55);
+  const focusSegDur = focusActiveDur / count;
+  const activeFocusIdx =
+    opts.focusSweep && count >= 2
+      ? Math.min(count - 1, Math.floor(clamp((c.t - 0.2) / Math.max(0.1, focusActiveDur), 0, 0.9999) * count))
+      : -1;
+  const localFocusPhase =
+    activeFocusIdx >= 0 ? clamp((c.t - 0.2 - activeFocusIdx * focusSegDur) / Math.max(0.1, focusSegDur), 0, 1) : 1;
 
   const g = c.stage.g;
   const prev = c.stage.tracking;
@@ -2972,7 +2982,14 @@ export function drawComicPanelStrip(
       const isRevealed = c.t >= revealAt;
       const u = isRevealed ? clamp((c.t - revealAt) / 0.36, 0, 1) : 0;
       const ease = isRevealed ? springEase(u, SPRING.card) : 1;
-      const dy = isRevealed ? (1 - ease) * 14 : 0;
+      const isFocused = opts.focusSweep && count >= 2 ? idx === activeFocusIdx : true;
+      const focusWeight =
+        !opts.focusSweep || count < 2
+          ? 1
+          : isFocused
+            ? Math.min(1, 0.35 + localFocusPhase * 2.2)
+            : 0;
+      const dy = (isRevealed ? (1 - ease) * 14 : 0) - (opts.focusSweep && count >= 2 ? 3.5 * focusWeight : 0);
       const psc = isRevealed ? 0.96 + 0.04 * ease : 1;
 
       g.save();
@@ -2980,13 +2997,18 @@ export function drawComicPanelStrip(
       g.translate(pCenter.x, pCenter.y + dy);
       g.scale(psc, psc);
       g.shadowColor = "rgba(18, 12, 8, 0.30)";
-      g.shadowBlur = 12;
-      g.shadowOffsetY = 6;
+      g.shadowBlur = opts.focusSweep && isFocused ? 18 : 12;
+      g.shadowOffsetY = opts.focusSweep && isFocused ? 8 : 6;
       roundRectPath(g, -pw * 0.5, -panelH * 0.5, pw, panelH, 10);
       g.fillStyle = "#f9f1de";
       g.fill();
-      g.strokeStyle = isRevealed ? (panel.accent ?? "#3a2c22") : "#7a6e5c";
-      g.lineWidth = isRevealed ? 3.2 : 2.2;
+      g.strokeStyle =
+        isRevealed && opts.focusSweep && count >= 2 && isFocused
+          ? "#e5be70"
+          : isRevealed
+            ? (panel.accent ?? "#3a2c22")
+            : "#7a6e5c";
+      g.lineWidth = isRevealed && opts.focusSweep && count >= 2 && isFocused ? 4.2 : isRevealed ? 3.2 : 2.2;
       g.stroke();
 
       // Inner tinted backdrop well
@@ -3117,6 +3139,12 @@ export function drawComicPanelStrip(
         g.save();
         roundRectPath(g, px, py, pw, panelH, 10);
         g.fillStyle = "rgba(16, 22, 32, 0.54)";
+        g.fill();
+        g.restore();
+      } else if (opts.focusSweep && count >= 2 && focusWeight < 0.95) {
+        g.save();
+        roundRectPath(g, px, py + dy, pw, panelH, 10);
+        g.fillStyle = `rgba(20, 14, 10, ${(0.26 * (1 - focusWeight)).toFixed(3)})`;
         g.fill();
         g.restore();
       }
@@ -4642,6 +4670,8 @@ export function drawParallaxDioramaStage(
     dark?: boolean;
     subshotIndex?: number;
     subshotTotal?: number;
+    godRays?: boolean;
+    prosceniumFrame?: boolean;
   },
 ): { centerPt: Point; leftPt: Point; rightPt: Point } {
   const cx = opts.cx ?? 640;
@@ -4657,9 +4687,9 @@ export function drawParallaxDioramaStage(
   const u = (subIdx + localU) / subTot;
   // Smooth ease-in-out sway combined with forward dolly zoom (continuous across sub-shots)
   const easeU = 0.5 - 0.5 * Math.cos(u * Math.PI);
-  const driftX = opts.driftX ?? 34;
+  const driftX = opts.driftX ?? 40;
   const driftY = opts.driftY ?? 8;
-  const zSpan = opts.zoomSpan ?? (subTot > 1 ? 0.12 : 0.08);
+  const zSpan = opts.zoomSpan ?? (subTot > 1 ? 0.14 : 0.10);
   const dxBase = mix(-driftX, driftX, easeU);
   const dyBase = mix(driftY, -driftY, easeU);
 
@@ -4692,24 +4722,49 @@ export function drawParallaxDioramaStage(
     const midIm = opts.midAssetId ? c.stage.images[opts.midAssetId] : undefined;
     const fgIm = opts.fgAssetId ? c.stage.images[opts.fgAssetId] : undefined;
 
-    // Layer 1: Far background (0.35x drift, subtle zoom)
+    // Layer 1: Far background (0.28x drift, subtle zoom; optical DoF baked upstream when available)
     if (bgIm) {
-      drawImageCoverRect(g, bgIm, bx, by, w, h, 1.07 + u * zSpan * 0.45, dxBase * 0.35, dyBase * 0.35);
+      drawImageCoverRect(g, bgIm, bx, by, w, h, 1.09 + u * zSpan * 0.35, dxBase * 0.28, dyBase * 0.25);
     } else {
       drawStoryBackdropScenery(g, opts.fallbackTheme ?? "generic_theatre", bx, by, w, h, c.t);
     }
 
-    // Aerial perspective band between background and midground
+    // Aerial perspective band + gentle drifting volumetric god-rays between far background and midground
     const atm = opts.atmosphere ?? "mist";
     drawStageAtmosphereOverlay(g, atm, bx, by, w, h, c.t);
+    if (opts.godRays !== false) {
+      g.save();
+      const rayTint = atm === "snow" ? "210, 232, 255" : "255, 232, 186";
+      const rayShift = (easeU - 0.5) * 68;
+      for (const [rxFrac, rw, alpha] of [
+        [0.18, 96, 0.09],
+        [0.48, 128, 0.07],
+        [0.74, 84, 0.08],
+      ] as const) {
+        const rx = bx + w * rxFrac + rayShift;
+        const rg = g.createLinearGradient(rx - 40, by, rx + 110, by + h);
+        rg.addColorStop(0, `rgba(${rayTint}, ${alpha})`);
+        rg.addColorStop(0.65, `rgba(${rayTint}, ${(alpha * 0.38).toFixed(3)})`);
+        rg.addColorStop(1, `rgba(${rayTint}, 0)`);
+        g.fillStyle = rg;
+        g.beginPath();
+        g.moveTo(rx - rw * 0.45, by - 10);
+        g.lineTo(rx + rw * 0.55, by - 10);
+        g.lineTo(rx + rw * 0.55 + 150, by + h + 10);
+        g.lineTo(rx - rw * 0.45 + 150, by + h + 10);
+        g.closePath();
+        g.fill();
+      }
+      g.restore();
+    }
 
     // Layer 2: Midground RGBA cutout (0.78x drift + cardstock drop shadow)
     if (midIm) {
       g.save();
-      g.shadowColor = "rgba(10, 8, 6, 0.34)";
-      g.shadowBlur = 10;
-      g.shadowOffsetY = 5;
-      drawImageCoverRect(g, midIm, bx, by, w, h, 1.07 + u * zSpan * 0.85, dxBase * 0.78, dyBase * 0.72);
+      g.shadowColor = "rgba(10, 8, 6, 0.36)";
+      g.shadowBlur = 12;
+      g.shadowOffsetY = 6;
+      drawImageCoverRect(g, midIm, bx, by, w, h, 1.10 + u * zSpan * 0.85, dxBase * 0.78, dyBase * 0.72);
       g.restore();
     }
 
@@ -4722,13 +4777,37 @@ export function drawParallaxDioramaStage(
       });
     }
 
-    // Layer 3: Foreground RGBA cutout (1.28x drift + deep diorama shadow)
+    // Layer 3: Foreground RGBA cutout (1.34x drift + deep diorama shadow)
     if (fgIm) {
       g.save();
-      g.shadowColor = "rgba(8, 6, 4, 0.48)";
-      g.shadowBlur = 16;
-      g.shadowOffsetY = 8;
-      drawImageCoverRect(g, fgIm, bx, by, w, h, 1.09 + u * zSpan * 1.35, dxBase * 1.28, dyBase * 1.15);
+      g.shadowColor = "rgba(8, 6, 4, 0.50)";
+      g.shadowBlur = 18;
+      g.shadowOffsetY = 9;
+      drawImageCoverRect(g, fgIm, bx, by, w, h, 1.12 + u * zSpan * 1.4, dxBase * 1.34, dyBase * 1.18);
+      g.restore();
+    }
+
+    // Layer 4: Extreme near-plane proscenium parallax silhouette corners (<= 28px rim, 1.52x drift)
+    if (opts.prosceniumFrame !== false) {
+      const fx = dxBase * 1.52 * 0.32;
+      g.save();
+      g.fillStyle = "rgba(24, 14, 10, 0.62)";
+      // Left scalloped wing
+      g.beginPath();
+      g.moveTo(bx - 16, by - 12);
+      g.lineTo(bx + 26 + fx, by - 12);
+      g.quadraticCurveTo(bx + 8 + fx, by + h * 0.45, bx + 24 + fx, by + h + 12);
+      g.lineTo(bx - 16, by + h + 12);
+      g.closePath();
+      g.fill();
+      // Right scalloped wing
+      g.beginPath();
+      g.moveTo(bx + w + 16, by - 12);
+      g.lineTo(bx + w - 26 + fx, by - 12);
+      g.quadraticCurveTo(bx + w - 8 + fx, by + h * 0.45, bx + w - 24 + fx, by + h + 12);
+      g.lineTo(bx + w + 16, by + h + 12);
+      g.closePath();
+      g.fill();
       g.restore();
     }
 
