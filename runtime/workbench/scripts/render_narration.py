@@ -209,7 +209,7 @@ def resolve_voice_style_profile(author, style_id=None, format_mode=None):
 
 
 def prompt_matches_language(prompt_text_val, target_lang, profile_lang="zh"):
-    """Return True when `prompt_text_val` script/language matches `target_lang` (preventing cross-lingual or Mandarin-into-Cantonese prosody bleed while preserving target-language anchors such as `voice_anchor_en_v1.wav` or `voice_anchor_yue_v1.wav`)."""
+    """Return True when `prompt_text_val` script/language matches `target_lang` (preventing cross-lingual or Mandarin-into-Cantonese prosody bleed while allowing dedicated target-language Slot-2 primers)."""
     pt = str(prompt_text_val or "").strip()
     if not pt:
         return False
