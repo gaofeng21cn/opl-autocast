@@ -142,6 +142,24 @@ class TestBreezeTtsBackend(unittest.TestCase):
         self.assertEqual(tb.normalize_breeze_device("cuda:1", fake_cuda), "cuda:1")
         self.assertEqual(tb.normalize_breeze_device("mps", fake_mps), "mps")
 
+    def test_voxcpm_sidecar_build_target_text_never_leaks_direction_in_continuation(self) -> None:
+        import voxcpm_sidecar as vs
+
+        self.assertEqual(
+            vs.build_target_text("各位街坊", "广东话，广州女医生", "阿公阿婆平时饮汤"),
+            "各位街坊",
+        )
+        self.assertEqual(
+            vs.build_target_text("各位街坊", "广东话", ""),
+            "(广东话)各位街坊",
+        )
+        self.assertEqual(
+            vs.build_target_text("各位街坊", "广东话", "", disable_direction_prefix=True),
+            "各位街坊",
+        )
+        self.assertEqual(vs.normalize_continuation_prompt_text("Hello world"), "Hello world ")
+        self.assertEqual(vs.normalize_continuation_prompt_text("阿公阿婆"), "阿公阿婆")
+
 
 if __name__ == "__main__":
     unittest.main()

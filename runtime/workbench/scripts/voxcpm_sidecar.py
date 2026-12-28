@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import time
 import traceback
@@ -126,6 +127,33 @@ def _estimate_median_f0_hz(audio: np.ndarray, sr: int) -> float | None:
     return float(np.median(f0s)) if f0s.size >= 5 else None
 
 
+_CJK_OR_FULLWIDTH_END_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]$")
+
+
+def normalize_continuation_prompt_text(prompt_text: str | None) -> str:
+    """Strip prompt text and append trailing space for non-CJK continuation so words never glue."""
+    val = (prompt_text or "").strip()
+    if not val:
+        return ""
+    if _CJK_OR_FULLWIDTH_END_RE.search(val):
+        return val
+    return val + " "
+
+
+def build_target_text(
+    model_text: str,
+    direction: str | None,
+    prompt_text: str | None,
+    *,
+    disable_direction_prefix: bool = False,
+) -> str:
+    """Only attach VoxCPM2 parenthesized style instructions when prompt_text continuation is NOT active."""
+    b_dir = (direction or "").strip()
+    if b_dir and not disable_direction_prefix and not (prompt_text or "").strip():
+        return f"({b_dir}){model_text}"
+    return model_text
+
+
 def _build_prompt_cache(model: Any, ref_wav: str, prompt_wav: str, prompt_text: str) -> Any:
     tm = model.tts_model
     if prompt_wav and prompt_text and Path(prompt_wav).is_file():
@@ -179,7 +207,7 @@ def _synthesize_job(
         brt = {**rt, **(beat.get("runtime_profile") or {})}
         b_ref = _resolve_anchor_file(beat.get("reference") or job_ref, runtime_root)
         b_pwav = _resolve_anchor_file(beat.get("prompt_wav_path") or job_pwav or b_ref, runtime_root)
-        b_ptxt = str(beat["prompt_text"]).strip() if "prompt_text" in beat else job_ptxt
+        b_ptxt = normalize_continuation_prompt_text(beat["prompt_text"] if "prompt_text" in beat else job_ptxt)
         if not b_ref or not Path(b_ref).is_file():
             raise FileNotFoundError(f"VoxCPM2 reference audio not found: {b_ref!r}")
         ck = (os.path.abspath(b_ref), os.path.abspath(b_pwav), b_ptxt)
@@ -196,11 +224,12 @@ def _synthesize_job(
 
         b_txt = str(beat.get("model_text") or beat.get("tts_text") or beat.get("text") or "").strip()
         b_dir = str(beat.get("direction") or default_dir).strip()
-        # Apply VoxCPM2 parenthesized style instruction only when non-empty and not explicitly disabled
-        if b_dir and not bool(brt.get("disable_direction_prefix", False)):
-            target_text = f"({b_dir}){b_txt}"
-        else:
-            target_text = b_txt
+        target_text = build_target_text(
+            b_txt,
+            b_dir,
+            b_ptxt,
+            disable_direction_prefix=bool(brt.get("disable_direction_prefix", False)),
+        )
         steps = int(brt.get("inference_timesteps") or default_steps)
         cfg = float(brt.get("cfg_value") or default_cfg)
         n_cand = max(1, min(3, int(brt.get("best_of_n") or best_of_n)))
@@ -252,10 +281,13 @@ def _synthesize_job(
         dur_s = round(best_wav.size / float(OUTPUT_SAMPLE_RATE), 3)
         total_audio_s += dur_s
         outputs.append(str(out_p))
+        spoken_chars = len(re.sub(r"[\s，。！？；：、,.!?;:\"'“”‘’（）()—…\-]", "", b_txt))
         beat_events.append({
             "id": str(beat.get("id") or f"B{bi+1:02d}"),
             "key": str(beat.get("key") or ""),
             "duration_seconds": dur_s,
+            "spoken_chars": spoken_chars,
+            "effective_cps": round(spoken_chars / max(0.05, dur_s), 2),
             "f0_med_hz": round(float(best_f0), 1) if best_f0 else None,
             "inference_timesteps": steps,
             "cfg_value": cfg,
