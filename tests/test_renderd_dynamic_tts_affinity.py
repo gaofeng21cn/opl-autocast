@@ -589,7 +589,7 @@ class TestRenderdDynamicTtsAffinity(unittest.TestCase):
             def _probe_rd(nd):
                 if nd["node_id"] in ("cuda-gpu-a", "cuda-gpu-b"):
                     return True, f"http://{nd['node_id']}:18930", {"_encoder": "h264_nvenc", "_max_jobs": 2}
-                if nd["node_id"] in ("apple-vt-hub", "apple-vt-mini"):
+                if nd["node_id"] in ("apple-vt-hub", "apple-vt-mobile"):
                     return True, f"http://{nd['node_id']}:18930", {"_encoder": "h264_videotoolbox", "_max_jobs": 3}
                 return True, f"http://{nd['node_id']}:18930", {"_encoder": "libx264", "_max_jobs": 2}
 
@@ -599,7 +599,7 @@ class TestRenderdDynamicTtsAffinity(unittest.TestCase):
             ):
                 plan = rcc.select_ordered_render_candidates(nodes, "ep_long_01", is_long_episode=True)
             prim_ids = [n["node_id"] for n in plan["primary_ordered"]]
-            self.assertEqual(set(prim_ids), {"cuda-gpu-a", "cuda-gpu-b", "apple-vt-hub", "apple-vt-mini"})
+            self.assertEqual(set(prim_ids), {"cuda-gpu-a", "cuda-gpu-b", "apple-vt-hub", "apple-vt-mobile"})
 
             # 2) voxcpm_2 or low free VRAM (< 8 GiB) MUST stay fail-closed (`saturated=True`)
             for bad_doc in (
