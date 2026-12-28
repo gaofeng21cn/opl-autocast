@@ -409,9 +409,14 @@ def _probe_node_tts_load(node: dict[str, Any]) -> dict[str, Any]:
                         raw_sbusy = doc.get("workers_busy")
                     s_max = max(0, int(raw_smax or 0))
                     s_busy = max(0, int(raw_sbusy or 0))
-                    w_loaded = max(0, int(doc.get("workers_loaded") if doc.get("workers_loaded") is not None else (1 if s_busy > 0 else 0)))
+                    raw_wloaded = doc.get("workers_loaded")
+                    w_loaded = max(0, int(raw_wloaded)) if raw_wloaded is not None else (1 if s_busy > 0 else 0)
+                    vram_tts_loaded = (
+                        (raw_wloaded is not None and w_loaded >= 2)
+                        or (raw_wloaded is not None and s_max >= 2 and s_busy >= 1 and w_loaded >= 1)
+                    )
                     throttled = bool(doc.get("thermal_throttled") is True)
-                    saturated = bool((s_max > 0 and s_busy >= s_max) or throttled)
+                    saturated = bool((s_max > 0 and s_busy >= s_max) or throttled or vram_tts_loaded)
                     ratio = (float(s_busy) / float(s_max)) if s_max > 0 else 0.0
                     snap = {
                         "reachable": True,
@@ -489,10 +494,13 @@ def _compute_effective_render_slots(
     for_shot: bool = False,
 ) -> int:
     tier = classify_render_hardware_tier(node, rd_caps)
-    if is_long_episode and not for_shot and (tier == "videotoolbox" or node_is_apple_coretext(node, rd_caps)):
-        return 1
     cfg_slots = max(1, int(node.get("max_slots") or 1))
     raw_daemon_max = (rd_caps or {}).get("_max_jobs") if isinstance(rd_caps, dict) else None
+    if is_long_episode and not for_shot and (tier == "videotoolbox" or node_is_apple_coretext(node, rd_caps)):
+        raw_vt_long = os.environ.get("OPL_RENDER_VT_LONG_SLOTS", "1").strip()
+        vt_long_cap = max(1, min(3, int(raw_vt_long))) if raw_vt_long.isdigit() else 1
+        daemon_cap = min(int(raw_daemon_max), 4) if raw_daemon_max is not None else 3
+        return max(1, min(vt_long_cap, cfg_slots, daemon_cap))
     if tier == "videotoolbox":
         daemon_cap = min(int(raw_daemon_max), 4) if raw_daemon_max is not None else 3
         return max(1, min(cfg_slots, daemon_cap))
