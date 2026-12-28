@@ -1342,6 +1342,73 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             self.assertGreater(gate_rep["metrics"]["narrative_pacing"]["transition_count"], 0)
             self.assertTrue(any(v["code"] == "act1_visual_stagnation" for v in gate_rep["violations"]), gate_rep["violations"])
 
+    def test_pacing_alignment_eliminates_12s_deadzone_and_overlong_scrolls(self) -> None:
+        # 1. 12.4s shot (inside old [12.0s, 12.6s) dead zone) must split into two sub-shots each < 12.0s
+        sc_deadzone = {
+            "duration": 20.8,
+            "cues": [
+                {"start": 0.2, "end": 4.2, "text": "a"},
+                {"start": 4.4, "end": 8.2, "text": "b"},
+                {"start": 8.6, "end": 14.5, "text": "c"},
+                {"start": 14.8, "end": 20.5, "text": "d"},
+            ],
+            "shots": [
+                {"id": "S01", "start": 0.0, "end": 8.4, "title": "开场"},
+                {"id": "S02", "start": 8.4, "end": 20.8, "title": "中段长镜"},
+            ],
+        }
+        out_sc, changed = autocast_v2_rebuilder.normalize_visual_shots(sc_deadzone, False)
+        self.assertTrue(changed)
+        s01_parts = [s for s in out_sc["shots"] if s.get("parent_shot_id") == "S01"]
+        s02_parts = [s for s in out_sc["shots"] if s.get("parent_shot_id") == "S02"]
+        self.assertEqual(len(s01_parts), 2)
+        self.assertLessEqual(s01_parts[0]["end"] - s01_parts[0]["start"], 6.6)
+        self.assertEqual(len(s02_parts), 2)
+        for sp in s02_parts:
+            self.assertLess(sp["end"] - sp["start"], 12.0)
+            self.assertIsNotNone(sp.get("subshot_index"))
+
+        # 2. chapter_interlude with span == 8.5s must promote away from drawChapterScrollInterlude and pass gate
+        with tempfile.TemporaryDirectory() as td:
+            ep = _seed_narrative_episode(
+                Path(td),
+                format_mode="solo_storyteller",
+                series_id="drmie_clinical_detective_storyteller_s01",
+                title="维也纳产房谜案",
+                lines=[f"第{i}句医院记录与双门产房对比证据。" for i in range(1, 10)],
+            )
+            sc_p = ep / "score.json"
+            sc_d = json.loads(sc_p.read_text(encoding="utf-8"))
+            sc_d["duration"] = 96.0
+            t = 0.0
+            for idx_s, sh in enumerate(sc_d["shots"]):
+                dur_s = 8.5 if idx_s == 2 else 10.9
+                sh["start"] = round(t, 3)
+                sh["end"] = round(t + dur_s, 3)
+                t += dur_s
+            sc_p.write_text(json.dumps(sc_d, ensure_ascii=False), encoding="utf-8")
+            dir_p = ep / "preproduction/narrative_director.json"
+            dir_d = {
+                "schema": "opl_narrative_director/v1",
+                "episode_id": ep.name,
+                "format_mode": "solo_storyteller",
+                "shots": [
+                    {"shot_id": sc_d["shots"][2]["id"], "role": "chapter_interlude", "heading": "第二回"},
+                ],
+            }
+            dir_p.write_text(json.dumps(dir_d, ensure_ascii=False), encoding="utf-8")
+            with patch.object(autocast_v2_rebuilder, "get_med_curated_catalog", return_value=([], {}, [], {})):
+                autocast_v2_rebuilder.rebuild_episode_v2(ep, compile_bundle=False)
+            ts_src = (ep / "src/episodeshots.ts").read_text(encoding="utf-8")
+            seg_id = sc_d["shots"][2]["id"]
+            marker = f'id: "{seg_id}"'
+            pos = ts_src.find(marker)
+            self.assertGreaterEqual(pos, 0)
+            block = ts_src[pos : pos + 900]
+            self.assertNotIn("drawChapterScrollInterlude", block)
+            rep = anti_ppt_gate.audit_project_anti_ppt(ep)
+            self.assertTrue(rep["ok"], rep["violations"])
+
 
 if __name__ == "__main__":
     unittest.main()
