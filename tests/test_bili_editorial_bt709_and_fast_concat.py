@@ -18,12 +18,21 @@ import longform_omnibus_engine as loe  # noqa: E402
 import render_bili_editorial_stage as rbes  # noqa: E402
 
 
+def _has_videotoolbox() -> bool:
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=15, check=False)
+    return "h264_videotoolbox" in (r.stdout or "")
+
+
+def _has_cjk_fonts() -> bool:
+    return all((rbes.DEFAULT_FONT_DIR / fn).is_file() for _fam, _wt, fn in rbes.FONT_SPECS)
+
+
 def _make_clip(path: Path, *, width: int = 1280, height: int = 720, fps: int = 24, dur: float = 1.5, color: str = "navy", ab: str = "192k") -> None:
     subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error",
             "-f", "lavfi", "-i", f"color=c={color}:s={width}x{height}:r={fps}:d={dur}",
-            "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
             "-t", str(dur),
             "-c:v", "libx264", "-profile:v", "high", "-level:v", "3.1", "-preset", "ultrafast",
             "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -37,6 +46,27 @@ def _make_clip(path: Path, *, width: int = 1280, height: int = 720, fps: int = 2
 
 
 class TestBiliEditorialBt709AndFastConcat(unittest.TestCase):
+    def test_editorial_driver_declares_limited_bt709_conversion(self) -> None:
+        src = rbes._NODE_STREAM_DRIVER
+        self.assertIn("scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p", src)
+        self.assertIn('"-color_range", "tv"', src)
+        self.assertIn('"-colorspace", "bt709"', src)
+        self.assertIn('"-level:v", "3.1"', src)
+
+    def test_uniform_bt709_clips_with_mixed_aac_hit_video_copy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="t_bt709_cp_") as td:
+            tdir = Path(td)
+            c1 = tdir / "c1.mp4"
+            c2 = tdir / "c2.mp4"
+            _make_clip(c1, width=1280, height=720, fps=24, dur=1.2, color="navy", ab="192k")
+            _make_clip(c2, width=1280, height=720, fps=24, dur=1.5, color="darkgreen", ab="128k")
+            master = tdir / "master.mp4"
+            mode = loe.concat_segments_robust(
+                [c1, c2], master, tdir, target_w=1280, target_h=720, target_fps=24, target_sample_rate=48000,
+            )
+            self.assertIn(mode, ("lossless_copy", "video_copy_audio_normalized"))
+
+    @unittest.skipUnless(_has_cjk_fonts(), "Local CJK fonts required for headless Chromium render")
     def test_render_segment_emits_limited_bt709_yuv420p(self) -> None:
         with tempfile.TemporaryDirectory(prefix="t_bt709_") as td:
             tdir = Path(td)
@@ -77,7 +107,6 @@ class TestBiliEditorialBt709AndFastConcat(unittest.TestCase):
             self.assertEqual(st["color_space"], "bt709")
             self.assertEqual(st["r_frame_rate"], "24/1")
 
-            # Concat rendered editorial card directly with BT.709 chapter clip (zero video re-encode!)
             ch = tdir / "ch.mp4"
             _make_clip(ch, width=1280, height=720, fps=24, dur=1.5, color="darkgreen", ab="128k")
             master = tdir / "master.mp4"
@@ -86,6 +115,7 @@ class TestBiliEditorialBt709AndFastConcat(unittest.TestCase):
             )
             self.assertIn(mode, ("lossless_copy", "video_copy_audio_normalized"))
 
+    @unittest.skipUnless(_has_videotoolbox(), "h264_videotoolbox encoder only available on macOS")
     def test_selective_heterogeneous_fallback_skips_conformant_clips(self) -> None:
         with tempfile.TemporaryDirectory(prefix="t_sel_") as td:
             tdir = Path(td)
