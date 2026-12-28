@@ -108,10 +108,10 @@ class TestTtsEnginePlugins(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td)
             (rt / "anchors").mkdir()
-            target = rt / "anchors/voice_anchor_yue_v1.wav"
+            target = rt / "anchors/breeze_dr_mie_02_explainer_clean.wav"
             target.write_bytes(b"RIFF")
             resolved = vpw._resolve_plugin_anchor_path(
-                "/nonexistent/host/assets/dr_mie/voice_anchor_yue_v1.wav",
+                "/nonexistent/host/assets/dr_mie/breeze_dr_mie_02_explainer_clean.wav",
                 rt,
             )
             self.assertEqual(resolved, str(target))
