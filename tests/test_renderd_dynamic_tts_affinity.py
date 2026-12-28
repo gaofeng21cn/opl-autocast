@@ -482,6 +482,60 @@ class TestRenderdDynamicTtsAffinity(unittest.TestCase):
             self.assertIn(used, {"apple-vt-hub", "apple-vt-mobile"})
             self.assertEqual(observed_slots[used], 1)
 
+    def test_10_dual_worker_vram_loaded_cuda_yields_to_videotoolbox_and_vt_long_slots_env(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opl_aff_vram_") as td:
+            td_p = Path(td)
+            nodes = self._load_five_nodes(td_p)
+            cuda_node = next(n for n in nodes if n["node_id"] == "cuda-gpu-a")
+            vt_node = next(n for n in nodes if n["node_id"] == "apple-vt-hub")
+
+            # Dual-worker VRAM-loaded CUDA (workers_loaded=2, streams_busy=0) yields to VideoToolbox
+            fake_payload = {
+                "ok": True,
+                "device": "cuda",
+                "streams_max": 2,
+                "streams_busy": 0,
+                "workers_loaded": 2,
+                "thermal_throttled": False,
+            }
+
+            class _Resp:
+                status = 200
+                def read(self):
+                    import json
+                    return json.dumps(fake_payload).encode("utf-8")
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_a):
+                    return False
+
+            rcc.reset_affinity_caches_for_tests()
+            with (
+                mock.patch.object(rcc, "_fast_tcp_online", return_value=True),
+                mock.patch.object(rcc.urllib.request, "urlopen", return_value=_Resp()),
+            ):
+                snap = rcc._probe_node_tts_load(cuda_node)
+            self.assertTrue(snap["reachable"])
+            self.assertEqual(snap["workers_loaded"], 2)
+            self.assertTrue(snap["saturated"])
+
+            # Once idle-unloaded (workers_loaded=0), CUDA returns to unsaturated
+            fake_payload["workers_loaded"] = 0
+            rcc.reset_affinity_caches_for_tests()
+            with (
+                mock.patch.object(rcc, "_fast_tcp_online", return_value=True),
+                mock.patch.object(rcc.urllib.request, "urlopen", return_value=_Resp()),
+            ):
+                snap_idle = rcc._probe_node_tts_load(cuda_node)
+            self.assertFalse(snap_idle["saturated"])
+
+            # Explicit OPL_RENDER_VT_LONG_SLOTS=2 unlocks 2-slot VideoToolbox long-episode rendering
+            vt_caps = {"_encoder": "h264_videotoolbox", "_max_jobs": 3}
+            with mock.patch.dict(rcc.os.environ, {"OPL_RENDER_VT_LONG_SLOTS": "2"}):
+                self.assertEqual(rcc._compute_effective_render_slots(vt_node, vt_caps, is_long_episode=True), 2)
+            with mock.patch.dict(rcc.os.environ, {"OPL_RENDER_VT_LONG_SLOTS": "1"}):
+                self.assertEqual(rcc._compute_effective_render_slots(vt_node, vt_caps, is_long_episode=True), 1)
+
     def test_run_fleet_json_catches_timeout_expired_and_oserror(self) -> None:
         import subprocess
         import fleet_cuda_pool as fcp
