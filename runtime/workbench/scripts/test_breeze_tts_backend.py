@@ -39,6 +39,10 @@ class TestBreezeTtsBackend(unittest.TestCase):
         self.assertEqual(vox_id, "voxcpm_2")
         self.assertEqual(vox_ver, "voxcpm_2")
         self.assertIsNone(vox_warn)
+        cb_id, cb_ver, cb_warn = tb.resolve_effective_tts_backend("chatterbox_mtl", device="cuda")
+        self.assertEqual(cb_id, "chatterbox")
+        self.assertEqual(cb_ver, "chatterbox")
+        self.assertIsNone(cb_warn)
         with self.assertRaises(ValueError):
             tb.resolve_effective_tts_backend("legacy_unknown_engine", device="cuda")
 
@@ -142,23 +146,23 @@ class TestBreezeTtsBackend(unittest.TestCase):
         self.assertEqual(tb.normalize_breeze_device("cuda:1", fake_cuda), "cuda:1")
         self.assertEqual(tb.normalize_breeze_device("mps", fake_mps), "mps")
 
-    def test_voxcpm_sidecar_build_target_text_never_leaks_direction_in_continuation(self) -> None:
-        import voxcpm_sidecar as vs
+    def test_voxcpm_plugin_worker_build_target_text_never_leaks_direction_in_continuation(self) -> None:
+        import voxcpm_plugin_worker as vw
 
         self.assertEqual(
-            vs.build_target_text("各位街坊", "广东话，广州女医生", "阿公阿婆平时饮汤"),
+            vw.build_target_text("各位街坊", "广东话，广州女医生", "阿公阿婆平时饮汤"),
             "各位街坊",
         )
         self.assertEqual(
-            vs.build_target_text("各位街坊", "广东话", ""),
+            vw.build_target_text("各位街坊", "广东话", ""),
             "(广东话)各位街坊",
         )
         self.assertEqual(
-            vs.build_target_text("各位街坊", "广东话", "", disable_direction_prefix=True),
+            vw.build_target_text("各位街坊", "广东话", "", disable_direction_prefix=True),
             "各位街坊",
         )
-        self.assertEqual(vs.normalize_continuation_prompt_text("Hello world"), "Hello world ")
-        self.assertEqual(vs.normalize_continuation_prompt_text("阿公阿婆"), "阿公阿婆")
+        self.assertEqual(vw.normalize_continuation_prompt_text("Hello world"), "Hello world ")
+        self.assertEqual(vw.normalize_continuation_prompt_text("阿公阿婆"), "阿公阿婆")
 
 
 if __name__ == "__main__":
