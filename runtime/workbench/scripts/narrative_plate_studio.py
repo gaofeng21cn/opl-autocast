@@ -35,6 +35,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+PUPPET_THEATRE_ENGINE_SEMVER = "3.0.0"
+
 import numpy as np
 from PIL import Image, ImageFilter
 from scipy import ndimage as ndi

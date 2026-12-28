@@ -4164,7 +4164,11 @@ export function drawStoryMapRoute(
 
     if (!c.clean && opts.subtitle) {
       const sub = opts.subtitle.trim().slice(0, 24);
-      c.stage.text(sub, bx + w * 0.5, by + h - 18, 15, "#4e3927", { weight: 740 });
+      const sw = clamp(sub.length * 16 + 28, 120, w - 56);
+      roundRectPath(g, bx + (w - sw) * 0.5, by + h - 42, sw, 26, 6);
+      g.fillStyle = "rgba(250, 243, 228, 0.88)";
+      g.fill();
+      c.stage.text(sub, bx + w * 0.5, by + h - 28, 15, "#4e3927", { weight: 760 });
     }
     g.restore();
   } finally {
