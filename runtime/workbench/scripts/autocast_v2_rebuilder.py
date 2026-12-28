@@ -1988,8 +1988,8 @@ def _build_narrative_episode_shots(
             d_role = str(d_shot.get("role") or "puppet_skit")
             d_sub_idx = int(d_shot.get("subshot_index") or 0)
             d_sub_tot = int(d_shot.get("subshot_total") or 1)
-            # Never hold an opener/chapter scroll interlude past the first sub-shot: transition to active host/stage play
-            if d_role in ("opener", "chapter_interlude") and d_sub_idx >= 1:
+            # Never hold an opener/chapter scroll interlude past the first sub-shot or 7.4s cap: transition to active host/stage play
+            if d_role in ("opener", "chapter_interlude") and (d_sub_idx >= 1 or span > 7.4):
                 if d_shot.get("plate_id") and f"{d_shot['plate_id']}_bg" in staged_set:
                     d_role = "parallax_diorama"
                 elif d_shot.get("plate_asset_id") and d_shot["plate_asset_id"] in staged_set:
@@ -2348,7 +2348,7 @@ def _build_narrative_episode_shots(
             )
         elif idx == 0:
             role = "opener"
-            if is_storyteller:
+            if is_storyteller and span <= 7.4:
                 blocking = "storyteller_desk_closeup"
                 mech = "drawChapterScrollInterlude"
                 stage_heading = f"{act['chapter_label']} · {ep_short_title}"
@@ -2367,6 +2367,26 @@ def _build_narrative_episode_shots(
                     f"dramaStyle: 'storyteller', gavelAt: 0.32, focusTarget: scroll.centerPt, "
                     f"moodOpen: 'focus', moodPeak: 'warm', seed: {31 + idx * 7} }});"
                 )
+            elif is_storyteller:
+                blocking = "storyteller_desk_closeup"
+                mech = "drawNarrativePointCard"
+                stage_heading = f"{act['chapter_label']} · {ep_short_title}"
+                punch_t = round(min(1.6, span * 0.38), 2)
+                cam_mode = "punch_in"
+                cam_expr = f'cameraPunchIn({{ x: 590, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.0, toZoom: 1.06, shakePx: 2.5 }})'
+                silent_read = "说书人近景拍下醒木并展开右侧宣纸开场线索卡与朱红印章，避免静态卷轴停滞。"
+                events_dict["gavel_strike"] = punch_t
+                sounds.append({"shot": sid, "event": "gavel_strike", "kind": "gavel", "gain": 1.0})
+                score_changed = True
+                subtitle_txt = _pick_complete_scroll_subtitle(shot_txt, act["title"], exclude_text=heading)
+                body_ts = (
+                    f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, "
+                    f"stampText: '开讲', headline: {_ts_str(heading)}, subnote: {_ts_str(subtitle_txt)}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                    f"actStagePuppet(c, {{ blocking: 'storyteller_desk_closeup', rig: HOST_RIG, "
+                    f"dramaStyle: 'storyteller', punchAt: {punch_t}, gavelAt: {punch_t}, "
+                    f"moodOpen: 'focus', moodPeak: 'warm', moodPunch: 'smirk', gesturePunch: 'gavel_strike', "
+                    f"focusTarget: card.centerPt, seed: {31 + idx * 7} }});"
+                )
             else:
                 blocking = "standup_spotlight_center"
                 mech = "standup_cold_open"
@@ -2383,7 +2403,7 @@ def _build_narrative_episode_shots(
                     f"moodPunch: 'deadpan', gesturePunch: 'shrug', "
                     f"focusTarget: {{ x: 640, y: 280 }}, seed: {31 + idx * 7} }});"
                 )
-        elif is_storyteller and is_act_start and idx >= 2 and (n - idx) >= 2:
+        elif is_storyteller and is_act_start and idx >= 2 and (n - idx) >= 2 and span <= 7.4:
             role = "chapter_interlude"
             blocking = "storyteller_desk"
             mech = "drawChapterScrollInterlude"
@@ -2698,7 +2718,7 @@ def _build_narrative_episode_shots(
 # 2. Cue-Aligned Visual Shot Subdivision (Fixes 15–21s Static Slides Zero-Drift)
 # ---------------------------------------------------------------------------
 def normalize_visual_shots(score_doc: dict[str, Any], is_pure_en: bool) -> tuple[dict[str, Any], bool]:
-    """Subdivide any `>= 12.6s` visual shot strictly at existing `score.cues` boundaries."""
+    """Subdivide `>= 11.6s` visual shots (and `> 7.2s` openers) at `score.cues` boundaries to align with the 12.0s/7.5s gates."""
     changed = False
     style = score_doc.get("style")
     target_style_id = "papercut_theatre_en" if is_pure_en else "papercut_theatre"
@@ -2715,31 +2735,58 @@ def normalize_visual_shots(score_doc: dict[str, Any], is_pure_en: bool) -> tuple
     old_shots = score_doc.get("shots") or []
     new_shots: list[dict[str, Any]] = []
 
-    for sh in old_shots:
+    for sh_idx, sh in enumerate(old_shots):
         s0 = float(sh["start"])
         s1 = float(sh["end"])
         span = s1 - s0
-        if span < 12.6:
+        is_overlong_opener = sh_idx == 0 and 7.2 < span < 11.6
+        if not is_overlong_opener and span < 11.6:
             new_shots.append(sh)
             continue
 
-        n_parts = max(2, int(math.ceil(span / 11.2)))
         inner_cues = [q for q in cues if float(q["start"]) >= s0 - 0.15 and float(q["end"]) <= s1 + 0.15]
-        cut_points = [s0]
-        for p_idx in range(1, n_parts):
-            ideal_t = s0 + (span * p_idx) / n_parts
+        if is_overlong_opener:
+            n_parts = 2
+            ideal_t = round(min(5.2, span * 0.48), 4)
             best_t = ideal_t
-            if len(inner_cues) >= n_parts:
+            if len(inner_cues) >= 2:
+                lo_t = s0 + 3.0
+                hi_t = min(s0 + 6.6, s1 - 2.2)
                 candidates: list[tuple[float, float]] = []
                 for qi in range(len(inner_cues) - 1):
                     mid_q = 0.5 * (float(inner_cues[qi]["end"]) + float(inner_cues[qi + 1]["start"]))
-                    if cut_points[-1] + 3.8 <= mid_q <= s1 - 3.8:
-                        candidates.append((abs(mid_q - ideal_t), round(mid_q, 4)))
+                    if lo_t <= mid_q <= hi_t:
+                        candidates.append((abs(mid_q - (s0 + ideal_t)), round(mid_q, 4)))
                 if candidates:
                     candidates.sort(key=lambda x: x[0])
                     best_t = candidates[0][1]
-            cut_points.append(round(best_t, 4))
-        cut_points.append(s1)
+                else:
+                    best_t = round(s0 + ideal_t, 4)
+            else:
+                best_t = round(s0 + ideal_t, 4)
+            cut_points = [s0, best_t, s1]
+        else:
+            n_parts = max(2, int(math.ceil(span / 10.2)))
+            cut_points = [s0]
+            for p_idx in range(1, n_parts):
+                ideal_t = s0 + (span * p_idx) / n_parts
+                best_t = ideal_t
+                if len(inner_cues) >= n_parts:
+                    rem_parts = n_parts - p_idx
+                    candidates = []
+                    for qi in range(len(inner_cues) - 1):
+                        mid_q = 0.5 * (float(inner_cues[qi]["end"]) + float(inner_cues[qi + 1]["start"]))
+                        if (
+                            cut_points[-1] + 3.4 <= mid_q <= s1 - 3.4
+                            and (mid_q - cut_points[-1]) <= 11.5
+                            and (s1 - mid_q) <= rem_parts * 11.5
+                        ):
+                            candidates.append((abs(mid_q - ideal_t), round(mid_q, 4)))
+                    if candidates:
+                        candidates.sort(key=lambda x: x[0])
+                        best_t = candidates[0][1]
+                cut_points.append(round(best_t, 4))
+            cut_points.append(s1)
 
         base_id = str(sh["id"])
         base_parent = str(sh.get("parent_shot_id") or base_id)
