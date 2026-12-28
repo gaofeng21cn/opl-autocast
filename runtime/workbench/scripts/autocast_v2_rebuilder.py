@@ -1206,6 +1206,40 @@ def curate_and_stage_episode_assets(
                         if new_sh_assets != sh_entry[k_field]:
                             sh_entry[k_field] = new_sh_assets
                             changed = True
+        # Heal any missing or duplicate shot IDs copied from legacy/re-split score.json files
+        raw_shots = manifest.get("shots") or []
+        used_m_ids: set[str] = {
+            str(s.get("shot_id") or "").strip()
+            for s in raw_shots
+            if isinstance(s, dict) and str(s.get("shot_id") or "").strip()
+        }
+        seen_m_ids: set[str] = set()
+        for sh_i, sh_entry in enumerate(raw_shots):
+            if not isinstance(sh_entry, dict):
+                continue
+            sid_raw = str(sh_entry.get("shot_id") or "").strip()
+            if not sid_raw or sid_raw in seen_m_ids:
+                base_sid = sid_raw or f"S{sh_i + 1:02d}"
+                if base_sid not in seen_m_ids and base_sid not in used_m_ids:
+                    new_sid = base_sid
+                else:
+                    new_sid = ""
+                    for sfx in ("b", "c", "d", "e", "f", "g", "h"):
+                        cand = f"{base_sid}{sfx}"
+                        if cand not in seen_m_ids and cand not in used_m_ids:
+                            new_sid = cand
+                            break
+                    if not new_sid:
+                        m_idx = 1
+                        while f"{base_sid}s{m_idx}" in seen_m_ids or f"{base_sid}s{m_idx}" in used_m_ids:
+                            m_idx += 1
+                        new_sid = f"{base_sid}s{m_idx}"
+                sh_entry["shot_id"] = new_sid
+                used_m_ids.add(new_sid)
+                seen_m_ids.add(new_sid)
+                changed = True
+            else:
+                seen_m_ids.add(sid_raw)
     if changed:
         manifest["assets"] = assets_list
         atomic_write_json(manifest_p, manifest)
@@ -2734,6 +2768,32 @@ def normalize_visual_shots(score_doc: dict[str, Any], is_pure_en: bool) -> tuple
     cues = score_doc.get("cues") or []
     old_shots = score_doc.get("shots") or []
     new_shots: list[dict[str, Any]] = []
+    used_ids: set[str] = {
+        str(s.get("id") or "").strip()
+        for s in old_shots
+        if isinstance(s, dict) and str(s.get("id") or "").strip()
+    }
+    emitted_ids: set[str] = set()
+
+    def _alloc_unique_shot_id(base_label: str, *, allow_bare: bool) -> str:
+        clean_base = str(base_label or "S").strip() or "S"
+        if allow_bare and clean_base not in emitted_ids:
+            emitted_ids.add(clean_base)
+            used_ids.add(clean_base)
+            return clean_base
+        for sfx in ("b", "c", "d", "e", "f", "g", "h"):
+            cand = f"{clean_base}{sfx}"
+            if cand not in used_ids and cand not in emitted_ids:
+                emitted_ids.add(cand)
+                used_ids.add(cand)
+                return cand
+        m_idx = 1
+        while f"{clean_base}s{m_idx}" in used_ids or f"{clean_base}s{m_idx}" in emitted_ids:
+            m_idx += 1
+        cand = f"{clean_base}s{m_idx}"
+        emitted_ids.add(cand)
+        used_ids.add(cand)
+        return cand
 
     for sh_idx, sh in enumerate(old_shots):
         s0 = float(sh["start"])
@@ -2741,7 +2801,15 @@ def normalize_visual_shots(score_doc: dict[str, Any], is_pure_en: bool) -> tuple
         span = s1 - s0
         is_overlong_opener = sh_idx == 0 and 7.2 < span < 11.6
         if not is_overlong_opener and span < 11.6:
-            new_shots.append(sh)
+            orig_id = str(sh.get("id") or "").strip()
+            if not orig_id or orig_id in emitted_ids:
+                dedup_sh = dict(sh)
+                dedup_sh["id"] = _alloc_unique_shot_id(orig_id or f"S{sh_idx + 1:02d}", allow_bare=False)
+                new_shots.append(dedup_sh)
+                changed = True
+            else:
+                emitted_ids.add(orig_id)
+                new_shots.append(sh)
             continue
 
         inner_cues = [q for q in cues if float(q["start"]) >= s0 - 0.15 and float(q["end"]) <= s1 + 0.15]
@@ -2788,14 +2856,13 @@ def normalize_visual_shots(score_doc: dict[str, Any], is_pure_en: bool) -> tuple
                 cut_points.append(round(best_t, 4))
             cut_points.append(s1)
 
-        base_id = str(sh["id"])
+        base_id = str(sh.get("id") or f"S{sh_idx + 1:02d}").strip() or f"S{sh_idx + 1:02d}"
         base_parent = str(sh.get("parent_shot_id") or base_id)
         base_sub_idx = int(sh.get("subshot_index") or 0)
         n_parts_out = len(cut_points) - 1
         eff_sub_tot = max(n_parts_out, int(sh.get("subshot_total") or 1))
-        suffixes = ["", "b", "c", "d", "e"]
         for k in range(n_parts_out):
-            sub_id = f"{base_id}{suffixes[k]}" if k < len(suffixes) else f"{base_id}s{k}"
+            sub_id = _alloc_unique_shot_id(base_id, allow_bare=(k == 0))
             sub_sh = dict(sh)
             sub_sh["id"] = sub_id
             sub_sh["start"] = cut_points[k]
