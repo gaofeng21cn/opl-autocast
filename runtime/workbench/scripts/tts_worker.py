@@ -709,11 +709,14 @@ def synthesize_job_with_backend(
             groups.setdefault(gkey, []).append(idx)
 
         # Wave-0 generation: mode-aware candidate count packed inside the SAME batch!
+        t_w0 = time.perf_counter()
+        wave0_reqs_n = 0
         candidates_by_idx: dict[int, list[np.ndarray]] = {i: [] for i in range(len(resolved))}
         for gkey, idxs in groups.items():
             mode, preset, _cfg, _ins, _ref_w, _ref_t, _ = gkey
             eff_wave0_n = 1 if mode == "polyglot_seedvc" else (two_turn_wave0_n if mode == "two_turn" else single_wave0_n)
             reqs_expanded, owner_map = _build_group_reqs(idxs, eff_wave0_n, "b")
+            wave0_reqs_n += len(reqs_expanded)
             if mode == "polyglot_seedvc":
                 wavs, metas = _get_polyglot_client().synthesize_batch(reqs_expanded, seed=seed_base)
                 for o_idx, meta in zip(owner_map, metas):
@@ -728,6 +731,7 @@ def synthesize_job_with_backend(
                 )
             for o_idx, wav in zip(owner_map, wavs):
                 candidates_by_idx[o_idx].append(np.asarray(wav, dtype=np.float32).reshape(-1))
+        wave0_s = round(time.perf_counter() - t_w0, 3)
 
         # Sequential 4D/6D scoring across beat order + collect rescue list for beats failing hard limits
         spk_by_idx: dict[int, str] = {}
@@ -737,6 +741,9 @@ def synthesize_job_with_backend(
         chosen: dict[int, tuple[float, np.ndarray, dict[str, Any], list[str]]] = {}
         rescue_idxs: list[int] = []
         rescue_set: set[int] = set()
+        rescue_s = 0.0
+        pre_rescue_s = 0.0
+        pre_rescue_beats_n = 0
 
         for idx, r in enumerate(resolved):
             spk = str(r["beat"].get("speaker") or r["ref_audio_path"] or "default")
@@ -747,7 +754,10 @@ def synthesize_job_with_backend(
             anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
             anc_f0 = anc_stats.get("f0_med") if anc_stats else None
             limits = resolve_f0_guard_limits(anc_f0, r["rt"])
-            strict_repair_by_idx[idx] = (int(limits["max_retries"]) >= 6) or (str(r["preset"]) == "tight")
+            # Only explicit `strict_repair=True` (e.g. `render_narration.py` AUTO_REPAIR passes) enables
+            # zero-tolerance Rescue; normal Wave-0 production tracks (even `preset="tight"`) use the
+            # decoupled hard-gate thresholds in `needs_rescue_from_guard`.
+            strict_repair_by_idx[idx] = bool(r["rt"].get("strict_repair", False))
             if r["synthesis_mode"] == "polyglot_seedvc":
                 # Keep full 4D F0/tilt/timbre/clipping/noise guard; disable CJK/Latin `voiced_cps` heuristic on non-Latin scripts
                 limits["pace_guard"] = 0
@@ -789,6 +799,7 @@ def synthesize_job_with_backend(
 
         # Single targeted Rescue micro-batch (N=2 orthogonal seed) ONLY for failed beats
         if rescue_idxs:
+            t_res = time.perf_counter()
             r_groups: dict[tuple[Any, ...], list[int]] = {}
             for idx in rescue_idxs:
                 r = resolved[idx]
@@ -837,6 +848,7 @@ def synthesize_job_with_backend(
                     if pen < best_tuple[0]:
                         best_tuple = (pen, trimmed, ac, reasons)
                 chosen[o_idx] = best_tuple
+            rescue_s = round(time.perf_counter() - t_res, 3)
 
             # Lightweight in-worker tight pre-rescue: catch residual hard adj_jump / intra_span / f0_med faults
             # inside the same shard RPC so fewer episodes bounce back for tiny AUTO_REPAIR RPCs.
@@ -864,6 +876,8 @@ def synthesize_job_with_backend(
                 ):
                     pre_rescue_idxs.append(o_idx)
             if 1 <= len(pre_rescue_idxs) <= 6:
+                pre_rescue_beats_n = len(pre_rescue_idxs)
+                t_pre = time.perf_counter()
                 t_groups: dict[tuple[Any, ...], list[int]] = {}
                 for idx in pre_rescue_idxs:
                     r = resolved[idx]
@@ -897,6 +911,7 @@ def synthesize_job_with_backend(
                         if pen < best_tuple[0]:
                             best_tuple = (pen, trimmed, ac, reasons)
                     chosen[o_idx] = best_tuple
+                pre_rescue_s = round(time.perf_counter() - t_pre, 3)
 
         # Write final 48 kHz PCM_16 WAVs
         outputs: list[str] = []
@@ -931,6 +946,8 @@ def synthesize_job_with_backend(
                 evt["polyglot_source_engine"] = source_engine_by_idx[idx]
             beat_events.append(evt)
 
+        fd_obj = getattr(backend, "_fast_depth", None)
+        fd_mode = str(getattr(fd_obj, "active_mode", getattr(backend, "fast_depth_mode", "off")) or "off")
         wall_s = round(time.perf_counter() - t_start, 3)
         return {
             "ok": True,
@@ -943,6 +960,16 @@ def synthesize_job_with_backend(
             "wall_seconds": wall_s,
             "rtf": round(wall_s / max(total_dur_s, 1e-6), 4),
             "rescued_beats": len(rescue_idxs),
+            "wave_timings": {
+                "wave0_s": wave0_s,
+                "rescue_s": rescue_s,
+                "pre_rescue_s": pre_rescue_s,
+                "groups_n": len(groups),
+                "wave0_reqs_n": wave0_reqs_n,
+                "rescue_beats_n": len(rescue_idxs),
+                "pre_rescue_beats_n": pre_rescue_beats_n,
+                "fast_depth_mode": fd_mode,
+            },
         }
     finally:
         if owns_polyglot and active_polyglot is not None:

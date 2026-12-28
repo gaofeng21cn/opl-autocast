@@ -1039,15 +1039,16 @@ def validate_narration_beats(
                 })
                 break
 
-        # 2c-2. Block mid-word commas (`修建自，己`, `天，文学`, `中，国`) via lexical word-boundary tokenization
-        for mws in detect_mid_word_punctuation_splits(raw_text, protected_terms)[:3]:
-            errors.append({
-                "beat": bid,
-                "code": "mid_word_comma_split",
-                "word": mws["word"],
-                "snippet": mws["snippet"],
-                "message": f"{bid} 词内误插逗号劈裂完整词汇“{mws['word']}”（{mws['snippet']!r}），会导致配音半词断气；请移除词内逗号或在完整词语边界断句",
-            })
+        # 2c-2. Block mid-word commas (`修建自，己`, `天，文学`, `中，国`) via Mandarin lexical word-boundary tokenization
+        if not b_is_yue:
+            for mws in detect_mid_word_punctuation_splits(raw_text, protected_terms)[:3]:
+                errors.append({
+                    "beat": bid,
+                    "code": "mid_word_comma_split",
+                    "word": mws["word"],
+                    "snippet": mws["snippet"],
+                    "message": f"{bid} 词内误插逗号劈裂完整词汇“{mws['word']}”（{mws['snippet']!r}），会导致配音半词断气；请移除词内逗号或在完整词语边界断句",
+                })
 
         # 2c-3. Block cross-cue word splits & non-verbatim paraphrasing inside beat/segment `cues`
         if b_is_yue:
@@ -1256,7 +1257,7 @@ def validate_narration_beats(
                 "snippet": m_chop.group(0),
                 "message": f"{bid} 存在数量词或副词后机械硬切逗号 {m_chop.group(0)!r}，会诱发朗读半词喘气",
             })
-        elif "，" in raw_text:
+        elif not b_is_yue and "，" in raw_text:
             for sent in re.split(r"[。！？；：、\n]+|——+", raw_text):
                 if "，" not in sent:
                     continue

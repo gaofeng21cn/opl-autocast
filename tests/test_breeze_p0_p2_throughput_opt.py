@@ -45,10 +45,10 @@ class TestBreezeP0P2ThroughputOpt(unittest.TestCase):
         mid_cap = tb.compute_dynamic_breeze_max_new_tokens(22.0, hard_cap=1100, mode="single_turn")
         long_cap = tb.compute_dynamic_breeze_max_new_tokens(200.0, hard_cap=1100, mode="single_turn")
         en_cap = tb.compute_dynamic_breeze_max_new_tokens(20.0, hard_cap=1100, mode="cross_lingual_edit")
-        self.assertEqual(short_cap, 143)
-        self.assertEqual(mid_cap, 262)
+        self.assertEqual(short_cap, 120)
+        self.assertEqual(mid_cap, 184)
         self.assertEqual(long_cap, 1100)
-        self.assertEqual(en_cap, 280)
+        self.assertEqual(en_cap, 200)
         with mock.patch.dict(os.environ, {"OPL_BREEZE_DYNAMIC_TOKEN_CAP": "0"}):
             self.assertEqual(tb.compute_dynamic_breeze_max_new_tokens(5.0, hard_cap=1100), 1100)
 

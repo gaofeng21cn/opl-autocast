@@ -94,9 +94,13 @@ def compute_dynamic_breeze_max_new_tokens(
         return cap
     units = max(0.0, float(max_units))
     if str(mode or "").strip().lower() == "cross_lingual_edit":
-        dyn = max(160, int(round(units * 9.5 + 90)))
+        slope = float(os.environ.get("OPL_BREEZE_TOKEN_CAP_EN_SLOPE", "6.0"))
+        bias = float(os.environ.get("OPL_BREEZE_TOKEN_CAP_EN_BIAS", "80"))
+        dyn = max(140, int(round(units * slope + bias)))
     else:
-        dyn = max(140, int(round(units * 8.5 + 75)))
+        slope = float(os.environ.get("OPL_BREEZE_TOKEN_CAP_SLOPE", "5.2"))
+        bias = float(os.environ.get("OPL_BREEZE_TOKEN_CAP_BIAS", "70"))
+        dyn = max(120, int(round(units * slope + bias)))
     return min(cap, dyn)
 
 
@@ -331,6 +335,19 @@ class BreezeTTS2Backend:
             return codes
 
         b_templates._encode_prompt_audio = _cached_encode
+        self._fast_depth = None
+        self.fast_depth_mode = "off"
+        try:
+            import breeze_fast_depth as _bfd
+
+            self._fast_depth = _bfd.install_fast_depth_decoder(
+                self.model,
+                max_bucket_batch_size=max(32, self.max_batch_size),
+            )
+            if self._fast_depth is not None:
+                self.fast_depth_mode = self._fast_depth.active_mode
+        except Exception as _fd_exc:
+            print(f"[breeze_tts_2] fast depth decoder disabled: {_fd_exc!r}", flush=True)
         self.load_seconds = round(time.perf_counter() - t0, 3)
 
     def clear_cache(self) -> None:
@@ -458,6 +475,12 @@ class BreezeTTS2Backend:
 
     def close(self) -> None:
         with self._lock:
+            if getattr(self, "_fast_depth", None) is not None:
+                try:
+                    self._fast_depth.uninstall()
+                except Exception:
+                    pass
+                self._fast_depth = None
             self._audio_token_cache.clear()
             if hasattr(self, "_orig_encode") and hasattr(self, "_templates"):
                 self._templates._encode_prompt_audio = self._orig_encode

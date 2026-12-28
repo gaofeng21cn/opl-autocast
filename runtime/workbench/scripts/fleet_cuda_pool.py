@@ -1998,11 +1998,19 @@ def dispatch_episode_buckets_across_pool(
                 wire_mib = len(raw) / (1024**2)
                 raw_wav_b = int(rec_info.get("raw_wav_bytes") or 0)
                 ratio_txt = f" ({100.0 * (1.0 - len(raw) / raw_wav_b):.0f}% smaller)" if raw_wav_b > 0 else ""
+                wt = rec_info.get("wave_timings") if isinstance(rec_info.get("wave_timings"), dict) else {}
+                wt_txt = (
+                    f", wave0={wt.get('wave0_s')}s res={wt.get('rescue_s')}s({wt.get('rescue_beats_n')}) "
+                    f"pre={wt.get('pre_rescue_s')}s({wt.get('pre_rescue_beats_n')}) "
+                    f"fd={wt.get('fast_depth_mode')}"
+                    if wt
+                    else ""
+                )
                 print(
                     f"[FLEET CUDA DAEMON DONE] {node.node_id} ({node.gpu_name}) -> shard_{s_idx} ok "
                     f"({len(payload_doc['beats'])} sub-segments in {dur:.1f}s, rtf={rec_info.get('rtf')}, "
                     f"wire={wire_mib:.2f}MiB {rec_info.get('audio_codec', req_fmt)}{ratio_txt}, "
-                    f"cache_hit={rec_info.get('prompt_cache_hit')}, spawned={rec_info.get('worker_spawned')})",
+                    f"cache_hit={rec_info.get('prompt_cache_hit')}, spawned={rec_info.get('worker_spawned')}{wt_txt})",
                     flush=True,
                 )
                 return {
