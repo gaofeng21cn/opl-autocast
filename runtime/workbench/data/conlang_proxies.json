@@ -65,11 +65,11 @@
         },
         {
           "id": "03_nonfinal_f_to_ff",
-          "pattern": "(?<![fF])f(?=\\w)",
+          "pattern": "(?<![fF])f(?![fF])(?=\\w)",
           "replacement": "ff",
           "flags": ["IGNORECASE"],
           "preserve_case": true,
-          "comment": "非词尾 f (/f/) 先转为威尔士语 ff，避免后续 v->f 被二次改写"
+          "comment": "非词尾单 f (/f/) 先转为威尔士语 ff，避免误展已有双 ff 与后续 v->f 被二次改写"
         },
         {
           "id": "04_final_f_or_any_v_to_f",
@@ -80,7 +80,15 @@
           "comment": "词尾 f 与任意位置 v (/v/) 统一对齐威尔士语单 f"
         },
         {
-          "id": "05_close_back_u_to_w",
+          "id": "05_diphthong_au_to_aw",
+          "pattern": "au",
+          "replacement": "aw",
+          "flags": ["IGNORECASE"],
+          "preserve_case": true,
+          "comment": "双元音 au -> aw 必须在 [uû] -> w/ŵ 之前执行，对齐威尔士语双元音拼写"
+        },
+        {
+          "id": "06_close_back_u_to_w",
           "pattern": "[uû]",
           "replacement": "w",
           "charmap": {
@@ -90,14 +98,6 @@
           "flags": ["IGNORECASE"],
           "preserve_case": true,
           "comment": "闭后元音 u -> w 与长音 û -> ŵ 对齐威尔士语正字法"
-        },
-        {
-          "id": "06_diphthong_au_to_aw",
-          "pattern": "au",
-          "replacement": "aw",
-          "flags": ["IGNORECASE"],
-          "preserve_case": true,
-          "comment": "双元音 au -> aw 对齐威尔士语双元音拼写"
         }
       ]
     },

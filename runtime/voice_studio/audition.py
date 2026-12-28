@@ -233,14 +233,22 @@ def build_voice_audition_pack(
             )
         else:
             req_backend = str(route_info.get("tts_backend") or "breeze_tts_2")
+            eff_prompt_text = (
+                str(route_info["prompt_text"])
+                if "prompt_text" in route_info
+                else str(voice_cfg.get("prompt_text") or "")
+            )
             job: dict[str, Any] = {
                 "tts_backend": req_backend,
                 "language": lang_code,
                 "reference": eff_ref,
-                "prompt_text": str(route_info.get("prompt_text") or voice_cfg.get("prompt_text") or ""),
+                "prompt_text": eff_prompt_text,
                 "runtime_profile": dict(route_info),
                 "beats": [{"id": f"aud_{idx:02d}_{lang_code}", "lang": lang_code, "text": subtitle_text}],
             }
+            route_dir = str(route_info.get("direction") or "").strip()
+            if route_dir:
+                job["direction"] = route_dir
             if route_info.get("prompt_wav_path"):
                 job["prompt_wav_path"] = str(route_info["prompt_wav_path"])
             _synthesize_via_daemon_http(daemon_url=daemon_url, job_payload=job, out_wav=clip_wav)
