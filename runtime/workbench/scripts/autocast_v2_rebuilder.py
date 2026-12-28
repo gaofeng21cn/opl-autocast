@@ -2178,7 +2178,7 @@ def _build_narrative_episode_shots(
                     n1x = 160 + float(nodes[-1].get("xRatio", 0.80)) * 960
                     n1y = 113 + float(nodes[-1].get("yRatio", 0.48)) * 382
                     cam_mode = "pan_follow"
-                    cam_expr = f'cameraPanFollow({{ x: {n0x:.0f}, y: {n0y:.0f} }}, {{ x: {n1x:.0f}, y: {n1y:.0f} }}, {{ zoom: 1.18, startAt: 0.2, holdTail: 0.9 }})'
+                    cam_expr = f'cameraPanFollow({{ x: {n0x:.0f}, y: {n0y:.0f} }}, {{ x: {n1x:.0f}, y: {n1y:.0f} }}, {{ zoom: 1.12, startAt: 0.2, holdTail: 0.9 }})'
                 else:
                     cam_mode = "tabletop_drift"
                     cam_expr = 'cameraTabletopDrift(640, 304, 1.08, 28)'
