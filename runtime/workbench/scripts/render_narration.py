@@ -319,10 +319,11 @@ def split_zh_natural_sentences(
                 best_choice = None
                 best_score = -1e9
                 discourse_heads = ("看", "而", "可", "但", "却", "结果", "于是", "最终", "恰恰", "甚至", "同时", "便", "当", "一位", "几百年后", "从此")
+                min_half_cjk = 10 if int(comma_split_cjk) <= 34 else 16
                 for pc, tc in zip(p_coms, t_coms):
                     lp, rp = ps_in[: pc + 1].strip(), ps_in[pc + 1 :].strip()
                     lc, rc = _cjk_n(lp), _cjk_n(rp)
-                    if lc < 16 or rc < 16:
+                    if lc < min_half_cjk or rc < min_half_cjk:
                         continue
                     sc = -abs(lc - target_half) * 1.2
                     if any(rp.startswith(dh) for dh in discourse_heads):
@@ -756,6 +757,7 @@ def synthesize(
     style_id=None,
     rolling_continuation=None,
     auto_repair_passes=2,
+    seed_override=None,
     _orig_source=None,
     _suppress_vc_gate_raise=False,
 ):
@@ -819,7 +821,11 @@ def synthesize(
             or voice.get("direction", "平静、自然、清晰")
         ),
         "language": language_override or doc_language or (style_profile.get("language") if style_profile else None) or voice.get("language", "zh"),
-        "seed": 1601,
+        "seed": int(
+            seed_override
+            if seed_override is not None
+            else (narration_doc.get("seed") if narration_doc.get("seed") is not None else 1601)
+        ),
     }
     if style_profile and style_profile.get("baseline_id"):
         settings["baseline_id"] = style_profile["baseline_id"]
@@ -1028,14 +1034,26 @@ def synthesize(
     import brand_pronunciation_gate as _bpg
     _bpg_rules = _bpg.get_brand_anchor_rules()
 
-    def _expand_zh_with_brand_splits(p_txt: str, t_txt: str, s_lang_raw: str) -> list[tuple[str, str]]:
+    def _expand_zh_with_brand_splits(
+        p_txt: str,
+        t_txt: str,
+        s_lang_raw: str,
+        *,
+        comma_split_override: int | None = None,
+    ) -> list[tuple[str, str]]:
         is_breeze = str(spec.get("definition") or "") == "breeze_tts_2"
+        eff_comma = (
+            max(20, int(comma_split_override))
+            if comma_split_override is not None
+            else (76 if is_breeze else 52)
+        )
+        eff_min_total = min((48 if is_breeze else 34), eff_comma)
         sent_pairs = split_zh_natural_sentences(
             p_txt,
             t_txt,
-            min_total_cjk=(48 if is_breeze else 34),
-            colon_split_cjk=(64 if is_breeze else 46),
-            comma_split_cjk=(76 if is_breeze else 52),
+            min_total_cjk=eff_min_total,
+            colon_split_cjk=min((64 if is_breeze else 46), max(24, eff_comma)),
+            comma_split_cjk=eff_comma,
         )
         base_pairs = list(sent_pairs) if sent_pairs else [(p_txt, t_txt)]
         if not _bpg_rules:
@@ -1054,6 +1072,9 @@ def synthesize(
     effective_rows = []
     for b in rows:
         segs_orig = b.get("segments")
+        b_rt = b.get("runtime_profile") if isinstance(b.get("runtime_profile"), dict) else {}
+        raw_comma_ovr = b_rt.get("split_long_comma_clauses_min_cjk")
+        comma_ovr = int(raw_comma_ovr) if raw_comma_ovr is not None and int(raw_comma_ovr) > 0 else None
         if eff_rolling and isinstance(segs_orig, list) and segs_orig:
             expanded_segs = []
             any_subsplit = False
@@ -1067,7 +1088,9 @@ def synthesize(
                     "tts_text": str(seg.get("tts_text", s_txt)).strip(),
                 })
                 if s_lang_prim in ("zh", "cmn"):
-                    sent_pairs = _expand_zh_with_brand_splits(s_txt, s_tts, s_lang_raw)
+                    sent_pairs = _expand_zh_with_brand_splits(
+                        s_txt, s_tts, s_lang_raw, comma_split_override=comma_ovr
+                    )
                     if sent_pairs:
                         any_subsplit = True
                         base_sid = str(seg.get("id") or f"s{orig_si + 1}")
@@ -1096,7 +1119,9 @@ def synthesize(
             effective_rows.append(b_copy)
             continue
         if eff_rolling and not segs_orig and prim_lang in ("zh", "cmn") and str(b.get("lang") or prim_lang).strip().lower().split("-")[0] in ("zh", "cmn"):
-            sent_pairs = _expand_zh_with_brand_splits(str(b.get("text") or ""), tts_text(b), prim_lang)
+            sent_pairs = _expand_zh_with_brand_splits(
+                str(b.get("text") or ""), tts_text(b), prim_lang, comma_split_override=comma_ovr
+            )
             if sent_pairs:
                 b_copy = dict(b)
                 if "intra_gap_seconds" in b:
@@ -2202,8 +2227,9 @@ def synthesize(
                         patched_doc = json.loads(json.dumps(orig_doc_snapshot))
                         for b_item in (patched_doc.get("beats") or []):
                             if isinstance(b_item, dict) and str(b_item.get("id") or "") in patched_bids:
+                                prev_brt = b_item.get("runtime_profile") if isinstance(b_item.get("runtime_profile"), dict) else {}
                                 b_item["runtime_profile"] = {
-                                    **(b_item.get("runtime_profile") if isinstance(b_item.get("runtime_profile"), dict) else {}),
+                                    **prev_brt,
                                     "sampling_preset": "tight",
                                     "f0_guard": True,
                                     "f0_min_median_hz": lo_hz,
@@ -2212,13 +2238,16 @@ def synthesize(
                                     "f0_max_adj_jump_semitones": 2.3,
                                     "f0_max_retries": 6 + rep_pass * 2,
                                     "strict_repair": True,
+                                    "split_long_comma_clauses_min_cjk": 26,
                                 }
+                        rep_seed = int(settings.get("seed", 1601)) + rep_pass * 7919
+                        patched_doc["seed"] = rep_seed
                         tmp_nar_p = output / f"_autorepair_pass{rep_pass}.narration.json"
                         tmp_nar_paths.append(tmp_nar_p)
                         tmp_nar_p.write_text(json.dumps(patched_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                         print(
                             f"[voice-gate] AUTO_REPAIR pass={rep_pass}/{auto_repair_passes} "
-                            f"beats={sorted(rep_bids)} band=[{lo_hz},{hi_hz}]Hz intra<={intra_lim}st",
+                            f"beats={sorted(rep_bids)} band=[{lo_hz},{hi_hz}]Hz intra<={intra_lim}st seed={rep_seed}",
                             flush=True,
                         )
                         try:
@@ -2240,6 +2269,7 @@ def synthesize(
                                 style_id=style_id,
                                 rolling_continuation=rolling_continuation,
                                 auto_repair_passes=0,
+                                seed_override=rep_seed,
                                 _orig_source=eff_source_path,
                                 _suppress_vc_gate_raise=True,
                             )
