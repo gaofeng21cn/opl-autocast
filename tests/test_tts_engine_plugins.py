@@ -120,6 +120,12 @@ class TestTtsEnginePlugins(unittest.TestCase):
         self.assertEqual(vpw.build_target_text("你好", "广东话", ""), "(广东话)你好")
         self.assertEqual(vpw.build_target_text("你好", "广东话", "", disable_direction_prefix=True), "你好")
 
+    def test_mandarin_prompt_text_never_leaks_into_cantonese_profile(self) -> None:
+        import render_narration as rn  # type: ignore
+        self.assertFalse(rn.prompt_matches_language("拿到检查报告时别急着担心。", "yue", "zh"))
+        self.assertTrue(rn.prompt_matches_language("阿公阿婆饮茶汤水", "yue", "yue"))
+        self.assertTrue(rn.prompt_matches_language("拿到检查报告时", "zh", "zh"))
+
 
 if __name__ == "__main__":
     unittest.main()
