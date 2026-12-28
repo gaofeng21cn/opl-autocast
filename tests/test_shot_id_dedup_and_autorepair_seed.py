@@ -94,12 +94,159 @@ class TestShotIdDedupAndAutorepairSeed(unittest.TestCase):
     def test_autorepair_comma_split_preserves_verbatim_text_and_breaks_long_clauses(self) -> None:
         s43 = "今天第一期咱们上来就聊一块全世界最硬，也最让准新郎钱包发软的碳元素结晶体——求婚钻戒。"
         s71 = "其实平心而论，一八四八年英国铁路公司修这座车站时，倒没想专门气法国人，纯粹是因为站房刚好盖在泰晤士河滑铁卢石桥南头，图省事直接借桥名当了站名。"
-        for txt in (s43, s71):
-            parts = rn.split_zh_natural_sentences(txt, txt, min_total_cjk=26, colon_split_cjk=26, comma_split_cjk=26)
+        s22 = "可测东西经度，却困扰了人类所有航海家整整两千年！"
+        for txt, thresh in ((s43, 26), (s71, 26), (s22, 18)):
+            parts = rn.split_zh_natural_sentences(txt, txt, min_total_cjk=thresh, colon_split_cjk=max(24, thresh), comma_split_cjk=thresh)
             self.assertIsNotNone(parts, f"Expected comma split for: {txt}")
             self.assertGreaterEqual(len(parts), 2)
             self.assertEqual("".join(p[0] for p in parts), txt)
             self.assertEqual("".join(p[1] for p in parts), txt)
+
+    def test_autorepair_per_beat_seed_preserves_unselected_cache_and_forwards_seed(self) -> None:
+        import http.client
+        import io
+        import math
+        import os
+        import struct
+        import wave
+        from unittest import mock
+
+        def _write_tone_wav(p: Path, dur_s: float = 0.25, sr: int = 24000, hz: float = 130.0) -> None:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            n = int(dur_s * sr)
+            with wave.open(str(p), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                frames = bytearray()
+                for i in range(n):
+                    val = int(12000 * math.sin(2.0 * math.pi * hz * i / sr))
+                    frames.extend(struct.pack("<h", val))
+                wf.writeframes(bytes(frames))
+
+        captured_reqs: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, status: int, body: dict) -> None:
+                self.status = status
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+        class _FakeHTTPConn:
+            def __init__(self, host: str, port: int, timeout: float = 3.0) -> None:
+                self._last = None
+
+            def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None) -> None:
+                if path == "/healthz":
+                    self._last = _FakeResp(200, {"ok": True, "runtime_root": "/tmp/fake-rt"})
+                elif path.startswith("/synthesize-shard"):
+                    req_doc = json.loads(body.decode("utf-8"))
+                    captured_reqs.append(req_doc)
+                    outs = []
+                    for jb in req_doc.get("beats") or []:
+                        out_p = Path(jb["output"])
+                        _write_tone_wav(out_p)
+                        outs.append(str(out_p))
+                    self._last = _FakeResp(200, {"ok": True, "outputs": outs})
+
+            def getresponse(self):
+                return self._last
+
+            def close(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory(prefix="opl_autorepair_sel_") as td:
+            root = Path(td) / "wb"
+            out_dir = Path(td) / "audio"
+            rt_dir = Path(td) / "rt"
+            rt_dir.mkdir(parents=True)
+            (root / "scripts").mkdir(parents=True)
+            out_dir.mkdir(parents=True)
+            ref_wav = rt_dir / "ref.wav"
+            _write_tone_wav(ref_wav, dur_s=0.5)
+            nar_p = Path(td) / "narration.json"
+            base_doc = {
+                "language": "zh",
+                "direction": "Warm documentary narrator.",
+                "seed": 1601,
+                "rolling_beat_continuation": True,
+                "beats": [
+                    {"id": "B01", "text": "第一句稳定旁白。"},
+                    {"id": "B02", "text": "可测东西经度，却困扰了人类所有航海家整整两千年！"},
+                    {"id": "B03", "text": "第三句未选中旁白。"},
+                ],
+            }
+            nar_p.write_text(json.dumps(base_doc, ensure_ascii=False), encoding="utf-8")
+            fake_author = {
+                "voice": {
+                    "backend": "breeze_tts_2",
+                    "reference_audio": str(ref_wav),
+                    "prompt_text": "示范参考。",
+                    "language": "zh",
+                    "direction": "Warm documentary narrator.",
+                }
+            }
+            fake_backends = {
+                "audio": {
+                    "breeze_tts_2": {
+                        "definition": "breeze_tts_2",
+                        "root": str(rt_dir),
+                        "model_root": str(rt_dir),
+                        "python": sys.executable,
+                        "device": "cuda",
+                        "runtime_profile": {"sampling_preset": "mid"},
+                    }
+                }
+            }
+            with mock.patch.dict(os.environ, {"OPL_LOCAL_TTS_PORT": "18940", "OPL_DISABLE_LOCAL_TTS_DAEMON": "0"}), \
+                 mock.patch.object(rn, "load_author_profile", return_value=(Path(td) / "author.yaml", fake_author)), \
+                 mock.patch.object(rn, "load_backend_profile", return_value=(Path(td) / "backends.yaml", fake_backends)), \
+                 mock.patch.object(rn, "select_audio_backend", return_value="breeze_tts_2"), \
+                 mock.patch.object(rn, "expand", side_effect=lambda x: dict(x)), \
+                 mock.patch.object(rn, "validate_narration_beats", return_value={"errors": [], "warnings": []}), \
+                 mock.patch("fleet_cuda_router.auto_fleet_cuda_proxy_scope") as m_scope, \
+                 mock.patch.object(http.client, "HTTPConnection", _FakeHTTPConn), \
+                 mock.patch.object(rn, "_voice_consistency_audit_module", create=True):
+                m_scope.return_value.__enter__.return_value = None
+                m_scope.return_value.__exit__.return_value = False
+                # Pass 0: full initial synthesis populates B01, B02, B03 caches under seed=1601
+                rn.synthesize(
+                    root,
+                    nar_p,
+                    out_dir,
+                    skip_text_guard=True,
+                    auto_repair_passes=0,
+                    _suppress_vc_gate_raise=True,
+                )
+                self.assertEqual(len(captured_reqs), 1)
+                self.assertEqual(captured_reqs[0]["seed"], 1601)
+                self.assertEqual(len(captured_reqs[0]["beats"]), 3)
+
+                # Pass 1: simulate AUTO_REPAIR patching ONLY B02 (per-beat seed + comma split threshold 18)
+                captured_reqs.clear()
+                rep_doc = json.loads(json.dumps(base_doc))
+                rep_doc["beats"][1]["seed"] = 9520
+                rep_doc["beats"][1]["runtime_profile"] = {"split_long_comma_clauses_min_cjk": 18}
+                rep_p = Path(td) / "narration_rep.json"
+                rep_p.write_text(json.dumps(rep_doc, ensure_ascii=False), encoding="utf-8")
+                rn.synthesize(
+                    root,
+                    rep_p,
+                    out_dir,
+                    selected=["B02"],
+                    force=True,
+                    skip_text_guard=True,
+                    auto_repair_passes=0,
+                    _suppress_vc_gate_raise=True,
+                )
+                # Must NOT fail with "未选择的声段 B03 没有与当前文本和声线匹配的缓存"
+                self.assertEqual(len(captured_reqs), 1)
+                self.assertEqual(captured_reqs[0]["seed"], 9520)
+                sent_ids = [jb["id"] for jb in captured_reqs[0]["beats"]]
+                self.assertTrue(all(sid.startswith("B02") for sid in sent_ids), f"Unexpected beats synthesized: {sent_ids}")
+                self.assertEqual(len(sent_ids), 2, f"Expected B02 comma-split into 2 sub-segments, got: {sent_ids}")
 
 
 if __name__ == "__main__":

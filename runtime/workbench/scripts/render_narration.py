@@ -319,7 +319,7 @@ def split_zh_natural_sentences(
                 best_choice = None
                 best_score = -1e9
                 discourse_heads = ("看", "而", "可", "但", "却", "结果", "于是", "最终", "恰恰", "甚至", "同时", "便", "当", "一位", "几百年后", "从此")
-                min_half_cjk = 10 if int(comma_split_cjk) <= 34 else 16
+                min_half_cjk = 6 if int(comma_split_cjk) <= 24 else (10 if int(comma_split_cjk) <= 34 else 16)
                 for pc, tc in zip(p_coms, t_coms):
                     lp, rp = ps_in[: pc + 1].strip(), ps_in[pc + 1 :].strip()
                     lc, rc = _cjk_n(lp), _cjk_n(rp)
@@ -369,7 +369,8 @@ def split_zh_natural_sentences(
             i += 1
         return merged
 
-    expanded_pairs = _coalesce_short_pairs(expanded_pairs)
+    eff_min_coalesce = min(6, int(comma_split_cjk)) if int(comma_split_cjk) <= 24 else 9
+    expanded_pairs = _coalesce_short_pairs(expanded_pairs, min_cjk=eff_min_coalesce)
     if len(expanded_pairs) < 2:
         return None
     for ps, ts in expanded_pairs:
@@ -1043,7 +1044,7 @@ def synthesize(
     ) -> list[tuple[str, str]]:
         is_breeze = str(spec.get("definition") or "") == "breeze_tts_2"
         eff_comma = (
-            max(20, int(comma_split_override))
+            max(16, int(comma_split_override))
             if comma_split_override is not None
             else (76 if is_breeze else 52)
         )
@@ -1114,6 +1115,18 @@ def synthesize(
             b_copy = dict(b)
             if any_subsplit and "intra_gap_seconds" in b:
                 b_copy["intra_gap_seconds"] = float(b["intra_gap_seconds"])
+            if any_subsplit and comma_ovr is not None and segs_orig:
+                _last_seg = segs_orig[-1]
+                _tl_lang = str(_last_seg.get("lang") or b.get("lang") or prim_lang).strip()
+                _tl_txt = str(_last_seg.get("text") or "").strip()
+                _tl_tts = tts_text({
+                    "id": f"{b['id']}_{_last_seg.get('id') or f's{len(segs_orig)}'}",
+                    "text": _tl_txt,
+                    "tts_text": str(_last_seg.get("tts_text", _tl_txt)).strip(),
+                })
+                _tl_spk = str(_last_seg.get("speaker") or b.get("speaker") or "default")
+                if _tl_lang.lower().split("-")[0] in ("zh", "cmn"):
+                    b_copy["_orig_rolling_tail_spec"] = (_tl_lang, _tl_tts, _tl_spk)
             b_copy["segments"] = expanded_segs
             b_copy["_had_explicit_segments"] = True
             effective_rows.append(b_copy)
@@ -1126,6 +1139,12 @@ def synthesize(
                 b_copy = dict(b)
                 if "intra_gap_seconds" in b:
                     b_copy["intra_gap_seconds"] = float(b["intra_gap_seconds"])
+                if comma_ovr is not None:
+                    b_copy["_orig_rolling_tail_spec"] = (
+                        prim_lang,
+                        tts_text(b),
+                        str(b.get("speaker") or "default"),
+                    )
                 b_copy["_had_explicit_segments"] = False
                 b_copy["segments"] = [
                     {"id": f"s{si + 1}", "text": ps, "tts_text": ts, "lang": prim_lang}
@@ -1248,6 +1267,10 @@ def synthesize(
                     s_cache_in["brand_anchor_prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
                 if eff_rolling and s_lang_prim in ("zh", "cmn") and s_brand_rule is None:
                     s_cache_in["rolling_prev_model_text"] = rolling_prev_by_track.get(s_trk, "")
+                s_raw_seed = seg.get("seed") if seg.get("seed") is not None else b.get("seed")
+                s_beat_seed = int(s_raw_seed) if s_raw_seed is not None else None
+                if s_beat_seed is not None:
+                    s_cache_in["beat_seed"] = s_beat_seed
                 if s_spoken != seg_obj["text"]:
                     s_cache_in["tts_text"] = s_spoken
                 if s_actual != s_spoken:
@@ -1277,6 +1300,8 @@ def synthesize(
                     "output": str(s_target),
                     "key": s_key,
                 }
+                if s_beat_seed is not None:
+                    cand_job_row["seed"] = s_beat_seed
                 if s_clear_mismatched_prompt:
                     cand_job_row["prompt_text"] = ""
                 if s_brand_rule is not None:
@@ -1317,6 +1342,10 @@ def synthesize(
                     "audio": str(s_target),
                     "cache_key": s_key,
                 })
+            if eff_rolling and b.get("_orig_rolling_tail_spec") is not None:
+                _tl_lang, _tl_tts, _tl_spk = b["_orig_rolling_tail_spec"]
+                _tl_actual = prepare_model_text(_tl_tts, spec["definition"], locals().get("model"), lang=_tl_lang)
+                rolling_prev_by_track[(_tl_spk, _tl_lang.lower().split("-")[0])] = _tl_actual
             sub_boundary_kinds, sub_gap_before_ms = _compute_sub_boundary_gaps(
                 sub_entries, str(spec.get("definition") or "breeze_tts_2")
             )
@@ -1410,6 +1439,9 @@ def synthesize(
             cache_input["brand_anchor_prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
         if eff_rolling and b_lang_prim in ("zh", "cmn") and b_brand_rule is None:
             cache_input["rolling_prev_model_text"] = rolling_prev_by_track.get(b_trk, "")
+        b_beat_seed = int(b["seed"]) if b.get("seed") is not None else None
+        if b_beat_seed is not None:
+            cache_input["beat_seed"] = b_beat_seed
         if spoken != b["text"]:
             cache_input["tts_text"] = spoken
         if actual != spoken:
@@ -1435,6 +1467,8 @@ def synthesize(
                 f"未选择的声段 {b['id']} 没有与当前文本和声线匹配的缓存；请先完整配音"
             )
         cand_b_job = {**b, "direction": b_dir, "lang": b_lang, "model_text": actual, "output": str(target), "key": key}
+        if b_beat_seed is not None:
+            cand_b_job["seed"] = b_beat_seed
         if b_brand_rule is not None:
             _b_has_2t = isinstance((b_rt_override or {}).get("two_turn_anchor_pair"), list) and len((b_rt_override or {}).get("two_turn_anchor_pair")) == 2
             if (not _b_has_2t) and b_brand_rule.get("apply_anchor_override", True) and b_brand_rule.get("prompt_wav_path"):
@@ -1526,7 +1560,9 @@ def synthesize(
                             if _lresp.status != 200 or not _lh.get("ok"):
                                 _local_daemon_err = f"healthz_failed(status={_lresp.status}, body={_lh})"
                             if _lh.get("ok"):
-                                _body = json.dumps({**settings, "beats": jobs}, ensure_ascii=False).encode("utf-8")
+                                _override_seeds = [int(_jb["seed"]) for _jb in jobs if _jb.get("seed") is not None]
+                                _req_settings = {**settings, "seed": _override_seeds[0]} if _override_seeds else settings
+                                _body = json.dumps({**_req_settings, "beats": jobs}, ensure_ascii=False).encode("utf-8")
                                 _lconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=3600.0)
                                 _lconn.request(
                                     "POST",
@@ -1747,7 +1783,9 @@ def synthesize(
                             )
                         with tempfile.TemporaryDirectory(prefix="mac-narration-") as tmp:
                             job = Path(tmp) / "job.json"
-                            save(job, {**settings, "beats": jobs})
+                            _fb_override_seeds = [int(_jb["seed"]) for _jb in jobs if _jb.get("seed") is not None]
+                            _fb_req_settings = {**settings, "seed": _fb_override_seeds[0]} if _fb_override_seeds else settings
+                            save(job, {**_fb_req_settings, "beats": jobs})
                             subprocess.run(
                                 [python, str(Path(__file__).with_name("tts_worker.py")), "--job", str(job)],
                                 cwd=settings["runtime_root"],
@@ -2225,9 +2263,11 @@ def synthesize(
                         lo_hz = round(max(96.0, med_hz * (2.0 ** (-band_st / 12.0))), 1)
                         hi_hz = round(min(270.0, med_hz * (2.0 ** (band_st / 12.0))), 1)
                         patched_doc = json.loads(json.dumps(orig_doc_snapshot))
+                        rep_seed = int(settings.get("seed", 1601)) + rep_pass * 7919
                         for b_item in (patched_doc.get("beats") or []):
                             if isinstance(b_item, dict) and str(b_item.get("id") or "") in patched_bids:
                                 prev_brt = b_item.get("runtime_profile") if isinstance(b_item.get("runtime_profile"), dict) else {}
+                                b_item["seed"] = rep_seed
                                 b_item["runtime_profile"] = {
                                     **prev_brt,
                                     "sampling_preset": "tight",
@@ -2238,10 +2278,8 @@ def synthesize(
                                     "f0_max_adj_jump_semitones": 2.3,
                                     "f0_max_retries": 6 + rep_pass * 2,
                                     "strict_repair": True,
-                                    "split_long_comma_clauses_min_cjk": 26,
+                                    "split_long_comma_clauses_min_cjk": 18,
                                 }
-                        rep_seed = int(settings.get("seed", 1601)) + rep_pass * 7919
-                        patched_doc["seed"] = rep_seed
                         tmp_nar_p = output / f"_autorepair_pass{rep_pass}.narration.json"
                         tmp_nar_paths.append(tmp_nar_p)
                         tmp_nar_p.write_text(json.dumps(patched_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -2269,7 +2307,6 @@ def synthesize(
                                 style_id=style_id,
                                 rolling_continuation=rolling_continuation,
                                 auto_repair_passes=0,
-                                seed_override=rep_seed,
                                 _orig_source=eff_source_path,
                                 _suppress_vc_gate_raise=True,
                             )
