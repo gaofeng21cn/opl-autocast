@@ -54,6 +54,7 @@ _SYNC_FILES = (
     "chatterbox_plugin_worker.py",
     "tts_daemon.py",
     "tts_backends.py",
+    "breeze_fast_depth.py",
     "polyglot_seedvc.py",
     "breeze_homophone_compiler.py",
     "brand_rules.py",

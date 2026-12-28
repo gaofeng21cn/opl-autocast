@@ -123,8 +123,28 @@ class _BucketState:
     do_sample_buf: Any
 
 
+@dataclass
+class _CfgBucketState:
+    batch_size: int
+    graph: Any | None
+    static_cache: Any
+    backbone_hidden_buf: Any
+    first_cb_token_buf: Any
+    prefill_input_ids: Any
+    tok2_buf: Any
+    output_tokens: Any
+    tok_buf: Any
+    prefill_attn: Any
+    decode_attn: list[Any]
+    cfg_scale_buf: Any
+    temperature_buf: Any
+    top_k_buf: Any
+    top_p_buf: Any
+    do_sample_buf: Any
+
+
 class PureBf16FastDepthDecoder:
-    """Drop-in `depth_decoder.generate()` accelerator keeping all weights in native `bfloat16`."""
+    """Drop-in `depth_decoder.generate()` and `_depth_decoder_generate_with_cfg()` accelerator keeping weights in native `bfloat16`."""
 
     def __init__(
         self,
@@ -169,6 +189,7 @@ class PureBf16FastDepthDecoder:
         self.requested_mode = str(mode or "auto")
         self.active_mode = resolve_fast_depth_mode(mode, is_cuda=is_cuda)
         self._graph_disabled_reason: str | None = None
+        self._cfg_graph_disabled_reason: str | None = None
 
         self._max_k = min(1024, self.vocab_size)
         self._topk_ranks = self._torch.arange(self._max_k, device=self.device)
@@ -184,9 +205,21 @@ class PureBf16FastDepthDecoder:
 
         self._graph_buckets: dict[int, _BucketState] = {}
         self._static_buckets: dict[int, _BucketState] = {}
+        self._cfg_graph_buckets: dict[int, _CfgBucketState] = {}
+        self._cfg_static_buckets: dict[int, _CfgBucketState] = {}
         self._orig_generate = getattr(self.depth_decoder, "generate", None)
+        self._orig_generate_with_cfg = getattr(self.model, "_depth_decoder_generate_with_cfg", None)
         self._installed = False
-        self.stats: dict[str, int] = {"calls": 0, "graph_replays": 0, "static_runs": 0, "graph_fallbacks": 0}
+        self.stats: dict[str, int] = {
+            "calls": 0,
+            "graph_replays": 0,
+            "static_runs": 0,
+            "graph_fallbacks": 0,
+            "cfg_calls": 0,
+            "cfg_graph_replays": 0,
+            "cfg_static_runs": 0,
+            "cfg_graph_fallbacks": 0,
+        }
 
     def _init_cache_layers(self, static_cache: Any, batch_size: int) -> None:
         cfg = self.config
@@ -429,18 +462,258 @@ class PureBf16FastDepthDecoder:
         gen_cbs = st.output_tokens[:actual].to(input_ids.dtype)
         return self._torch.cat([input_ids, gen_cbs], dim=-1)
 
+    def _create_cfg_bucket_state(self, bsz: int) -> _CfgBucketState:
+        t = self._torch
+        double_b = 2 * bsz
+        static_cache = self._StaticCache(config=self.config, max_cache_len=self.max_seq, batch_size=double_b)
+        self._init_cache_layers(static_cache, double_b)
+
+        dummy_prefill = t.zeros(double_b, 2, self.hidden_size, dtype=self.dtype, device=self.device)
+        dummy_decode = t.zeros(double_b, 1, self.hidden_size, dtype=self.dtype, device=self.device)
+        prefill_attn = self._make_attn_mask(static_cache, dummy_prefill, self.prefill_cache_pos)
+        decode_attn = [self._make_attn_mask(static_cache, dummy_decode, pos) for pos in self.decode_cache_positions]
+
+        return _CfgBucketState(
+            batch_size=bsz,
+            graph=None,
+            static_cache=static_cache,
+            backbone_hidden_buf=t.zeros(double_b, self.backbone_hidden_size, dtype=self.dtype, device=self.device),
+            first_cb_token_buf=t.zeros(double_b, dtype=t.long, device=self.device),
+            prefill_input_ids=t.zeros(double_b, 2, dtype=t.long, device=self.device),
+            tok2_buf=t.zeros(double_b, 1, dtype=t.long, device=self.device),
+            output_tokens=t.zeros(bsz, self.num_decode_codebooks, dtype=t.long, device=self.device),
+            tok_buf=t.zeros(bsz, dtype=t.long, device=self.device),
+            prefill_attn=prefill_attn,
+            decode_attn=decode_attn,
+            cfg_scale_buf=t.full((bsz, 1), 1.0, dtype=t.float32, device=self.device),
+            temperature_buf=t.full((bsz, 1), 1.0, dtype=t.float32, device=self.device),
+            top_k_buf=t.full((bsz, 1), 50, dtype=t.long, device=self.device),
+            top_p_buf=t.full((bsz, 1), 1.0, dtype=t.float32, device=self.device),
+            do_sample_buf=t.full((bsz,), 1, dtype=t.long, device=self.device),
+        )
+
+    def _run_cfg_full_loop(self, st: _CfgBucketState) -> None:
+        b = st.batch_size
+        st.prefill_input_ids[:, 0] = 0
+        st.prefill_input_ids[:, 1] = st.first_cb_token_buf
+
+        prefill_embeds = self.embed_tokens(st.prefill_input_ids)
+        backbone_h = st.backbone_hidden_buf
+        if self.backbone_hidden_state_projector is not None:
+            backbone_h = self.backbone_hidden_state_projector(backbone_h)
+        if backbone_h.dtype != prefill_embeds.dtype:
+            backbone_h = backbone_h.to(prefill_embeds.dtype)
+        prefill_embeds[:, 0] = backbone_h
+        prefill_embeds = self.inputs_embeds_projector(prefill_embeds)
+
+        hidden_states = prefill_embeds
+        pos_ids = self.prefill_cache_pos.unsqueeze(0)
+        pos_emb = self.depth_model.rotary_emb(hidden_states, pos_ids)
+        for layer in self.depth_model.layers:
+            hidden_states = _extract_layer_hidden(
+                layer(
+                    hidden_states,
+                    attention_mask=st.prefill_attn,
+                    position_ids=pos_ids,
+                    past_key_values=st.static_cache,
+                    use_cache=True,
+                    cache_position=self.prefill_cache_pos,
+                    position_embeddings=pos_emb,
+                )
+            )
+        hidden_states = self.depth_model.norm(hidden_states)
+        first_logits = self.codebooks_head(hidden_states[:, 1:, :], cache_position=self.head_prefill_pos)
+        cond_l = first_logits[:b, :, :].float()
+        uncond_l = first_logits[b:, :, :].float()
+        cfg_l = uncond_l + st.cfg_scale_buf.unsqueeze(1) * (cond_l - uncond_l)
+        _sample_logits_tensor(
+            cfg_l,
+            torch_mod=self._torch,
+            f_mod=self._F,
+            codebook_size=self.codec_codebook_size,
+            vocab_size=self.vocab_size,
+            temperature_buf=st.temperature_buf,
+            top_k_buf=st.top_k_buf,
+            top_p_buf=st.top_p_buf,
+            do_sample_buf=st.do_sample_buf,
+            topk_ranks=self._topk_ranks,
+            max_k=self._max_k,
+            out_tok_buf=st.tok_buf,
+        )
+        st.tok_buf.clamp_(0, self.vocab_size - 1)
+        st.output_tokens[:, 0] = st.tok_buf
+
+        embed_max_idx = self.num_codebooks * self.vocab_size - 1
+        for cb_idx in range(1, self.num_decode_codebooks):
+            offset_single = (st.tok_buf + self.codebook_offsets[cb_idx]).clamp_(0, embed_max_idx)
+            st.tok2_buf[:b, 0].copy_(offset_single)
+            st.tok2_buf[b:, 0].copy_(offset_single)
+            emb = self.inputs_embeds_projector(self.embed_tokens(st.tok2_buf))
+            cache_pos = self.decode_cache_positions[cb_idx - 1]
+            d_pos_ids = cache_pos.unsqueeze(0)
+            d_pos_emb = self.depth_model.rotary_emb(emb, d_pos_ids)
+            hidden_states = emb
+            attn = st.decode_attn[cb_idx - 1]
+            for layer in self.depth_model.layers:
+                hidden_states = _extract_layer_hidden(
+                    layer(
+                        hidden_states,
+                        attention_mask=attn,
+                        position_ids=d_pos_ids,
+                        past_key_values=st.static_cache,
+                        use_cache=True,
+                        cache_position=cache_pos,
+                        position_embeddings=d_pos_emb,
+                    )
+                )
+            hidden_states = self.depth_model.norm(hidden_states)
+            logits = self.codebooks_head(hidden_states, cache_position=cache_pos)
+            cond_l = logits[:b, :, :].float()
+            uncond_l = logits[b:, :, :].float()
+            cfg_l = uncond_l + st.cfg_scale_buf.unsqueeze(1) * (cond_l - uncond_l)
+            _sample_logits_tensor(
+                cfg_l,
+                torch_mod=self._torch,
+                f_mod=self._F,
+                codebook_size=self.codec_codebook_size,
+                vocab_size=self.vocab_size,
+                temperature_buf=st.temperature_buf,
+                top_k_buf=st.top_k_buf,
+                top_p_buf=st.top_p_buf,
+                do_sample_buf=st.do_sample_buf,
+                topk_ranks=self._topk_ranks,
+                max_k=self._max_k,
+                out_tok_buf=st.tok_buf,
+            )
+            st.tok_buf.clamp_(0, self.vocab_size - 1)
+            st.output_tokens[:, cb_idx] = st.tok_buf
+
+    def _fill_cfg_bucket_inputs(
+        self,
+        st: _CfgBucketState,
+        input_ids: Any,
+        cond_hidden: Any,
+        uncond_hidden: Any,
+        cfg_scale: float,
+    ) -> int:
+        actual = int(input_ids.shape[0])
+        b = st.batch_size
+        ch = cond_hidden.to(self.dtype) if cond_hidden.dtype != self.dtype else cond_hidden
+        uh = uncond_hidden.to(self.dtype) if uncond_hidden.dtype != self.dtype else uncond_hidden
+        st.backbone_hidden_buf[:actual].copy_(ch)
+        st.backbone_hidden_buf[b : b + actual].copy_(uh)
+        st.first_cb_token_buf[:actual].copy_(input_ids[:, 1])
+        st.first_cb_token_buf[b : b + actual].copy_(input_ids[:, 1])
+        if actual < b:
+            st.backbone_hidden_buf[actual:b].zero_()
+            st.backbone_hidden_buf[b + actual : 2 * b].zero_()
+            st.first_cb_token_buf[actual:b].zero_()
+            st.first_cb_token_buf[b + actual : 2 * b].zero_()
+
+        st.cfg_scale_buf.fill_(float(cfg_scale))
+        temp, top_k, top_p, do_sample = self._read_gen_params()
+        st.temperature_buf.fill_(temp)
+        st.top_k_buf.fill_(top_k)
+        st.top_p_buf.fill_(top_p)
+        st.do_sample_buf.fill_(do_sample)
+        return actual
+
+    def _get_or_capture_cfg_graph(self, bucket: int) -> _CfgBucketState:
+        st = self._cfg_graph_buckets.get(bucket)
+        if st is not None:
+            return st
+        t = self._torch
+        st = self._create_cfg_bucket_state(bucket)
+        with t.inference_mode():
+            for _ in range(2):
+                st.static_cache.reset()
+                self._run_cfg_full_loop(st)
+            t.cuda.synchronize(device=self.device)
+            stream = t.cuda.Stream(device=self.device)
+            stream.wait_stream(t.cuda.current_stream(device=self.device))
+            with t.cuda.stream(stream):
+                graph = t.cuda.CUDAGraph()
+                st.static_cache.reset()
+                self._run_cfg_full_loop(st)
+                t.cuda.synchronize(device=self.device)
+                st.static_cache.reset()
+                with t.cuda.graph(graph):
+                    self._run_cfg_full_loop(st)
+            t.cuda.current_stream(device=self.device).wait_stream(stream)
+            t.cuda.synchronize(device=self.device)
+        st.graph = graph
+        self._cfg_graph_buckets[bucket] = st
+        _LOG.info("PureBf16FastDepthDecoder captured CFG CUDA graph bucket=%d (2B=%d, weights stay %s)", bucket, 2 * bucket, self.dtype)
+        return st
+
+    def _get_cfg_static_state(self, batch_size: int) -> _CfgBucketState:
+        st = self._cfg_static_buckets.get(batch_size)
+        if st is None:
+            st = self._create_cfg_bucket_state(batch_size)
+            self._cfg_static_buckets[batch_size] = st
+        return st
+
+    def generate_fast_with_cfg(
+        self,
+        depth_decoder_input_ids: Any,
+        cond_backbone_hidden_state: Any,
+        uncond_backbone_hidden_state: Any,
+        cfg_scale: float = 1.0,
+        **_kwargs: Any,
+    ) -> Any:
+        actual = int(depth_decoder_input_ids.shape[0])
+        self.stats["cfg_calls"] += 1
+
+        use_graph = self.active_mode == "cudagraph" and self._cfg_graph_disabled_reason is None
+        bucket = next_power_of_two_bucket(actual, max_bucket=self.max_bucket_batch_size) if use_graph else None
+
+        if use_graph and bucket is not None:
+            try:
+                st = self._get_or_capture_cfg_graph(bucket)
+                self._fill_cfg_bucket_inputs(
+                    st, depth_decoder_input_ids, cond_backbone_hidden_state, uncond_backbone_hidden_state, cfg_scale
+                )
+                st.graph.replay()
+                self.stats["cfg_graph_replays"] += 1
+                gen_cbs = st.output_tokens[:actual].to(depth_decoder_input_ids.dtype)
+                return self._torch.cat([depth_decoder_input_ids, gen_cbs], dim=-1)
+            except Exception as exc:
+                self._cfg_graph_disabled_reason = repr(exc)
+                self.stats["cfg_graph_fallbacks"] += 1
+                _LOG.warning(
+                    "PureBf16FastDepthDecoder CFG CUDA graph failed (%r); falling back to pure-bf16 CFG static_loop",
+                    exc,
+                )
+
+        st = self._get_cfg_static_state(actual)
+        self._fill_cfg_bucket_inputs(
+            st, depth_decoder_input_ids, cond_backbone_hidden_state, uncond_backbone_hidden_state, cfg_scale
+        )
+        st.static_cache.reset()
+        with self._torch.inference_mode():
+            self._run_cfg_full_loop(st)
+        self.stats["cfg_static_runs"] += 1
+        gen_cbs = st.output_tokens[:actual].to(depth_decoder_input_ids.dtype)
+        return self._torch.cat([depth_decoder_input_ids, gen_cbs], dim=-1)
+
     def install(self) -> None:
         if self._installed or self.active_mode == "off":
             return
         self.depth_decoder.generate = self.generate_fast
+        if self._orig_generate_with_cfg is not None:
+            self.model._depth_decoder_generate_with_cfg = self.generate_fast_with_cfg
         self._installed = True
 
     def uninstall(self) -> None:
         if self._installed and self._orig_generate is not None:
             self.depth_decoder.generate = self._orig_generate
+        if self._installed and self._orig_generate_with_cfg is not None:
+            self.model._depth_decoder_generate_with_cfg = self._orig_generate_with_cfg
         self._installed = False
         self._graph_buckets.clear()
         self._static_buckets.clear()
+        self._cfg_graph_buckets.clear()
+        self._cfg_static_buckets.clear()
 
 
 def install_fast_depth_decoder(

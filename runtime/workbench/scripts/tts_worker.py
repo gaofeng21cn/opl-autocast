@@ -268,22 +268,39 @@ def measure_waveform_acoustics(
     return base
 
 
-def resolve_f0_guard_limits(ref_f0_med: float | None, runtime_profile: dict[str, Any]) -> dict[str, float | int]:
+def resolve_f0_guard_limits(
+    ref_f0_med: float | None,
+    runtime_profile: dict[str, Any],
+    *,
+    synthesis_mode: str | None = None,
+) -> dict[str, float | int]:
     anchor = float(ref_f0_med) if (ref_f0_med and ref_f0_med > 0) else 185.0
-    return {
+    eff_mode = str(synthesis_mode or runtime_profile.get("synthesis_mode") or "single_turn").strip().lower()
+    is_xling = eff_mode == "cross_lingual_edit"
+    out: dict[str, float | int] = {
         "max_median_hz": float(runtime_profile.get("f0_max_median_hz", min(285.0, max(136.0, round(anchor * 1.23, 1))))),
         "min_median_hz": float(runtime_profile.get("f0_min_median_hz", max(82.0, round(anchor * 0.80, 1)))),
-        "max_p98_hz": float(runtime_profile.get("f0_max_p98_hz", min(365.0, max(178.0, round(anchor * 1.56, 1))))),
+        "max_p98_hz": float(
+            runtime_profile.get(
+                "f0_max_p98_hz",
+                min(390.0, max(200.0, round(anchor * 1.85, 1))) if is_xling else min(365.0, max(178.0, round(anchor * 1.56, 1))),
+            )
+        ),
         "max_jump_semitones": float(runtime_profile.get("f0_max_beat_jump_semitones", 2.2)),
         "max_adj_jump_semitones": float(runtime_profile.get("f0_max_adj_jump_semitones", 1.9)),
-        "max_intra_span_semitones": float(runtime_profile.get("f0_max_intra_span_semitones", 4.5)),
+        "max_intra_span_semitones": float(runtime_profile.get("f0_max_intra_span_semitones", 5.5 if is_xling else 4.5)),
         "max_tilt_jump_db": float(runtime_profile.get("max_tilt_jump_db", 3.8)),
         "max_timbre_dist": float(runtime_profile.get("max_timbre_dist", 0.32)),
         "max_cps_drift_ratio": float(runtime_profile.get("max_cps_drift_ratio", 0.14)),
         "target_voiced_cps": float(runtime_profile.get("target_voiced_cps") or 0.0),
-        "pace_guard": int(bool(runtime_profile.get("pace_guard", True))),
+        "pace_guard": 0 if is_xling else int(bool(runtime_profile.get("pace_guard", True))),
+        "cross_lingual": 1 if is_xling else 0,
         "max_retries": max(0, int(runtime_profile.get("f0_max_retries", 3))),
     }
+    if is_xling:
+        out["max_anc_tilt_jump_db"] = float(runtime_profile.get("max_anc_tilt_jump_db", 7.5))
+        out["max_anc_timbre_dist"] = float(runtime_profile.get("max_anc_timbre_dist", 0.40))
+    return out
 
 
 def score_f0_guard(
@@ -344,15 +361,26 @@ def score_f0_guard(
     for label, ref_s in (("adj", prev_stats), ("anc", anchor_stats)):
         if not ref_s:
             continue
+        is_xling_anc = label == "anc" and bool(limits.get("cross_lingual"))
+        eff_tilt_lim = (
+            float(limits.get("max_anc_tilt_jump_db", limits["max_tilt_jump_db"]))
+            if is_xling_anc
+            else float(limits["max_tilt_jump_db"])
+        )
+        eff_timbre_lim = (
+            float(limits.get("max_anc_timbre_dist", limits["max_timbre_dist"]))
+            if is_xling_anc
+            else float(limits["max_timbre_dist"])
+        )
         if cur_tilt is not None and ref_s.get("spectral_tilt_db") is not None:
             dt = abs(float(cur_tilt) - float(ref_s["spectral_tilt_db"]))
-            if dt > float(limits["max_tilt_jump_db"]):
-                penalty += (dt - float(limits["max_tilt_jump_db"])) * 7.5
-                reasons.append(f"{label}_tilt={dt:.2f}dB>{float(limits['max_tilt_jump_db']):.2f}dB")
+            if dt > eff_tilt_lim:
+                penalty += (dt - eff_tilt_lim) * 7.5
+                reasons.append(f"{label}_tilt={dt:.2f}dB>{eff_tilt_lim:.2f}dB")
         tdist = _timbre_distance(cur_tvec, ref_s.get("timbre_vec"))
-        if tdist is not None and tdist > float(limits["max_timbre_dist"]):
-            penalty += (tdist - float(limits["max_timbre_dist"])) * 85.0
-            reasons.append(f"{label}_timbre={tdist:.3f}>{float(limits['max_timbre_dist']):.3f}")
+        if tdist is not None and tdist > eff_timbre_lim:
+            penalty += (tdist - eff_timbre_lim) * 85.0
+            reasons.append(f"{label}_timbre={tdist:.3f}>{eff_timbre_lim:.3f}")
 
     cur_cps = stats.get("voiced_cps")
     eff_cps = float(target_cps) if (target_cps and target_cps > 0.5) else float(limits.get("target_voiced_cps") or 0.0)
@@ -400,6 +428,10 @@ def needs_rescue_from_guard(
             anchor_stats=anchor_stats,
             target_cps=target_cps,
         )
+        if bool(limits.get("cross_lingual")):
+            _xling_soft_prefixes = ("seam_jump=", "anc_tilt=", "anc_timbre=", "f0_p98=")
+            filtered = [r for r in reasons if not str(r).startswith(_xling_soft_prefixes)]
+            return (bool(filtered), filtered)
         return (pen > 0.0, reasons)
     if int(limits.get("max_retries", 0)) <= 0:
         return False, []
@@ -459,16 +491,21 @@ def needs_rescue_from_guard(
     cur_tvec = stats.get("timbre_vec")
     hard_tilt_lim = max(7.0, float(limits["max_tilt_jump_db"]) + 3.2)
     hard_timbre_lim = max(0.42, float(limits["max_timbre_dist"]) + 0.10)
+    hard_anc_tilt = max(10.5, float(limits.get("max_anc_tilt_jump_db", 7.5)) + 3.0)
+    hard_anc_timbre = max(0.50, float(limits.get("max_anc_timbre_dist", 0.40)) + 0.10)
     for label, ref_s in (("adj", prev_stats), ("anc", anchor_stats)):
         if not ref_s:
             continue
+        is_xling_anc = label == "anc" and bool(limits.get("cross_lingual"))
+        eff_hard_tilt = hard_anc_tilt if is_xling_anc else hard_tilt_lim
+        eff_hard_timbre = hard_anc_timbre if is_xling_anc else hard_timbre_lim
         if cur_tilt is not None and ref_s.get("spectral_tilt_db") is not None:
             dt = abs(float(cur_tilt) - float(ref_s["spectral_tilt_db"]))
-            if dt > hard_tilt_lim:
-                hard_reasons.append(f"{label}_tilt={dt:.2f}dB>{hard_tilt_lim:.2f}dB")
+            if dt > eff_hard_tilt:
+                hard_reasons.append(f"{label}_tilt={dt:.2f}dB>{eff_hard_tilt:.2f}dB")
         tdist = _timbre_distance(cur_tvec, ref_s.get("timbre_vec"))
-        if tdist is not None and tdist > hard_timbre_lim:
-            hard_reasons.append(f"{label}_timbre={tdist:.3f}>{hard_timbre_lim:.3f}")
+        if tdist is not None and tdist > eff_hard_timbre:
+            hard_reasons.append(f"{label}_timbre={tdist:.3f}>{eff_hard_timbre:.3f}")
 
     cur_cps = stats.get("voiced_cps")
     eff_cps = float(target_cps) if (target_cps and target_cps > 0.5) else float(limits.get("target_voiced_cps") or 0.0)
@@ -753,7 +790,7 @@ def synthesize_job_with_backend(
             prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
             anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
             anc_f0 = anc_stats.get("f0_med") if anc_stats else None
-            limits = resolve_f0_guard_limits(anc_f0, r["rt"])
+            limits = resolve_f0_guard_limits(anc_f0, r["rt"], synthesis_mode=r["synthesis_mode"])
             # Only explicit `strict_repair=True` (e.g. `render_narration.py` AUTO_REPAIR passes) enables
             # zero-tolerance Rescue; normal Wave-0 production tracks (even `preset="tight"`) use the
             # decoupled hard-gate thresholds in `needs_rescue_from_guard`.
@@ -830,7 +867,7 @@ def synthesize_job_with_backend(
                 prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
                 anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
                 anc_f0 = anc_stats.get("f0_med") if anc_stats else None
-                limits = resolve_f0_guard_limits(anc_f0, r["rt"])
+                limits = resolve_f0_guard_limits(anc_f0, r["rt"], synthesis_mode=r["synthesis_mode"])
                 if r["synthesis_mode"] == "polyglot_seedvc":
                     limits["pace_guard"] = 0
                 units = estimate_spoken_units(r["tts_text"])
@@ -857,11 +894,13 @@ def synthesize_job_with_backend(
                 r = resolved[o_idx]
                 if r["synthesis_mode"] == "polyglot_seedvc":
                     continue
+                if r["synthesis_mode"] == "cross_lingual_edit" and strict_repair_by_idx.get(o_idx, False):
+                    continue
                 prev_idx = prev_idx_by_idx.get(o_idx)
                 prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
                 anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
                 anc_f0 = anc_stats.get("f0_med") if anc_stats else None
-                limits = resolve_f0_guard_limits(anc_f0, r["rt"])
+                limits = resolve_f0_guard_limits(anc_f0, r["rt"], synthesis_mode=r["synthesis_mode"])
                 still_bad, hard_reasons = needs_rescue_from_guard(
                     chosen[o_idx][2],
                     anc_f0,
@@ -901,7 +940,7 @@ def synthesize_job_with_backend(
                     prev_stats = chosen[prev_idx][2] if (prev_idx is not None and prev_idx in chosen) else None
                     anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or None
                     anc_f0 = anc_stats.get("f0_med") if anc_stats else None
-                    limits = resolve_f0_guard_limits(anc_f0, r["rt"])
+                    limits = resolve_f0_guard_limits(anc_f0, r["rt"], synthesis_mode=r["synthesis_mode"])
                     units = estimate_spoken_units(r["tts_text"])
                     best_tuple = chosen[o_idx]
                     for wav in tight_cands[o_idx]:
