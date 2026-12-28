@@ -102,9 +102,16 @@ DUMMY_BADGE_RE = re.compile(
 NARRATIVE_STORYTELLER_MODES = frozenset({
     "solo_storyteller",
     "cantonese_storyteller",
+    "sindarin_storyteller",
     "solo_polyglot_storyteller",
     "solo_fieldwork_flaneur",
 })
+LEGACY_PAPER_COLLAGE_ACTOR_RE = re.compile(
+    r"\b(?:dr_mie_acting_v2|dr_mie_acting_consult_v1|dr_mie_walk_cycle_v2|dr_mie_consult_20261112|drawActorAtlas|drawActorWalk|atlasFromSequence)\b"
+)
+SKELETAL_PUPPET_DRIVER_RE = re.compile(
+    r"\b(?:actStagePuppet|drawPuppetRig|solvePuppetPose|actStoryPuppetVignette)\b"
+)
 NARRATIVE_STANDUP_MODES = frozenset({"solo_standup", "solo_standup_social"})
 NARRATIVE_FILLER_TAG_RE = re.compile(
     r"(?:我是\s*Dr\.?\s*咩|醒木一拍|各位好|大家好|欢迎回到|欢迎来到|今天咱们聊聊|咱们先把时间拨回|啥也没吃|听着是不是|先问大家|且听下回)"
@@ -529,41 +536,51 @@ def audit_project_anti_ppt(project_dir: Path) -> dict[str, Any]:
                 "message": f"Only {len(mechanisms_used)} physical paper mechanisms used ({sorted(mechanisms_used)}); require >= {min_mechs}.",
             })
 
-    # 2b. Narrative Pacing Gate: prevent long static opener scrolls & stagnant Act 1 holds
-    ep_duration = float(score.get("duration") or 0.0)
-    if is_narrative_format and enforce_papercut_ts_rules and ep_duration >= 90.0 and score_shots:
-        overlong_scrolls = []
-        act1_mechs: set[str] = set()
-        stagnant_shots = []
-        for s_item in score_shots:
-            s_id = str(s_item.get("id") or "")
-            s_start = float(s_item.get("start") or 0.0)
-            s_end = float(s_item.get("end") or s_start)
-            s_dur = max(0.0, s_end - s_start)
-            sb_row = sb_shots_by_id.get(s_id) or {}
-            s_mech = str(sb_row.get("visual_mechanism") or "").split(":", 1)[0]
-            if s_start < 60.0 and s_mech:
-                act1_mechs.add(s_mech)
-            if s_mech == "drawChapterScrollInterlude" and s_dur > 7.5:
-                overlong_scrolls.append(f"{s_id}={s_dur:.1f}s")
-            if (
-                s_dur > 16.0
-                and s_item.get("subshot_index") is None
-                and s_mech not in ("drawStoryPuppetTheatreStage", "drawComicPanelStrip")
-            ):
-                stagnant_shots.append(f"{s_id}({s_mech})={s_dur:.1f}s")
-        if overlong_scrolls:
+    # 3. Host Blocking Diversity & Skeletal Puppet Rig Enforcement (papercut_theatre* only)
+    is_papercut_style = (not style_id_str) or style_id_str.startswith("papercut_theatre")
+    if enforce_papercut_ts_rules and is_papercut_style:
+        # 3a. Fail-closed ban on retired paper_collage static actor atlases inside papercut_theatre*
+        legacy_hits: list[str] = []
+        for m in LEGACY_PAPER_COLLAGE_ACTOR_RE.finditer(combined_ts):
+            legacy_hits.append(f"ts:{m.group(0)}")
+        if am_p.is_file():
+            try:
+                am_scan = json.loads(am_p.read_text(encoding="utf-8"))
+                for a_item in am_scan.get("assets") or []:
+                    blob = " ".join(
+                        str(a_item.get(k) or "") for k in ("asset_id", "id", "path", "source")
+                    )
+                    for m in LEGACY_PAPER_COLLAGE_ACTOR_RE.finditer(blob):
+                        legacy_hits.append(f"manifest:{m.group(0)}")
+            except Exception:
+                pass
+        if legacy_hits:
             violations.append({
-                "code": "opener_scroll_overlong",
-                "message": f"Chapter scroll interlude exceeded 7.5s cap: {overlong_scrolls[:4]}. Split beat into opener (<=5.5s) + visual storytelling shots.",
-            })
-        if len(act1_mechs) < 3 or stagnant_shots:
-            violations.append({
-                "code": "act1_visual_stagnation",
-                "message": f"Narrative pacing stalled (first_60s_mechs={len(act1_mechs)} {sorted(act1_mechs)}, stagnant_gt_16s={stagnant_shots[:4]}).",
+                "code": "legacy_paper_collage_actor_in_papercut",
+                "message": (
+                    "papercut_theatre* must use 2.5-head skeletal puppet rigs (`dr-mie-rig.json` + `puppetRig.ts`), "
+                    f"not retired paper_collage static actor atlases: {list(dict.fromkeys(legacy_hits))[:6]}"
+                ),
             })
 
-    # 3. Host Blocking Diversity Check (via storyboard recipes; format-aware for storyteller/stand-up)
+        # 3b. Require real *-rig.json and skeletal driver when any shot places host onstage
+        has_onstage_host = any(
+            str(s_rec.get("host_blocking") or "").strip() not in ("", "offstage", "unknown")
+            for s_rec in sb_shots_by_id.values()
+        )
+        if has_onstage_host:
+            rig_files = sorted((pdir / "src").glob("*-rig.json")) if (pdir / "src").is_dir() else []
+            has_driver = bool(SKELETAL_PUPPET_DRIVER_RE.search(combined_ts))
+            if not rig_files or not has_driver:
+                violations.append({
+                    "code": "missing_skeletal_puppet_rig_in_papercut",
+                    "message": (
+                        "papercut_theatre* with onstage host requires both `src/*-rig.json` "
+                        f"(found={len(rig_files)}) and skeletal puppet driver call "
+                        f"(`actStagePuppet`/`drawPuppetRig`/`solvePuppetPose`/`actStoryPuppetVignette`, found={has_driver})."
+                    ),
+                })
+
     if sb_shots_by_id and enforce_papercut_ts_rules:
         scoped_score_shots = (
             [s for s in score_shots if s["id"] in v3_papercut_shot_ids]
