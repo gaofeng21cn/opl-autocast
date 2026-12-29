@@ -1,6 +1,6 @@
 services:
   opl-tts-cuda:
-    image: ${OPL_TTS_IMAGE:-opl-registry.lan:5000/opl-autocast-tts-cuda:3.1.0}
+    image: ${OPL_TTS_IMAGE:-192.168.1.172:18960/opl-autocast-tts-cuda:3.1.0}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.tts-cuda
@@ -43,7 +43,7 @@ services:
       - ${OPL_TTS_RUNTIME_DIR}:/data/runtime:rw
       - ${OPL_BREEZE_CHECKPOINTS_DIR}:/data/checkpoints:ro
       - ${OPL_VOXCPM_MODEL_DIR}:/data/voxcpm/models/VoxCPM2:ro
-      - ${OPL_SEED_VC_CHECKPOINTS_DIR:-${OPL_SEED_VC_HOST_DIR}/checkpoints}:/opt/seed-vc/checkpoints:rw
+      - ${OPL_SEED_VC_CHECKPOINTS_DIR}:/opt/seed-vc/checkpoints:rw
       - ${OPL_HF_CACHE_DIR}:/data/hf_cache:rw
     deploy:
       resources:
