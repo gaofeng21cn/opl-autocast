@@ -1,9 +1,16 @@
-# Multi-venv CUDA runtime image for OPL AutoCast unified TTS daemon (:18940).
-# Bundles three strictly isolated Python virtual environments to avoid torch/transformers clashes:
+# Slimmed multi-venv immutable CUDA runtime image for OPL AutoCast unified TTS daemon (:18940).
+# Bundles three strictly isolated Python virtual environments without duplicating NVIDIA CUDA/cuDNN base layers:
 #   - /opt/venvs/breeze          (Python 3.12, torch 2.9.1+cu128, Breeze TTS 2 + daemon host)
 #   - /opt/venvs/voxcpm-nanovllm (Python 3.12, torch 2.8.0+cu128, flash-attn 2.8.3, NanoVLLM VoxCPM2)
 #   - /opt/venvs/polyglot        (Python 3.11, torch 2.6.0+cu124, Edge-TTS >= 7.4.3 + Seed-VC DiT)
-# Large model weights, anchors, and runtime scratch directories are bind-mounted at runtime (never baked in).
+#
+# Space optimizations vs. 3.0.0 (43.2 GB virtual -> ~18 GB):
+#   1. Drops 3.9 GiB `nvidia/cuda:12.8.0-cudnn-runtime` base (PyTorch wheels bundle full cu128/cu124 + cuDNN;
+#      `ldconfig` registers bundled `nvidia/cuda_runtime/lib` for `libcudart.so.12`).
+#   2. Multi-stage `venv-builder` keeps `git` & build caches out of the final runtime image.
+#   3. Hardlinks 4.49 GiB of byte-identical `.so` libraries across `/opt/venvs/*` and strips 154 MiB static `.a` files
+#      before a single hardlink-preserving `COPY --from=venv-builder /opt /opt`.
+#   4. Large model weights, voice anchors, and scratch runs stay outside the image on canonical host bind-mounts.
 
 FROM rust:1-slim-bookworm AS dsp-builder
 
@@ -22,7 +29,7 @@ RUN maturin build --release --compatibility linux \
 
 FROM ghcr.io/astral-sh/uv:latest AS uv-bin
 
-FROM nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04 AS runtime
+FROM ubuntu:24.04 AS venv-builder
 
 ARG BREEZE_TTS_REF=a43d19e718b322e1cb3b2aa66f6d37d7945f4b21
 ARG SEED_VC_REF=51383efd921027683c89e5348211d93ff12ac2a8
@@ -37,15 +44,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/usr/local/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ffmpeg \
-      libsndfile1 \
-      sox \
       git \
       curl \
       ca-certificates \
-      tini \
-      libgomp1 \
-      build-essential \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=uv-bin /uv /usr/local/bin/uv
@@ -53,13 +54,14 @@ COPY --from=dsp-builder /wheels /tmp/wheels
 
 RUN uv python install 3.12 3.11
 
-# Pinned inference codebases (code only; checkpoints are bind-mounted at runtime).
+# Pinned inference codebases (code only; checkpoints are bind-mounted at runtime into /opt/seed-vc/checkpoints).
 RUN git clone https://github.com/breezeblue-ai/breeze-tts.git /opt/breeze-tts \
   && git -C /opt/breeze-tts checkout --detach "${BREEZE_TTS_REF}" \
   && rm -rf /opt/breeze-tts/.git \
   && git clone https://github.com/Plachtaa/seed-vc.git /opt/seed-vc \
   && git -C /opt/seed-vc checkout --detach "${SEED_VC_REF}" \
-  && rm -rf /opt/seed-vc/.git
+  && rm -rf /opt/seed-vc/.git \
+  && mkdir -p /opt/seed-vc/checkpoints
 
 # Venv 1: Breeze TTS 2 + unified daemon host (:18940)
 RUN uv venv --python 3.12 /opt/venvs/breeze \
@@ -113,21 +115,108 @@ RUN if [ "${INSTALL_CHATTERBOX}" = "1" ]; then \
     fi \
   && rm -rf /tmp/wheels
 
+# Strip unused static `.a` archives and hardlink byte-identical `.so` files across `/opt/venvs/*` (~4.65 GiB saved).
+RUN /opt/venvs/breeze/bin/python - <<'PY'
+import collections
+import hashlib
+import os
+import pathlib
+
+root = pathlib.Path("/opt/venvs")
+removed_a = 0
+by_size: dict[int, list[pathlib.Path]] = collections.defaultdict(list)
+
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+    for fn in filenames:
+        fp = pathlib.Path(dirpath) / fn
+        if fp.is_symlink() or not fp.is_file():
+            continue
+        st = fp.stat()
+        if fn.endswith(".a") and st.st_size >= 65536 and "site-packages" in dirpath:
+            removed_a += st.st_size
+            fp.unlink()
+            continue
+        if st.st_size >= 65536 and (".so" in fn or fn.endswith(".cubin")):
+            by_size[st.st_size].append(fp)
+
+dedup_bytes = 0
+dedup_files = 0
+for size, paths in by_size.items():
+    if len(paths) < 2:
+        continue
+    canonical_by_sha: dict[str, pathlib.Path] = {}
+    for p in paths:
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        dig = h.hexdigest()
+        canon = canonical_by_sha.get(dig)
+        if canon is None:
+            canonical_by_sha[dig] = p
+            continue
+        if canon.stat().st_ino == p.stat().st_ino:
+            continue
+        tmp = p.with_name(f".{p.name}.hl.tmp")
+        tmp.unlink(missing_ok=True)
+        os.link(canon, tmp)
+        os.replace(tmp, p)
+        dedup_bytes += size
+        dedup_files += 1
+
+print(
+    f"[venv-slim] stripped_static_a_mib={removed_a / (1024**2):.1f} "
+    f"hardlinked_files={dedup_files} saved_gib={dedup_bytes / (1024**3):.2f}"
+)
+PY
+
+FROM ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    PATH="/usr/local/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg \
+      libsndfile1 \
+      sox \
+      curl \
+      ca-certificates \
+      tini \
+      libgomp1 \
+  && rm -rf /var/lib/apt/lists/*
+
+# Single `COPY` preserves hardlinks across `/opt/venvs/*` inside the OCI layer!
+COPY --from=venv-builder /opt /opt
+
+# Register PyTorch wheel's bundled CUDA 12.8 runtime (`libcudart.so.12`) with `ldconfig`
+# so `torchaudio`, `torio`, and `flash_attn` resolve cleanly without a 3.9 GiB CUDA base image.
+RUN printf '%s\n' \
+      "/opt/venvs/breeze/lib/python3.12/site-packages/nvidia/cuda_runtime/lib" \
+      > /etc/ld.so.conf.d/opl-venv-cuda.conf \
+  && ldconfig
+
 WORKDIR /app
 COPY runtime/workbench /app/runtime/workbench
 COPY deploy/entrypoint-tts-cuda.sh /usr/local/bin/entrypoint-tts-cuda.sh
 RUN chmod 0755 /usr/local/bin/entrypoint-tts-cuda.sh \
-  && chmod -R a+rX /app/runtime/workbench \
-  && mkdir -p /data/runtime/anchors /data/runtime/runs /data/hf_cache
+  && chmod -R a+rX /app/runtime/workbench /opt/breeze-tts /opt/seed-vc \
+  && mkdir -p /opt/seed-vc/checkpoints /data/runtime/anchors /data/runtime/runs /data/hf_cache
 
-ENV OPL_BREEZE_TTS_REPO=/opt/breeze-tts \
+ENV OPL_TTS_CONTAINERIZED=1 \
+    OPL_TTS_IMMUTABLE_CODE=1 \
+    OPL_BREEZE_TTS_REPO=/opt/breeze-tts \
     OPL_BREEZE_PYTHON=/opt/venvs/breeze/bin/python \
     OPL_BREEZE_MODEL_DIR=/data/checkpoints/Breeze-TTS-2 \
     OPL_VOXCPM_ROOT=/data/voxcpm \
     OPL_VOXCPM_MODEL_DIR=/data/voxcpm/models/VoxCPM2 \
     OPL_VOXCPM_NANOVLLM_PYTHON=/opt/venvs/voxcpm-nanovllm/bin/python \
     OPL_POLYGLOT_PYTHON=/opt/venvs/polyglot/bin/python \
-    OPL_SEED_VC_ROOT=/data/seed-vc \
+    OPL_SEED_VC_ROOT=/opt/seed-vc \
     OPL_CHATTERBOX_VENV=/opt/venvs/chatterbox \
     HF_HOME=/data/hf_cache \
     HOME=/tmp \
