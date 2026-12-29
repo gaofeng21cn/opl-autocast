@@ -712,7 +712,7 @@ async fn render_local_http(
         &state.node_bin,
         enc,
         &cfg,
-        (state.cpu_cores.saturating_sub(2) / state.active_jobs.load(Ordering::SeqCst).max(1)).clamp(state.workers_per_job, 8),
+        state.workers_per_job,
         Some(&state.skia_pool),
         &wb_sha,
         state.job_timeout,
@@ -909,7 +909,7 @@ async fn render_http(
         &state.node_bin,
         enc,
         &cfg,
-        (state.cpu_cores.saturating_sub(2) / state.active_jobs.load(Ordering::SeqCst).max(1)).clamp(state.workers_per_job, 8),
+        state.workers_per_job,
         Some(&state.skia_pool),
         &wb_sha,
         state.job_timeout,
@@ -1068,12 +1068,11 @@ async fn main() {
     let pool_enabled = std::env::var("OPL_RENDERD_SKIA_POOL").ok().as_deref() != Some("0")
         && !args.iter().any(|a| a == "--no-skia-pool");
     let pool_processes = max_jobs.clamp(1, 8);
-    let pool_max_workers = cpu_cores.saturating_sub(2).clamp(workers_per_job, 8);
     let skia_pool = Arc::new(SkiaPersistentPoolSet::new(
         workbench_dir.clone(),
         node_bin.clone(),
         pool_processes,
-        pool_max_workers,
+        workers_per_job,
         pool_enabled,
     ));
     if pool_enabled {

@@ -209,6 +209,9 @@ async function handleJobSocket(sock, cfg) {
   const height = Number(cfg.height || 720);
   const fps = Number(cfg.fps || 24);
   const frames = Math.max(1, Number(cfg.frames || 1));
+  const startFrame = Math.max(0, Math.trunc(Number(cfg.start_frame || 0)));
+  const frameStep = Math.max(1, Math.trunc(Number(cfg.frame_step || 1)));
+  const expectedLocalFrames = startFrame >= frames ? 0 : (Math.floor((frames - 1 - startFrame) / frameStep) + 1);
   const clean = Boolean(cfg.clean);
   const timeOffsetSec = Number(cfg.time_offset_sec ?? 0) || 0;
   const useGpu = cfg.skia_gpu === true || process.env.OPL_SKIA_GPU === '1';
@@ -252,11 +255,18 @@ async function handleJobSocket(sock, cfg) {
   const maxBuffered = usePosixShmV2 ? shmSlotsReq : (shmEntry ? sabSlotCount : Math.max(wCount * 2, 12));
   const workerBusy = new Array(wCount).fill(false);
   const buffered = new Map();
-  let nextToDispatch = 0;
-  let nextToWrite = 0;
+  let nextToDispatch = startFrame;
+  let nextToWrite = startFrame;
+  let writtenCount = 0;
   let acksReceived = 0;
   let writing = false;
   let aborted = false;
+
+  const isAllDone = () => (
+    usePosixShmV2
+      ? (writtenCount >= expectedLocalFrames && acksReceived >= expectedLocalFrames)
+      : (writtenCount >= expectedLocalFrames)
+  );
 
   let finishResolve;
   let finishReject;
@@ -272,14 +282,14 @@ async function handleJobSocket(sock, cfg) {
   }
 
   sock.on('error', (err) => {
-    if (usePosixShmV2 ? (nextToWrite >= frames && acksReceived >= frames) : (nextToWrite >= frames)) {
+    if (isAllDone()) {
       finishResolve();
     } else {
       failJob(err);
     }
   });
   sock.on('close', () => {
-    if (usePosixShmV2 ? (nextToWrite >= frames && acksReceived >= frames) : (nextToWrite >= frames)) {
+    if (isAllDone()) {
       finishResolve();
     } else if (!aborted) {
       failJob(new Error('client_socket_closed_early'));
@@ -300,7 +310,7 @@ async function handleJobSocket(sock, cfg) {
       acksReceived += 1;
     }
     ackCarry = off < buf.length ? Buffer.from(buf.subarray(off)) : Buffer.alloc(0);
-    if (!aborted && nextToWrite >= frames && acksReceived >= frames) {
+    if (!aborted && isAllDone()) {
       try { sock.end(); } catch {}
       finishResolve();
     } else {
@@ -313,9 +323,14 @@ async function handleJobSocket(sock, cfg) {
 
   function dispatch() {
     if (aborted) return;
+    if (expectedLocalFrames === 0) {
+      try { sock.end(); } catch {}
+      finishResolve();
+      return;
+    }
     for (let i = 0; i < wCount; i++) {
       if (workerBusy[i] || nextToDispatch >= frames) continue;
-      if (!usePosixShmV2 && (buffered.size >= maxBuffered || nextToDispatch - nextToWrite >= maxBuffered * 2)) {
+      if (!usePosixShmV2 && (buffered.size >= maxBuffered || ((nextToDispatch - nextToWrite) / frameStep) >= maxBuffered * 2)) {
         break;
       }
       let slotIdx = -1;
@@ -323,7 +338,8 @@ async function handleJobSocket(sock, cfg) {
         if (freeSlots.length === 0) break;
         slotIdx = freeSlots.pop();
       }
-      const frame = nextToDispatch++;
+      const frame = nextToDispatch;
+      nextToDispatch += frameStep;
       workerBusy[i] = true;
       leased[i].worker.postMessage({ type: 'render_frame', jobId, frame, slotIdx });
     }
@@ -350,7 +366,8 @@ async function handleJobSocket(sock, cfg) {
           const f = nextToWrite;
           const item = buffered.get(f);
           buffered.delete(f);
-          nextToWrite += 1;
+          nextToWrite += frameStep;
+          writtenCount += 1;
           ctrl.writeUInt32LE(item.slotIdx >>> 0, 4);
           ctrl.writeUInt32LE(f >>> 0, 8);
           const ok = sock.write(ctrl);
@@ -358,7 +375,7 @@ async function handleJobSocket(sock, cfg) {
             await waitDrain();
           }
         }
-        if (!aborted && nextToWrite >= frames && acksReceived >= frames) {
+        if (!aborted && isAllDone()) {
           try { sock.end(); } catch {}
           finishResolve();
         } else {
@@ -370,7 +387,8 @@ async function handleJobSocket(sock, cfg) {
           const f = nextToWrite;
           const item = buffered.get(f);
           buffered.delete(f);
-          nextToWrite += 1;
+          nextToWrite += frameStep;
+          writtenCount += 1;
           hdr.writeUInt32LE(f, 0);
           const payload = item.kind === 'slot'
             ? shmView.subarray(item.slotIdx * frameBytes, (item.slotIdx + 1) * frameBytes)
@@ -388,7 +406,7 @@ async function handleJobSocket(sock, cfg) {
           }
           dispatch();
         }
-        if (!aborted && nextToWrite >= frames) {
+        if (!aborted && isAllDone()) {
           try { sock.end(); } catch {}
           finishResolve();
         } else {

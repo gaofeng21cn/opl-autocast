@@ -745,6 +745,35 @@ impl SkiaPersistentPoolSet {
         }
     }
 
+    pub async fn try_acquire_idle_slot(&self, expected_manifest_sha: &str) -> Option<PoolSlotLease<'_>> {
+        if !self.enabled {
+            return None;
+        }
+        let permit = self.slot_sem.clone().try_acquire_owned().ok()?;
+        let slot_idx = {
+            let mut idle = self.idle_indices.lock().ok()?;
+            idle.pop()?
+        };
+        match self.ensure_slot_warm(slot_idx, expected_manifest_sha).await {
+            Ok((endpoint, pid, active_shm_name, shm_supported)) => Some(PoolSlotLease {
+                pool: self,
+                slot_idx,
+                endpoint,
+                pid,
+                shm_supported,
+                active_shm_name,
+                tainted: AtomicBool::new(true),
+                _permit: permit,
+            }),
+            Err(_) => {
+                if let Ok(mut idle) = self.idle_indices.lock() {
+                    idle.push(slot_idx);
+                }
+                None
+            }
+        }
+    }
+
     pub async fn shutdown_all(&self) {
         for slot in &self.slots {
             let mut guard = slot.lock().await;
@@ -1446,126 +1475,209 @@ async fn run_render_job_inner(
         && (height % 2 == 0)
         && !is_shm_nv12_disabled();
 
-    let mut pool_lease: Option<PoolSlotLease<'_>> = None;
+    let mut pool_leases: Vec<PoolSlotLease<'_>> = Vec::new();
     let mut pool_stream: Option<Box<dyn AsyncBidirectional>> = None;
     let mut subprocess_pid: Option<u32> = None;
     #[cfg(unix)]
-    let mut active_shm_ring: Option<PosixShmRing> = None;
+    let mut shm_lanes: Vec<(Box<dyn AsyncBidirectional>, PosixShmRing)> = Vec::new();
     let mut prefetched_uds_v1_hdr: Option<[u8; 4]> = None;
 
     if can_use_warm_pool {
         if let Some(pool) = skia_pool.filter(|p| p.is_enabled()) {
             if let Ok(lease) = pool.acquire_slot(workbench_manifest_sha).await {
                 #[cfg(unix)]
-                let mut requested_shm_v2 = false;
+                let mut candidate_leases = vec![lease];
                 #[cfg(not(unix))]
-                let requested_shm_v2 = false;
+                let candidate_leases = vec![lease];
 
                 #[cfg(unix)]
-                if want_shm_nv12 && matches!(lease.endpoint, PoolEndpoint::Unix(_)) {
-                    if let Ok(ring) = PosixShmRing::create(lease.slot_idx, frame_bytes) {
-                        pg_guard.track_shm_name(ring.name());
-                        lease.set_active_shm_name(Some(ring.name()));
-                        if let Some(obj) = stream_cfg.as_object_mut() {
-                            obj.insert("shm_protocol".into(), serde_json::json!("shm_nv12_v2"));
-                            obj.insert("shm_name".into(), serde_json::json!(ring.name()));
-                            obj.insert("shm_slots".into(), serde_json::json!(ring.slot_count()));
+                if want_shm_nv12
+                    && frames >= 48
+                    && candidate_leases[0].shm_supported
+                    && matches!(candidate_leases[0].endpoint, PoolEndpoint::Unix(_))
+                {
+                    if let Some(extra) = pool.try_acquire_idle_slot(workbench_manifest_sha).await {
+                        if extra.shm_supported && matches!(extra.endpoint, PoolEndpoint::Unix(_)) {
+                            candidate_leases.push(extra);
+                        } else {
+                            extra.mark_clean();
                         }
-                        active_shm_ring = Some(ring);
-                        requested_shm_v2 = true;
                     }
                 }
 
-                let conn: Option<Box<dyn AsyncBidirectional>> = match &lease.endpoint {
-                    #[cfg(unix)]
-                    PoolEndpoint::Unix(sp) => UnixStream::connect(sp)
-                        .await
-                        .ok()
-                        .map(|s| Box::new(s) as Box<dyn AsyncBidirectional>),
-                    PoolEndpoint::Tcp(port) => match TcpStream::connect(("127.0.0.1", *port)).await {
-                        Ok(s) => {
-                            let _ = s.set_nodelay(true);
-                            Some(Box::new(s) as Box<dyn AsyncBidirectional>)
+                #[cfg(unix)]
+                if want_shm_nv12 && candidate_leases.len() >= 2 {
+                    let stripe_count = candidate_leases.len();
+                    let mut dual_ok = true;
+                    for (lane_idx, ls) in candidate_leases.iter().enumerate() {
+                        let PoolEndpoint::Unix(ref sp) = ls.endpoint else {
+                            dual_ok = false;
+                            break;
+                        };
+                        let Ok(ring) = PosixShmRing::create(ls.slot_idx, frame_bytes) else {
+                            dual_ok = false;
+                            break;
+                        };
+                        pg_guard.track_shm_name(ring.name());
+                        ls.set_active_shm_name(Some(ring.name()));
+                        let mut lane_cfg = stream_cfg.clone();
+                        if let Some(obj) = lane_cfg.as_object_mut() {
+                            obj.insert("shm_protocol".into(), serde_json::json!("shm_nv12_v2"));
+                            obj.insert("shm_name".into(), serde_json::json!(ring.name()));
+                            obj.insert("shm_slots".into(), serde_json::json!(ring.slot_count()));
+                            obj.insert("start_frame".into(), serde_json::json!(lane_idx));
+                            obj.insert("frame_step".into(), serde_json::json!(stripe_count));
                         }
-                        Err(_) => None,
-                    },
-                };
-                if let Some(mut sock) = conn {
-                    let mut payload = serde_json::to_vec(&stream_cfg).unwrap();
-                    payload.push(b'\n');
-                    if sock.write_all(&payload).await.is_ok() {
-                        let mut conn_ok = true;
-                        if requested_shm_v2 {
-                            let mut first4 = [0u8; 4];
-                            if sock.read_exact(&mut first4).await.is_ok() {
-                                if u32::from_le_bytes(first4) == SHM_CONTROL_MAGIC {
-                                    let mut rest12 = [0u8; 12];
-                                    if sock.read_exact(&mut rest12).await.is_ok() {
-                                        let hs_slot = u32::from_le_bytes(rest12[0..4].try_into().unwrap());
-                                        let hs_flags = u32::from_le_bytes(rest12[8..12].try_into().unwrap());
-                                        if hs_slot == SHM_HANDSHAKE_SLOT && hs_flags == 1 {
-                                            #[cfg(unix)]
-                                            if let Some(ref ring) = active_shm_ring {
-                                                // Both Rust and Node have mmap'd the segment; unlink the global
-                                                // POSIX SHM name immediately so even SIGKILL leaves 0 /dev/shm files.
-                                                ring.unlink_now();
+                        let Ok(mut sock) = UnixStream::connect(sp).await else {
+                            dual_ok = false;
+                            break;
+                        };
+                        let mut payload = serde_json::to_vec(&lane_cfg).unwrap();
+                        payload.push(b'\n');
+                        if sock.write_all(&payload).await.is_err() {
+                            dual_ok = false;
+                            break;
+                        }
+                        let mut hs = [0u8; 16];
+                        if sock.read_exact(&mut hs).await.is_err() {
+                            dual_ok = false;
+                            break;
+                        }
+                        let magic = u32::from_le_bytes(hs[0..4].try_into().unwrap());
+                        let hs_slot = u32::from_le_bytes(hs[4..8].try_into().unwrap());
+                        let hs_flags = u32::from_le_bytes(hs[12..16].try_into().unwrap());
+                        if magic == SHM_CONTROL_MAGIC && hs_slot == SHM_HANDSHAKE_SLOT && hs_flags == 1 {
+                            ring.unlink_now();
+                            ls.set_active_shm_name(None);
+                            shm_lanes.push((Box::new(sock) as Box<dyn AsyncBidirectional>, ring));
+                        } else {
+                            dual_ok = false;
+                            break;
+                        }
+                    }
+                    if dual_ok && shm_lanes.len() == stripe_count {
+                        subprocess_pid = candidate_leases[0].pid;
+                        pool_leases = std::mem::take(&mut candidate_leases);
+                    } else {
+                        shm_lanes.clear();
+                        for ls in candidate_leases {
+                            ls.mark_tainted();
+                        }
+                        candidate_leases = Vec::new();
+                        if let Ok(fresh) = pool.acquire_slot(workbench_manifest_sha).await {
+                            candidate_leases.push(fresh);
+                        }
+                    }
+                }
+
+                if shm_lanes.is_empty() && !candidate_leases.is_empty() {
+                    let lease = candidate_leases.into_iter().next().unwrap();
+                    #[cfg(unix)]
+                    let mut single_ring: Option<PosixShmRing> = None;
+                    #[cfg(unix)]
+                    let mut requested_shm_v2 = false;
+                    #[cfg(not(unix))]
+                    let requested_shm_v2 = false;
+
+                    #[cfg(unix)]
+                    if want_shm_nv12 && matches!(lease.endpoint, PoolEndpoint::Unix(_)) {
+                        if let Ok(ring) = PosixShmRing::create(lease.slot_idx, frame_bytes) {
+                            pg_guard.track_shm_name(ring.name());
+                            lease.set_active_shm_name(Some(ring.name()));
+                            if let Some(obj) = stream_cfg.as_object_mut() {
+                                obj.insert("shm_protocol".into(), serde_json::json!("shm_nv12_v2"));
+                                obj.insert("shm_name".into(), serde_json::json!(ring.name()));
+                                obj.insert("shm_slots".into(), serde_json::json!(ring.slot_count()));
+                            }
+                            single_ring = Some(ring);
+                            requested_shm_v2 = true;
+                        }
+                    }
+
+                    let conn: Option<Box<dyn AsyncBidirectional>> = match &lease.endpoint {
+                        #[cfg(unix)]
+                        PoolEndpoint::Unix(sp) => UnixStream::connect(sp)
+                            .await
+                            .ok()
+                            .map(|s| Box::new(s) as Box<dyn AsyncBidirectional>),
+                        PoolEndpoint::Tcp(port) => match TcpStream::connect(("127.0.0.1", *port)).await {
+                            Ok(s) => {
+                                let _ = s.set_nodelay(true);
+                                Some(Box::new(s) as Box<dyn AsyncBidirectional>)
+                            }
+                            Err(_) => None,
+                        },
+                    };
+                    if let Some(mut sock) = conn {
+                        let mut payload = serde_json::to_vec(&stream_cfg).unwrap();
+                        payload.push(b'\n');
+                        if sock.write_all(&payload).await.is_ok() {
+                            let mut conn_ok = true;
+                            if requested_shm_v2 {
+                                let mut first4 = [0u8; 4];
+                                if sock.read_exact(&mut first4).await.is_ok() {
+                                    if u32::from_le_bytes(first4) == SHM_CONTROL_MAGIC {
+                                        let mut rest12 = [0u8; 12];
+                                        if sock.read_exact(&mut rest12).await.is_ok() {
+                                            let hs_slot = u32::from_le_bytes(rest12[0..4].try_into().unwrap());
+                                            let hs_flags = u32::from_le_bytes(rest12[8..12].try_into().unwrap());
+                                            if hs_slot == SHM_HANDSHAKE_SLOT && hs_flags == 1 {
+                                                #[cfg(unix)]
+                                                if let Some(ref ring) = single_ring {
+                                                    ring.unlink_now();
+                                                    lease.set_active_shm_name(None);
+                                                }
+                                            } else {
+                                                #[cfg(unix)]
+                                                {
+                                                    single_ring = None;
+                                                }
                                                 lease.set_active_shm_name(None);
                                             }
                                         } else {
-                                            // Node requested graceful downgrade to uds_rgba_v1.
-                                            #[cfg(unix)]
-                                            {
-                                                active_shm_ring = None;
-                                            }
-                                            lease.set_active_shm_name(None);
+                                            conn_ok = false;
                                         }
                                     } else {
-                                        conn_ok = false;
+                                        #[cfg(unix)]
+                                        {
+                                            single_ring = None;
+                                        }
+                                        lease.set_active_shm_name(None);
+                                        prefetched_uds_v1_hdr = Some(first4);
                                     }
                                 } else {
-                                    // Legacy 0.8.0 pool sent frame 0 header directly; seamlessly downgrade to uds_rgba_v1.
-                                    #[cfg(unix)]
-                                    {
-                                        active_shm_ring = None;
-                                    }
-                                    lease.set_active_shm_name(None);
-                                    prefetched_uds_v1_hdr = Some(first4);
+                                    conn_ok = false;
                                 }
+                            }
+                            if conn_ok {
+                                subprocess_pid = lease.pid;
+                                #[cfg(unix)]
+                                if let Some(ring) = single_ring {
+                                    shm_lanes.push((sock, ring));
+                                } else {
+                                    pool_stream = Some(sock);
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    pool_stream = Some(sock);
+                                }
+                                pool_leases.push(lease);
                             } else {
-                                conn_ok = false;
+                                lease.mark_tainted();
                             }
-                        }
-                        if conn_ok {
-                            subprocess_pid = lease.pid;
-                            pool_stream = Some(sock);
-                            pool_lease = Some(lease);
                         } else {
-                            #[cfg(unix)]
-                            {
-                                active_shm_ring = None;
-                            }
                             lease.mark_tainted();
                         }
                     } else {
-                        #[cfg(unix)]
-                        {
-                            active_shm_ring = None;
-                        }
                         lease.mark_tainted();
                     }
-                } else {
-                    #[cfg(unix)]
-                    {
-                        active_shm_ring = None;
-                    }
-                    lease.mark_tainted();
                 }
             }
         }
     }
 
     #[cfg(unix)]
-    let use_shm_nv12_v2 = pool_stream.is_some() && active_shm_ring.is_some();
+    let use_shm_nv12_v2 = !shm_lanes.is_empty();
     #[cfg(not(unix))]
     let use_shm_nv12_v2 = false;
 
@@ -1582,7 +1694,7 @@ async fn run_render_job_inner(
         &mut pg_guard,
     )?;
 
-    let warm_pool_used = pool_stream.is_some();
+    let warm_pool_used = use_shm_nv12_v2 || pool_stream.is_some();
     let mut oneshot_producer: Option<Child> = None;
     let mut oneshot_err_task = None;
     let mut oneshot_stdout = None;
@@ -1713,11 +1825,16 @@ async fn run_render_job_inner(
     let mut qa_total_ms: f64 = 0.0;
 
     #[cfg(unix)]
+    let active_lane_count = shm_lanes.len().max(1);
+    #[cfg(not(unix))]
+    let active_lane_count = 1usize;
+
+    #[cfg(unix)]
     let loop_res: Result<(), String> = if use_shm_nv12_v2 {
-        let mut sock = pool_stream.take().expect("pool_stream checked");
-        let shm_ring = active_shm_ring.take().expect("active_shm_ring checked");
+        let mut lanes = std::mem::take(&mut shm_lanes);
+        let lane_count = lanes.len();
         let nv12_bytes = (width as usize) * (height as usize) * 3 / 2;
-        let pool_depth: usize = 4;
+        let pool_depth: usize = 6;
         let (nv12_free_tx, mut nv12_free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(pool_depth);
         let (nv12_ready_tx, mut nv12_ready_rx) = tokio::sync::mpsc::channel::<(usize, Vec<u8>)>(pool_depth);
         for _ in 0..pool_depth {
@@ -1742,6 +1859,7 @@ async fn run_render_job_inner(
         let consume_res: Result<(), String> = async {
             let mut ctrl = [0u8; 16];
             for done in 0..frames {
+                let (ref mut sock, ref shm_ring) = lanes[done % lane_count];
                 sock.read_exact(&mut ctrl)
                     .await
                     .map_err(|e| format!("读取 SHM 控制帧失败 (done={done}/{frames}): {e}"))?;
@@ -1751,6 +1869,9 @@ async fn run_render_job_inner(
                 }
                 let slot_idx = u32::from_le_bytes(ctrl[4..8].try_into().unwrap());
                 let frame_id = u32::from_le_bytes(ctrl[8..12].try_into().unwrap()) as usize;
+                if frame_id != done {
+                    return Err(format!("SHM 帧序乱序: expected {done}, got {frame_id}"));
+                }
 
                 let mut nv12_buf = nv12_free_rx
                     .recv()
@@ -1765,7 +1886,6 @@ async fn run_render_job_inner(
                     }
                     convert_rgba_to_nv12_bt709(rgba_slot, width, height, &mut nv12_buf)?;
                 }
-                // Release SHM slot immediately so Node Skia workers overlap rendering with FFmpeg write.
                 sock.write_all(&slot_idx.to_le_bytes())
                     .await
                     .map_err(|e| format!("发送 SHM 槽位释放 ACK 失败 (frame={frame_id}): {e}"))?;
@@ -1779,7 +1899,7 @@ async fn run_render_job_inner(
         .await;
 
         drop(nv12_ready_tx);
-        drop(shm_ring);
+        drop(lanes);
 
         match writer_task.await {
             Ok(Ok((written, returned_stdin))) => {
@@ -1892,7 +2012,7 @@ async fn run_render_job_inner(
     };
 
     if loop_res.is_err() {
-        if let Some(ref lease) = pool_lease {
+        for lease in &pool_leases {
             lease.mark_tainted();
         }
     }
@@ -1927,14 +2047,14 @@ async fn run_render_job_inner(
         return Err(format!("{e} | skia_err={} | ff_err={}", prod_err.trim(), ff_err.trim()));
     }
     if !ff_status.success() {
-        if let Some(ref lease) = pool_lease {
+        for lease in &pool_leases {
             lease.mark_tainted();
         }
         let _ = std::fs::remove_file(&temp_mp4);
         return Err(format!("FFmpeg 异常退出 ({ff_status}): {}", ff_err.trim()));
     }
 
-    if let Some(ref lease) = pool_lease {
+    for lease in &pool_leases {
         lease.mark_clean();
     }
     pg_guard.disarm();
@@ -1990,7 +2110,7 @@ async fn run_render_job_inner(
         } else {
             encoder.name.clone()
         },
-        skia_workers_used: workers,
+        skia_workers_used: workers * active_lane_count,
         skia_gpu_used: skia_gpu_eff,
         skia_warm_pool_used: warm_pool_used,
         subprocess_pid,
@@ -2199,15 +2319,19 @@ const server = net.createServer((sock) => {
       hs.writeUInt32LE(1, 12);
       sock.write(hs);
 
+      const startFrame = Number(cfg.start_frame || 0);
+      const frameStep = Math.max(1, Number(cfg.frame_step || 1));
+      const expectedLocal = startFrame >= frames ? 0 : (Math.floor((frames - 1 - startFrame) / frameStep) + 1);
       const freeSlots = Array.from({ length: slots }, (_, i) => slots - 1 - i);
-      let nextFrame = 0;
+      let nextFrame = startFrame;
       let acks = 0;
       let ackCarry = Buffer.alloc(0);
 
       const pump = () => {
         while (nextFrame < frames && freeSlots.length > 0) {
           const slot = freeSlots.pop();
-          const f = nextFrame++;
+          const f = nextFrame;
+          nextFrame += frameStep;
           const pix = Buffer.allocUnsafe(frameBytes);
           for (let i = 0; i < frameBytes; i += 4) {
             pix[i] = (f * 15) & 255;
@@ -2235,7 +2359,7 @@ const server = net.createServer((sock) => {
           acks++;
         }
         ackCarry = off < b.length ? Buffer.from(b.subarray(off)) : Buffer.alloc(0);
-        if (acks >= frames) {
+        if (acks >= expectedLocal) {
           addon.closeShm(handle);
           sock.end();
         } else {
@@ -2269,7 +2393,7 @@ server.listen(sockPath, () => {
         let st = std::process::Command::new("ffmpeg")
             .args([
                 "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
-                "-t", "1.0", audio.to_str().unwrap(),
+                "-t", "2.0", audio.to_str().unwrap(),
             ])
             .status()
             .unwrap();
@@ -2284,7 +2408,7 @@ server.listen(sockPath, () => {
         )
         .unwrap();
 
-        let pool = SkiaPersistentPoolSet::new(tmp.join("workbench"), node_bin.clone(), 1, 2, true);
+        let pool = SkiaPersistentPoolSet::new(tmp.join("workbench"), node_bin.clone(), 2, 2, true);
         pool.warm_all("sha_v090").await;
         let health = pool.status().await;
         assert!(health.warm);
@@ -2336,7 +2460,8 @@ server.listen(sockPath, () => {
         .unwrap();
         assert_eq!(r1.transport_protocol, "shm_nv12_v2");
         assert_eq!(r1.pixel_format_in, "nv12");
-        assert_eq!(r1.frames, 24);
+        assert_eq!(r1.frames, 48);
+        assert_eq!(r1.skia_workers_used, 4);
         assert_eq!(r1.qa_inline.sampled_shots, 1);
         assert!(out_shm.is_file());
 
@@ -2359,7 +2484,7 @@ server.listen(sockPath, () => {
         .unwrap();
         assert_eq!(r2.transport_protocol, "uds_rgba_v1");
         assert_eq!(r2.pixel_format_in, "rgba");
-        assert_eq!(r2.frames, 24);
+        assert_eq!(r2.frames, 48);
         assert!(out_dg.is_file());
 
         // 3) Fault-injection path: mid-render hang with active SHM + grandchild `sleep 300` -> timeout reaps PGID & unlinks SHM!
