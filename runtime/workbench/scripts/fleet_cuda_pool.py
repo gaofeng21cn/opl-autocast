@@ -1169,6 +1169,82 @@ class FleetCudaLeasePool:
                         if isinstance(next_nonce, str) and next_nonce:
                             node.nonce = next_nonce
 
+    def _release_single_node(self, node: LeasedCudaNode) -> None:
+        with node._lock:
+            if not node.local_coexec_only:
+                _run_fleet_json(
+                    [
+                        "lease",
+                        "release",
+                        node.node_id,
+                        "--lease-id",
+                        node.lease_id,
+                        "--generation",
+                        str(node.generation),
+                        "--nonce",
+                        node.nonce,
+                        "--owner-task",
+                        node.owner_task,
+                    ],
+                    timeout=15,
+                )
+            if node.local_lock_fh is not None:
+                try:
+                    node.local_lock_fh.close()
+                except Exception:
+                    pass
+                node.local_lock_fh = None
+            if os.environ.get("OPL_TTS_UNLOAD_ON_CLOSE", "0").strip() == "1":
+                _unload_tts_daemon(node.daemon_url)
+            _stop_lease_keepawake(node.ssh_alias, node.keepawake_pid)
+            # Leave a 15-min post-lease render keepawake (throttled once per 300s on micro-batch daemon fast-path)
+            now_ka = time.monotonic()
+            if not node.daemon_url or (now_ka - _POST_KEEPAWAKE_CACHE.get(node.ssh_alias, -999.0)) >= 300.0:
+                _POST_KEEPAWAKE_CACHE[node.ssh_alias] = now_ka
+                _start_lease_keepawake(node.ssh_alias, 900)
+            node.keepawake_pid = None
+
+    def release_all_nodes(self) -> int:
+        """Release all currently attached node leases while keeping this pool open for future `attach_node()` calls."""
+        with self._close_lock:
+            if self._closed:
+                return 0
+            nodes_to_release = list(self.nodes)
+            self.nodes.clear()
+        for node in nodes_to_release:
+            self._release_single_node(node)
+        return len(nodes_to_release)
+
+    def attach_node(self, node: LeasedCudaNode) -> bool:
+        """Attach a dynamically leased node into this pool's renewal and shutdown lifecycle."""
+        with self._close_lock:
+            if self._closed:
+                return False
+            if any(existing.node_id == node.node_id for existing in self.nodes):
+                return False
+            self.nodes.append(node)
+            if not node.local_coexec_only:
+                ttl_val = int(node.ttl_seconds or DEFAULT_LEASE_TTL_SECONDS)
+                self._renew_interval_sec = min(
+                    self._renew_interval_sec,
+                    min(DEFAULT_RENEW_INTERVAL_SEC, max(15.0, float(ttl_val) / 4.0)),
+                )
+            need_thread = (
+                not self._stop_event.is_set()
+                and (self._renew_thread is None or not self._renew_thread.is_alive())
+            )
+            if need_thread:
+                self._renew_thread = threading.Thread(
+                    target=self._renew_loop,
+                    name="opl-fleet-cuda-lease-renew",
+                    daemon=True,
+                )
+                self._renew_thread.start()
+        with _ACTIVE_POOLS_LOCK:
+            _ACTIVE_POOLS.add(self)
+        _install_process_release_hooks()
+        return True
+
     def close(self, *, fast_signal_path: bool = False) -> None:
         if fast_signal_path:
             if self._closed:
@@ -1220,39 +1296,7 @@ class FleetCudaLeasePool:
         if self._renew_thread and self._renew_thread.is_alive():
             self._renew_thread.join(timeout=3.0)
         for node in nodes_to_release:
-            with node._lock:
-                if not node.local_coexec_only:
-                    _run_fleet_json(
-                        [
-                            "lease",
-                            "release",
-                            node.node_id,
-                            "--lease-id",
-                            node.lease_id,
-                            "--generation",
-                            str(node.generation),
-                            "--nonce",
-                            node.nonce,
-                            "--owner-task",
-                            node.owner_task,
-                        ],
-                        timeout=15,
-                    )
-                if node.local_lock_fh is not None:
-                    try:
-                        node.local_lock_fh.close()
-                    except Exception:
-                        pass
-                    node.local_lock_fh = None
-                if os.environ.get("OPL_TTS_UNLOAD_ON_CLOSE", "0").strip() == "1":
-                    _unload_tts_daemon(node.daemon_url)
-                _stop_lease_keepawake(node.ssh_alias, node.keepawake_pid)
-                # Leave a 15-min post-lease render keepawake (throttled once per 300s on micro-batch daemon fast-path)
-                now_ka = time.monotonic()
-                if not node.daemon_url or (now_ka - _POST_KEEPAWAKE_CACHE.get(node.ssh_alias, -999.0)) >= 300.0:
-                    _POST_KEEPAWAKE_CACHE[node.ssh_alias] = now_ka
-                    _start_lease_keepawake(node.ssh_alias, 900)
-                node.keepawake_pid = None
+            self._release_single_node(node)
 
 
 def _discover_cuda_candidates(nodes_meta: dict[str, Any], allow_wake: bool) -> tuple[list[dict[str, Any]], str]:
