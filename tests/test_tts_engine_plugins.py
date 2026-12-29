@@ -197,6 +197,62 @@ class TestTtsEnginePlugins(unittest.TestCase):
             self.assertEqual(h3_fr["delegated_plugin"], "polyglot_seedvc")
             self.assertEqual(h3_fr["gender"], "male")
 
+    def test_container_env_overrides_and_anchor_remap(self) -> None:
+        import tts_daemon as td  # type: ignore
+
+        with tempfile.TemporaryDirectory() as td_dir:
+            root = Path(td_dir)
+            rt = root / "runtime"
+            anc = rt / "anchors"
+            anc.mkdir(parents=True)
+            wav = anc / "sample_host_anchor.wav"
+            wav.write_bytes(b"RIFF")
+
+            m_dir = root / "mounted/VoxCPM2"
+            m_dir.mkdir(parents=True)
+            venv_dir = root / "opt/venvs/nano/bin"
+            venv_dir.mkdir(parents=True)
+            real_py = root / "real_python"
+            real_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            real_py.chmod(0o755)
+            link_py = venv_dir / "python"
+            os.symlink(real_py, link_py)
+
+            with patch.dict(
+                os.environ,
+                {
+                    "OPL_VOXCPM_MODEL_DIR": str(m_dir),
+                    "OPL_VOXCPM_NANOVLLM_PYTHON": str(link_py),
+                    "OPL_VOXCPM_DISABLE_NANOVLLM": "0",
+                },
+                clear=False,
+            ):
+                spec = plugins.resolve_plugin_runtime("voxcpm_2", runtime_root=rt, device="cuda")
+                self.assertIsNotNone(spec)
+                assert spec is not None
+                self.assertEqual(spec.variant, "nano_vllm")
+                self.assertEqual(spec.model_root, m_dir)
+                # Preserve venv symlink path (never Path.resolve())
+                self.assertEqual(spec.venv_py, Path(os.path.abspath(str(link_py))))
+
+            remapped = td._remap_obj_anchor_fields(
+                {
+                    "reference_audio": "/nonexistent/host/path/sample_host_anchor.wav",
+                    "prompt_wav_path": str(wav),
+                    "brand_anchor_pair": ["/nonexistent/sample_host_anchor.wav", "/nonexistent/missing.wav"],
+                },
+                rt,
+            )
+            self.assertEqual(remapped["reference_audio"], str(wav))
+            self.assertEqual(remapped["prompt_wav_path"], str(wav))
+            self.assertEqual(remapped["brand_anchor_pair"], [str(wav), "/nonexistent/missing.wav"])
+
+            breeze_repo = root / "opt/breeze-tts"
+            breeze_repo.mkdir(parents=True)
+            import tts_backends as tb  # type: ignore
+            src = Path(tb.__file__).read_text(encoding="utf-8")
+            self.assertIn("OPL_BREEZE_TTS_REPO", src)
+
 
 if __name__ == "__main__":
     unittest.main()

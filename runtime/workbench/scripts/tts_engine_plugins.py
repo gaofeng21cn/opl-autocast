@@ -156,12 +156,61 @@ def resolve_plugin_runtime(
         disable_nano = os.environ.get("OPL_VOXCPM_DISABLE_NANOVLLM", "0").strip().lower() in ("1", "true", "yes", "on")
         steps = int(os.environ.get("OPL_VOXCPM_INFERENCE_TIMESTEPS", "25") or 25)
         max_streams = int(os.environ.get("OPL_VOXCPM_STREAMS_PER_WORKER", "2") or 2)
+        env_model_dir = os.environ.get("OPL_VOXCPM_MODEL_DIR", "").strip()
+        env_nano_py = os.environ.get("OPL_VOXCPM_NANOVLLM_PYTHON", "").strip()
+        env_legacy_py = os.environ.get("OPL_VOXCPM_LEGACY_PYTHON", "").strip()
+
+        if env_model_dir:
+            m_override = Path(env_model_dir).expanduser()
+            if m_override.is_dir():
+                if (not disable_nano) and device.startswith("cuda") and env_nano_py:
+                    nano_ov = Path(os.path.abspath(os.path.expanduser(env_nano_py)))
+                    if nano_ov.is_file():
+                        return ResolvedPluginRuntime(
+                            plugin_id="voxcpm_2",
+                            variant="nano_vllm",
+                            venv_py=nano_ov,
+                            worker_py=w_py,
+                            model_root=m_override,
+                            extra_args=(
+                                "--backend", "nano_vllm",
+                                "--inference-timesteps", str(steps),
+                                "--max-streams", str(max_streams),
+                            ),
+                            env_overrides={
+                                "PYTHONPATH": f"{runtime_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
+                                "OPL_VOXCPM_ROOT": str(m_override.parent.parent if m_override.parent.name == "models" else m_override.parent),
+                                "OPL_NANOVLLM_INFERENCE_TIMESTEPS": str(steps),
+                            },
+                            supports_multi_worker=False,
+                        )
+                if env_legacy_py:
+                    pt_ov = Path(os.path.abspath(os.path.expanduser(env_legacy_py)))
+                    if pt_ov.is_file():
+                        return ResolvedPluginRuntime(
+                            plugin_id="voxcpm_2",
+                            variant="pytorch_legacy",
+                            venv_py=pt_ov,
+                            worker_py=w_py,
+                            model_root=m_override,
+                            extra_args=(
+                                "--backend", "pytorch_legacy",
+                                "--inference-timesteps", str(steps),
+                                "--max-streams", "1",
+                            ),
+                            env_overrides={
+                                "PYTHONPATH": f"{runtime_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
+                                "OPL_VOXCPM_ROOT": str(m_override.parent.parent if m_override.parent.name == "models" else m_override.parent),
+                            },
+                            supports_multi_worker=False,
+                        )
+
         for root in _candidate_voxcpm_roots():
-            m_root = root / "models/VoxCPM2"
+            m_root = Path(env_model_dir).expanduser() if env_model_dir else (root / "models/VoxCPM2")
             if not m_root.is_dir():
                 continue
-            nano_py = Path(os.path.abspath(str(root / ".venv-nanovllm/bin/python")))
-            pt_py = Path(os.path.abspath(str(root / ".venv/bin/python")))
+            nano_py = Path(os.path.abspath(os.path.expanduser(env_nano_py))) if env_nano_py else Path(os.path.abspath(str(root / ".venv-nanovllm/bin/python")))
+            pt_py = Path(os.path.abspath(os.path.expanduser(env_legacy_py))) if env_legacy_py else Path(os.path.abspath(str(root / ".venv/bin/python")))
             if (not disable_nano) and device.startswith("cuda") and nano_py.is_file():
                 return ResolvedPluginRuntime(
                     plugin_id="voxcpm_2",
