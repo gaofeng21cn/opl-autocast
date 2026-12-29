@@ -814,3 +814,245 @@ test("v2.0 resolveTransitionProgress, comic focusSweep, 4-layer diorama optics, 
   });
   assert.equal(mock.stage.tracking, true);
 });
+
+test("overlayLayout guarantees zero pairwise overlaps across bubbles, callouts, map tags, scroll, point card, ledger, and split stage", async () => {
+  const ol = await bundleKitEntry("src/kit/overlayLayout.ts");
+  const td = await bundleKitEntry("src/kit/theatreDirector.ts");
+  if (!ol || !td) return;
+
+  const makeShotCtx = (id: string, t = 2.0, end = 8.0) => {
+    const mock = makeMockCtx();
+    mock.stage.g.getTransform = () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
+    mock.stage.worldRect = (r: any) =>
+      typeof r === "object" ? { x: r.x, y: r.y, w: r.w, h: r.h } : { x: r, y: 0, w: 0, h: 0 };
+    const c: any = {
+      stage: mock.stage,
+      t,
+      globalTime: t,
+      beat: { id, title: id, start: 0, end, events: {} },
+      score: { fps: 24, duration: end, shots: [], cues: [], sounds: [] },
+      performanceStates: [],
+      actingProfiles: {},
+      clean: false,
+    };
+    return { mock, c };
+  };
+
+  const assertNoPairOverlap = (c: any, label: string, skipPairs: Array<[string, string]> = []) => {
+    const boxes = ol.getFrameNarrativeOverlayBoxes(c);
+    const shouldSkip = (a: any, b: any) =>
+      skipPairs.some(([p1, p2]) => (a.kind === p1 && b.kind === p2) || (a.kind === p2 && b.kind === p1));
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i];
+        const b = boxes[j];
+        if (shouldSkip(a, b)) continue;
+        const area = ol.overlapArea(a, b);
+        assert.equal(
+          area,
+          0,
+          `${label}: unexpected overlap (${area.toFixed(1)}px²) between ${a.kind}:${a.id ?? a.text} [${a.x1.toFixed(1)},${a.y1.toFixed(1)},${a.x2.toFixed(1)},${a.y2.toFixed(1)}] and ${b.kind}:${b.id ?? b.text} [${b.x1.toFixed(1)},${b.y1.toFixed(1)},${b.x2.toFixed(1)},${b.y2.toFixed(1)}]`,
+        );
+      }
+    }
+  };
+
+  // 1. Two & three puppets speaking simultaneously with colliding explicit sides + metric placard + fxBadges
+  {
+    const { c } = makeShotCtx("S_bubbles_2", 1.2);
+    td.drawStoryPuppetTheatreStage(c, {
+      backdropTheme: "european_palace_court",
+      evidenceMetric: "1789年",
+      metricLabel: "关键节点",
+      actors: [
+        {
+          id: "a0",
+          archetype: "aristocrat_dandy",
+          x: 470,
+          y: 462,
+          facing: "right",
+          mood: "smug",
+          action: "talk",
+          speechBubble: { text: "再浇半瓶浓麝香！", side: "right", style: "shout", at: 0.2, duration: 4 },
+          label: "凡尔赛贵族",
+        },
+        {
+          id: "a1",
+          archetype: "traveler_explorer",
+          x: 810,
+          y: 462,
+          facing: "left",
+          mood: "shocked",
+          action: "argue",
+          speechBubble: { text: "鼻子快要工伤了！", side: "left", style: "speech", at: 0.2, duration: 4 },
+          label: "现代穿越客",
+        },
+      ],
+      fxBadges: [{ kind: "shock_bolts", anchorActorId: "a1", at: 0.3 }],
+    });
+    assertNoPairOverlap(c, "dual_puppet_bubbles");
+    const bubbles = ol.getOverlayBoxes(c, ["bubble"]);
+    assert.equal(bubbles.length, 2);
+    for (const b of bubbles) {
+      assert.ok(b.x1 >= 160 && b.x2 <= 1120 && b.y1 >= 113 && b.y2 <= 495, `bubble out of theatre bounds: ${JSON.stringify(b)}`);
+    }
+  }
+  {
+    const { c } = makeShotCtx("S_bubbles_3", 1.2);
+    td.drawStoryPuppetTheatreStage(c, {
+      backdropTheme: "harbor_bazaar",
+      evidenceMetric: "300%",
+      actors: [
+        { id: "p0", archetype: "merchant_trader", x: 400, y: 462, facing: "right", mood: "smug", action: "talk", speechBubble: { text: "这批丝绸全涨价", side: "right", at: 0.1, duration: 4 } },
+        { id: "p1", archetype: "customs_clerk", x: 640, y: 462, facing: "left", mood: "annoyed", action: "argue", speechBubble: { text: "关税先交清再走", at: 0.1, duration: 4 } },
+        { id: "p2", archetype: "traveler_explorer", x: 880, y: 462, facing: "left", mood: "shocked", action: "panic_wave", speechBubble: { text: "钱包当场阵亡了", side: "left", at: 0.1, duration: 4 } },
+      ],
+    });
+    assertNoPairOverlap(c, "triple_puppet_bubbles");
+  }
+
+  // 2. Dense vector callout pins (facing inward, near-coincident, stamp + metric)
+  {
+    const { c } = makeShotCtx("S_callouts", 2.5);
+    td.drawIllustratedStoryStage(c, {
+      assetId: "missing_plate",
+      fallbackTheme: "artisan_workshop_guild",
+      stampText: "绝密配方",
+      evidenceMetric: "3000-5000米",
+      metricLabel: "对流层风暴带",
+      callouts: [
+        { xRatio: 0.35, yRatio: 0.50, label: "假发手套全浸浓麝香", at: 0.1 },
+        { xRatio: 0.62, yRatio: 0.50, label: "侍从提桶泼洒橙花水", at: 0.2 },
+        { xRatio: 0.50, yRatio: 0.51, label: "第三处密集批注点", at: 0.3 },
+      ],
+    });
+    assertNoPairOverlap(c, "dense_callouts");
+    assert.equal(ol.getOverlayBoxes(c, ["callout"]).length, 3);
+  }
+
+  // 3. Dense 5-node map route with year labels, title, subtitle & bottom-right compass
+  {
+    const { c } = makeShotCtx("S_map_dense", 7.0, 8.0);
+    td.drawStoryMapRoute(c, {
+      title: "跨洋卫生技术接力图谱",
+      subtitle: "格拉斯皮革作坊 → 鲜花萃取工坊 → 凡尔赛王宫",
+      nodes: [
+        { id: "n0", label: "苏格兰", xRatio: 0.24, yRatio: 0.42, year: "1775年" },
+        { id: "n1", label: "曼彻斯特", xRatio: 0.29, yRatio: 0.48, year: "1842年" },
+        { id: "n2", label: "伦敦莎翁剧场", xRatio: 0.46, yRatio: 0.72, year: "1858年" },
+        { id: "n3", label: "凡尔赛红底鞋", xRatio: 0.58, yRatio: 0.70, year: "1870年" },
+        { id: "n4", label: "终点站", xRatio: 0.88, yRatio: 0.78, year: "1908年" },
+      ],
+    });
+    assertNoPairOverlap(c, "dense_map_route");
+    assert.equal(ol.getOverlayBoxes(c, ["map_tag"]).length, 5);
+  }
+
+  // 4. Chapter scroll interlude dodges storyteller_desk_closeup host puppet completely
+  {
+    const { c } = makeShotCtx("S_scroll_dodge", 1.5);
+    td.registerShotLayoutFrame(c, "storyteller_desk_closeup");
+    td.drawChapterScrollInterlude(c, {
+      chapterLabel: "第一回",
+      title: "风雪夜医院铁门悬案",
+      subtitle: "维也纳产房里的死亡双手迷案",
+      sealText: "开讲",
+    });
+    const hostBoxes = ol.getOverlayBoxes(c, ["puppet"]);
+    const scrollBoxes = ol.getOverlayBoxes(c, ["headline"]);
+    assert.equal(hostBoxes.length, 1);
+    assert.equal(scrollBoxes.length, 1);
+    assert.ok(
+      scrollBoxes[0].x1 >= hostBoxes[0].x2 + 8,
+      `scroll left roller (${scrollBoxes[0].x1}) must clear host right edge (${hostBoxes[0].x2})`,
+    );
+  }
+
+  // 5. Narrative point card: 6-char stamp + 2-line long headline
+  {
+    const { c } = makeShotCtx("S_point_card", 1.5);
+    td.drawNarrativePointCard(c, {
+      stampText: "致命第二步",
+      headline: "凡勃伦点破第二重密码：穿沾灰就废的白裙才叫阔",
+      subnote: "本回看点",
+    });
+    assertNoPairOverlap(c, "narrative_point_card_stamp_vs_headline");
+  }
+
+  // 6. Artifact ledger board: 6 long rows + stamp + footer + speaking side actor
+  {
+    const { c } = makeShotCtx("S_ledger", 4.0);
+    td.drawArtifactLedgerBoard(c, {
+      variant: "ledger",
+      title: "皇家特许税率与亏空总账",
+      subtitle: "1719–1720 真实档案",
+      stampText: "彻底崩盘",
+      footerNote: "注：全部数据摘自历史档案馆原始台账记录",
+      rows: [
+        { label: "第一笔皇家特许海外专卖权估值", value: "九千五百万银币", highlight: true },
+        { label: "第二笔普通市民排队认购凭证", value: "八千两百万里弗尔" },
+        { label: "第三笔皇室金库储备实际库存", value: "不足三百万里弗尔" },
+        { label: "第四笔海外港口运输损耗摊销", value: "一千四百万里弗尔" },
+        { label: "第五笔纸币超发印刷与发行成本", value: "三亿两千万里弗尔", strike: true },
+        { label: "第六笔最终清算兑付比率惨状", value: "不足千分之三", highlight: true },
+      ],
+      sideActor: {
+        id: "ledger_clerk",
+        archetype: "customs_clerk",
+        x: 0,
+        y: 0,
+        facing: "left",
+        mood: "panicked",
+        action: "panic_wave",
+        speechBubble: { text: "账本彻底对不上！", side: "left", at: 0.2, duration: 5 },
+      },
+    });
+    assertNoPairOverlap(c, "artifact_ledger_full");
+  }
+
+  // 7. Split contrast stage: speaking actors on both halves + badges + VS medallion
+  {
+    const { c } = makeShotCtx("S_split", 2.5);
+    td.drawSplitContrastStage(c, {
+      vsBadge: "换代",
+      revealRightAt: 0.5,
+      left: {
+        header: "路易十四旧风尚",
+        caption: "滴水不沾靠浓重麝香硬压",
+        badge: "老古董",
+        actor: {
+          id: "split_l",
+          archetype: "aristocrat_dandy",
+          x: 0,
+          y: 0,
+          facing: "right",
+          mood: "smug",
+          action: "talk",
+          speechBubble: { text: "洗澡会打开毛孔！", side: "right", at: 0.1, duration: 5 },
+        },
+      },
+      right: {
+        header: "拿破仑新派潮流",
+        caption: "天天热水浴缸配柑橘古龙水",
+        badge: "清爽体面",
+        actor: {
+          id: "split_r",
+          archetype: "traveler_explorer",
+          x: 0,
+          y: 0,
+          facing: "left",
+          mood: "happy",
+          action: "point",
+          speechBubble: { text: "每天澡堂真舒坦！", side: "left", at: 0.1, duration: 5 },
+        },
+      },
+    });
+    assertNoPairOverlap(c, "split_contrast_stage");
+    const bubbles = ol.getOverlayBoxes(c, ["bubble"]);
+    assert.equal(bubbles.length, 2);
+    const leftB = bubbles.find((b: any) => b.id === "bubble:split_l");
+    const rightB = bubbles.find((b: any) => b.id === "bubble:split_r");
+    assert.ok(leftB && leftB.x1 >= 168 && leftB.x2 <= 632, `left split bubble crossed seam: ${JSON.stringify(leftB)}`);
+    assert.ok(rightB && rightB.x1 >= 648 && rightB.x2 <= 1112, `right split bubble crossed seam: ${JSON.stringify(rightB)}`);
+  }
+});
