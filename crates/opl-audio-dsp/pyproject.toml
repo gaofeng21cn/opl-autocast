@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "opl-audio-dsp-rs"
+version = "0.1.0"
+description = "Zero-copy PyO3 Audio DSP & 4D/6D Acoustic Continuity Kernel for OPL AutoCast"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.24"]
+
+[tool.maturin]
+module-name = "opl_audio_dsp_rs"
+bindings = "pyo3"
+strip = false

@@ -39,6 +39,19 @@ except Exception:  # pragma: no cover
     _sp_butter = None  # type: ignore[assignment]
     _sp_sosfiltfilt = None  # type: ignore[assignment]
 
+try:
+    import opl_audio_dsp_rs as _opl_audio_dsp_rs  # type: ignore[import-not-found]
+except Exception:
+    _opl_audio_dsp_rs = None  # type: ignore[assignment]
+
+
+def _rust_dsp_mod() -> Any:
+    if _opl_audio_dsp_rs is None:
+        return None
+    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    return _opl_audio_dsp_rs
+
 
 ANCHOR_MAX_PAUSE_P12_DBFS = -58.0
 ANCHOR_MAX_PAUSE_MID_DB = -64.0
@@ -242,6 +255,13 @@ def _decision_directed_wiener_gain(
 
 
 def measure_pause_noise_floor(audio: np.ndarray, sr: int) -> dict[str, Any]:
+    dsp = _rust_dsp_mod()
+    if dsp is not None and np is not None and int(sr) > 0:
+        a_in = np.asarray(audio, dtype=np.float32)
+        if a_in.ndim > 1:
+            a_in = np.mean(a_in, axis=-1, dtype=np.float32)
+        a_1d = np.ascontiguousarray(a_in.reshape(-1), dtype=np.float32)
+        return dict(dsp.measure_pause_noise_floor_rs(a_1d, int(sr)))
     """Measure intra-pause noise floor (dBFS) and STFT mid/hiss pause band PSDs.
 
     Uses the 60th-75th percentile across detected non-speech pause frames (`<= speech_p85 - 16 dB`)
@@ -357,6 +377,30 @@ def denoise_voice_waveform(
 ) -> np.ndarray:
     """F0-preserving decision-directed STFT Wiener + soft speech-presence pause denoiser for pure voice."""
     orig_dtype = audio.dtype if hasattr(audio, "dtype") else np.float32
+    dsp = _rust_dsp_mod()
+    if dsp is not None and np is not None and int(sr) > 0:
+        if audio.ndim > 1:
+            chans = [
+                dsp.denoise_voice_waveform_rs(
+                    np.ascontiguousarray(audio[:, c], dtype=np.float32).reshape(-1),
+                    int(sr),
+                    float(floor_gain_db),
+                    float(oversub),
+                    float(hpf_hz),
+                )
+                for c in range(audio.shape[1])
+            ]
+            out_nd = np.stack(chans, axis=1)
+            return out_nd.astype(np.float64 if orig_dtype == np.float64 else np.float32, copy=False)
+        x_f32 = np.ascontiguousarray(audio, dtype=np.float32).reshape(-1)
+        out_1d = dsp.denoise_voice_waveform_rs(
+            x_f32,
+            int(sr),
+            float(floor_gain_db),
+            float(oversub),
+            float(hpf_hz),
+        )
+        return out_1d.astype(np.float64 if orig_dtype == np.float64 else np.float32, copy=False)
     if audio.ndim > 1:
         chans = [
             denoise_voice_waveform(audio[:, c], sr, floor_gain_db=floor_gain_db, oversub=oversub, hpf_hz=hpf_hz)
@@ -659,6 +703,20 @@ def denoise_mixed_program_waveform(
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Sample-exact, joint-stereo, harmonic-BGM-preserving broadband static remover for mixed master tracks."""
     orig_dtype = audio.dtype if hasattr(audio, "dtype") else np.float32
+    dsp = _rust_dsp_mod()
+    if dsp is not None and np is not None and int(sr) > 0:
+        arr_f32 = np.asarray(audio, dtype=np.float32)
+        is_1d_rs = arr_f32.ndim == 1
+        arr_2d_rs = np.ascontiguousarray(arr_f32.reshape(-1, 1) if is_1d_rs else arr_f32, dtype=np.float32)
+        out_2d, rep_d = dsp.denoise_mixed_program_rs(
+            arr_2d_rs,
+            int(sr),
+            float(floor_gain_db),
+            float(oversub),
+            float(min(chunk_sec, 20.0)),
+        )
+        out_rs = out_2d[:, 0] if is_1d_rs else out_2d
+        return out_rs.astype(np.float64 if orig_dtype == np.float64 else np.float32, copy=False), dict(rep_d)
     arr = np.asarray(audio, dtype=np.float64)
     is_1d = arr.ndim == 1
     arr_2d = arr.reshape(-1, 1) if is_1d else arr

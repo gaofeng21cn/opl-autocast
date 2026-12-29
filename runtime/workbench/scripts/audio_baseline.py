@@ -50,6 +50,19 @@ except Exception:
     _TinyTag = None  # type: ignore[assignment]
     HAS_TINYTAG = False
 
+try:
+    import opl_audio_dsp_rs as _opl_audio_dsp_rs  # type: ignore[import-not-found]
+except Exception:
+    _opl_audio_dsp_rs = None  # type: ignore[assignment]
+
+
+def _rust_dsp_mod() -> Any:
+    if _opl_audio_dsp_rs is None:
+        return None
+    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    return _opl_audio_dsp_rs
+
 
 AUDIO_HEADERS = (b"RIFF", b"fLaC", b"OggS")
 
@@ -64,10 +77,24 @@ def is_audio_container(path: Path) -> bool:
 
 
 def _measure_in_process_ebur128(path: Path, start: float | None = None, end: float | None = None) -> dict | None:
-    """Fast zero-subprocess ITU-R BS.1770-4 measurement via `soundfile` + `pyloudnorm` for clips >= 0.45s."""
-    if not (HAS_SOUNDFILE and HAS_PYLOUDNORM and _np is not None and _sf is not None and _pyln is not None):
-        return None
+    """Fast zero-subprocess ITU-R BS.1770-4 measurement via `opl_audio_dsp_rs` (or `soundfile` + `pyloudnorm`)."""
     if os.environ.get("OPL_AUDIO_FORCE_FFMPEG") == "1":
+        return None
+    dsp = _rust_dsp_mod()
+    if dsp is not None and HAS_SOUNDFILE and _np is not None and _sf is not None:
+        try:
+            info = _sf.info(str(path))
+            sr = int(info.samplerate)
+            f_start = max(0, int(round(float(start) * sr))) if start is not None else 0
+            f_stop = min(info.frames, int(round(float(end) * sr))) if end is not None else info.frames
+            if f_stop - f_start >= int(sr * 0.45):
+                data_f32, _ = _sf.read(str(path), start=f_start, stop=f_stop, dtype="float32", always_2d=True)
+                nch = int(data_f32.shape[1])
+                flat = _np.ascontiguousarray(data_f32.reshape(-1), dtype=_np.float32)
+                return dict(dsp.measure_ebur128_rs(flat, sr, nch, -16.0))
+        except Exception:
+            pass
+    if not (HAS_SOUNDFILE and HAS_PYLOUDNORM and _np is not None and _sf is not None and _pyln is not None):
         return None
     try:
         info = _sf.info(str(path))
@@ -264,6 +291,56 @@ def level_beat(
         if source.resolve() != output.resolve():
             shutil.copy2(source, output)
         return {"leveled": False, "reason": "non_audio_header", "gain_db": 0.0}
+
+    dsp = _rust_dsp_mod()
+    if dsp is not None and HAS_SOUNDFILE and _np is not None and _sf is not None and source.suffix.lower() in (".wav", ".flac", ".ogg"):
+        try:
+            data_2d, sr = _sf.read(str(source), dtype="float32", always_2d=True)
+            nch = int(data_2d.shape[1])
+            mono = data_2d[:, 0] if nch == 1 else _np.mean(data_2d, axis=1, dtype=_np.float32)
+            mono_c = _np.ascontiguousarray(mono.reshape(-1), dtype=_np.float32)
+            rs_lvl = dict(
+                dsp.measure_lufs_and_level_rs(
+                    mono_c,
+                    int(sr),
+                    float(target_lufs),
+                    float(target_lufs - 3.5),
+                    float(max_gain_db),
+                    float(max_tp),
+                    float(tolerance_db),
+                    nch == 1,
+                )
+            )
+            if not rs_lvl.get("leveled"):
+                if source.resolve() != output.resolve():
+                    shutil.copy2(source, output)
+                out_d = {
+                    "leveled": False,
+                    "reason": rs_lvl.get("reason", "within_tolerance"),
+                    "gain_db": 0.0,
+                }
+                if rs_lvl.get("method") and rs_lvl.get("reason") == "within_tolerance":
+                    out_d["method"] = rs_lvl["method"]
+                    out_d["input_i"] = rs_lvl["input_i"]
+                return out_d
+            gain_db_rs = float(rs_lvl["gain_db"])
+            if nch == 1 and rs_lvl.get("pcm") is not None:
+                tmp = output.with_name(f".{output.name}.rs.{os.getpid()}.{threading.get_ident()}.wav")
+                try:
+                    _sf.write(str(tmp), rs_lvl["pcm"], int(sr), format="WAV", subtype="PCM_16")
+                    os.replace(tmp, output)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink(missing_ok=True)
+                return {
+                    "leveled": True,
+                    "method": rs_lvl["method"],
+                    "input_i": rs_lvl["input_i"],
+                    "input_tp": rs_lvl["input_tp"],
+                    "gain_db": gain_db_rs,
+                }
+        except Exception:
+            pass
 
     rms_info = _measure_active_speech_rms_and_peak(source)
     short_clip = rms_info is not None and rms_info["duration_s"] < 4.2
@@ -523,6 +600,29 @@ def snap_trim_end_to_silence_valley(
     tgt = max(0.5, min(raw_dur, float(target_end_sec)))
     ss = max(0.0, tgt - search_back_sec - 0.65)
     ee = min(raw_dur, tgt + search_fwd_sec + 0.65)
+    dsp = _rust_dsp_mod()
+    if dsp is not None and HAS_SOUNDFILE and _np is not None and _sf is not None and src_media.suffix.lower() in (".wav", ".flac", ".ogg"):
+        try:
+            info = _sf.info(str(src_media))
+            sr = int(info.samplerate)
+            f0 = max(0, int(round(ss * sr)))
+            f1 = min(info.frames, int(round(max(ss + 0.5, ee) * sr)))
+            if f1 > f0:
+                seg_2d, _ = _sf.read(str(src_media), start=f0, stop=f1, dtype="float32", always_2d=True)
+                mono = seg_2d[:, 0] if seg_2d.shape[1] == 1 else _np.mean(seg_2d, axis=1, dtype=_np.float32)
+                mono_c = _np.ascontiguousarray(mono.reshape(-1), dtype=_np.float32)
+                snapped_t, meta_d = dsp.snap_silence_valley_rs(
+                    mono_c,
+                    sr,
+                    float(f0) / float(sr),
+                    float(tgt),
+                    float(raw_dur),
+                    float(search_back_sec),
+                    float(search_fwd_sec),
+                )
+                return round(float(snapped_t), 3), dict(meta_d)
+        except Exception:
+            pass
     times, dbs = read_pcm_rms_curve_db(src_media, ss=ss, dur=max(0.5, ee - ss))
     if len(dbs) < 5:
         return round(tgt, 3), {
@@ -650,7 +750,24 @@ def verify_trim_tail_no_speech_bleed(
 
 
 def measure_integrated_lufs(media_path: Path, ss: float = 0.0, dur: float = 12.0) -> float:
-    """Measure integrated EBU R128 loudness `I (LUFS)` over `[ss, ss + dur]` via ffmpeg."""
+    """Measure integrated EBU R128 loudness `I (LUFS)` over `[ss, ss + dur]` via `opl_audio_dsp_rs` or ffmpeg."""
+    if os.environ.get("OPL_AUDIO_FORCE_FFMPEG") != "1":
+        dsp = _rust_dsp_mod()
+        if dsp is not None and HAS_SOUNDFILE and _np is not None and _sf is not None and media_path.suffix.lower() in (".wav", ".flac", ".ogg"):
+            try:
+                info = _sf.info(str(media_path))
+                sr = int(info.samplerate)
+                f0 = max(0, int(round(max(0.0, float(ss)) * sr)))
+                f1 = min(info.frames, f0 + int(round(float(dur) * sr))) if dur > 0.2 else info.frames
+                if f1 - f0 >= int(sr * 0.45):
+                    seg_2d, _ = _sf.read(str(media_path), start=f0, stop=f1, dtype="float32", always_2d=True)
+                    flat = _np.ascontiguousarray(seg_2d.reshape(-1), dtype=_np.float32)
+                    eb = dsp.measure_ebur128_rs(flat, sr, int(seg_2d.shape[1]), -16.0)
+                    val = float(eb["input_i"])
+                    if math.isfinite(val):
+                        return val
+            except Exception:
+                pass
     cmd = ["ffmpeg", "-v", "info"]
     if ss > 0.01:
         cmd += ["-ss", f"{ss:.3f}"]

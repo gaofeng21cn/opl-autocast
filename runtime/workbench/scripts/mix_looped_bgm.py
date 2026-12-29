@@ -56,6 +56,50 @@ def mix_looped_bgm(
     tail_pad_sec: float = 0.8,
     denoise_master: bool | None = None,
 ) -> dict[str, Any]:
+    eff_denoise = (
+        bool(denoise_master)
+        if denoise_master is not None
+        else (os.environ.get("OPL_BGM_MIX_DENOISE", "1").strip() != "0")
+    )
+    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() not in ("1", "true", "yes", "on"):
+        try:
+            import numpy as _np
+            import opl_audio_dsp_rs as _dsp  # type: ignore[import-not-found]
+            import soundfile as _sf  # type: ignore[import-not-found]
+            import voice_noise_guard as _vng
+
+            v_arr, v_sr = _sf.read(str(voice_wav), dtype="float32", always_2d=True)
+            b_arr, b_sr = _sf.read(str(bgm_wav), dtype="float32", always_2d=True)
+            v_2d = _np.ascontiguousarray(v_arr, dtype=_np.float32)
+            b_2d = _np.ascontiguousarray(b_arr, dtype=_np.float32)
+            out_2d, total_dur_rs, rep_rs = _dsp.mix_sidechain_bgm_rs(
+                v_2d,
+                int(v_sr),
+                b_2d,
+                int(b_sr),
+                float(target_lufs),
+                float(true_peak_db),
+                float(bgm_gain_db),
+                float(tail_pad_sec),
+                bool(eff_denoise),
+            )
+            _vng._write_wav_pcm16_atomic(out_wav, out_2d, 48000)
+            return {
+                "ok": True,
+                "voice_wav": str(voice_wav),
+                "bgm_wav": str(bgm_wav),
+                "output_wav": str(out_wav),
+                "duration_seconds": float(total_dur_rs),
+                "target_lufs": target_lufs,
+                "voice_sha256": sha256_file(voice_wav),
+                "bgm_sha256": sha256_file(bgm_wav),
+                "output_sha256": sha256_file(out_wav),
+                "master_denoise": dict(rep_rs),
+                "dsp_kernel": f"opl_audio_dsp_rs/{_dsp.kernel_version()}",
+            }
+        except Exception:
+            pass
+
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("ffmpeg and ffprobe are required for looped BGM mastering")
     voice_dur = probe_duration(voice_wav)

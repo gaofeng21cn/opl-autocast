@@ -367,9 +367,15 @@ def is_polyglot_runtime_ready(runtime_root: Path | None = None) -> bool:
 def _upsample_to_wav_sr(audio: Any, src_sr: int, dst_sr: int) -> Any:
     import numpy as np
 
-    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
-    if src_sr == dst_sr or arr.size == 0:
+    arr = np.ascontiguousarray(audio, dtype=np.float32).reshape(-1)
+    if src_sr == dst_sr or arr.size == 0 or int(src_sr) <= 0 or int(dst_sr) <= 0:
         return arr
+    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() not in ("1", "true", "yes", "on"):
+        try:
+            import opl_audio_dsp_rs as _dsp  # type: ignore[import-not-found]
+            return _dsp.resample_poly_48k_rs(arr, int(src_sr), int(dst_sr))
+        except Exception:
+            pass
     from math import gcd
     from scipy.signal import resample_poly
 

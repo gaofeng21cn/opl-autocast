@@ -32,6 +32,19 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     np = None  # type: ignore
 
+try:
+    import opl_audio_dsp_rs as _opl_audio_dsp_rs  # type: ignore[import-not-found]
+except Exception:
+    _opl_audio_dsp_rs = None  # type: ignore[assignment]
+
+
+def _rust_dsp_mod() -> Any:
+    if _opl_audio_dsp_rs is None:
+        return None
+    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    return _opl_audio_dsp_rs
+
 VALID_TTS_BACKENDS: tuple[str, ...] = ("breeze_tts_2",)
 DEFAULT_TTS_BACKEND: str = "breeze_tts_2"
 MODEL_SAMPLE_RATE: int = 24000
@@ -138,12 +151,15 @@ def normalize_breeze_device(device: str | None, torch_mod: Any) -> str:
 
 
 def upsample_24k_to_48k(audio: Any, src_sr: int = MODEL_SAMPLE_RATE, dst_sr: int = OUTPUT_SAMPLE_RATE) -> Any:
-    """Polyphase resample Breeze 24 kHz mono float32 audio up to 48 kHz studio PCM."""
+    """Polyphase/sinc resample Breeze 24 kHz mono float32 audio up to 48 kHz studio PCM."""
     if np is None:
         return audio
-    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    arr = np.ascontiguousarray(audio, dtype=np.float32).reshape(-1)
     if arr.size == 0 or int(src_sr) == int(dst_sr) or int(src_sr) <= 0:
         return arr
+    dsp = _rust_dsp_mod()
+    if dsp is not None:
+        return dsp.resample_poly_48k_rs(arr, int(src_sr), int(dst_sr))
     from scipy.signal import resample_poly
 
     g = gcd(int(dst_sr), int(src_sr))
@@ -459,7 +475,16 @@ class BreezeTTS2Backend:
                 elif str(self.device).startswith("mps") and hasattr(self._torch, "mps"):
                     self._torch.mps.synchronize()
                 w24_list = [seg.detach().float().cpu().numpy().reshape(-1) for seg in audios]
-                if len(w24_list) >= 4:
+                dsp = _rust_dsp_mod()
+                if dsp is not None and hasattr(dsp, "resample_poly_batch_48k_rs") and w24_list:
+                    w48_list = list(
+                        dsp.resample_poly_batch_48k_rs(
+                            [np.ascontiguousarray(w, dtype=np.float32).reshape(-1) for w in w24_list],
+                            MODEL_SAMPLE_RATE,
+                            OUTPUT_SAMPLE_RATE,
+                        )
+                    )
+                elif len(w24_list) >= 4:
                     with _cf.ThreadPoolExecutor(max_workers=min(8, len(w24_list))) as pool:
                         w48_list = list(
                             pool.map(

@@ -1,0 +1,23 @@
+[package]
+name = "opl-audio-dsp"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-copy PyO3 Audio DSP, EBU R128 LUFS, Sinc Resampler & 4D/6D Acoustic Guard Kernel for OPL AutoCast"
+license = "Apache-2.0"
+
+[lib]
+name = "opl_audio_dsp_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ebur128 = "0.1"
+numpy = "0.23"
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py311"] }
+rayon = "1.10"
+rubato = "0.16"
+rustfft = "6.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -31,6 +31,19 @@ try:
 except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
+try:
+    import opl_audio_dsp_rs as _opl_audio_dsp_rs  # type: ignore[import-not-found]
+except Exception:
+    _opl_audio_dsp_rs = None  # type: ignore[assignment]
+
+
+def _rust_dsp_mod() -> Any:
+    if _opl_audio_dsp_rs is None:
+        return None
+    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    return _opl_audio_dsp_rs
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -74,6 +87,24 @@ def _median_filter_5_vec(raw: np.ndarray) -> np.ndarray:
 
 def measure_waveform_f0(audio: np.ndarray, sample_rate: int) -> dict[str, float | int | None]:
     """Measure sustained F0 contour via vectorized FFT autocorrelation + 5-frame median filter."""
+    dsp = _rust_dsp_mod()
+    if dsp is not None and np is not None:
+        a_in = np.asarray(audio, dtype=np.float32)
+        if a_in.ndim > 1:
+            a_in = np.mean(a_in, axis=-1, dtype=np.float32)
+        a_1d = np.ascontiguousarray(a_in.reshape(-1), dtype=np.float32)
+        if a_1d.size == 0 or int(sample_rate) <= 0:
+            return {"voiced_frames": 0, "f0_med": None, "f0_p10": None, "f0_p90": None, "f0_p98": None, "f0_max": None, "pct_gt300": None}
+        rs_out = dsp.measure_waveform_f0_rs(a_1d, int(sample_rate), 85.0, 520.0, False)
+        return {
+            "voiced_frames": int(rs_out["voiced_frames"]),
+            "f0_med": rs_out["f0_med"],
+            "f0_p10": rs_out["f0_p10"],
+            "f0_p90": rs_out["f0_p90"],
+            "f0_p98": rs_out["f0_p98"],
+            "f0_max": rs_out["f0_max"],
+            "pct_gt300": rs_out["pct_gt300"],
+        }
     arr = np.asarray(audio, dtype=np.float64)
     if arr.ndim > 1:
         arr = np.mean(arr, axis=-1)
@@ -185,6 +216,17 @@ def measure_waveform_acoustics(
     spoken_units: float | None = None,
 ) -> dict[str, Any]:
     """Measure F0 contour, spectral tilt, 16-band timbre, voiced_cps, and intra-segment F0 span."""
+    dsp = _rust_dsp_mod()
+    if dsp is not None and np is not None:
+        a_in = np.asarray(audio, dtype=np.float32)
+        if a_in.ndim > 1:
+            a_in = np.mean(a_in, axis=-1, dtype=np.float32)
+        a_1d = np.ascontiguousarray(a_in.reshape(-1), dtype=np.float32)
+        if int(sample_rate) > 0:
+            su = float(spoken_units) if spoken_units is not None else None
+            ac = dict(dsp.measure_waveform_acoustics_rs(a_1d, int(sample_rate), su, 85.0, 520.0, 16))
+            ac.pop("voiced_ratio", None)
+            return ac
     base: dict[str, Any] = dict(measure_waveform_f0(audio, sample_rate))
     base.update({
         "spectral_tilt_db": None,
@@ -303,7 +345,60 @@ def resolve_f0_guard_limits(
     return out
 
 
+def score_f0_guard_batch(
+    candidates: list[dict[str, Any]],
+    anchor_med: float | None,
+    limits: dict[str, float | int],
+    *,
+    prev_stats: dict[str, Any] | None = None,
+    anchor_stats: dict[str, Any] | None = None,
+    target_cps: float | None = None,
+) -> list[tuple[float, list[str]]]:
+    if not candidates:
+        return []
+    dsp = _rust_dsp_mod()
+    if dsp is not None:
+        am = float(anchor_med) if (anchor_med is not None and anchor_med > 0) else None
+        tc = float(target_cps) if (target_cps is not None and target_cps > 0) else None
+        return list(dsp.score_f0_guard_batch_rs(candidates, anchor_stats, limits, prev_stats, am, tc))
+    return [
+        _score_f0_guard_py(
+            c,
+            anchor_med,
+            limits,
+            prev_stats=prev_stats,
+            anchor_stats=anchor_stats,
+            target_cps=target_cps,
+        )
+        for c in candidates
+    ]
+
+
 def score_f0_guard(
+    stats: dict[str, Any],
+    anchor_med: float | None,
+    limits: dict[str, float | int],
+    *,
+    prev_stats: dict[str, Any] | None = None,
+    anchor_stats: dict[str, Any] | None = None,
+    target_cps: float | None = None,
+) -> tuple[float, list[str]]:
+    dsp = _rust_dsp_mod()
+    if dsp is not None:
+        am = float(anchor_med) if (anchor_med is not None and anchor_med > 0) else None
+        tc = float(target_cps) if (target_cps is not None and target_cps > 0) else None
+        return dsp.score_f0_guard_batch_rs([stats], anchor_stats, limits, prev_stats, am, tc)[0]
+    return _score_f0_guard_py(
+        stats,
+        anchor_med,
+        limits,
+        prev_stats=prev_stats,
+        anchor_stats=anchor_stats,
+        target_cps=target_cps,
+    )
+
+
+def _score_f0_guard_py(
     stats: dict[str, Any],
     anchor_med: float | None,
     limits: dict[str, float | int],
@@ -527,9 +622,19 @@ def trim_waveform_breath_edges(
     fade_in_ms: int = 12,
     fade_out_ms: int = 20,
 ) -> np.ndarray:
-    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    arr = np.ascontiguousarray(audio, dtype=np.float32).reshape(-1)
     if arr.size == 0 or sample_rate <= 0:
         return arr
+    dsp = _rust_dsp_mod()
+    if dsp is not None:
+        return dsp.trim_breath_edges_and_valley_rs(
+            arr,
+            int(sample_rate),
+            int(pre_cushion_ms),
+            int(post_cushion_ms),
+            int(fade_out_ms),
+            int(fade_in_ms),
+        )
     win = max(1, int(round(sample_rate * 0.005)))
     if arr.size < win * 12:
         return arr
@@ -566,6 +671,24 @@ def trim_waveform_breath_edges(
     if fo > 1:
         out[-fo:] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fo, dtype=np.float32)))
     return out
+
+
+_ORIG_MEASURE_WAVEFORM_ACOUSTICS = measure_waveform_acoustics
+_ORIG_SCORE_F0_GUARD = score_f0_guard
+_ORIG_TRIM_WAVEFORM_BREATH_EDGES = trim_waveform_breath_edges
+
+
+def _can_use_fused_rust_batch() -> Any:
+    dsp = _rust_dsp_mod()
+    if dsp is None:
+        return None
+    if (
+        measure_waveform_acoustics is not _ORIG_MEASURE_WAVEFORM_ACOUSTICS
+        or score_f0_guard is not _ORIG_SCORE_F0_GUARD
+        or trim_waveform_breath_edges is not _ORIG_TRIM_WAVEFORM_BREATH_EDGES
+    ):
+        return None
+    return dsp
 
 
 def _resolve_anchor_file(raw_path: str | None, runtime_root: Path | None) -> str:
@@ -770,6 +893,47 @@ def synthesize_job_with_backend(
                 candidates_by_idx[o_idx].append(np.asarray(wav, dtype=np.float32).reshape(-1))
         wave0_s = round(time.perf_counter() - t_w0, 3)
 
+        # Parallel GIL-free Rayon pre-trim + acoustic analysis across all Wave-0 candidates across the episode
+        precomputed_wave0_by_idx: dict[int, list[tuple[np.ndarray, dict[str, Any]]]] = {}
+        fused_dsp = _can_use_fused_rust_batch()
+        if fused_dsp is not None and resolved:
+            flat_wavs: list[np.ndarray] = []
+            flat_meta: list[tuple[int, float, bool, int, int]] = []
+            # Group by (do_trim, pre_ms, post_ms) so a single Rayon call runs across the entire episode
+            by_trim_cfg: dict[tuple[bool, int, int], list[tuple[int, float, np.ndarray]]] = {}
+            for idx_w, r_w in enumerate(resolved):
+                do_t = bool(r_w["rt"].get("trim_preroll_breath", True))
+                p_pre = 140 if r_w["synthesis_mode"] == "polyglot_seedvc" else 105
+                p_post = 180 if r_w["synthesis_mode"] == "polyglot_seedvc" else 145
+                u_w = estimate_spoken_units(r_w["tts_text"])
+                for w_cand in candidates_by_idx[idx_w]:
+                    by_trim_cfg.setdefault((do_t, p_pre, p_post), []).append(
+                        (idx_w, u_w, np.ascontiguousarray(w_cand, dtype=np.float32).reshape(-1))
+                    )
+            dummy_limits = resolve_f0_guard_limits(185.0, {})
+            for (do_t, p_pre, p_post), items_cfg in by_trim_cfg.items():
+                batch_out = fused_dsp.evaluate_candidates_waveforms_batch_rs(
+                    [it[2] for it in items_cfg],
+                    int(sr),
+                    dummy_limits,
+                    None,
+                    None,
+                    None,
+                    None,
+                    do_t,
+                    p_pre,
+                    p_post,
+                )
+                for (idx_w, u_w, _), (_pen0, trim_w, ac_d, _rs0) in zip(items_cfg, batch_out):
+                    ac = dict(ac_d)
+                    ac.pop("voiced_ratio", None)
+                    vd = ac.get("voiced_duration_s")
+                    if u_w >= 2.0 and vd is not None and float(vd) >= 0.20:
+                        ac["voiced_cps"] = round(float(u_w) / float(vd), 3)
+                    else:
+                        ac["voiced_cps"] = None
+                    precomputed_wave0_by_idx.setdefault(idx_w, []).append((trim_w, ac))
+
         # Sequential 4D/6D scoring across beat order + collect rescue list for beats failing hard limits
         spk_by_idx: dict[int, str] = {}
         prev_idx_by_idx: dict[int, int | None] = {}
@@ -801,24 +965,37 @@ def synthesize_job_with_backend(
             units = estimate_spoken_units(r["tts_text"])
 
             best_tuple = None
-            for wav in candidates_by_idx[idx]:
-                if bool(r["rt"].get("trim_preroll_breath", True)):
-                    if r["synthesis_mode"] == "polyglot_seedvc":
-                        trimmed = trim_waveform_breath_edges(wav, sr, pre_cushion_ms=140, post_cushion_ms=180)
-                    else:
-                        trimmed = trim_waveform_breath_edges(wav, sr)
-                else:
-                    trimmed = wav
-                ac = measure_waveform_acoustics(trimmed, sr, spoken_units=units)
-                pen, reasons = score_f0_guard(
-                    ac,
+            do_trim = bool(r["rt"].get("trim_preroll_breath", True))
+            pre_ms = 140 if r["synthesis_mode"] == "polyglot_seedvc" else 105
+            post_ms = 180 if r["synthesis_mode"] == "polyglot_seedvc" else 145
+            if idx in precomputed_wave0_by_idx and precomputed_wave0_by_idx[idx]:
+                pre_items = precomputed_wave0_by_idx[idx]
+                scored_batch = score_f0_guard_batch(
+                    [it[1] for it in pre_items],
                     anc_f0,
                     limits,
                     prev_stats=prev_stats,
                     anchor_stats=anc_stats,
                 )
-                if best_tuple is None or pen < best_tuple[0]:
-                    best_tuple = (pen, trimmed, ac, reasons)
+                for (trimmed, ac), (pen, reasons) in zip(pre_items, scored_batch):
+                    if best_tuple is None or pen < best_tuple[0]:
+                        best_tuple = (pen, trimmed, ac, list(reasons))
+            else:
+                for wav in candidates_by_idx[idx]:
+                    if do_trim:
+                        trimmed = trim_waveform_breath_edges(wav, sr, pre_cushion_ms=pre_ms, post_cushion_ms=post_ms)
+                    else:
+                        trimmed = wav
+                    ac = measure_waveform_acoustics(trimmed, sr, spoken_units=units)
+                    pen, reasons = score_f0_guard(
+                        ac,
+                        anc_f0,
+                        limits,
+                        prev_stats=prev_stats,
+                        anchor_stats=anc_stats,
+                    )
+                    if best_tuple is None or pen < best_tuple[0]:
+                        best_tuple = (pen, trimmed, ac, reasons)
             assert best_tuple is not None
             chosen[idx] = best_tuple
             last_idx_by_spk[spk] = idx
