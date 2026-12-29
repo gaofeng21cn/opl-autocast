@@ -33,5 +33,8 @@ jobs:
           cargo test --release --manifest-path crates/opl-audio-dsp/Cargo.toml
           maturin build --release --manifest-path crates/opl-audio-dsp/Cargo.toml --out /tmp/opl-audio-dsp-wheels
           python3 -m pip install --force-reinstall /tmp/opl-audio-dsp-wheels/opl_audio_dsp_rs-*.whl
+      - name: Build and unit-test opl-renderd 0.9.0 (POSIX SHM + SIMD NV12)
+        run: |
+          cargo test --release --manifest-path runtime/opl-renderd/Cargo.toml
       - name: Verify OPL v2 contracts and all unit tests (top-level + workbench)
         run: bash scripts/verify.sh fast

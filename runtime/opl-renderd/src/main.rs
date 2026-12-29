@@ -126,6 +126,8 @@ fn compute_workbench_manifest_sha256(workbench_dir: &Path) -> (String, String) {
         "scripts/skia_raw_stream.mjs",
         "scripts/skia_frame_worker.mjs",
         "scripts/skia_persistent_pool.mjs",
+        "scripts/opl_posix_shm.c",
+        "scripts/opl_posix_shm_loader.mjs",
     ];
     for rel in scripts {
         let fp = workbench_dir.join(rel);
@@ -501,6 +503,8 @@ fn build_capabilities_json(skia_warm_pool: bool) -> serde_json::Value {
         "skia_warm_pool": skia_warm_pool,
         "multi_process_pool": true,
         "unix_socket_shm": cfg!(unix),
+        "shm_nv12_v2": cfg!(unix),
+        "simd_rgba_to_nv12": true,
         "version_fencing": true,
         "manifest_hot_reload": true,
         "short_lived_subprocess": true,
@@ -708,7 +712,7 @@ async fn render_local_http(
         &state.node_bin,
         enc,
         &cfg,
-        state.workers_per_job,
+        (state.cpu_cores.saturating_sub(2) / state.active_jobs.load(Ordering::SeqCst).max(1)).clamp(state.workers_per_job, 8),
         Some(&state.skia_pool),
         &wb_sha,
         state.job_timeout,
@@ -905,7 +909,7 @@ async fn render_http(
         &state.node_bin,
         enc,
         &cfg,
-        state.workers_per_job,
+        (state.cpu_cores.saturating_sub(2) / state.active_jobs.load(Ordering::SeqCst).max(1)).clamp(state.workers_per_job, 8),
         Some(&state.skia_pool),
         &wb_sha,
         state.job_timeout,
@@ -1064,11 +1068,12 @@ async fn main() {
     let pool_enabled = std::env::var("OPL_RENDERD_SKIA_POOL").ok().as_deref() != Some("0")
         && !args.iter().any(|a| a == "--no-skia-pool");
     let pool_processes = max_jobs.clamp(1, 8);
+    let pool_max_workers = cpu_cores.saturating_sub(2).clamp(workers_per_job, 8);
     let skia_pool = Arc::new(SkiaPersistentPoolSet::new(
         workbench_dir.clone(),
         node_bin.clone(),
         pool_processes,
-        workers_per_job,
+        pool_max_workers,
         pool_enabled,
     ));
     if pool_enabled {
@@ -1136,7 +1141,7 @@ async fn main() {
             "poolProcesses": pool_processes,
             "jobTimeoutSecs": job_timeout_secs,
             "skiaWarmPool": pool_enabled,
-            "transport": if cfg!(unix) { "unix_socket_shm" } else { "tcp_shm" },
+            "transport": if cfg!(unix) && !pipeline::is_shm_nv12_disabled() { "shm_nv12_v2" } else if cfg!(unix) { "uds_rgba_v1" } else { "tcp_shm" },
             "casDir": cas_dir,
             "casMaxMib": cas_max_mib,
             "requireAcPower": require_ac_power,
