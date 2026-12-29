@@ -237,15 +237,19 @@ class TestTtsEnginePlugins(unittest.TestCase):
 
             remapped = td._remap_obj_anchor_fields(
                 {
+                    "reference": "/nonexistent/host/path/sample_host_anchor.wav",
                     "reference_audio": "/nonexistent/host/path/sample_host_anchor.wav",
                     "prompt_wav_path": str(wav),
                     "brand_anchor_pair": ["/nonexistent/sample_host_anchor.wav", "/nonexistent/missing.wav"],
+                    "settings": {"reference": "/nonexistent/sample_host_anchor.wav"},
                 },
                 rt,
             )
+            self.assertEqual(remapped["reference"], str(wav))
             self.assertEqual(remapped["reference_audio"], str(wav))
             self.assertEqual(remapped["prompt_wav_path"], str(wav))
             self.assertEqual(remapped["brand_anchor_pair"], [str(wav), "/nonexistent/missing.wav"])
+            self.assertEqual(remapped["settings"]["reference"], str(wav))
 
             breeze_repo = root / "opt/breeze-tts"
             breeze_repo.mkdir(parents=True)

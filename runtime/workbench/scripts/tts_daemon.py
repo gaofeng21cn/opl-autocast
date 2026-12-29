@@ -749,7 +749,7 @@ def _remap_container_anchor_path(raw: str | None, runtime_root: pathlib.Path) ->
 
 def _remap_obj_anchor_fields(obj: dict[str, Any], runtime_root: pathlib.Path) -> dict[str, Any]:
     out = dict(obj)
-    for k in ("reference_audio", "prompt_wav_path"):
+    for k in ("reference", "reference_audio", "prompt_wav_path"):
         if k in out and isinstance(out[k], str) and out[k].strip():
             out[k] = _remap_container_anchor_path(out[k], runtime_root)
     if "brand_anchor_pair" in out and isinstance(out["brand_anchor_pair"], list):
@@ -757,6 +757,8 @@ def _remap_obj_anchor_fields(obj: dict[str, Any], runtime_root: pathlib.Path) ->
             _remap_container_anchor_path(p, runtime_root) if isinstance(p, str) else p
             for p in out["brand_anchor_pair"]
         ]
+    if isinstance(out.get("settings"), dict):
+        out["settings"] = _remap_obj_anchor_fields(out["settings"], runtime_root)
     return out
 
 
