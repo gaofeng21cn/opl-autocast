@@ -1,6 +1,6 @@
 services:
   opl-tts-cuda:
-    image: ${OPL_TTS_IMAGE:-192.168.1.172:18960/opl-autocast-tts-cuda:3.1.0}
+    image: ${OPL_TTS_IMAGE:-opl-registry.lan:5000/opl-autocast-tts-cuda:3.1.0}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.tts-cuda
