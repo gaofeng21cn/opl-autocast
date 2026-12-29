@@ -129,6 +129,12 @@ ENV OPL_BREEZE_TTS_REPO=/opt/breeze-tts \
     OPL_SEED_VC_ROOT=/data/seed-vc \
     OPL_CHATTERBOX_VENV=/opt/venvs/chatterbox \
     HF_HOME=/data/hf_cache \
+    HOME=/tmp \
+    XDG_CACHE_HOME=/tmp/.cache \
+    TRITON_CACHE_DIR=/tmp/triton_cache \
+    NUMBA_CACHE_DIR=/tmp/numba_cache \
+    TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor_cache \
+    MPLCONFIGDIR=/tmp/matplotlib \
     OPL_TTS_PORT=18940
 
 EXPOSE 18940

@@ -5,6 +5,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.tts-cuda
     container_name: ${OPL_TTS_CONTAINER_NAME:-opl-tts-cuda}
+    user: "${OPL_TTS_UID:-1000}:${OPL_TTS_GID:-1000}"
     network_mode: host
     ipc: host
     shm_size: 4gb
@@ -23,6 +24,12 @@ services:
       OPL_VOXCPM_MODEL_DIR: /data/voxcpm/models/VoxCPM2
       OPL_SEED_VC_ROOT: /data/seed-vc
       HF_HOME: /data/hf_cache
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
+      TRITON_CACHE_DIR: /tmp/triton_cache
+      NUMBA_CACHE_DIR: /tmp/numba_cache
+      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_cache
+      MPLCONFIGDIR: /tmp/matplotlib
     volumes:
       - ${OPL_TTS_RUNTIME_DIR}:/data/runtime:rw
       - ${OPL_BREEZE_CHECKPOINTS_DIR}:/data/checkpoints:ro
