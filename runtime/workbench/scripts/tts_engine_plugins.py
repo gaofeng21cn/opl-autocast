@@ -74,8 +74,25 @@ def canonicalize_plugin_id(raw: str | None) -> str:
     return "breeze_tts_2"
 
 
+def _is_immutable_code_mode() -> bool:
+    for key in ("OPL_TTS_CONTAINERIZED", "OPL_TTS_IMMUTABLE_CODE"):
+        if os.environ.get(key, "0").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def _build_plugin_pythonpath(runtime_root: Path) -> str:
+    ordered = (SCRIPT_DIR, runtime_root) if _is_immutable_code_mode() else (runtime_root, SCRIPT_DIR)
+    parts: list[str] = [str(p) for p in ordered]
+    existing = os.environ.get("PYTHONPATH", "").strip()
+    if existing:
+        parts.append(existing)
+    return os.pathsep.join(dict.fromkeys(p for p in parts if p))
+
+
 def _find_script(runtime_root: Path, filename: str) -> Path | None:
-    for cand in (runtime_root / filename, SCRIPT_DIR / filename):
+    cands = (SCRIPT_DIR / filename, runtime_root / filename) if _is_immutable_code_mode() else (runtime_root / filename, SCRIPT_DIR / filename)
+    for cand in cands:
         if cand.is_file():
             return cand
     return None
@@ -88,8 +105,9 @@ def _candidate_voxcpm_roots() -> list[Path]:
         out.append(Path(env_root).expanduser())
     home = Path.home()
     out.extend([
-        home / "ai/voxcpm-remote.retired-20261227",
+        home / "ai/opl-models/voxcpm2",
         home / "ai/voxcpm-remote",
+        home / "ai/voxcpm-remote.retired-20261227",
         home / "ai/voxcpm-test",
     ])
     return out
@@ -131,9 +149,14 @@ def resolve_plugin_runtime(
 ) -> ResolvedPluginRuntime | None:
     """Resolve executable venv, worker script, model root, CLI args, and env for a plugin."""
     cid = canonicalize_plugin_id(plugin_id)
+    immutable = _is_immutable_code_mode()
+    plugin_pypath = _build_plugin_pythonpath(runtime_root)
 
     if cid == "breeze_tts_2":
-        w_py = breeze_worker_py if (breeze_worker_py and breeze_worker_py.is_file()) else _find_script(runtime_root, "tts_worker.py")
+        if immutable and (SCRIPT_DIR / "tts_worker.py").is_file():
+            w_py: Path | None = SCRIPT_DIR / "tts_worker.py"
+        else:
+            w_py = breeze_worker_py if (breeze_worker_py and breeze_worker_py.is_file()) else _find_script(runtime_root, "tts_worker.py")
         v_py = Path(os.path.abspath(str(breeze_venv_py))) if breeze_venv_py else Path(os.path.abspath(str(runtime_root / ".venv/bin/python")))
         m_root = breeze_model_root or (runtime_root / "checkpoints/Breeze-TTS-2")
         if w_py is None or not v_py.is_file():
@@ -145,7 +168,7 @@ def resolve_plugin_runtime(
             worker_py=w_py,
             model_root=m_root,
             extra_args=("--max-batch-size", str(max_batch_size)),
-            env_overrides={},
+            env_overrides={"PYTHONPATH": plugin_pypath} if immutable else {},
             supports_multi_worker=True,
         )
 
@@ -178,7 +201,7 @@ def resolve_plugin_runtime(
                                 "--max-streams", str(max_streams),
                             ),
                             env_overrides={
-                                "PYTHONPATH": f"{runtime_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
+                                "PYTHONPATH": plugin_pypath,
                                 "OPL_VOXCPM_ROOT": str(m_override.parent.parent if m_override.parent.name == "models" else m_override.parent),
                                 "OPL_NANOVLLM_INFERENCE_TIMESTEPS": str(steps),
                             },
@@ -199,14 +222,16 @@ def resolve_plugin_runtime(
                                 "--max-streams", "1",
                             ),
                             env_overrides={
-                                "PYTHONPATH": f"{runtime_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
+                                "PYTHONPATH": plugin_pypath,
                                 "OPL_VOXCPM_ROOT": str(m_override.parent.parent if m_override.parent.name == "models" else m_override.parent),
                             },
                             supports_multi_worker=False,
                         )
 
         for root in _candidate_voxcpm_roots():
-            m_root = Path(env_model_dir).expanduser() if env_model_dir else (root / "models/VoxCPM2")
+            m_root = Path(env_model_dir).expanduser() if env_model_dir else (
+                (root / "VoxCPM2") if (root / "VoxCPM2").is_dir() else (root / "models/VoxCPM2")
+            )
             if not m_root.is_dir():
                 continue
             nano_py = Path(os.path.abspath(os.path.expanduser(env_nano_py))) if env_nano_py else Path(os.path.abspath(str(root / ".venv-nanovllm/bin/python")))
@@ -224,7 +249,7 @@ def resolve_plugin_runtime(
                         "--max-streams", str(max_streams),
                     ),
                     env_overrides={
-                        "PYTHONPATH": f"{runtime_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
+                        "PYTHONPATH": plugin_pypath,
                         "OPL_VOXCPM_ROOT": str(root),
                         "OPL_NANOVLLM_INFERENCE_TIMESTEPS": str(steps),
                     },
@@ -243,7 +268,7 @@ def resolve_plugin_runtime(
                         "--max-streams", "1",
                     ),
                     env_overrides={
-                        "PYTHONPATH": f"{runtime_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
+                        "PYTHONPATH": plugin_pypath,
                         "OPL_VOXCPM_ROOT": str(root),
                     },
                     supports_multi_worker=False,
@@ -268,7 +293,7 @@ def resolve_plugin_runtime(
                     model_root=cache_dir,
                     extra_args=(),
                     env_overrides={
-                        "PYTHONPATH": f"{runtime_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
+                        "PYTHONPATH": plugin_pypath,
                         "HF_HUB_OFFLINE": "1",
                         "TRANSFORMERS_OFFLINE": "1",
                     },

@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import concurrent.futures as _cf
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -54,8 +55,10 @@ def _resolve_audio_dsp_kernel_tag() -> str:
         return "python_fallback"
 
 
-APP = FastAPI(title="OPL Unified Multi-Plugin TTS Daemon", version="3.0.0")
+APP = FastAPI(title="OPL Unified Multi-Plugin TTS Daemon", version="3.1.0")
 _MANIFEST_CACHE: dict[str, Any] = {"sig": None, "files": {}, "anchors": {}, "digest": ""}
+CONTAINERIZED: bool = os.environ.get("OPL_TTS_CONTAINERIZED", "0").strip().lower() in ("1", "true", "yes", "on")
+IMMUTABLE_CODE: bool = CONTAINERIZED or os.environ.get("OPL_TTS_IMMUTABLE_CODE", "0").strip().lower() in ("1", "true", "yes", "on")
 _SYNC_FILES = (
     "tts_worker.py",
     "tts_engine_plugins.py",
@@ -101,14 +104,19 @@ def _sha256_file(path: pathlib.Path) -> str:
 
 
 def _load_worker_sub_engines(runtime_root: pathlib.Path) -> dict[str, str]:
-    cand = runtime_root / "worker_sub_engines.json"
-    if cand.is_file():
-        try:
-            doc = json.loads(cand.read_text(encoding="utf-8"))
-            if isinstance(doc.get("sub_engines"), dict):
-                return {str(k): str(v) for k, v in doc["sub_engines"].items()}
-        except Exception:
-            pass
+    cands = (
+        (SCRIPT_DIR.parent / "worker_sub_engines.json", runtime_root / "worker_sub_engines.json")
+        if IMMUTABLE_CODE
+        else (runtime_root / "worker_sub_engines.json", SCRIPT_DIR.parent / "worker_sub_engines.json")
+    )
+    for cand in cands:
+        if cand.is_file():
+            try:
+                doc = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(doc.get("sub_engines"), dict):
+                    return {str(k): str(v) for k, v in doc["sub_engines"].items()}
+            except Exception:
+                continue
     return {"voice_engine": "3.0.0"}
 
 
@@ -142,13 +150,27 @@ def check_version_fencing(have: dict[str, str], required: dict[str, Any] | None)
     return lagging
 
 
+def _resolve_sync_code_file(runtime_root: pathlib.Path, fn: str) -> pathlib.Path | None:
+    cands = (
+        (SCRIPT_DIR / fn, SCRIPT_DIR.parent / "data" / fn, runtime_root / fn)
+        if IMMUTABLE_CODE
+        else (runtime_root / fn, SCRIPT_DIR / fn, SCRIPT_DIR.parent / "data" / fn)
+    )
+    for cand in cands:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _compute_runtime_manifest(runtime_root: pathlib.Path) -> tuple[dict[str, str], dict[str, str], str]:
     sig_items = []
+    resolved_code: list[tuple[str, pathlib.Path]] = []
     for fn in _SYNC_FILES:
-        fp = runtime_root / fn
-        if fp.is_file():
+        fp = _resolve_sync_code_file(runtime_root, fn)
+        if fp is not None:
             st = fp.stat()
             sig_items.append((fn, int(st.st_mtime_ns), int(st.st_size)))
+            resolved_code.append((fn, fp))
     anc_dir = runtime_root / "anchors"
     if anc_dir.is_dir():
         for fp in sorted(anc_dir.glob("*.wav")):
@@ -157,7 +179,7 @@ def _compute_runtime_manifest(runtime_root: pathlib.Path) -> tuple[dict[str, str
     sig = tuple(sig_items)
     if _MANIFEST_CACHE["sig"] == sig:
         return _MANIFEST_CACHE["files"], _MANIFEST_CACHE["anchors"], _MANIFEST_CACHE["digest"]
-    files_sha = {fn: _sha256_file(runtime_root / fn) for fn in _SYNC_FILES if (runtime_root / fn).is_file()}
+    files_sha = {fn: _sha256_file(fp) for fn, fp in resolved_code}
     anchors_sha = {fp.name: _sha256_file(fp) for fp in sorted(anc_dir.glob("*.wav"))} if anc_dir.is_dir() else {}
     digest = hashlib.sha256(json.dumps({"f": files_sha, "a": anchors_sha}, sort_keys=True).encode()).hexdigest()
     _MANIFEST_CACHE.update({"sig": sig, "files": files_sha, "anchors": anchors_sha, "digest": digest})
@@ -666,6 +688,7 @@ class BreezeWorkerPool:
             breeze_venv_py=self.venv_py,
             polyglot_ready=poly_ready,
         )
+        host_rt = os.environ.get("OPL_TTS_HOST_RUNTIME_DIR", "").strip() or str(self.runtime_root)
         return {
             "ok": True,
             "status": "ok",
@@ -675,7 +698,12 @@ class BreezeWorkerPool:
             "voice_engine": "3.0.0",
             "audio_dsp_kernel": (_resolve_audio_dsp_kernel_tag()),
             "device": self.device,
+            "containerized": CONTAINERIZED,
+            "immutable_code": IMMUTABLE_CODE,
+            "code_root": str(SCRIPT_DIR),
             "runtime_root": str(self.runtime_root),
+            "host_runtime_root": host_rt,
+            "auth_enabled": bool(_configured_tts_bearer_token()),
             "plugins": plug_map,
             "voxcpm_2_ready": bool(plug_map["voxcpm_2"]["ready"]),
             "voxcpm_2_variant": plug_map["voxcpm_2"]["variant"],
@@ -846,6 +874,37 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
         POOL.release_slot(slot, failed=failed)
 
 
+def _configured_tts_bearer_token() -> str:
+    tok = os.environ.get("OPL_TTS_BEARER_TOKEN", "").strip()
+    if tok:
+        return tok
+    raw_file = os.environ.get("OPL_TTS_BEARER_TOKEN_FILE", "").strip()
+    cands = [pathlib.Path(raw_file).expanduser()] if raw_file else []
+    if not CONTAINERIZED:
+        cands.append(pathlib.Path.home() / ".config" / "opl" / "tts.token")
+    for p in cands:
+        try:
+            if p.is_file():
+                val = p.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+        except OSError:
+            continue
+    return ""
+
+
+def _verify_asgi_bearer_header(headers: list[tuple[bytes, bytes]], expected_token: str) -> bool:
+    if not expected_token:
+        return True
+    for hk, hv in headers:
+        if hk.lower() == b"authorization":
+            raw = hv.decode("latin-1", errors="ignore").strip()
+            if raw.lower().startswith("bearer "):
+                cand = raw[7:].strip()
+                return bool(cand) and hmac.compare_digest(cand, expected_token)
+    return False
+
+
 class _HealthzLanGuardASGI:
     def __init__(self, inner: Any) -> None:
         self.inner = inner
@@ -863,6 +922,12 @@ class _HealthzLanGuardASGI:
                 body = json.dumps(POOL.health_snapshot_nonblocking(), ensure_ascii=False).encode("utf-8")
                 await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json; charset=utf-8"), (b"cache-control", b"no-store"), (b"content-length", str(len(body)).encode())]})
                 await send({"type": "http.response.body", "body": b"" if scope.get("method") == "HEAD" else body})
+                return
+            expected_tok = _configured_tts_bearer_token()
+            if expected_tok and not _verify_asgi_bearer_header(list(scope.get("headers") or ()), expected_tok):
+                body = b'{"ok":false,"error":"unauthorized"}\n'
+                await send({"type": "http.response.start", "status": 401, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+                await send({"type": "http.response.body", "body": body})
                 return
         await self.inner(scope, receive, send)
 
@@ -895,9 +960,14 @@ def main() -> None:
         LAN_ONLY = False
     rt = args.runtime_root.expanduser().resolve()
     m_root = (args.model_root.expanduser().resolve() if args.model_root else (rt / "checkpoints/Breeze-TTS-2"))
-    w_py = (args.worker_py.expanduser().resolve() if args.worker_py else (rt / "tts_worker.py"))
-    if not w_py.is_file():
+    if args.worker_py:
+        w_py = args.worker_py.expanduser().resolve()
+    elif IMMUTABLE_CODE and (SCRIPT_DIR / "tts_worker.py").is_file():
         w_py = SCRIPT_DIR / "tts_worker.py"
+    else:
+        w_py = rt / "tts_worker.py"
+        if not w_py.is_file():
+            w_py = SCRIPT_DIR / "tts_worker.py"
     env_breeze_py = os.environ.get("OPL_BREEZE_PYTHON", "").strip()
     v_py = (
         args.venv_py

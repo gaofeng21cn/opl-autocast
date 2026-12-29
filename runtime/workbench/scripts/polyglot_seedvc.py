@@ -629,7 +629,8 @@ def _maybe_prealign_source_f0(
 
 def _load_seed_vc_bundle(seed_vc_root: Path, device_str: str) -> dict[str, Any]:
     sv_abs = os.path.abspath(str(seed_vc_root))
-    os.environ["HF_HUB_CACHE"] = os.path.join(sv_abs, "checkpoints", "hf_cache")
+    ckpt_dir = os.environ.get("OPL_SEED_VC_CHECKPOINTS_DIR", "").strip() or os.path.join(sv_abs, "checkpoints")
+    os.environ["HF_HUB_CACHE"] = os.path.join(ckpt_dir, "hf_cache")
     if sv_abs not in sys.path:
         sys.path.insert(0, sv_abs)
     prev_cwd = os.getcwd()

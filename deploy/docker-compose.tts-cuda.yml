@@ -1,6 +1,6 @@
 services:
   opl-tts-cuda:
-    image: ${OPL_TTS_IMAGE:-opl-autocast-tts-cuda:3.0.0}
+    image: ${OPL_TTS_IMAGE:-opl-registry.lan:5000/opl-autocast-tts-cuda:3.1.0}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.tts-cuda
@@ -8,21 +8,30 @@ services:
     user: "${OPL_TTS_UID:-1000}:${OPL_TTS_GID:-1000}"
     network_mode: host
     ipc: host
-    shm_size: 4gb
+    mem_limit: ${OPL_TTS_MEM_LIMIT:-24g}
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "${OPL_TTS_LOG_MAX_SIZE:-16m}"
+        max-file: "${OPL_TTS_LOG_MAX_FILE:-3}"
     environment:
+      OPL_TTS_CONTAINERIZED: "1"
+      OPL_TTS_IMMUTABLE_CODE: "1"
+      OPL_TTS_HOST_RUNTIME_DIR: ${OPL_TTS_RUNTIME_DIR}
       OPL_TTS_HOST: ${OPL_TTS_HOST:-0.0.0.0}
       OPL_TTS_PORT: ${OPL_TTS_PORT:-18940}
       OPL_TTS_WORKERS: ${OPL_TTS_WORKERS:-1}
       OPL_BREEZE_MAX_BATCH_SIZE: ${OPL_BREEZE_MAX_BATCH_SIZE:-24}
       OPL_TTS_IDLE_UNLOAD_SEC: ${OPL_TTS_IDLE_UNLOAD_SEC:-180}
       OPL_TTS_LAN_ONLY: ${OPL_TTS_LAN_ONLY:-1}
-      OPL_TTS_SYNC_IMAGE_SCRIPTS: ${OPL_TTS_SYNC_IMAGE_SCRIPTS:-1}
+      OPL_TTS_BEARER_TOKEN: ${OPL_TTS_BEARER_TOKEN:-}
       OPL_VOXCPM_INFERENCE_TIMESTEPS: ${OPL_VOXCPM_INFERENCE_TIMESTEPS:-25}
       OPL_VOXCPM_STREAMS_PER_WORKER: ${OPL_VOXCPM_STREAMS_PER_WORKER:-2}
       OPL_BREEZE_MODEL_DIR: /data/checkpoints/Breeze-TTS-2
       OPL_VOXCPM_MODEL_DIR: /data/voxcpm/models/VoxCPM2
-      OPL_SEED_VC_ROOT: /data/seed-vc
+      OPL_SEED_VC_ROOT: /opt/seed-vc
+      OPL_SEED_VC_CHECKPOINTS_DIR: /opt/seed-vc/checkpoints
       HF_HOME: /data/hf_cache
       HOME: /tmp
       XDG_CACHE_HOME: /tmp/.cache
@@ -34,7 +43,7 @@ services:
       - ${OPL_TTS_RUNTIME_DIR}:/data/runtime:rw
       - ${OPL_BREEZE_CHECKPOINTS_DIR}:/data/checkpoints:ro
       - ${OPL_VOXCPM_MODEL_DIR}:/data/voxcpm/models/VoxCPM2:ro
-      - ${OPL_SEED_VC_HOST_DIR}:/data/seed-vc:rw
+      - ${OPL_SEED_VC_CHECKPOINTS_DIR:-${OPL_SEED_VC_HOST_DIR}/checkpoints}:/opt/seed-vc/checkpoints:rw
       - ${OPL_HF_CACHE_DIR}:/data/hf_cache:rw
     deploy:
       resources:

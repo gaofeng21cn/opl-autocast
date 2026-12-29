@@ -693,6 +693,32 @@ def _probe_tts_daemon(node_id: str, route: dict[str, Any] | None = None, timeout
     return None, {}
 
 
+def _load_tts_bearer_token() -> str:
+    tok = os.environ.get("OPL_TTS_BEARER_TOKEN", "").strip()
+    if tok:
+        return tok
+    raw_file = os.environ.get("OPL_TTS_BEARER_TOKEN_FILE", "").strip()
+    cands = [Path(raw_file).expanduser()] if raw_file else []
+    cands.append(Path.home() / ".config" / "opl" / "tts.token")
+    for p in cands:
+        try:
+            if p.is_file():
+                val = p.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+        except OSError:
+            continue
+    return ""
+
+
+def _tts_auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    hdrs = dict(extra or {})
+    tok = _load_tts_bearer_token()
+    if tok:
+        hdrs["Authorization"] = f"Bearer {tok}"
+    return hdrs
+
+
 def _unload_tts_daemon(daemon_url: str | None) -> None:
     if not daemon_url:
         return
@@ -703,7 +729,7 @@ def _unload_tts_daemon(daemon_url: str | None) -> None:
     conn: http.client.HTTPConnection | None = None
     try:
         conn = http.client.HTTPConnection(p.hostname or "127.0.0.1", p.port or 18940, timeout=6.0)
-        conn.request("POST", "/unload")
+        conn.request("POST", "/unload", headers=_tts_auth_headers())
         resp = conn.getresponse()
         resp.read()
     except Exception:
@@ -929,6 +955,22 @@ RUNTIME_SYNC_MODULES: tuple[str, ...] = (
 )
 
 
+def _is_immutable_container_daemon(daemon_health: dict[str, Any] | None) -> bool:
+    if not isinstance(daemon_health, dict):
+        return False
+    if daemon_health.get("immutable_code") is True or daemon_health.get("containerized") is True:
+        return True
+    return str(daemon_health.get("runtime_root") or "").strip().startswith("/data/")
+
+
+def _resolve_host_runtime_root(daemon_health: dict[str, Any] | None) -> str:
+    if isinstance(daemon_health, dict):
+        hrt = str(daemon_health.get("host_runtime_root") or "").strip().rstrip("/")
+        if hrt and not hrt.startswith("/data/"):
+            return hrt
+    return REMOTE_TTS_ROOT.rstrip("/")
+
+
 def _sync_worker_and_anchors(
     ssh_alias: str,
     local_worker_py: Path,
@@ -937,6 +979,52 @@ def _sync_worker_and_anchors(
     daemon_health: dict[str, Any] | None = None,
     daemon_url: str | None = None,
 ) -> None:
+    import shlex as _shlex
+
+    if _is_immutable_container_daemon(daemon_health):
+        # Immutable OCI container nodes serve `.py` and `worker_sub_engines.json` strictly from `/app` inside the image.
+        # Never push `.py` files over SSH/SCP (eliminating container-restart rollback brain-split); sync ONLY missing anchor WAVs.
+        host_rt = _resolve_host_runtime_root(daemon_health)
+        anchor_targets: dict[str, tuple[Path, str]] = {}
+        for remote_path, local_path in local_anchor_wavs.items():
+            if local_path.is_file():
+                target_rp = f"{host_rt}/anchors/{Path(remote_path).name}"
+                anchor_targets[target_rp] = (local_path, _sha256_file(local_path))
+        if not anchor_targets:
+            return
+        cache_key = (ssh_alias, ("immutable_anchors", *sorted((rp, dg) for rp, (_lp, dg) in anchor_targets.items())))
+        now_mono = time.monotonic()
+        with _ANCHOR_SYNC_LOCK:
+            last_sync = _ANCHOR_SYNC_CACHE.get(cache_key)
+        if last_sync is not None and (now_mono - last_sync) < 900.0:
+            return
+        anc_map = (
+            daemon_health.get("anchors_sha256")
+            if isinstance(daemon_health, dict) and isinstance(daemon_health.get("anchors_sha256"), dict)
+            else {}
+        )
+        missing = [
+            (rp, lp)
+            for rp, (lp, dg) in anchor_targets.items()
+            if anc_map.get(Path(rp).name) != dg
+        ]
+        if not missing:
+            with _ANCHOR_SYNC_LOCK:
+                _ANCHOR_SYNC_CACHE[cache_key] = now_mono
+            return
+        if ssh_alias not in ("local", "127.0.0.1"):
+            _ssh_run(ssh_alias, f"mkdir -p {_shlex.quote(host_rt + '/anchors')}", timeout=15)
+            for rp, lp in missing:
+                subprocess.run(
+                    ["scp", "-q", str(lp), f"{ssh_alias}:{rp}"],
+                    env=_fleet_env(),
+                    timeout=60,
+                    check=True,
+                )
+        with _ANCHOR_SYNC_LOCK:
+            _ANCHOR_SYNC_CACHE[cache_key] = time.monotonic()
+        return
+
     expected: dict[str, tuple[Path, str]] = {
         f"{REMOTE_TTS_ROOT}/tts_worker.py": (local_worker_py, _sha256_file(local_worker_py)),
     }
@@ -2098,7 +2186,7 @@ def dispatch_episode_buckets_across_pool(
                     "POST",
                     f"/synthesize-shard?format={req_fmt}",
                     body=body,
-                    headers={"Content-Type": "application/json", "Content-Length": str(len(body)), "Connection": "close"},
+                    headers=_tts_auth_headers({"Content-Type": "application/json", "Content-Length": str(len(body)), "Connection": "close"}),
                 )
                 resp = conn.getresponse()
                 raw = resp.read()
