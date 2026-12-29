@@ -1,20 +1,18 @@
-//! Single-pass Rust rendering & muxing pipeline (v0.5.0):
-//! - Multi-process isolated warm Node Skia Worker Pools (`SkiaPersistentPoolSet`), one dedicated
-//!   Node process per concurrent render slot over Unix Domain Socket + intra-process SharedArrayBuffer
-//!   ring buffer, eliminating macOS CoreText/Skia process-wide lock contention & single-event-loop jams
-//! - Holds child `stdin` handles + `SIGTERM`/Drop PGID `SIGKILL` cleanup => ZERO orphan processes
-//! - Asynchronous double-buffered read/QA50/FFmpeg write pipeline with bounded pre-allocated frame pool
-//! - Node-level CPU core budget: `workers_per_job = min(6, max(2, floor((cores - 2) / max_jobs)))`
-//! - Per-job `tokio::time::timeout` + Unix process-group `SIGKILL` reaper (`ProcessGroupKillGuard`)
-//! - Zero-decode inline 50-pt visual QA (`qa50.rs`) -> hardware H.264/HEVC MP4.
+//! Single-pass Rust rendering & muxing pipeline (v0.9.0):
+//! - Zero-copy POSIX SHM 8-slot ring buffer (`shm_nv12_v2`) + 16B UDS control frames + 4B slot-release ACKs
+//! - Zero-copy in-place 50-pt visual QA (`qa50.rs`) directly on sampled SHM slots
+//! - `yuvutils-rs` NEON/AVX2 SIMD `RGBA -> BT.709 NV12` (`1.38 MB/frame`, `-62.5%` pipe bandwidth, zero FFmpeg `swscale`)
+//! - Seamless backward-compatible fallback to `uds_rgba_v1` (`OPL_RENDER_DISABLE_SHM_NV12=1`, `alpha=true` `qtrle`/`argb`, or missing addon)
+//! - Mandatory synchronous `shm_unlink` in `ProcessGroupKillGuard::drop` & `PoolProcess::kill_and_cleanup_sync` => ZERO SHM or orphan leaks.
 
 use crate::engines::{DEFAULT_ENGINE_ID, EngineRegistry};
 use crate::qa50::{Qa50Accumulator, Qa50Telemetry, QaProfile, QaSamplePlan, ScoreDoc};
 use serde::{Deserialize, Serialize};
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -23,21 +21,259 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
-#[cfg(unix)]
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
+pub const SHM_RING_SLOTS: usize = 8;
+pub const SHM_CONTROL_MAGIC: u32 = 0x3256_4E53; // "SNV2"
+pub const SHM_HANDSHAKE_SLOT: u32 = 0xFFFF_FFFF;
+
+static SHM_SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub fn is_shm_nv12_disabled() -> bool {
+    matches!(
+        std::env::var("OPL_RENDER_DISABLE_SHM_NV12")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
 }
 
-/// Ensures an entire spawned Unix process group (`-pgid`) receives `SIGKILL` on timeout or future cancellation,
-/// preventing hung Node/Skia/FFmpeg children or grandchildren from leaking render slots or CPU cores.
+#[cfg(unix)]
+fn shm_unlink_cstr(c_name: &CString) {
+    unsafe {
+        let _ = libc::shm_unlink(c_name.as_ptr());
+    }
+}
+
+#[cfg(not(unix))]
+fn shm_unlink_cstr(_c_name: &CString) {}
+
+#[cfg(unix)]
+pub struct PosixShmRing {
+    name: String,
+    c_name: CString,
+    ptr: *mut u8,
+    total_bytes: usize,
+    frame_bytes: usize,
+    slot_count: usize,
+    unlinked: AtomicBool,
+}
+
+#[cfg(unix)]
+unsafe impl Send for PosixShmRing {}
+#[cfg(unix)]
+unsafe impl Sync for PosixShmRing {}
+
+#[cfg(unix)]
+impl PosixShmRing {
+    pub fn create(slot_hint: usize, frame_bytes: usize) -> Result<Self, String> {
+        Self::create_with_slots(slot_hint, frame_bytes, SHM_RING_SLOTS)
+    }
+
+    pub fn create_with_slots(
+        slot_hint: usize,
+        frame_bytes: usize,
+        slot_count: usize,
+    ) -> Result<Self, String> {
+        if frame_bytes == 0 || slot_count == 0 {
+            return Err("invalid POSIX SHM dimensions".into());
+        }
+        let total_bytes = frame_bytes
+            .checked_mul(slot_count)
+            .ok_or_else(|| "POSIX SHM byte size overflow".to_string())?;
+        let seq = (SHM_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF) as u32;
+        // Keep name strictly <= 26 chars (< macOS PSHM_NAMELEN 31-byte limit).
+        let name = format!("/opl_r_{:x}_{:x}_{:x}", std::process::id(), slot_hint & 0xF, seq);
+        let c_name = CString::new(name.clone()).map_err(|e| format!("invalid shm name: {e}"))?;
+
+        unsafe {
+            let _ = libc::shm_unlink(c_name.as_ptr());
+            let fd = libc::shm_open(
+                c_name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("shm_open({name}) failed: {err}"));
+            }
+            if libc::ftruncate(fd, total_bytes as libc::off_t) != 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = libc::close(fd);
+                let _ = libc::shm_unlink(c_name.as_ptr());
+                return Err(format!("ftruncate({name}, {total_bytes}) failed: {err}"));
+            }
+            let mapped = libc::mmap(
+                std::ptr::null_mut(),
+                total_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            let mmap_err = std::io::Error::last_os_error();
+            let _ = libc::close(fd);
+            if mapped == libc::MAP_FAILED || mapped.is_null() {
+                let _ = libc::shm_unlink(c_name.as_ptr());
+                return Err(format!("mmap({name}, {total_bytes}) failed: {mmap_err}"));
+            }
+            Ok(Self {
+                name,
+                c_name,
+                ptr: mapped as *mut u8,
+                total_bytes,
+                frame_bytes,
+                slot_count,
+                unlinked: AtomicBool::new(false),
+            })
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.slot_count
+    }
+
+    pub fn slot_slice(&self, slot_idx: usize) -> Result<&[u8], String> {
+        if slot_idx >= self.slot_count {
+            return Err(format!(
+                "SHM slot_idx {slot_idx} out of range (slots={})",
+                self.slot_count
+            ));
+        }
+        let offset = slot_idx * self.frame_bytes;
+        unsafe { Ok(std::slice::from_raw_parts(self.ptr.add(offset), self.frame_bytes)) }
+    }
+
+    pub fn unlink_now(&self) {
+        if !self.unlinked.swap(true, Ordering::SeqCst) {
+            shm_unlink_cstr(&self.c_name);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PosixShmRing {
+    fn drop(&mut self) {
+        self.unlink_now();
+        if !self.ptr.is_null() && self.total_bytes > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.total_bytes);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Converts packed RGBA (`width * height * 4`) to BT.709 Limited-range NV12 (`width * height * 3 / 2`)
+/// using `yuvutils-rs` NEON / AVX2 SIMD kernels.
+pub fn convert_rgba_to_nv12_bt709(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    nv12_out: &mut [u8],
+) -> Result<(), String> {
+    if width == 0 || height == 0 || (width % 2 != 0) || (height % 2 != 0) {
+        return Err(format!("NV12 requires non-zero even dimensions, got {width}x{height}"));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let rgba_len = w * h * 4;
+    let y_len = w * h;
+    let uv_len = w * (h / 2);
+    if rgba.len() < rgba_len || nv12_out.len() < y_len + uv_len {
+        return Err(format!(
+            "buffer size mismatch for rgba_to_nv12 ({} vs {}, {} vs {})",
+            rgba.len(),
+            rgba_len,
+            nv12_out.len(),
+            y_len + uv_len
+        ));
+    }
+    let (y_plane, uv_plane) = nv12_out[..y_len + uv_len].split_at_mut(y_len);
+    {
+        let mut bi_planar = yuvutils_rs::YuvBiPlanarImageMut {
+            y_plane: yuvutils_rs::BufferStoreMut::Borrowed(y_plane),
+            y_stride: width,
+            uv_plane: yuvutils_rs::BufferStoreMut::Borrowed(uv_plane),
+            uv_stride: width,
+            width,
+            height,
+        };
+        yuvutils_rs::rgba_to_yuv_nv12(
+            &mut bi_planar,
+            &rgba[..rgba_len],
+            width * 4,
+            yuvutils_rs::YuvRange::Limited,
+            yuvutils_rs::YuvStandardMatrix::Bt709,
+            yuvutils_rs::YuvConversionMode::Professional,
+        )
+        .map_err(|e| format!("rgba_to_yuv_nv12 failed: {e:?}"))?;
+    }
+    Ok(())
+}
+
+fn encoder_args_for_nv12_input(encoder: &EncoderInfo) -> Vec<String> {
+    let is_hw_nv12 = encoder.name.ends_with("_videotoolbox") || encoder.name.ends_with("_nvenc");
+    let mut out = Vec::with_capacity(encoder.args.len() + 8);
+    let mut i = 0usize;
+    let mut has_color_range = false;
+    let mut has_colorspace = false;
+    let mut has_primaries = false;
+    let mut has_trc = false;
+    while i < encoder.args.len() {
+        let a = &encoder.args[i];
+        if a == "-color_range" {
+            has_color_range = true;
+        } else if a == "-colorspace" {
+            has_colorspace = true;
+        } else if a == "-color_primaries" {
+            has_primaries = true;
+        } else if a == "-color_trc" {
+            has_trc = true;
+        }
+        if is_hw_nv12 && a == "-pix_fmt" && i + 1 < encoder.args.len() && encoder.args[i + 1] == "yuv420p" {
+            out.push("-pix_fmt".into());
+            out.push("nv12".into());
+            i += 2;
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    if !has_color_range {
+        out.extend(["-color_range".into(), "tv".into()]);
+    }
+    if !has_colorspace {
+        out.extend(["-colorspace".into(), "bt709".into()]);
+    }
+    if !has_primaries {
+        out.extend(["-color_primaries".into(), "bt709".into()]);
+    }
+    if !has_trc {
+        out.extend(["-color_trc".into(), "bt709".into()]);
+    }
+    out
+}
+
+/// Ensures an entire spawned Unix process group (`-pgid`) receives `SIGKILL` AND all tracked POSIX SHM
+/// segments receive `shm_unlink` on timeout, error, or future cancellation.
 pub struct ProcessGroupKillGuard {
     pids: Vec<u32>,
+    shm_names: Vec<CString>,
     disarmed: bool,
 }
 
 impl ProcessGroupKillGuard {
     pub fn new() -> Self {
-        Self { pids: Vec::new(), disarmed: false }
+        Self {
+            pids: Vec::new(),
+            shm_names: Vec::new(),
+            disarmed: false,
+        }
     }
 
     pub fn track(&mut self, child: &Child) {
@@ -46,17 +282,30 @@ impl ProcessGroupKillGuard {
         }
     }
 
+    pub fn track_shm_name(&mut self, name: &str) {
+        if let Ok(cs) = CString::new(name) {
+            self.shm_names.push(cs);
+        }
+    }
+
     pub fn disarm(&mut self) {
         self.disarmed = true;
     }
 
+    pub fn unlink_all_shm(&self) {
+        for cs in &self.shm_names {
+            shm_unlink_cstr(cs);
+        }
+    }
+
     pub fn force_kill_all(&self) {
+        self.unlink_all_shm();
         #[cfg(unix)]
         for &pid in &self.pids {
             if pid > 1 {
                 unsafe {
-                    let _ = kill(-(pid as i32), 9); // SIGKILL entire process group
-                    let _ = kill(pid as i32, 9);
+                    let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                    let _ = libc::kill(pid as i32, libc::SIGKILL);
                 }
             }
         }
@@ -65,6 +314,7 @@ impl ProcessGroupKillGuard {
 
 impl Drop for ProcessGroupKillGuard {
     fn drop(&mut self) {
+        self.unlink_all_shm();
         if !self.disarmed {
             self.force_kill_all();
         }
@@ -86,14 +336,8 @@ pub fn compute_workers_per_job(cpu_cores: usize, max_jobs: usize) -> usize {
     (cpu_cores.saturating_sub(2) / eff_jobs).clamp(2, 6)
 }
 
-/// Converges M5 Pro (12-16 cores) default `max_jobs` to `3` (`3 × 4 = 12` workers, zero thread stampede),
-/// smaller laptops/NUCs (`< 12` cores) to `2`, and large workstations (`>= 18` cores) to `3`.
 pub fn default_max_jobs_for_cores(cpu_cores: usize) -> usize {
-    if cpu_cores >= 12 {
-        3
-    } else {
-        2
-    }
+    if cpu_cores >= 12 { 3 } else { 2 }
 }
 
 #[derive(Debug, Clone)]
@@ -103,9 +347,6 @@ pub enum PoolEndpoint {
     Tcp(u16),
 }
 
-/// Multi-process isolated persistent warm Node Skia Worker Pool supervisor (`skia_persistent_pool.mjs`).
-/// Spawns `process_count` independent Node child processes (one per concurrent render slot), each
-/// with `workers_per_process` warm `worker_threads`, Unix Domain Socket transport, and held `stdin` pipe.
 pub struct SkiaPersistentPoolSet {
     workbench_dir: PathBuf,
     node_bin: String,
@@ -126,18 +367,24 @@ struct PoolProcess {
     warm_workers: usize,
     manifest_sha256: String,
     pid: Option<u32>,
+    active_shm_name: Arc<std::sync::Mutex<Option<CString>>>,
+    shm_supported: bool,
 }
 
 impl PoolProcess {
     fn kill_and_cleanup_sync(&mut self) {
-        // Close stdin first to trigger clean EOF exit, then force-kill entire process group.
+        if let Ok(mut guard) = self.active_shm_name.lock() {
+            if let Some(cs) = guard.take() {
+                shm_unlink_cstr(&cs);
+            }
+        }
         self._stdin_keepalive.take();
         #[cfg(unix)]
         if let Some(pid) = self.pid {
             if pid > 1 {
                 unsafe {
-                    let _ = kill(-(pid as i32), 9);
-                    let _ = kill(pid as i32, 9);
+                    let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                    let _ = libc::kill(pid as i32, libc::SIGKILL);
                 }
             }
         }
@@ -156,25 +403,46 @@ impl Drop for PoolProcess {
 
 pub struct PoolSlotLease<'a> {
     pool: &'a SkiaPersistentPoolSet,
-    slot_idx: usize,
+    pub slot_idx: usize,
     pub endpoint: PoolEndpoint,
     pub pid: Option<u32>,
+    #[allow(dead_code)]
+    pub shm_supported: bool,
+    active_shm_name: Arc<std::sync::Mutex<Option<CString>>>,
+    // Armed as tainted=true by default so mid-flight tokio::time::timeout drop always reaps PGID + SHM.
     tainted: AtomicBool,
     _permit: OwnedSemaphorePermit,
 }
 
 impl<'a> PoolSlotLease<'a> {
     pub fn mark_tainted(&self) {
-        self.tainted.store(true, Ordering::Relaxed);
+        self.tainted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn mark_clean(&self) {
+        if let Ok(mut g) = self.active_shm_name.lock() {
+            *g = None;
+        }
+        self.tainted.store(false, Ordering::SeqCst);
+    }
+
+    pub fn set_active_shm_name(&self, name: Option<&str>) {
+        if let Ok(mut g) = self.active_shm_name.lock() {
+            *g = name.and_then(|s| CString::new(s).ok());
+        }
     }
 }
 
 impl<'a> Drop for PoolSlotLease<'a> {
     fn drop(&mut self) {
         let slot_idx = self.slot_idx;
-        let tainted = self.tainted.load(Ordering::Relaxed);
+        let tainted = self.tainted.load(Ordering::SeqCst);
+        if let Ok(mut g) = self.active_shm_name.lock() {
+            if let Some(cs) = g.take() {
+                shm_unlink_cstr(&cs);
+            }
+        }
         if tainted {
-            // Best-effort synchronous reap so hung/timed-out isolated pool worker never leaks.
             if let Ok(mut guard) = self.pool.slots[slot_idx].try_lock() {
                 if let Some(mut proc_obj) = guard.take() {
                     proc_obj.kill_and_cleanup_sync();
@@ -196,6 +464,7 @@ pub struct SkiaPoolHealth {
     pub workers_per_process: usize,
     pub workers: usize,
     pub transport: String,
+    pub shm_nv12_v2: bool,
     pub manifest_sha256: Option<String>,
     pub hot_reloads: u64,
 }
@@ -214,7 +483,7 @@ impl SkiaPersistentPoolSet {
         let mut idle = Vec::with_capacity(p_count);
         for i in 0..p_count {
             slots.push(Arc::new(Mutex::new(None)));
-            idle.push(p_count - 1 - i); // pop() hands out slot 0, 1, 2...
+            idle.push(p_count - 1 - i);
         }
         Self {
             workbench_dir,
@@ -235,7 +504,15 @@ impl SkiaPersistentPoolSet {
 
     pub async fn status(&self) -> SkiaPoolHealth {
         let reloads = self.hot_reloads.load(Ordering::Relaxed);
-        let transport = if cfg!(unix) { "unix_socket_shm" } else { "tcp_shm" }.to_string();
+        let shm_active = cfg!(unix) && !is_shm_nv12_disabled();
+        let default_transport = if shm_active {
+            "shm_nv12_v2"
+        } else if cfg!(unix) {
+            "uds_rgba_v1"
+        } else {
+            "tcp_shm"
+        }
+        .to_string();
         if !self.enabled {
             return SkiaPoolHealth {
                 enabled: false,
@@ -244,7 +521,8 @@ impl SkiaPersistentPoolSet {
                 warm_processes: 0,
                 workers_per_process: self.workers_per_process,
                 workers: 0,
-                transport,
+                transport: default_transport,
+                shm_nv12_v2: false,
                 manifest_sha256: None,
                 hot_reloads: reloads,
             };
@@ -252,12 +530,16 @@ impl SkiaPersistentPoolSet {
         let mut warm_procs = 0usize;
         let mut warm_workers = 0usize;
         let mut manifest_sha: Option<String> = None;
+        let mut any_shm_v2 = false;
         for slot in &self.slots {
             if let Ok(mut guard) = slot.try_lock() {
                 if let Some(p) = guard.as_mut() {
                     if let Ok(None) = p.child.try_wait() {
                         warm_procs += 1;
                         warm_workers += p.warm_workers;
+                        if p.shm_supported && shm_active {
+                            any_shm_v2 = true;
+                        }
                         if manifest_sha.is_none() {
                             manifest_sha = Some(p.manifest_sha256.clone());
                         }
@@ -266,11 +548,18 @@ impl SkiaPersistentPoolSet {
                     }
                 }
             } else {
-                // Slot lock held while warming or reloading; count as present but avoid blocking /healthz.
                 warm_procs += 1;
                 warm_workers += self.workers_per_process;
+                if shm_active {
+                    any_shm_v2 = true;
+                }
             }
         }
+        let effective_transport = if any_shm_v2 {
+            "shm_nv12_v2".to_string()
+        } else {
+            default_transport
+        };
         SkiaPoolHealth {
             enabled: true,
             warm: warm_procs > 0,
@@ -278,13 +567,18 @@ impl SkiaPersistentPoolSet {
             warm_processes: warm_procs,
             workers_per_process: self.workers_per_process,
             workers: warm_workers,
-            transport,
+            transport: effective_transport,
+            shm_nv12_v2: any_shm_v2,
             manifest_sha256: manifest_sha,
             hot_reloads: reloads,
         }
     }
 
-    async fn ensure_slot_warm(&self, slot_idx: usize, expected_manifest_sha: &str) -> Result<(PoolEndpoint, Option<u32>), String> {
+    async fn ensure_slot_warm(
+        &self,
+        slot_idx: usize,
+        expected_manifest_sha: &str,
+    ) -> Result<(PoolEndpoint, Option<u32>, Arc<std::sync::Mutex<Option<CString>>>, bool), String> {
         if !self.enabled {
             return Err("skia_pool_disabled".into());
         }
@@ -292,7 +586,12 @@ impl SkiaPersistentPoolSet {
         if let Some(existing) = guard.as_mut() {
             if let Ok(None) = existing.child.try_wait() {
                 if expected_manifest_sha.is_empty() || existing.manifest_sha256 == expected_manifest_sha {
-                    return Ok((existing.endpoint.clone(), existing.pid));
+                    return Ok((
+                        existing.endpoint.clone(),
+                        existing.pid,
+                        Arc::clone(&existing.active_shm_name),
+                        existing.shm_supported,
+                    ));
                 }
                 existing.kill_and_cleanup_sync();
                 let _ = existing.child.wait().await;
@@ -331,7 +630,9 @@ impl SkiaPersistentPoolSet {
             .stderr(Stdio::null());
         configure_isolated_process_group(&mut cmd);
 
-        let mut child = cmd.spawn().map_err(|e| format!("spawn skia_persistent_pool#{slot_idx} failed: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn skia_persistent_pool#{slot_idx} failed: {e}"))?;
         let stdin_keepalive = child.stdin.take();
         let stdout = child.stdout.take().ok_or("skia pool stdout missing")?;
         let mut reader = BufReader::new(stdout);
@@ -358,7 +659,7 @@ impl SkiaPersistentPoolSet {
                     PoolEndpoint::Tcp(port)
                 };
                 let warm = doc["warm_workers"].as_u64().unwrap_or(self.workers_per_process as u64) as usize;
-                // Keep draining stdout quietly so child never blocks on pipe buffer.
+                let shm_supported = doc["shm_nv12_v2"].as_bool().unwrap_or(false);
                 tokio::spawn(async move {
                     let mut sink = String::new();
                     while let Ok(k) = reader.read_line(&mut sink).await {
@@ -369,6 +670,7 @@ impl SkiaPersistentPoolSet {
                     }
                 });
                 let child_pid = child.id();
+                let active_shm_name = Arc::new(std::sync::Mutex::new(None));
                 *guard = Some(PoolProcess {
                     child,
                     _stdin_keepalive: stdin_keepalive,
@@ -377,8 +679,10 @@ impl SkiaPersistentPoolSet {
                     warm_workers: warm,
                     manifest_sha256: expected_manifest_sha.to_string(),
                     pid: child_pid,
+                    active_shm_name: Arc::clone(&active_shm_name),
+                    shm_supported,
                 });
-                Ok((endpoint, child_pid))
+                Ok((endpoint, child_pid, active_shm_name, shm_supported))
             }
             _ => {
                 drop(stdin_keepalive);
@@ -415,16 +719,21 @@ impl SkiaPersistentPoolSet {
             .await
             .map_err(|_| "skia_pool_closed".to_string())?;
         let slot_idx = {
-            let mut idle = self.idle_indices.lock().map_err(|_| "skia_pool_lock_poisoned".to_string())?;
+            let mut idle = self
+                .idle_indices
+                .lock()
+                .map_err(|_| "skia_pool_lock_poisoned".to_string())?;
             idle.pop().ok_or_else(|| "skia_pool_no_slot".to_string())?
         };
         match self.ensure_slot_warm(slot_idx, expected_manifest_sha).await {
-            Ok((endpoint, pid)) => Ok(PoolSlotLease {
+            Ok((endpoint, pid, active_shm_name, shm_supported)) => Ok(PoolSlotLease {
                 pool: self,
                 slot_idx,
                 endpoint,
                 pid,
-                tainted: AtomicBool::new(false),
+                shm_supported,
+                active_shm_name,
+                tainted: AtomicBool::new(true),
                 _permit: permit,
             }),
             Err(e) => {
@@ -507,9 +816,15 @@ pub struct RenderConfig {
     pub time_offset_sec: Option<f64>,
 }
 
-fn default_fps() -> u32 { 24 }
-fn default_width() -> u32 { 1280 }
-fn default_height() -> u32 { 720 }
+fn default_fps() -> u32 {
+    24
+}
+fn default_width() -> u32 {
+    1280
+}
+fn default_height() -> u32 {
+    720
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EncoderInfo {
@@ -524,6 +839,8 @@ pub struct RenderReceipt {
     pub engine_id: String,
     pub engine_semver: String,
     pub engine_protocol: String,
+    pub transport_protocol: String,
+    pub pixel_format_in: String,
     pub video_encoder: String,
     pub skia_workers_used: usize,
     pub skia_gpu_used: bool,
@@ -544,13 +861,21 @@ pub struct RenderReceipt {
 fn probe_encoder_list(candidates: Vec<EncoderInfo>, width: u32, height: u32, fps: u32) -> Option<EncoderInfo> {
     for cand in candidates {
         let mut args = vec![
-            "-v".to_string(), "error".to_string(), "-y".to_string(),
-            "-f".to_string(), "rawvideo".to_string(),
-            "-pix_fmt".to_string(), "rgba".to_string(),
-            "-s".to_string(), format!("{width}x{height}"),
-            "-r".to_string(), fps.to_string(),
-            "-i".to_string(), "pipe:0".to_string(),
-            "-frames:v".to_string(), "1".to_string(),
+            "-v".to_string(),
+            "error".to_string(),
+            "-y".to_string(),
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            "rgba".to_string(),
+            "-s".to_string(),
+            format!("{width}x{height}"),
+            "-r".to_string(),
+            fps.to_string(),
+            "-i".to_string(),
+            "pipe:0".to_string(),
+            "-frames:v".to_string(),
+            "1".to_string(),
         ];
         args.extend(cand.args.clone());
         args.extend(["-f".to_string(), "null".to_string(), "-".to_string()]);
@@ -598,27 +923,43 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
             candidates.push(EncoderInfo {
                 name: "hevc_videotoolbox".into(),
                 args: vec![
-                    "-c:v".into(), "hevc_videotoolbox".into(),
-                    "-q:v".into(), vt_hevc_q.clone(),
-                    "-maxrate".into(), hevc_maxrate.clone(),
-                    "-bufsize".into(), hevc_bufsize.clone(),
-                    "-g".into(), gop.clone(),
-                    "-tag:v".into(), "hvc1".into(),
-                    "-pix_fmt".into(), "yuv420p".into(),
-                    "-color_range".into(), "tv".into(),
-                    "-colorspace".into(), "bt709".into(),
-                    "-color_primaries".into(), "bt709".into(),
-                    "-color_trc".into(), "bt709".into(),
+                    "-c:v".into(),
+                    "hevc_videotoolbox".into(),
+                    "-q:v".into(),
+                    vt_hevc_q.clone(),
+                    "-maxrate".into(),
+                    hevc_maxrate.clone(),
+                    "-bufsize".into(),
+                    hevc_bufsize.clone(),
+                    "-g".into(),
+                    gop.clone(),
+                    "-tag:v".into(),
+                    "hvc1".into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                    "-color_range".into(),
+                    "tv".into(),
+                    "-colorspace".into(),
+                    "bt709".into(),
+                    "-color_primaries".into(),
+                    "bt709".into(),
+                    "-color_trc".into(),
+                    "bt709".into(),
                 ],
             });
             candidates.push(EncoderInfo {
                 name: "hevc_videotoolbox".into(),
                 args: vec![
-                    "-c:v".into(), "hevc_videotoolbox".into(),
-                    "-q:v".into(), vt_hevc_q,
-                    "-g".into(), gop.clone(),
-                    "-tag:v".into(), "hvc1".into(),
-                    "-pix_fmt".into(), "yuv420p".into(),
+                    "-c:v".into(),
+                    "hevc_videotoolbox".into(),
+                    "-q:v".into(),
+                    vt_hevc_q,
+                    "-g".into(),
+                    gop.clone(),
+                    "-tag:v".into(),
+                    "hvc1".into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
                 ],
             });
         }
@@ -629,32 +970,60 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
             candidates.push(EncoderInfo {
                 name: "hevc_nvenc".into(),
                 args: vec![
-                    "-c:v".into(), "hevc_nvenc".into(),
-                    "-preset".into(), std::env::var("OPL_NVENC_PRESET").unwrap_or_else(|_| "p4".into()),
-                    "-tune".into(), "hq".into(),
-                    "-rc".into(), "vbr".into(),
-                    "-cq".into(), nv_hevc_cq,
-                    "-b:v".into(), "0".into(),
-                    "-maxrate".into(), hevc_maxrate.clone(),
-                    "-bufsize".into(), hevc_bufsize.clone(),
-                    "-g".into(), gop.clone(),
-                    "-spatial-aq".into(), "1".into(),
-                    "-tag:v".into(), "hvc1".into(),
-                    "-pix_fmt".into(), "yuv420p".into(),
+                    "-c:v".into(),
+                    "hevc_nvenc".into(),
+                    "-preset".into(),
+                    std::env::var("OPL_NVENC_PRESET").unwrap_or_else(|_| "p4".into()),
+                    "-tune".into(),
+                    "hq".into(),
+                    "-rc".into(),
+                    "vbr".into(),
+                    "-cq".into(),
+                    nv_hevc_cq,
+                    "-b:v".into(),
+                    "0".into(),
+                    "-maxrate".into(),
+                    hevc_maxrate.clone(),
+                    "-bufsize".into(),
+                    hevc_bufsize.clone(),
+                    "-g".into(),
+                    gop.clone(),
+                    "-spatial-aq".into(),
+                    "1".into(),
+                    "-tag:v".into(),
+                    "hvc1".into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                    "-color_range".into(),
+                    "tv".into(),
+                    "-colorspace".into(),
+                    "bt709".into(),
+                    "-color_primaries".into(),
+                    "bt709".into(),
+                    "-color_trc".into(),
+                    "bt709".into(),
                 ],
             });
         }
         return probe_encoder_list(candidates, width, height, fps).unwrap_or_else(|| EncoderInfo {
             name: "libx265".into(),
             args: vec![
-                "-c:v".into(), "libx265".into(),
-                "-preset".into(), "fast".into(),
-                "-crf".into(), "23".into(),
-                "-maxrate".into(), hevc_maxrate,
-                "-bufsize".into(), hevc_bufsize,
-                "-g".into(), gop,
-                "-tag:v".into(), "hvc1".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
+                "-c:v".into(),
+                "libx265".into(),
+                "-preset".into(),
+                "fast".into(),
+                "-crf".into(),
+                "23".into(),
+                "-maxrate".into(),
+                hevc_maxrate,
+                "-bufsize".into(),
+                hevc_bufsize,
+                "-g".into(),
+                gop,
+                "-tag:v".into(),
+                "hvc1".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
             ],
         });
     }
@@ -664,27 +1033,43 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
         candidates.push(EncoderInfo {
             name: "h264_videotoolbox".into(),
             args: vec![
-                "-c:v".into(), "h264_videotoolbox".into(),
-                "-q:v".into(), vt_q.clone(),
-                "-maxrate".into(), h264_maxrate.clone(),
-                "-bufsize".into(), h264_bufsize.clone(),
-                "-g".into(), gop.clone(),
-                "-profile:v".into(), "high".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
-                "-color_range".into(), "tv".into(),
-                "-colorspace".into(), "bt709".into(),
-                "-color_primaries".into(), "bt709".into(),
-                "-color_trc".into(), "bt709".into(),
+                "-c:v".into(),
+                "h264_videotoolbox".into(),
+                "-q:v".into(),
+                vt_q.clone(),
+                "-maxrate".into(),
+                h264_maxrate.clone(),
+                "-bufsize".into(),
+                h264_bufsize.clone(),
+                "-g".into(),
+                gop.clone(),
+                "-profile:v".into(),
+                "high".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-color_range".into(),
+                "tv".into(),
+                "-colorspace".into(),
+                "bt709".into(),
+                "-color_primaries".into(),
+                "bt709".into(),
+                "-color_trc".into(),
+                "bt709".into(),
             ],
         });
         candidates.push(EncoderInfo {
             name: "h264_videotoolbox".into(),
             args: vec![
-                "-c:v".into(), "h264_videotoolbox".into(),
-                "-q:v".into(), vt_q,
-                "-g".into(), gop.clone(),
-                "-profile:v".into(), "high".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
+                "-c:v".into(),
+                "h264_videotoolbox".into(),
+                "-q:v".into(),
+                vt_q,
+                "-g".into(),
+                gop.clone(),
+                "-profile:v".into(),
+                "high".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
             ],
         });
     }
@@ -692,18 +1077,38 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
         candidates.push(EncoderInfo {
             name: "h264_nvenc".into(),
             args: vec![
-                "-c:v".into(), "h264_nvenc".into(),
-                "-preset".into(), std::env::var("OPL_NVENC_PRESET").unwrap_or_else(|_| "p4".into()),
-                "-tune".into(), "hq".into(),
-                "-rc".into(), "vbr".into(),
-                "-cq".into(), std::env::var("OPL_NVENC_CQ").unwrap_or_else(|_| "22".into()),
-                "-b:v".into(), "0".into(),
-                "-maxrate".into(), h264_maxrate.clone(),
-                "-bufsize".into(), h264_bufsize.clone(),
-                "-g".into(), gop.clone(),
-                "-spatial-aq".into(), "1".into(),
-                "-profile:v".into(), "high".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
+                "-c:v".into(),
+                "h264_nvenc".into(),
+                "-preset".into(),
+                std::env::var("OPL_NVENC_PRESET").unwrap_or_else(|_| "p4".into()),
+                "-tune".into(),
+                "hq".into(),
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                std::env::var("OPL_NVENC_CQ").unwrap_or_else(|_| "22".into()),
+                "-b:v".into(),
+                "0".into(),
+                "-maxrate".into(),
+                h264_maxrate.clone(),
+                "-bufsize".into(),
+                h264_bufsize.clone(),
+                "-g".into(),
+                gop.clone(),
+                "-spatial-aq".into(),
+                "1".into(),
+                "-profile:v".into(),
+                "high".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-color_range".into(),
+                "tv".into(),
+                "-colorspace".into(),
+                "bt709".into(),
+                "-color_primaries".into(),
+                "bt709".into(),
+                "-color_trc".into(),
+                "bt709".into(),
             ],
         });
     }
@@ -711,13 +1116,20 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
     probe_encoder_list(candidates, width, height, fps).unwrap_or_else(|| EncoderInfo {
         name: "libx264".into(),
         args: vec![
-            "-c:v".into(), "libx264".into(),
-            "-preset".into(), "fast".into(),
-            "-crf".into(), "21".into(),
-            "-maxrate".into(), h264_maxrate,
-            "-bufsize".into(), h264_bufsize,
-            "-g".into(), gop,
-            "-pix_fmt".into(), "yuv420p".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "fast".into(),
+            "-crf".into(),
+            "21".into(),
+            "-maxrate".into(),
+            h264_maxrate,
+            "-bufsize".into(),
+            h264_bufsize,
+            "-g".into(),
+            gop,
+            "-pix_fmt".into(),
+            "yuv420p".into(),
         ],
     })
 }
@@ -731,8 +1143,8 @@ fn probe_audio(audio_path: &Path) -> Result<(f64, String), String> {
     if !out.status.success() {
         return Err(format!("ffprobe 非零退出: {}", String::from_utf8_lossy(&out.stderr)));
     }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("ffprobe JSON 解析失败: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe JSON 解析失败: {e}"))?;
     let duration = val["format"]["duration"]
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
@@ -806,6 +1218,79 @@ pub async fn run_render_job(
     .await
 }
 
+fn spawn_ffmpeg_muxer(
+    cfg: &RenderConfig,
+    encoder: &EncoderInfo,
+    audio_codec: &str,
+    duration: f64,
+    fps: u32,
+    width: u32,
+    height: u32,
+    use_nv12_input: bool,
+    temp_mp4: &Path,
+    pg_guard: &mut ProcessGroupKillGuard,
+) -> Result<(Child, ChildStdin, tokio::task::JoinHandle<String>), String> {
+    let mut ff_cmd = Command::new("ffmpeg");
+    ff_cmd.args(["-v", "error", "-y"]);
+    if use_nv12_input {
+        ff_cmd.args([
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "nv12",
+        ]);
+    } else {
+        ff_cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba"]);
+    }
+    ff_cmd.args([
+        "-s",
+        &format!("{width}x{height}"),
+        "-r",
+        &fps.to_string(),
+        "-i",
+        "pipe:0",
+        "-i",
+    ]);
+    ff_cmd.arg(&cfg.audio);
+    ff_cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-t", &duration.to_string()]);
+    if cfg.alpha {
+        ff_cmd.args(["-c:v", "qtrle", "-pix_fmt", "argb"]);
+    } else if use_nv12_input {
+        let nv12_args = encoder_args_for_nv12_input(encoder);
+        ff_cmd.args(&nv12_args);
+    } else {
+        ff_cmd.args(&encoder.args);
+    }
+    if audio_codec == "aac" {
+        ff_cmd.args(["-c:a", "copy"]);
+    } else {
+        ff_cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+    }
+    ff_cmd.args(["-movflags", "+faststart"]);
+    ff_cmd.arg(temp_mp4);
+    ff_cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    configure_isolated_process_group(&mut ff_cmd);
+
+    let mut ffmpeg = ff_cmd.spawn().map_err(|e| format!("启动 FFmpeg 失败: {e}"))?;
+    pg_guard.track(&ffmpeg);
+    let ff_stdin = ffmpeg.stdin.take().ok_or("ffmpeg stdin missing")?;
+    let mut ff_stderr = ffmpeg.stderr.take().ok_or("ffmpeg stderr missing")?;
+    let ff_err_task = tokio::spawn(async move {
+        let mut s = String::new();
+        let _ = ff_stderr.read_to_string(&mut s).await;
+        s
+    });
+    Ok((ffmpeg, ff_stdin, ff_err_task))
+}
+
 async fn run_render_job_inner(
     workbench_dir: &Path,
     node_bin: &str,
@@ -818,10 +1303,15 @@ async fn run_render_job_inner(
     let t0 = Instant::now();
     let mut pg_guard = ProcessGroupKillGuard::new();
 
-    // Chaos drill Scenario ① hook: spawn a real multi-process child group (`sh -c 'sleep 600'`)
-    // when `simulate_hang_ms` is requested, proving `tokio::time::timeout` + `ProcessGroupKillGuard`
-    // sends `SIGKILL` to the negative PGID and restores `busyJobs == 0` with zero orphan processes!
     if let Some(hang_ms) = cfg.simulate_hang_ms.filter(|&ms| ms > 0) {
+        #[cfg(unix)]
+        let _sim_shm = {
+            let ring = PosixShmRing::create(0, 64 * 1024).ok();
+            if let Some(ref r) = ring {
+                pg_guard.track_shm_name(r.name());
+            }
+            ring
+        };
         let mut hang_cmd = Command::new("/bin/sh");
         hang_cmd
             .args(["-c", "sleep 600 & wait"])
@@ -878,9 +1368,17 @@ async fn run_render_job_inner(
     let score_path = cfg.project_root.join("score.json");
     let score_doc: ScoreDoc = if score_path.is_file() {
         let txt = std::fs::read_to_string(&score_path).map_err(|e| format!("读 score.json 失败: {e}"))?;
-        serde_json::from_str(&txt).unwrap_or(ScoreDoc { duration, _fps: Some(fps), shots: Vec::new() })
+        serde_json::from_str(&txt).unwrap_or(ScoreDoc {
+            duration,
+            _fps: Some(fps),
+            shots: Vec::new(),
+        })
     } else {
-        ScoreDoc { duration, _fps: Some(fps), shots: Vec::new() }
+        ScoreDoc {
+            duration,
+            _fps: Some(fps),
+            shots: Vec::new(),
+        }
     };
     let qa_plan = QaSamplePlan::from_score_window(&score_doc, fps, frames, time_offset_sec, duration);
     let mut qa_acc = Qa50Accumulator::new(qa_plan, width as usize, height as usize, effective_qa_profile);
@@ -935,58 +1433,55 @@ async fn run_render_job_inner(
         }
     }
 
-    let mut ff_cmd = Command::new("ffmpeg");
-    ff_cmd.args([
-        "-v", "error", "-y",
-        "-f", "rawvideo",
-        "-pix_fmt", "rgba",
-        "-s", &format!("{width}x{height}"),
-        "-r", &fps.to_string(),
-        "-i", "pipe:0",
-        "-i",
-    ]);
-    ff_cmd.arg(&cfg.audio);
-    ff_cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-t", &duration.to_string()]);
-    if cfg.alpha {
-        ff_cmd.args(["-c:v", "qtrle", "-pix_fmt", "argb"]);
-    } else {
-        ff_cmd.args(&encoder.args);
-    }
-    if audio_codec == "aac" {
-        ff_cmd.args(["-c:a", "copy"]);
-    } else {
-        ff_cmd.args(["-c:a", "aac", "-b:a", "192k"]);
-    }
-    ff_cmd.args(["-movflags", "+faststart"]);
-    ff_cmd.arg(&temp_mp4);
-    ff_cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    configure_isolated_process_group(&mut ff_cmd);
-
-    let mut ffmpeg = ff_cmd.spawn().map_err(|e| format!("启动 FFmpeg 失败: {e}"))?;
-    pg_guard.track(&ffmpeg);
-    let mut ff_stdin = ffmpeg.stdin.take().ok_or("ffmpeg stdin missing")?;
-    let mut ff_stderr = ffmpeg.stderr.take().ok_or("ffmpeg stderr missing")?;
-    let ff_err_task = tokio::spawn(async move {
-        let mut s = String::new();
-        let _ = ff_stderr.read_to_string(&mut s).await;
-        s
-    });
-
     let force_isolated = cfg.isolated_subprocess
         || std::env::var("OPL_RENDERD_ISOLATED_SUBPROCESS").ok().as_deref() == Some("1");
     let can_use_warm_pool = plugin.manifest.uses_skia_warm_pool
         && engine_protocol == "raw_rgba_stream"
         && target_engine_id == DEFAULT_ENGINE_ID
         && !force_isolated;
+
+    let want_shm_nv12 = cfg!(unix)
+        && !cfg.alpha
+        && (width % 2 == 0)
+        && (height % 2 == 0)
+        && !is_shm_nv12_disabled();
+
     let mut pool_lease: Option<PoolSlotLease<'_>> = None;
     let mut pool_stream: Option<Box<dyn AsyncBidirectional>> = None;
     let mut subprocess_pid: Option<u32> = None;
+    #[cfg(unix)]
+    let mut active_shm_ring: Option<PosixShmRing> = None;
+    let mut prefetched_uds_v1_hdr: Option<[u8; 4]> = None;
+
     if can_use_warm_pool {
         if let Some(pool) = skia_pool.filter(|p| p.is_enabled()) {
             if let Ok(lease) = pool.acquire_slot(workbench_manifest_sha).await {
+                #[cfg(unix)]
+                let mut requested_shm_v2 = false;
+                #[cfg(not(unix))]
+                let requested_shm_v2 = false;
+
+                #[cfg(unix)]
+                if want_shm_nv12 && matches!(lease.endpoint, PoolEndpoint::Unix(_)) {
+                    if let Ok(ring) = PosixShmRing::create(lease.slot_idx, frame_bytes) {
+                        pg_guard.track_shm_name(ring.name());
+                        lease.set_active_shm_name(Some(ring.name()));
+                        if let Some(obj) = stream_cfg.as_object_mut() {
+                            obj.insert("shm_protocol".into(), serde_json::json!("shm_nv12_v2"));
+                            obj.insert("shm_name".into(), serde_json::json!(ring.name()));
+                            obj.insert("shm_slots".into(), serde_json::json!(ring.slot_count()));
+                        }
+                        active_shm_ring = Some(ring);
+                        requested_shm_v2 = true;
+                    }
+                }
+
                 let conn: Option<Box<dyn AsyncBidirectional>> = match &lease.endpoint {
                     #[cfg(unix)]
-                    PoolEndpoint::Unix(sp) => UnixStream::connect(sp).await.ok().map(|s| Box::new(s) as Box<dyn AsyncBidirectional>),
+                    PoolEndpoint::Unix(sp) => UnixStream::connect(sp)
+                        .await
+                        .ok()
+                        .map(|s| Box::new(s) as Box<dyn AsyncBidirectional>),
                     PoolEndpoint::Tcp(port) => match TcpStream::connect(("127.0.0.1", *port)).await {
                         Ok(s) => {
                             let _ = s.set_nodelay(true);
@@ -999,18 +1494,93 @@ async fn run_render_job_inner(
                     let mut payload = serde_json::to_vec(&stream_cfg).unwrap();
                     payload.push(b'\n');
                     if sock.write_all(&payload).await.is_ok() {
-                        subprocess_pid = lease.pid;
-                        pool_stream = Some(sock);
-                        pool_lease = Some(lease);
+                        let mut conn_ok = true;
+                        if requested_shm_v2 {
+                            let mut first4 = [0u8; 4];
+                            if sock.read_exact(&mut first4).await.is_ok() {
+                                if u32::from_le_bytes(first4) == SHM_CONTROL_MAGIC {
+                                    let mut rest12 = [0u8; 12];
+                                    if sock.read_exact(&mut rest12).await.is_ok() {
+                                        let hs_slot = u32::from_le_bytes(rest12[0..4].try_into().unwrap());
+                                        let hs_flags = u32::from_le_bytes(rest12[8..12].try_into().unwrap());
+                                        if hs_slot == SHM_HANDSHAKE_SLOT && hs_flags == 1 {
+                                            #[cfg(unix)]
+                                            if let Some(ref ring) = active_shm_ring {
+                                                // Both Rust and Node have mmap'd the segment; unlink the global
+                                                // POSIX SHM name immediately so even SIGKILL leaves 0 /dev/shm files.
+                                                ring.unlink_now();
+                                                lease.set_active_shm_name(None);
+                                            }
+                                        } else {
+                                            // Node requested graceful downgrade to uds_rgba_v1.
+                                            #[cfg(unix)]
+                                            {
+                                                active_shm_ring = None;
+                                            }
+                                            lease.set_active_shm_name(None);
+                                        }
+                                    } else {
+                                        conn_ok = false;
+                                    }
+                                } else {
+                                    // Legacy 0.8.0 pool sent frame 0 header directly; seamlessly downgrade to uds_rgba_v1.
+                                    #[cfg(unix)]
+                                    {
+                                        active_shm_ring = None;
+                                    }
+                                    lease.set_active_shm_name(None);
+                                    prefetched_uds_v1_hdr = Some(first4);
+                                }
+                            } else {
+                                conn_ok = false;
+                            }
+                        }
+                        if conn_ok {
+                            subprocess_pid = lease.pid;
+                            pool_stream = Some(sock);
+                            pool_lease = Some(lease);
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                active_shm_ring = None;
+                            }
+                            lease.mark_tainted();
+                        }
                     } else {
+                        #[cfg(unix)]
+                        {
+                            active_shm_ring = None;
+                        }
                         lease.mark_tainted();
                     }
                 } else {
+                    #[cfg(unix)]
+                    {
+                        active_shm_ring = None;
+                    }
                     lease.mark_tainted();
                 }
             }
         }
     }
+
+    #[cfg(unix)]
+    let use_shm_nv12_v2 = pool_stream.is_some() && active_shm_ring.is_some();
+    #[cfg(not(unix))]
+    let use_shm_nv12_v2 = false;
+
+    let (mut ffmpeg, mut ff_stdin, ff_err_task) = spawn_ffmpeg_muxer(
+        cfg,
+        encoder,
+        &audio_codec,
+        duration,
+        fps,
+        width,
+        height,
+        use_shm_nv12_v2,
+        &temp_mp4,
+        &mut pg_guard,
+    )?;
 
     let warm_pool_used = pool_stream.is_some();
     let mut oneshot_producer: Option<Child> = None;
@@ -1019,6 +1589,11 @@ async fn run_render_job_inner(
     let mut clip_mode = false;
 
     if !warm_pool_used {
+        if let Some(obj) = stream_cfg.as_object_mut() {
+            obj.remove("shm_protocol");
+            obj.remove("shm_name");
+            obj.remove("shm_slots");
+        }
         std::fs::write(&cfg_tmp, serde_json::to_vec(&stream_cfg).unwrap())
             .map_err(|e| format!("写入 stream 配置失败: {e}"))?;
         let resolved_cmd = EngineRegistry::resolve_command(&plugin, workbench_dir, node_bin, &cfg_tmp)?;
@@ -1068,12 +1643,13 @@ async fn run_render_job_inner(
                     c_out_s.trim().chars().take(600).collect::<String>()
                 ));
             }
-            // Decode clip_out into raw RGBA frames through the exact same QA50 + hardware/qtrle encoder pipeline.
             let mut dec_cmd = Command::new("ffmpeg");
             dec_cmd.args(["-v", "error", "-i"]);
             dec_cmd.arg(&temp_clip);
             let vf_chain = if cfg.alpha {
-                format!("format=rgba,scale={width}:{height}:flags=lanczos,fps={fps},tpad=stop_mode=clone:stop_duration=2,format=rgba")
+                format!(
+                    "format=rgba,scale={width}:{height}:flags=lanczos,fps={fps},tpad=stop_mode=clone:stop_duration=2,format=rgba"
+                )
             } else {
                 format!("scale={width}:{height}:flags=lanczos,fps={fps},tpad=stop_mode=clone:stop_duration=2")
             };
@@ -1090,9 +1666,7 @@ async fn run_render_job_inner(
             ]);
             dec_cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             configure_isolated_process_group(&mut dec_cmd);
-            let mut decoder = dec_cmd
-                .spawn()
-                .map_err(|e| format!("启动 clip 解码器失败: {e}"))?;
+            let mut decoder = dec_cmd.spawn().map_err(|e| format!("启动 clip 解码器失败: {e}"))?;
             pg_guard.track(&decoder);
             let d_out = decoder.stdout.take().ok_or("decoder stdout missing")?;
             let mut d_err = decoder.stderr.take().ok_or("decoder stderr missing")?;
@@ -1135,105 +1709,194 @@ async fn run_render_job_inner(
         }
     }
 
-    // Asynchronous double-buffered frame pipeline with bounded 4-slot pre-allocated buffer pool:
-    // Reader task continuously drains socket/stdout while writer task overlaps inline QA50 + FFmpeg stdin write.
-    let pool_depth: usize = 4;
-    let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(pool_depth);
-    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<(usize, Vec<u8>)>(pool_depth);
-    for _ in 0..pool_depth {
-        let _ = free_tx.try_send(vec![0u8; frame_bytes]);
-    }
-
-    let reader_task = if let Some(mut sock) = pool_stream {
-        let is_pool = true;
-        tokio::spawn(async move {
-            let mut hdr = [0u8; 4];
-            for done in 0..frames {
-                let Some(mut buf) = free_rx.recv().await else {
-                    break;
-                };
-                if let Err(e) = sock.read_exact(&mut hdr).await {
-                    return Err(format!("读取热池帧头失败 (done={done}/{frames}): {e}"));
-                }
-                let frame_id = u32::from_le_bytes(hdr) as usize;
-                if let Err(e) = sock.read_exact(&mut buf).await {
-                    return Err(format!("读取热池帧像素失败 (frame={frame_id}): {e}"));
-                }
-                if ready_tx.send((frame_id, buf)).await.is_err() {
-                    return Err("帧写管道提前关闭".into());
-                }
-            }
-            let _ = is_pool;
-            Ok::<usize, String>(frames)
-        })
-    } else if let Some(mut prod_stdout) = oneshot_stdout {
-        let is_clip = clip_mode;
-        tokio::spawn(async move {
-            let mut hdr = [0u8; 4];
-            for done in 0..frames {
-                let Some(mut buf) = free_rx.recv().await else {
-                    break;
-                };
-                let frame_id = if is_clip {
-                    done
-                } else {
-                    if let Err(e) = prod_stdout.read_exact(&mut hdr).await {
-                        return Err(format!("读取帧头失败 (done={done}/{frames}): {e}"));
-                    }
-                    u32::from_le_bytes(hdr) as usize
-                };
-                if let Err(e) = prod_stdout.read_exact(&mut buf).await {
-                    return Err(format!("读取帧像素失败 (frame={frame_id}): {e}"));
-                }
-                if ready_tx.send((frame_id, buf)).await.is_err() {
-                    return Err("帧写管道提前关闭".into());
-                }
-            }
-            Ok::<usize, String>(frames)
-        })
-    } else {
-        return Err("无可用帧流来源".into());
-    };
-
     let mut frames_written: usize = 0;
     let mut qa_total_ms: f64 = 0.0;
-    let write_res: Result<(), String> = async {
-        while let Some((frame_id, buf)) = ready_rx.recv().await {
-            if qa_acc.plan().needs_frame(frame_id) {
-                let tq = Instant::now();
-                qa_acc.ingest_rgba_frame(frame_id, &buf, cfg.qa_grid_out.is_some());
-                qa_total_ms += tq.elapsed().as_secs_f64() * 1000.0;
-            }
-            ff_stdin
-                .write_all(&buf)
-                .await
-                .map_err(|e| format!("写入 FFmpeg 管道失败 (frame={frame_id}): {e}"))?;
-            frames_written += 1;
-            let _ = free_tx.send(buf).await;
-        }
-        Ok(())
-    }
-    .await;
-    drop(ready_rx);
-    drop(free_tx);
 
-    let read_res = match reader_task.await {
-        Ok(r) => r,
-        Err(e) => Err(format!("读帧任务异常中止: {e}")),
+    #[cfg(unix)]
+    let loop_res: Result<(), String> = if use_shm_nv12_v2 {
+        let mut sock = pool_stream.take().expect("pool_stream checked");
+        let shm_ring = active_shm_ring.take().expect("active_shm_ring checked");
+        let nv12_bytes = (width as usize) * (height as usize) * 3 / 2;
+        let pool_depth: usize = 4;
+        let (nv12_free_tx, mut nv12_free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(pool_depth);
+        let (nv12_ready_tx, mut nv12_ready_rx) = tokio::sync::mpsc::channel::<(usize, Vec<u8>)>(pool_depth);
+        for _ in 0..pool_depth {
+            let _ = nv12_free_tx.try_send(vec![0u8; nv12_bytes]);
+        }
+
+        let mut writer_stdin = ff_stdin;
+        let writer_task = tokio::spawn(async move {
+            let mut written = 0usize;
+            while let Some((frame_id, nv12_buf)) = nv12_ready_rx.recv().await {
+                writer_stdin
+                    .write_all(&nv12_buf)
+                    .await
+                    .map_err(|e| format!("写入 FFmpeg NV12 管道失败 (frame={frame_id}): {e}"))?;
+                written += 1;
+                let _ = nv12_free_tx.send(nv12_buf).await;
+            }
+            Ok::<(usize, ChildStdin), String>((written, writer_stdin))
+        });
+
+        let capture_grid = cfg.qa_grid_out.is_some();
+        let consume_res: Result<(), String> = async {
+            let mut ctrl = [0u8; 16];
+            for done in 0..frames {
+                sock.read_exact(&mut ctrl)
+                    .await
+                    .map_err(|e| format!("读取 SHM 控制帧失败 (done={done}/{frames}): {e}"))?;
+                let magic = u32::from_le_bytes(ctrl[0..4].try_into().unwrap());
+                if magic != SHM_CONTROL_MAGIC {
+                    return Err(format!("非法 SHM 控制帧 magic: 0x{magic:08x}"));
+                }
+                let slot_idx = u32::from_le_bytes(ctrl[4..8].try_into().unwrap());
+                let frame_id = u32::from_le_bytes(ctrl[8..12].try_into().unwrap()) as usize;
+
+                let mut nv12_buf = nv12_free_rx
+                    .recv()
+                    .await
+                    .ok_or_else(|| "FFmpeg NV12 写入通道提前关闭".to_string())?;
+                {
+                    let rgba_slot = shm_ring.slot_slice(slot_idx as usize)?;
+                    if qa_acc.plan().needs_frame(frame_id) {
+                        let tq = Instant::now();
+                        qa_acc.ingest_rgba_frame(frame_id, rgba_slot, capture_grid);
+                        qa_total_ms += tq.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    convert_rgba_to_nv12_bt709(rgba_slot, width, height, &mut nv12_buf)?;
+                }
+                // Release SHM slot immediately so Node Skia workers overlap rendering with FFmpeg write.
+                sock.write_all(&slot_idx.to_le_bytes())
+                    .await
+                    .map_err(|e| format!("发送 SHM 槽位释放 ACK 失败 (frame={frame_id}): {e}"))?;
+                nv12_ready_tx
+                    .send((frame_id, nv12_buf))
+                    .await
+                    .map_err(|_| "FFmpeg NV12 写入队列已关闭".to_string())?;
+            }
+            Ok(())
+        }
+        .await;
+
+        drop(nv12_ready_tx);
+        drop(shm_ring);
+
+        match writer_task.await {
+            Ok(Ok((written, returned_stdin))) => {
+                frames_written = written;
+                drop(returned_stdin);
+                match consume_res {
+                    Ok(()) if frames_written == frames => Ok(()),
+                    Err(e) => Err(e),
+                    Ok(()) => Err(format!("SHM NV12 帧数不完整 ({frames_written}/{frames})")),
+                }
+            }
+            Ok(Err(we)) => Err(we),
+            Err(je) => Err(format!("FFmpeg NV12 写任务异常: {je}")),
+        }
+    } else {
+        let pool_depth: usize = 4;
+        let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(pool_depth);
+        let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<(usize, Vec<u8>)>(pool_depth);
+        for _ in 0..pool_depth {
+            let _ = free_tx.try_send(vec![0u8; frame_bytes]);
+        }
+
+        let reader_task = if let Some(mut sock) = pool_stream {
+            let first_hdr = prefetched_uds_v1_hdr;
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 4];
+                for done in 0..frames {
+                    let Some(mut buf) = free_rx.recv().await else {
+                        break;
+                    };
+                    if done == 0 {
+                        if let Some(pre) = first_hdr {
+                            hdr = pre;
+                        } else if let Err(e) = sock.read_exact(&mut hdr).await {
+                            return Err(format!("读取热池帧头失败 (done={done}/{frames}): {e}"));
+                        }
+                    } else if let Err(e) = sock.read_exact(&mut hdr).await {
+                        return Err(format!("读取热池帧头失败 (done={done}/{frames}): {e}"));
+                    }
+                    let frame_id = u32::from_le_bytes(hdr) as usize;
+                    if let Err(e) = sock.read_exact(&mut buf).await {
+                        return Err(format!("读取热池帧像素失败 (frame={frame_id}): {e}"));
+                    }
+                    if ready_tx.send((frame_id, buf)).await.is_err() {
+                        return Err("帧写管道提前关闭".into());
+                    }
+                }
+                Ok::<usize, String>(frames)
+            })
+        } else if let Some(mut prod_stdout) = oneshot_stdout {
+            let is_clip = clip_mode;
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 4];
+                for done in 0..frames {
+                    let Some(mut buf) = free_rx.recv().await else {
+                        break;
+                    };
+                    let frame_id = if is_clip {
+                        done
+                    } else {
+                        if let Err(e) = prod_stdout.read_exact(&mut hdr).await {
+                            return Err(format!("读取帧头失败 (done={done}/{frames}): {e}"));
+                        }
+                        u32::from_le_bytes(hdr) as usize
+                    };
+                    if let Err(e) = prod_stdout.read_exact(&mut buf).await {
+                        return Err(format!("读取帧像素失败 (frame={frame_id}): {e}"));
+                    }
+                    if ready_tx.send((frame_id, buf)).await.is_err() {
+                        return Err("帧写管道提前关闭".into());
+                    }
+                }
+                Ok::<usize, String>(frames)
+            })
+        } else {
+            return Err("无可用帧流来源".into());
+        };
+
+        let write_res: Result<(), String> = async {
+            while let Some((frame_id, buf)) = ready_rx.recv().await {
+                if qa_acc.plan().needs_frame(frame_id) {
+                    let tq = Instant::now();
+                    qa_acc.ingest_rgba_frame(frame_id, &buf, cfg.qa_grid_out.is_some());
+                    qa_total_ms += tq.elapsed().as_secs_f64() * 1000.0;
+                }
+                ff_stdin
+                    .write_all(&buf)
+                    .await
+                    .map_err(|e| format!("写入 FFmpeg 管道失败 (frame={frame_id}): {e}"))?;
+                frames_written += 1;
+                let _ = free_tx.send(buf).await;
+            }
+            Ok(())
+        }
+        .await;
+        drop(ready_rx);
+        drop(free_tx);
+        drop(ff_stdin);
+
+        let read_res = match reader_task.await {
+            Ok(r) => r,
+            Err(e) => Err(format!("读帧任务异常中止: {e}")),
+        };
+        match (write_res, read_res) {
+            (Ok(()), Ok(_)) if frames_written == frames => Ok(()),
+            (Err(we), _) => Err(we),
+            (_, Err(re)) => Err(re),
+            (Ok(()), Ok(_)) => Err(format!("帧数不完整 ({frames_written}/{frames})")),
+        }
     };
-    let loop_res: Result<(), String> = match (write_res, read_res) {
-        (Ok(()), Ok(_)) if frames_written == frames => Ok(()),
-        (Err(we), _) => Err(we),
-        (_, Err(re)) => Err(re),
-        (Ok(()), Ok(_)) => Err(format!("帧数不完整 ({frames_written}/{frames})")),
-    };
+
     if loop_res.is_err() {
         if let Some(ref lease) = pool_lease {
             lease.mark_tainted();
         }
     }
 
-    drop(ff_stdin);
     let _ = std::fs::remove_file(&cfg_tmp);
     let _ = std::fs::remove_file(&temp_clip);
 
@@ -1264,10 +1927,16 @@ async fn run_render_job_inner(
         return Err(format!("{e} | skia_err={} | ff_err={}", prod_err.trim(), ff_err.trim()));
     }
     if !ff_status.success() {
+        if let Some(ref lease) = pool_lease {
+            lease.mark_tainted();
+        }
         let _ = std::fs::remove_file(&temp_mp4);
         return Err(format!("FFmpeg 异常退出 ({ff_status}): {}", ff_err.trim()));
     }
 
+    if let Some(ref lease) = pool_lease {
+        lease.mark_clean();
+    }
     pg_guard.disarm();
 
     let tq_fin = Instant::now();
@@ -1284,12 +1953,28 @@ async fn run_render_job_inner(
     std::fs::rename(&temp_mp4, &cfg.output).map_err(|e| format!("原子落盘 MP4 失败: {e}"))?;
     let elapsed_sec = t0.elapsed().as_secs_f64();
 
-    let render_engine_label = if warm_pool_used {
+    let render_engine_label = if use_shm_nv12_v2 {
+        "rust-opl-renderd+skia-warm-pool+shm-nv12-v2".to_string()
+    } else if warm_pool_used {
         "rust-opl-renderd+skia-warm-pool".to_string()
     } else if target_engine_id == DEFAULT_ENGINE_ID {
         "rust-opl-renderd+skia".to_string()
     } else {
         format!("rust-opl-renderd+{target_engine_id}")
+    };
+    let transport_protocol = if use_shm_nv12_v2 {
+        "shm_nv12_v2".to_string()
+    } else if warm_pool_used {
+        "uds_rgba_v1".to_string()
+    } else {
+        engine_protocol.clone()
+    };
+    let pixel_format_in = if cfg.alpha {
+        "rgba".to_string()
+    } else if use_shm_nv12_v2 {
+        "nv12".to_string()
+    } else {
+        "rgba".to_string()
     };
 
     Ok(RenderReceipt {
@@ -1298,7 +1983,13 @@ async fn run_render_job_inner(
         engine_id: target_engine_id.to_string(),
         engine_semver,
         engine_protocol,
-        video_encoder: if cfg.alpha { "qtrle".to_string() } else { encoder.name.clone() },
+        transport_protocol,
+        pixel_format_in,
+        video_encoder: if cfg.alpha {
+            "qtrle".to_string()
+        } else {
+            encoder.name.clone()
+        },
         skia_workers_used: workers,
         skia_gpu_used: skia_gpu_eff,
         skia_warm_pool_used: warm_pool_used,
@@ -1322,33 +2013,395 @@ mod tests {
 
     #[test]
     fn core_budget_eliminates_m5_nested_thread_stampede() {
-        // M5 Pro 14-core with 4 jobs -> floor((14 - 2)/4) = 3 workers/job (12 total vs old 32!)
         assert_eq!(compute_workers_per_job(14, 4), 3);
-        // M5 Pro 14-core default max_jobs = 3 -> floor((14 - 2)/3) = 4 workers/job (12 total)
         assert_eq!(default_max_jobs_for_cores(14), 3);
         assert_eq!(compute_workers_per_job(14, 3), 4);
-        // M5 Pro 14-core with 2 jobs -> floor((14 - 2)/2) = 6 workers/job (clamped at 6)
         assert_eq!(compute_workers_per_job(14, 2), 6);
-        // 24-core WS-4090 with 2 jobs -> clamped to max 6
         assert_eq!(compute_workers_per_job(24, 2), 6);
-        // Low-core host never drops below 2
         assert_eq!(compute_workers_per_job(4, 3), 2);
     }
 
     #[tokio::test]
     async fn pool_set_disabled_and_shutdown_cleans_cleanly() {
-        let pool = SkiaPersistentPoolSet::new(
-            std::env::temp_dir(),
-            "node".into(),
-            3,
-            5,
-            false,
-        );
+        let pool = SkiaPersistentPoolSet::new(std::env::temp_dir(), "node".into(), 3, 5, false);
         let st = pool.status().await;
         assert!(!st.enabled);
         assert_eq!(st.processes, 3);
         assert_eq!(st.workers_per_process, 5);
         assert!(pool.acquire_slot("sha").await.is_err());
         pool.shutdown_all().await;
+    }
+
+    #[test]
+    fn rgba_to_nv12_bt709_simd_psnr_and_ssim_parity() {
+        let w = 640u32;
+        let h = 360u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * w as usize + x) * 4;
+                let checker = if ((x / 16) + (y / 16)) % 2 == 0 { 36usize } else { 0usize };
+                rgba[idx] = (((x * 210) / (w as usize)) + checker).min(255) as u8;
+                rgba[idx + 1] = (((y * 210) / (h as usize)) + checker / 2).min(255) as u8;
+                rgba[idx + 2] = ((((x + y) * 160) / ((w + h) as usize)) + 24).min(255) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let mut nv12 = vec![0u8; (w * h * 3 / 2) as usize];
+        convert_rgba_to_nv12_bt709(&rgba, w, h, &mut nv12).unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("opl_nv12_parity_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let rgba_raw = tmp.join("ref.rgba");
+        let nv12_raw = tmp.join("cand.nv12");
+        let ref_nv12 = tmp.join("ref.nv12");
+        std::fs::write(&rgba_raw, &rgba).unwrap();
+        std::fs::write(&nv12_raw, &nv12).unwrap();
+
+        let st1 = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y",
+                "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "640x360", "-r", "24", "-i", rgba_raw.to_str().unwrap(),
+                "-vf", "scale=out_color_matrix=bt709:out_range=tv",
+                "-f", "rawvideo", "-pix_fmt", "nv12",
+                ref_nv12.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st1.success());
+
+        let cmp_out = std::process::Command::new("ffmpeg")
+            .args([
+                "-f", "rawvideo", "-pix_fmt", "nv12", "-s", "640x360", "-r", "24", "-i", nv12_raw.to_str().unwrap(),
+                "-f", "rawvideo", "-pix_fmt", "nv12", "-s", "640x360", "-r", "24", "-i", ref_nv12.to_str().unwrap(),
+                "-lavfi", "[0:v][1:v]psnr;[0:v][1:v]ssim",
+                "-f", "null", "-",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&cmp_out.stderr);
+        let psnr_avg: f64 = stderr
+            .split("average:")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|v| if v == "inf" { Some(99.0) } else { v.parse().ok() })
+            .expect("parse PSNR average");
+        let ssim_all: f64 = stderr
+            .split("All:")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|v| v.parse().ok())
+            .expect("parse SSIM All");
+        assert!(psnr_avg >= 48.0, "expected PSNR >= 48 dB, got {psnr_avg} ({stderr})");
+        assert!(ssim_all >= 0.998, "expected SSIM >= 0.998, got {ssim_all} ({stderr})");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shm_nv12_v2_pool_e2e_downgrade_and_fault_injection_zero_shm_leak() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let real_scripts = manifest_dir.join("../workbench/scripts");
+        let tmp = std::env::temp_dir().join(format!("opl_shm_v2_e2e_{}", uuid::Uuid::new_v4().simple()));
+        let wb_scripts = tmp.join("workbench/scripts");
+        std::fs::create_dir_all(&wb_scripts).unwrap();
+
+        std::fs::copy(
+            real_scripts.join("opl_posix_shm.c"),
+            wb_scripts.join("opl_posix_shm.c"),
+        )
+        .unwrap();
+        std::fs::copy(
+            real_scripts.join("opl_posix_shm_loader.mjs"),
+            wb_scripts.join("opl_posix_shm_loader.mjs"),
+        )
+        .unwrap();
+
+        let mock_pool = r#"
+import fs from "node:fs";
+import net from "node:net";
+import { spawn } from "node:child_process";
+import { ensurePosixShmAddon } from "./opl_posix_shm_loader.mjs";
+
+const args = process.argv.slice(2);
+const sockIdx = args.indexOf("--socket");
+const sockPath = sockIdx >= 0 ? args[sockIdx + 1] : null;
+const MAGIC = 0x32564E53;
+const HS_SLOT = 0xFFFFFFFF;
+
+try {
+  process.stdin.resume();
+  process.stdin.on("end", () => process.exit(0));
+  process.stdin.on("close", () => process.exit(0));
+} catch {}
+
+const bootRes = await ensurePosixShmAddon();
+const addon = bootRes.addon;
+
+const server = net.createServer((sock) => {
+  let hb = Buffer.alloc(0);
+  const onHeader = (chunk) => {
+    hb = Buffer.concat([hb, chunk]);
+    const nl = hb.indexOf(0x0a);
+    if (nl < 0) return;
+    sock.off("data", onHeader);
+    const cfg = JSON.parse(hb.subarray(0, nl).toString("utf8"));
+    const mode = cfg.engine_params?.test_mode || "shm_ok";
+    const width = cfg.width;
+    const height = cfg.height;
+    const frames = cfg.frames;
+    const frameBytes = width * height * 4;
+
+    if (mode === "hang_mid_render") {
+      const sleeper = spawn("/bin/sh", ["-c", "sleep 300"], { stdio: "ignore" });
+      if (cfg.engine_params?.pid_file) {
+        fs.writeFileSync(cfg.engine_params.pid_file, String(sleeper.pid));
+      }
+      if (cfg.shm_protocol === "shm_nv12_v2" && addon && cfg.shm_name) {
+        const h = addon.openShm(cfg.shm_name, frameBytes * (cfg.shm_slots || 8));
+        const hs = Buffer.alloc(16);
+        hs.writeUInt32LE(MAGIC, 0);
+        hs.writeUInt32LE(HS_SLOT, 4);
+        hs.writeUInt32LE(0, 8);
+        hs.writeUInt32LE(1, 12);
+        sock.write(hs);
+        const frameBuf = Buffer.alloc(frameBytes, 120);
+        addon.writeShmSlot(h, 0, frameBuf);
+      }
+      return;
+    }
+
+    if (cfg.shm_protocol === "shm_nv12_v2" && mode === "downgrade") {
+      const hs = Buffer.alloc(16);
+      hs.writeUInt32LE(MAGIC, 0);
+      hs.writeUInt32LE(HS_SLOT, 4);
+      hs.writeUInt32LE(0, 8);
+      hs.writeUInt32LE(0, 12);
+      sock.write(hs);
+      const hdr = Buffer.alloc(4);
+      const buf = Buffer.alloc(frameBytes, 160);
+      for (let f = 0; f < frames; f++) {
+        hdr.writeUInt32LE(f, 0);
+        sock.write(hdr);
+        sock.write(buf);
+      }
+      sock.end();
+      return;
+    }
+
+    if (cfg.shm_protocol === "shm_nv12_v2" && addon && cfg.shm_name) {
+      const slots = cfg.shm_slots || 8;
+      const handle = addon.openShm(cfg.shm_name, frameBytes * slots);
+      const hs = Buffer.alloc(16);
+      hs.writeUInt32LE(MAGIC, 0);
+      hs.writeUInt32LE(HS_SLOT, 4);
+      hs.writeUInt32LE(0, 8);
+      hs.writeUInt32LE(1, 12);
+      sock.write(hs);
+
+      const freeSlots = Array.from({ length: slots }, (_, i) => slots - 1 - i);
+      let nextFrame = 0;
+      let acks = 0;
+      let ackCarry = Buffer.alloc(0);
+
+      const pump = () => {
+        while (nextFrame < frames && freeSlots.length > 0) {
+          const slot = freeSlots.pop();
+          const f = nextFrame++;
+          const pix = Buffer.allocUnsafe(frameBytes);
+          for (let i = 0; i < frameBytes; i += 4) {
+            pix[i] = (f * 15) & 255;
+            pix[i + 1] = 100;
+            pix[i + 2] = 200;
+            pix[i + 3] = 255;
+          }
+          addon.writeShmSlot(handle, slot * frameBytes, pix);
+          const ctrl = Buffer.allocUnsafe(16);
+          ctrl.writeUInt32LE(MAGIC, 0);
+          ctrl.writeUInt32LE(slot, 4);
+          ctrl.writeUInt32LE(f, 8);
+          ctrl.writeUInt32LE(0, 12);
+          sock.write(ctrl);
+        }
+      };
+
+      sock.on("data", (chunk) => {
+        const b = ackCarry.length ? Buffer.concat([ackCarry, chunk]) : chunk;
+        let off = 0;
+        while (off + 4 <= b.length) {
+          const s = b.readUInt32LE(off);
+          off += 4;
+          freeSlots.push(s);
+          acks++;
+        }
+        ackCarry = off < b.length ? Buffer.from(b.subarray(off)) : Buffer.alloc(0);
+        if (acks >= frames) {
+          addon.closeShm(handle);
+          sock.end();
+        } else {
+          pump();
+        }
+      });
+      pump();
+    }
+  };
+  sock.on("data", onHeader);
+});
+
+if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath);
+server.listen(sockPath, () => {
+  process.stdout.write(JSON.stringify({
+    event: "skia_pool_listening",
+    socket: sockPath,
+    shm_nv12_v2: Boolean(addon),
+    warm_workers: 2
+  }) + "\n");
+});
+"#;
+        std::fs::write(wb_scripts.join("skia_persistent_pool.mjs"), mock_pool).unwrap();
+
+        let node_bin = if Path::new("/opt/homebrew/bin/node").is_file() {
+            "/opt/homebrew/bin/node".to_string()
+        } else {
+            "node".to_string()
+        };
+        let audio = tmp.join("sil.wav");
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+                "-t", "1.0", audio.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::write(
+            tmp.join("score.json"),
+            serde_json::json!({
+                "duration": 1.0,
+                "shots": [{ "id": "s1", "start": 0.0, "end": 1.0 }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let pool = SkiaPersistentPoolSet::new(tmp.join("workbench"), node_bin.clone(), 1, 2, true);
+        pool.warm_all("sha_v090").await;
+        let health = pool.status().await;
+        assert!(health.warm);
+        assert!(health.shm_nv12_v2);
+        assert_eq!(health.transport, "shm_nv12_v2");
+
+        let enc = EncoderInfo {
+            name: "libx264".into(),
+            args: vec!["-c:v".into(), "libx264".into(), "-pix_fmt".into(), "yuv420p".into()],
+        };
+
+        // 1) Happy path: 24 frames > 8 slots exercises full ring wrap-around + 4B ACK recycling + in-place QA50 + SIMD NV12!
+        let out_shm = tmp.join("out_shm.mp4");
+        let cfg_shm = RenderConfig {
+            project_root: tmp.clone(),
+            audio: audio.clone(),
+            output: out_shm.clone(),
+            fps: 24,
+            width: 320,
+            height: 180,
+            clean: true,
+            skia_workers: Some(2),
+            skia_gpu: false,
+            qa_grid_out: None,
+            qa_report_out: None,
+            film_bundle: None,
+            codec: None,
+            simulate_hang_ms: None,
+            required_sub_engines: None,
+            isolated_subprocess: false,
+            engine_id: None,
+            engine_params: Some(serde_json::json!({ "test_mode": "shm_ok" })),
+            qa_profile: None,
+            theme_tokens: None,
+            alpha: false,
+            time_offset_sec: None,
+        };
+        let r1 = run_render_job_with_watchdog(
+            &tmp.join("workbench"),
+            &node_bin,
+            &enc,
+            &cfg_shm,
+            2,
+            Some(&pool),
+            "sha_v090",
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.transport_protocol, "shm_nv12_v2");
+        assert_eq!(r1.pixel_format_in, "nv12");
+        assert_eq!(r1.frames, 24);
+        assert_eq!(r1.qa_inline.sampled_shots, 1);
+        assert!(out_shm.is_file());
+
+        // 2) Graceful downgrade path: Node sends flags=0 -> seamlessly falls back to uds_rgba_v1 + rgba!
+        let out_dg = tmp.join("out_dg.mp4");
+        let mut cfg_dg = cfg_shm.clone();
+        cfg_dg.output = out_dg.clone();
+        cfg_dg.engine_params = Some(serde_json::json!({ "test_mode": "downgrade" }));
+        let r2 = run_render_job_with_watchdog(
+            &tmp.join("workbench"),
+            &node_bin,
+            &enc,
+            &cfg_dg,
+            2,
+            Some(&pool),
+            "sha_v090",
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.transport_protocol, "uds_rgba_v1");
+        assert_eq!(r2.pixel_format_in, "rgba");
+        assert_eq!(r2.frames, 24);
+        assert!(out_dg.is_file());
+
+        // 3) Fault-injection path: mid-render hang with active SHM + grandchild `sleep 300` -> timeout reaps PGID & unlinks SHM!
+        let grandchild_pid_file = tmp.join("grandchild.pid");
+        let mut cfg_hang = cfg_shm.clone();
+        cfg_hang.output = tmp.join("out_hang.mp4");
+        cfg_hang.engine_params = Some(serde_json::json!({
+            "test_mode": "hang_mid_render",
+            "pid_file": grandchild_pid_file,
+        }));
+        let hang_res = run_render_job_with_watchdog(
+            &tmp.join("workbench"),
+            &node_bin,
+            &enc,
+            &cfg_hang,
+            2,
+            Some(&pool),
+            "sha_v090",
+            Duration::from_millis(400),
+        )
+        .await;
+        assert!(hang_res.is_err());
+        assert!(hang_res.unwrap_err().starts_with("render_job_timeout:"));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        if grandchild_pid_file.is_file() {
+            if let Ok(gpid) = std::fs::read_to_string(&grandchild_pid_file).unwrap().trim().parse::<i32>() {
+                let alive = unsafe { libc::kill(gpid, 0) == 0 };
+                assert!(!alive, "orphan grandchild PID {gpid} must be reaped after timeout!");
+            }
+        }
+        if Path::new("/dev/shm").is_dir() {
+            let prefix = format!("opl_r_{:x}_", std::process::id());
+            let leaked: Vec<_> = std::fs::read_dir("/dev/shm")
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .collect();
+            assert!(leaked.is_empty(), "leaked /dev/shm entries: {leaked:?}");
+        }
+
+        pool.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

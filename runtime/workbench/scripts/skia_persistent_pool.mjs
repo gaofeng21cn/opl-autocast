@@ -1,13 +1,13 @@
-// Persistent Node Skia Worker Pool daemon for Rust `opl-renderd` (v0.5.0).
+// Persistent Node Skia Worker Pool daemon for Rust `opl-renderd` (v0.9.0).
 // Pre-warms `totalWorkers` `node:worker_threads` (`skia-canvas` + system FontMgr + pre-decoded raster LRU)
 // once at daemon boot, eliminating per-episode Node + Skia native addon cold-start (`0ms` cold-start).
 //
-// Performance & reliability upgrades (v0.5.0):
-// 1. Multi-process isolation ready: supports `--workers <N> --socket <unix_path> --parent-pid <pid>`
-//    so `opl-renderd` runs one small isolated pool process per concurrent render slot, eliminating
-//    macOS CoreText/Skia process-wide lock contention and single-event-loop head-of-line blocking.
-// 2. SharedArrayBuffer frame ring: eliminates per-frame 3.7 MB ArrayBuffer allocations & GC pressure.
-// 3. Corked writev framing (`[u32le frameIndex][RGBA bytes]`) over Unix Domain Socket (with TCP fallback).
+// v0.9.0 Zero-Copy POSIX SHM (`shm_nv12_v2`) + seamless `uds_rgba_v1` fallback:
+// 1. Workers write rendered RGBA pixels directly into Rust-owned 8-slot POSIX SHM ring via `opl_posix_shm`.
+// 2. Unix Domain Socket transmits ONLY 16B fixed control frames (`[u32le magic][u32le slot_idx][u32le frame_idx][u32le flags]`)
+//    and receives 4B slot-release ACKs (`[u32le slot_idx]`), eliminating 3.68 MB/frame UDS copies.
+// 3. Automatically downgrades to `uds_rgba_v1` (`[u32le frameIndex][RGBA bytes]`) when `OPL_RENDER_DISABLE_SHM_NV12=1`,
+//    `alpha === true`, TCP transport, or if the N-API POSIX SHM bridge is unavailable.
 // 4. Zero orphan leak guarantee: calls `process.stdin.resume()`, exits immediately on stdin EOF/close,
 //    AND runs an unref'd 2s parent-PID / `ppid === 1` watchdog that unlinks the socket before exit.
 import fs from 'node:fs';
@@ -16,9 +16,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import { ensurePosixShmAddon } from './opl_posix_shm_loader.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const workerPath = path.join(scriptDir, 'skia_frame_worker.mjs');
+
+const SHM_CONTROL_MAGIC = 0x32564E53; // "SNV2"
+const SHM_HANDSHAKE_SLOT = 0xFFFFFFFF;
+const SHM_FLAG_HANDSHAKE_OK = 1;
+const SHM_FLAG_HANDSHAKE_DOWNGRADE = 0;
+
+let posixShmAddon = null;
+let posixShmAddonPath = null;
 
 function parseCliArgs(argv) {
   let workers = null;
@@ -67,7 +76,6 @@ function gracefulExit(code = 0) {
   process.exit(code);
 }
 
-// Keep stdin flowing so EOF reliably fires when parent (`opl-renderd`) dies or closes its pipe handle.
 try {
   process.stdin.resume();
   process.stdin.on('end', () => gracefulExit(0));
@@ -75,7 +83,6 @@ try {
   process.stdin.on('error', () => gracefulExit(0));
 } catch {}
 
-// Secondary orphan safeguard: detect reparenting (`ppid === 1`) or dead explicit parent PID.
 if (watchedParentPid) {
   const wd = setInterval(() => {
     try {
@@ -106,7 +113,9 @@ class WarmWorkerSlot {
   }
 
   async init() {
-    this.worker = new Worker(workerPath, { workerData: { poolMode: true } });
+    this.worker = new Worker(workerPath, {
+      workerData: { poolMode: true, shmAddonPath: posixShmAddonPath },
+    });
     await new Promise((resolve, reject) => {
       const onMsg = (msg) => {
         if (msg.type === 'pool_worker_warm') {
@@ -133,7 +142,6 @@ class WarmWorkerSlot {
       this.currentHandler = null;
       if (h) h({ type: 'fatal', message: `pool worker#${this.id} exited(${code})` });
       if (!exiting) {
-        // Self-heal dead worker slot asynchronously
         this.init().catch((e) => console.error(`[skia-pool] respawn worker#${this.id} failed:`, e));
       }
     });
@@ -142,13 +150,12 @@ class WarmWorkerSlot {
 
 const pool = [];
 const waitQueue = [];
-const shmRingCache = new Map(); // `${frameBytes}:${slotCount}` -> { sab, frameBytes, slotCount }
+const shmRingCache = new Map();
 
 function getOrAllocShmRing(frameBytes, slotCount) {
   const key = `${frameBytes}:${slotCount}`;
   let entry = shmRingCache.get(key);
   if (!entry) {
-    // Keep ring cache bounded to prevent runaway memory across mixed resolutions.
     if (shmRingCache.size >= 3) {
       const oldest = shmRingCache.keys().next().value;
       shmRingCache.delete(oldest);
@@ -208,22 +215,46 @@ async function handleJobSocket(sock, cfg) {
   const wantWorkers = Math.max(1, Math.min(frames, Math.min(totalWorkers, Number(cfg.skia_workers || totalWorkers))));
   const jobId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
+  const clientWantsShmV2 = cfg.shm_protocol === 'shm_nv12_v2'
+    && typeof cfg.shm_name === 'string'
+    && cfg.shm_name.startsWith('/');
+  const shmSlotsReq = Math.max(2, Math.min(32, Number(cfg.shm_slots || 8)));
+
   const leased = await acquireWorkers(wantWorkers);
   const wCount = leased.length;
   const frameBytes = width * height * 4;
-  // Enable SharedArrayBuffer ring when only 1 concurrent job runs inside this isolated pool process
-  // (the default in v0.5.0 multi-process pool mode); safely fallback to transferable buffers if shared.
-  const canUseShm = typeof SharedArrayBuffer !== 'undefined' && leased.length === pool.length;
-  const slotCount = Math.max(wCount * 3, 12);
-  const shmEntry = canUseShm ? getOrAllocShmRing(frameBytes, slotCount) : null;
-  const freeSlots = shmEntry ? Array.from({ length: slotCount }, (_, i) => i) : [];
+
+  let posixShmHandle = 0;
+  if (
+    clientWantsShmV2
+    && posixShmAddon
+    && process.env.OPL_RENDER_DISABLE_SHM_NV12 !== '1'
+    && !cfg.alpha
+  ) {
+    try {
+      posixShmHandle = posixShmAddon.openShm(cfg.shm_name, frameBytes * shmSlotsReq);
+    } catch (err) {
+      console.warn('[skia-pool] openShm failed, downgrading to uds_rgba_v1:', err?.message || String(err));
+      posixShmHandle = 0;
+    }
+  }
+  const usePosixShmV2 = posixShmHandle > 0;
+
+  const canUseSab = !usePosixShmV2 && typeof SharedArrayBuffer !== 'undefined' && leased.length === pool.length;
+  const sabSlotCount = Math.max(wCount * 3, 12);
+  const shmEntry = canUseSab ? getOrAllocShmRing(frameBytes, sabSlotCount) : null;
+  const activeSlotCount = usePosixShmV2 ? shmSlotsReq : (shmEntry ? sabSlotCount : 0);
+  const freeSlots = activeSlotCount > 0
+    ? Array.from({ length: activeSlotCount }, (_, i) => activeSlotCount - 1 - i)
+    : [];
   const shmView = shmEntry ? new Uint8Array(shmEntry.sab) : null;
 
-  const maxBuffered = shmEntry ? slotCount : Math.max(wCount * 2, 12);
+  const maxBuffered = usePosixShmV2 ? shmSlotsReq : (shmEntry ? sabSlotCount : Math.max(wCount * 2, 12));
   const workerBusy = new Array(wCount).fill(false);
-  const buffered = new Map(); // frame -> { kind: 'slot', slotIdx } | { kind: 'buf', data: Uint8Array }
+  const buffered = new Map();
   let nextToDispatch = 0;
   let nextToWrite = 0;
+  let acksReceived = 0;
   let writing = false;
   let aborted = false;
 
@@ -241,27 +272,54 @@ async function handleJobSocket(sock, cfg) {
   }
 
   sock.on('error', (err) => {
-    if (nextToWrite >= frames) {
+    if (usePosixShmV2 ? (nextToWrite >= frames && acksReceived >= frames) : (nextToWrite >= frames)) {
       finishResolve();
     } else {
       failJob(err);
     }
   });
   sock.on('close', () => {
-    if (nextToWrite >= frames) {
+    if (usePosixShmV2 ? (nextToWrite >= frames && acksReceived >= frames) : (nextToWrite >= frames)) {
       finishResolve();
     } else if (!aborted) {
       failJob(new Error('client_socket_closed_early'));
     }
   });
 
+  let ackCarry = Buffer.alloc(0);
+  const onAckData = (chunk) => {
+    if (aborted || !usePosixShmV2) return;
+    const buf = ackCarry.length > 0 ? Buffer.concat([ackCarry, chunk]) : chunk;
+    let off = 0;
+    while (off + 4 <= buf.length) {
+      const releasedSlot = buf.readUInt32LE(off);
+      off += 4;
+      if (releasedSlot < shmSlotsReq) {
+        freeSlots.push(releasedSlot);
+      }
+      acksReceived += 1;
+    }
+    ackCarry = off < buf.length ? Buffer.from(buf.subarray(off)) : Buffer.alloc(0);
+    if (!aborted && nextToWrite >= frames && acksReceived >= frames) {
+      try { sock.end(); } catch {}
+      finishResolve();
+    } else {
+      dispatch();
+    }
+  };
+  if (usePosixShmV2) {
+    sock.on('data', onAckData);
+  }
+
   function dispatch() {
     if (aborted) return;
     for (let i = 0; i < wCount; i++) {
       if (workerBusy[i] || nextToDispatch >= frames) continue;
-      if (buffered.size >= maxBuffered || nextToDispatch - nextToWrite >= maxBuffered * 2) break;
+      if (!usePosixShmV2 && (buffered.size >= maxBuffered || nextToDispatch - nextToWrite >= maxBuffered * 2)) {
+        break;
+      }
       let slotIdx = -1;
-      if (shmEntry) {
+      if (usePosixShmV2 || shmEntry) {
         if (freeSlots.length === 0) break;
         slotIdx = freeSlots.pop();
       }
@@ -284,34 +342,58 @@ async function handleJobSocket(sock, cfg) {
     if (writing || aborted) return;
     writing = true;
     try {
-      const hdr = Buffer.allocUnsafe(4);
-      while (!aborted && buffered.has(nextToWrite)) {
-        const f = nextToWrite;
-        const item = buffered.get(f);
-        buffered.delete(f);
-        nextToWrite += 1;
-        hdr.writeUInt32LE(f, 0);
-        const payload = item.kind === 'slot'
-          ? shmView.subarray(item.slotIdx * frameBytes, (item.slotIdx + 1) * frameBytes)
-          : item.data;
-
-        sock.cork();
-        const ok1 = sock.write(hdr);
-        const ok2 = sock.write(payload);
-        sock.uncork();
-        if (!ok1 || !ok2) {
-          await waitDrain();
+      if (usePosixShmV2) {
+        const ctrl = Buffer.allocUnsafe(16);
+        ctrl.writeUInt32LE(SHM_CONTROL_MAGIC, 0);
+        ctrl.writeUInt32LE(0, 12);
+        while (!aborted && buffered.has(nextToWrite)) {
+          const f = nextToWrite;
+          const item = buffered.get(f);
+          buffered.delete(f);
+          nextToWrite += 1;
+          ctrl.writeUInt32LE(item.slotIdx >>> 0, 4);
+          ctrl.writeUInt32LE(f >>> 0, 8);
+          const ok = sock.write(ctrl);
+          if (!ok) {
+            await waitDrain();
+          }
         }
-        if (item.kind === 'slot') {
-          freeSlots.push(item.slotIdx);
+        if (!aborted && nextToWrite >= frames && acksReceived >= frames) {
+          try { sock.end(); } catch {}
+          finishResolve();
+        } else {
+          dispatch();
         }
-        dispatch();
-      }
-      if (!aborted && nextToWrite >= frames) {
-        try { sock.end(); } catch {}
-        finishResolve();
       } else {
-        dispatch();
+        const hdr = Buffer.allocUnsafe(4);
+        while (!aborted && buffered.has(nextToWrite)) {
+          const f = nextToWrite;
+          const item = buffered.get(f);
+          buffered.delete(f);
+          nextToWrite += 1;
+          hdr.writeUInt32LE(f, 0);
+          const payload = item.kind === 'slot'
+            ? shmView.subarray(item.slotIdx * frameBytes, (item.slotIdx + 1) * frameBytes)
+            : item.data;
+
+          sock.cork();
+          const ok1 = sock.write(hdr);
+          const ok2 = sock.write(payload);
+          sock.uncork();
+          if (!ok1 || !ok2) {
+            await waitDrain();
+          }
+          if (item.kind === 'slot') {
+            freeSlots.push(item.slotIdx);
+          }
+          dispatch();
+        }
+        if (!aborted && nextToWrite >= frames) {
+          try { sock.end(); } catch {}
+          finishResolve();
+        } else {
+          dispatch();
+        }
       }
     } catch (e) {
       failJob(e);
@@ -340,7 +422,12 @@ async function handleJobSocket(sock, cfg) {
                 failJob(e);
                 return;
               }
-              if (msg.type === 'frame_slot') {
+              if (msg.type === 'frame_shm') {
+                workerBusy[idx] = false;
+                buffered.set(msg.frame, { kind: 'shm', slotIdx: msg.slotIdx });
+                void drainFrames();
+                dispatch();
+              } else if (msg.type === 'frame_slot') {
                 workerBusy[idx] = false;
                 buffered.set(msg.frame, { kind: 'slot', slotIdx: msg.slotIdx });
                 void drainFrames();
@@ -364,20 +451,39 @@ async function handleJobSocket(sock, cfg) {
               useGpu,
               clean,
               timeOffsetSec,
-              shmBuffer: shmEntry ? shmEntry.sab : null,
+              posixShmHandle: usePosixShmV2 ? posixShmHandle : 0,
+              shmBuffer: (!usePosixShmV2 && shmEntry) ? shmEntry.sab : null,
               frameBytes,
             });
           }),
       ),
     );
+    if (clientWantsShmV2) {
+      const hs = Buffer.allocUnsafe(16);
+      hs.writeUInt32LE(SHM_CONTROL_MAGIC, 0);
+      hs.writeUInt32LE(SHM_HANDSHAKE_SLOT, 4);
+      hs.writeUInt32LE(0, 8);
+      hs.writeUInt32LE(usePosixShmV2 ? SHM_FLAG_HANDSHAKE_OK : SHM_FLAG_HANDSHAKE_DOWNGRADE, 12);
+      sock.write(hs);
+    }
     dispatch();
     await donePromise;
   } finally {
+    if (usePosixShmV2) {
+      sock.off('data', onAckData);
+    }
     releaseWorkers(leased);
+    if (posixShmHandle > 0 && posixShmAddon) {
+      try { posixShmAddon.closeShm(posixShmHandle); } catch {}
+    }
   }
 }
 
 async function boot() {
+  const shmBoot = await ensurePosixShmAddon();
+  posixShmAddon = shmBoot.addon;
+  posixShmAddonPath = shmBoot.addonPath;
+
   for (let i = 0; i < totalWorkers; i++) {
     const slot = new WarmWorkerSlot(i);
     await slot.init();
@@ -388,18 +494,19 @@ async function boot() {
     if (!listenSocketPath) {
       sock.setNoDelay(true);
     }
-    let headerBuf = '';
+    let headerBytes = Buffer.alloc(0);
     const onData = (chunk) => {
-      headerBuf += chunk.toString('utf8');
-      const nl = headerBuf.indexOf('\n');
+      headerBytes = headerBytes.length > 0 ? Buffer.concat([headerBytes, chunk]) : chunk;
+      const nl = headerBytes.indexOf(0x0a);
       if (nl < 0) {
-        if (headerBuf.length > 65536) {
+        if (headerBytes.length > 65536) {
           sock.destroy();
         }
         return;
       }
       sock.off('data', onData);
-      const line = headerBuf.slice(0, nl).trim();
+      const line = headerBytes.subarray(0, nl).toString('utf8').trim();
+      headerBytes = Buffer.alloc(0);
       let cfg;
       try {
         cfg = JSON.parse(line);
@@ -408,7 +515,14 @@ async function boot() {
         return;
       }
       if (cfg && cfg.ping) {
-        sock.end(JSON.stringify({ ok: true, warm_workers: pool.length, busy_workers: pool.filter((s) => s.busy).length }) + '\n');
+        sock.end(
+          JSON.stringify({
+            ok: true,
+            warm_workers: pool.length,
+            busy_workers: pool.filter((s) => s.busy).length,
+            shm_nv12_v2: Boolean(posixShmAddon),
+          }) + '\n',
+        );
         return;
       }
       handleJobSocket(sock, cfg).catch((err) => {
@@ -426,7 +540,8 @@ async function boot() {
         JSON.stringify({
           event: 'skia_pool_listening',
           socket: listenSocketPath,
-          transport: 'unix_socket_shm',
+          transport: posixShmAddon ? 'shm_nv12_v2' : 'uds_rgba_v1',
+          shm_nv12_v2: Boolean(posixShmAddon),
           warm_workers: pool.length,
         }) + '\n',
       );
@@ -439,6 +554,7 @@ async function boot() {
           event: 'skia_pool_listening',
           port: addr.port,
           transport: 'tcp_shm',
+          shm_nv12_v2: false,
           warm_workers: pool.length,
         }) + '\n',
       );

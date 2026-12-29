@@ -14,6 +14,11 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { parentPort, workerData } from 'node:worker_threads';
 import { Canvas, loadImage } from 'skia-canvas';
+import { loadCompiledPosixShmAddon } from './opl_posix_shm_loader.mjs';
+
+const posixShmAddon = workerData?.shmAddonPath
+  ? loadCompiledPosixShmAddon(workerData.shmAddonPath)
+  : null;
 
 const IMAGE_CACHE_MAX_ENTRIES = 128;
 const IMAGE_CACHE_MAX_BYTES = 256 * 1024 * 1024;
@@ -121,27 +126,36 @@ function createCanvasWrapper(w, h, useGpu, isMain = false) {
   native.gpu = Boolean(useGpu);
   let cachedCtx = null;
   let dirty = true;
+  let cleanDraws = 0;
   let flat = null;
   return {
     __skiaNative: native,
     get width() { return native.width; },
-    set width(v) { native.width = Math.max(1, Number(v) || 1); dirty = true; flat = null; },
+    set width(v) { native.width = Math.max(1, Number(v) || 1); dirty = true; cleanDraws = 0; flat = null; },
     get height() { return native.height; },
-    set height(v) { native.height = Math.max(1, Number(v) || 1); dirty = true; flat = null; },
+    set height(v) { native.height = Math.max(1, Number(v) || 1); dirty = true; cleanDraws = 0; flat = null; },
     get gpu() { return native.gpu; },
     set gpu(v) { native.gpu = Boolean(v); },
     _getDrawable() {
       if (isMain) return native;
-      if (dirty || !flat) {
-        const f = new Canvas(native.width, native.height);
-        f.gpu = false;
-        f.getContext('2d').putImageData(
+      // Animated offscreen canvases mutated per frame draw directly from `native` (zero getImageData/putImageData thrash);
+      // static offscreen canvases reused across 2+ consecutive frames without mutation flatten once into reusable `flat`.
+      if (dirty) {
+        dirty = false;
+        cleanDraws = 1;
+        return native;
+      }
+      cleanDraws += 1;
+      if (cleanDraws === 2 || !flat) {
+        if (!flat || flat.width !== native.width || flat.height !== native.height) {
+          flat = new Canvas(native.width, native.height);
+          flat.gpu = false;
+        }
+        flat.getContext('2d').putImageData(
           native.getContext('2d').getImageData(0, 0, native.width, native.height),
           0,
           0,
         );
-        flat = f;
-        dirty = false;
       }
       return flat;
     },
@@ -153,12 +167,13 @@ function createCanvasWrapper(w, h, useGpu, isMain = false) {
           const origDI = ctx.drawImage.bind(ctx);
           ctx.drawImage = (src, ...args) => {
             dirty = true;
+            cleanDraws = 0;
             return origDI(src && src._getDrawable ? src._getDrawable() : src, ...args);
           };
           for (const fn of ['fillRect', 'strokeRect', 'clearRect', 'fill', 'stroke', 'fillText', 'strokeText', 'putImageData']) {
             if (typeof ctx[fn] === 'function') {
               const orig = ctx[fn].bind(ctx);
-              ctx[fn] = (...args) => { dirty = true; return orig(...args); };
+              ctx[fn] = (...args) => { dirty = true; cleanDraws = 0; return orig(...args); };
             }
           }
           Object.defineProperty(ctx, '__oplDirtyTracked', { value: true, enumerable: false });
@@ -314,6 +329,7 @@ async function loadProjectSession(spec) {
       this._inner = createCanvasWrapper(w, h, useGpu, false);
       this.__skiaNative = this._inner.__skiaNative;
     }
+    _getDrawable() { return this._inner._getDrawable(); }
     get width() { return this._inner.width; }
     set width(v) { this._inner.width = v; }
     get height() { return this._inner.height; }
@@ -412,8 +428,11 @@ async function loadProjectSession(spec) {
     throw new Error('dist/film.js 未导出 window.__seek(t)');
   }
   const shmBuffer = spec.shmBuffer instanceof SharedArrayBuffer ? spec.shmBuffer : null;
+  const posixShmHandle = (posixShmAddon && Number.isInteger(spec.posixShmHandle) && spec.posixShmHandle > 0)
+    ? spec.posixShmHandle
+    : 0;
   const frameBytes = Number(spec.frameBytes || (width * height * 4));
-  return { win, mainCanvas, width, height, fps, timeOffsetSec, shmBuffer, frameBytes };
+  return { win, mainCanvas, width, height, fps, timeOffsetSec, shmBuffer, posixShmHandle, frameBytes };
 }
 
 let shuttingDown = false;
@@ -452,13 +471,25 @@ parentPort.on('message', async (msg) => {
     if (shuttingDown || !activeSession) return;
     const { frame, jobId, slotIdx } = msg;
     try {
-      const { win, mainCanvas, width, height, fps, timeOffsetSec, shmBuffer, frameBytes } = activeSession;
+      const { win, mainCanvas, width, height, fps, timeOffsetSec, shmBuffer, posixShmHandle, frameBytes } = activeSession;
       const t = timeOffsetSec === 0 ? (frame / fps) : (timeOffsetSec + frame / fps);
       const mctx = mainCanvas.getContext('2d');
       mctx.setTransform(1, 0, 0, 1, 0, 0);
       mctx.clearRect(0, 0, width, height);
       win.__seek(t);
       const rawBuf = mainCanvas.toBufferSync('raw');
+      if (posixShmHandle > 0 && posixShmAddon && Number.isInteger(slotIdx) && slotIdx >= 0 && rawBuf.byteLength === frameBytes) {
+        posixShmAddon.writeShmSlot(posixShmHandle, slotIdx * frameBytes, rawBuf);
+        parentPort.postMessage({
+          type: 'frame_shm',
+          jobId: jobId || null,
+          frame,
+          slotIdx,
+          shot: win.__state?.shot || null,
+          time: t,
+        });
+        return;
+      }
       if (shmBuffer && Number.isInteger(slotIdx) && slotIdx >= 0 && rawBuf.byteLength === frameBytes) {
         const target = new Uint8Array(shmBuffer, slotIdx * frameBytes, frameBytes);
         target.set(rawBuf);
