@@ -639,6 +639,110 @@ class FleetCudaPoolTests(unittest.TestCase):
         finally:
             fcp._PREV_SIGTERM_HANDLER = old_prev
 
+    def test_release_all_nodes_keeps_pool_open_and_releases_leases_and_locks(self) -> None:
+        calls: list[list[str]] = []
+
+        def _fake_fleet(args: list[str], timeout: int = 35):
+            calls.append(list(args))
+            return (0, {"ok": True}, "")
+
+        class _DummyLock:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        lock1 = _DummyLock()
+        lock2 = _DummyLock()
+        n1 = fcp.LeasedCudaNode(
+            node_id="ws-4090",
+            ssh_alias="ws-4090-lan",
+            gpu_name="NVIDIA GeForce RTX 4090",
+            score=850,
+            lease_id="fl-rel-1",
+            generation=3,
+            nonce="n-3",
+            owner_task="rel-test-1",
+            ttl_seconds=240,
+            local_coexec_only=False,
+            local_lock_fh=lock1,
+        )
+        n2 = fcp.LeasedCudaNode(
+            node_id="ws-3090",
+            ssh_alias="ws-3090-lan",
+            gpu_name="NVIDIA GeForce RTX 3090",
+            score=550,
+            lease_id="fl-rel-2",
+            generation=4,
+            nonce="n-4",
+            owner_task="rel-test-2",
+            ttl_seconds=240,
+            local_coexec_only=True,
+            local_lock_fh=lock2,
+        )
+        with (
+            mock.patch.object(fcp, "_run_fleet_json", side_effect=_fake_fleet),
+            mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+            mock.patch.object(fcp, "_stop_lease_keepawake"),
+        ):
+            pool = fcp.FleetCudaLeasePool([n1, n2])
+            try:
+                released_cnt = pool.release_all_nodes()
+                self.assertEqual(released_cnt, 2)
+                self.assertEqual(pool.nodes, [])
+                self.assertFalse(pool._closed)
+                self.assertTrue(lock1.closed)
+                self.assertTrue(lock2.closed)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][:3], ["lease", "release", "ws-4090"])
+            finally:
+                pool.close()
+                self.assertTrue(pool._closed)
+                self.assertEqual(pool.release_all_nodes(), 0)
+
+    def test_empty_pool_attach_node_starts_renew_and_releases_on_close(self) -> None:
+        import time as _time
+
+        calls: list[list[str]] = []
+
+        def _fake_fleet(args: list[str], timeout: int = 35):
+            calls.append(list(args))
+            if args[:2] == ["lease", "renew"]:
+                return (0, {"lease": {"lease_id": "fl-att-1", "generation": 12, "nonce": "n-12"}}, "")
+            return (0, {"ok": True}, "")
+
+        node = fcp.LeasedCudaNode(
+            node_id="ws-4090",
+            ssh_alias="ws-4090-lan",
+            gpu_name="NVIDIA GeForce RTX 4090",
+            score=850,
+            lease_id="fl-att-1",
+            generation=11,
+            nonce="n-11",
+            owner_task="attach-test",
+            ttl_seconds=240,
+            local_coexec_only=False,
+        )
+        with (
+            mock.patch.object(fcp, "_run_fleet_json", side_effect=_fake_fleet),
+            mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+            mock.patch.object(fcp, "_stop_lease_keepawake"),
+        ):
+            with fcp.FleetCudaLeasePool([], renew_interval_sec=0.05) as pool:
+                self.assertEqual(pool.nodes, [])
+                self.assertTrue(pool.attach_node(node))
+                # Duplicate node_id must be rejected cleanly
+                self.assertFalse(pool.attach_node(node))
+                deadline = _time.monotonic() + 1.5
+                while _time.monotonic() < deadline and not any(c[:2] == ["lease", "renew"] for c in calls):
+                    _time.sleep(0.02)
+                self.assertTrue(any(c[:2] == ["lease", "renew"] for c in calls))
+            rel_cmd = next(c for c in calls if c[:2] == ["lease", "release"])
+            self.assertEqual(rel_cmd[rel_cmd.index("--generation") + 1], "12")
+            self.assertEqual(rel_cmd[rel_cmd.index("--nonce") + 1], "n-12")
+            self.assertFalse(pool.attach_node(node))
+
 
 if __name__ == "__main__":
     unittest.main()
