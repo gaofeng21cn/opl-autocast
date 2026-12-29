@@ -44,6 +44,16 @@ import polyglot_seedvc as _polyglot_seedvc  # noqa: E402
 import tts_backends as _tts_backends  # noqa: E402
 import tts_engine_plugins as _plugins  # noqa: E402
 
+def _resolve_audio_dsp_kernel_tag() -> str:
+    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() in ("1", "true", "yes", "on"):
+        return "python_fallback"
+    try:
+        import opl_audio_dsp_rs as _dsp  # type: ignore[import-not-found]
+        return f"opl_audio_dsp_rs/{_dsp.kernel_version()}"
+    except Exception:
+        return "python_fallback"
+
+
 APP = FastAPI(title="OPL Unified Multi-Plugin TTS Daemon", version="3.0.0")
 _MANIFEST_CACHE: dict[str, Any] = {"sig": None, "files": {}, "anchors": {}, "digest": ""}
 _SYNC_FILES = (
@@ -663,6 +673,7 @@ class BreezeWorkerPool:
             "tts_backend": self._active_backend,
             "active_backend": self._active_backend,
             "voice_engine": "3.0.0",
+            "audio_dsp_kernel": (_resolve_audio_dsp_kernel_tag()),
             "device": self.device,
             "runtime_root": str(self.runtime_root),
             "plugins": plug_map,

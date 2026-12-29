@@ -8,3 +8,8 @@ node_modules/
 dist/
 .DS_Store
 runtime/opl-renderd/target/
+
+# Rust build artifacts
+target/
+crates/*/target/
+*.whl

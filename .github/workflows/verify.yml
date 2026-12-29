@@ -15,10 +15,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install System Audio Libs & Python Dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libsndfile1 ffmpeg
-          python3 -m pip install PyYAML numpy scipy soundfile pyloudnorm pedalboard pysubs2 jieba pypinyin pyahocorasick tinytag nvidia-ml-py Pillow httpx tenacity jsonschema packaging fastapi uvicorn
+          python3 -m pip install maturin PyYAML numpy scipy soundfile pyloudnorm pedalboard pysubs2 jieba pypinyin pyahocorasick tinytag nvidia-ml-py Pillow httpx tenacity jsonschema packaging fastapi uvicorn
       - name: Install and verify media-review MCP App
         run: |
           npm --prefix media-review ci --ignore-scripts --no-audit --no-fund
@@ -27,5 +28,10 @@ jobs:
         run: |
           npm --prefix runtime/workbench/templates/animation/paper_theatre ci --ignore-scripts --no-audit --no-fund
           npm --prefix runtime/workbench/templates/animation/paper_theatre test
+      - name: Build and unit-test Rust PyO3 Audio DSP kernel (opl_audio_dsp_rs)
+        run: |
+          cargo test --release --manifest-path crates/opl-audio-dsp/Cargo.toml
+          maturin build --release --manifest-path crates/opl-audio-dsp/Cargo.toml --out /tmp/opl-audio-dsp-wheels
+          python3 -m pip install --force-reinstall /tmp/opl-audio-dsp-wheels/opl_audio_dsp_rs-*.whl
       - name: Verify OPL v2 contracts and all unit tests (top-level + workbench)
         run: bash scripts/verify.sh fast
