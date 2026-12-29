@@ -188,6 +188,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       tini \
       libgomp1 \
+      gcc \
+      libc6-dev \
   && rm -rf /var/lib/apt/lists/*
 
 # Single `COPY` preserves hardlinks across `/opt/venvs/*` inside the OCI layer!
