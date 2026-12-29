@@ -475,7 +475,7 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
 
             def _fake_fleet(args, timeout=35):
                 fleet_calls.append(list(args))
-                if args[:2] == ["lease", "acquire"]:
+                if args[:3] == ["cap", "acquire", "tts.zh"]:
                     return (
                         0,
                         {"lease": {"lease_id": "fl-123", "generation": 7, "nonce": "sec-abc", "slots": 1, "exclusive_node": False}},
@@ -511,9 +511,9 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                     self.assertEqual(p.nodes[0].lease_id, "fl-123")
                 finally:
                     p.__exit__(None, None, None)
-                self.assertEqual(fleet_calls[0][:3], ["lease", "acquire", "ws-3090"])
-                self.assertIn("--shared-node", fleet_calls[0])
-                self.assertEqual(fleet_calls[1][:3], ["lease", "release", "ws-3090"])
+                self.assertEqual(fleet_calls[0][:5], ["cap", "acquire", "tts.zh", "--node", "ws-3090"])
+                self.assertNotIn("--allow-interactive", fleet_calls[0])
+                self.assertEqual(fleet_calls[1][:4], ["cap", "release", "--node", "ws-3090"])
 
                 # Transient CLI error fails open to local flock cleanly
                 fleet_calls.clear()

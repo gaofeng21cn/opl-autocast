@@ -204,9 +204,9 @@ class FleetCudaPoolTests(unittest.TestCase):
             def fake_fleet_json(args: list[str], timeout: int = 35):
                 if args[0] == "select":
                     return 1, {"nodes": []}, "empty"
-                if args[0] == "lease" and args[1] == "acquire":
+                if args[:3] == ["cap", "acquire", "tts.zh"]:
                     return 0, {"lease": {"lease_id": "l-4090", "nonce": "n-1", "generation": 1}}, ""
-                if args[0] == "lease" and args[1] == "release":
+                if args[:2] == ["cap", "release"]:
                     return 0, {}, ""
                 return 0, {}, ""
 
@@ -345,7 +345,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                     return 0, {"nodes": [{"node_id": "cuda-sleeping-4090", "score": 900}, {"node_id": "cuda-awake-3090", "score": 800}]}, ""
                 if args[0] == "power":
                     raise AssertionError("Blocking power wake must NOT run when an online peer GPU is available!")
-                if args[0] == "lease" and args[1] == "acquire":
+                if args[:3] == ["cap", "acquire", "tts.zh"]:
                     return 0, {"lease": {"lease_id": "l-3090", "nonce": "n-2", "generation": 1}}, ""
                 return 0, {}, ""
 
@@ -527,11 +527,11 @@ class FleetCudaPoolTests(unittest.TestCase):
 
             def _fake_fleet(args: list[str], timeout: int = 35):
                 calls.append(list(args))
-                if args[:2] == ["lease", "acquire"]:
+                if args[:3] == ["cap", "acquire", "tts.zh"]:
                     return (0, {"lease": {"lease_id": "fl-ttl-1", "generation": 10, "nonce": "n-10"}}, "")
-                if args[:2] == ["lease", "renew"]:
+                if args[:2] == ["cap", "renew"]:
                     return (0, {"lease": {"lease_id": "fl-ttl-1", "generation": 11, "nonce": "n-11"}}, "")
-                if args[:2] == ["lease", "release"]:
+                if args[:2] == ["cap", "release"]:
                     return (0, {"ok": True}, "")
                 return (0, {"nodes": [{"node_id": "ws-4090", "score": 900}]}, "")
 
@@ -557,8 +557,8 @@ class FleetCudaPoolTests(unittest.TestCase):
                 try:
                     self.assertEqual(p.nodes[0].ttl_seconds, 240)
                     self.assertEqual(p._renew_interval_sec, 60.0)
-                    acq_cmd = next(c for c in calls if c[:2] == ["lease", "acquire"])
-                    ttl_idx = acq_cmd.index("--ttl-seconds")
+                    acq_cmd = next(c for c in calls if c[:3] == ["cap", "acquire", "tts.zh"])
+                    ttl_idx = acq_cmd.index("--ttl")
                     self.assertEqual(acq_cmd[ttl_idx + 1], "240")
                 finally:
                     p.close()
@@ -583,11 +583,11 @@ class FleetCudaPoolTests(unittest.TestCase):
             ):
                 with fcp.FleetCudaLeasePool([node], renew_interval_sec=0.05):
                     deadline = _time.monotonic() + 1.5
-                    while _time.monotonic() < deadline and not any(c[:2] == ["lease", "renew"] for c in calls):
+                    while _time.monotonic() < deadline and not any(c[:2] == ["cap", "renew"] for c in calls):
                         _time.sleep(0.02)
-                renew_cmd = next(c for c in calls if c[:2] == ["lease", "renew"])
+                renew_cmd = next(c for c in calls if c[:2] == ["cap", "renew"])
                 self.assertEqual(renew_cmd[renew_cmd.index("--ttl-seconds") + 1], "240")
-                rel_cmd = next(c for c in calls if c[:2] == ["lease", "release"])
+                rel_cmd = next(c for c in calls if c[:2] == ["cap", "release"])
                 self.assertEqual(rel_cmd[rel_cmd.index("--generation") + 1], "11")
                 self.assertEqual(rel_cmd[rel_cmd.index("--nonce") + 1], "n-11")
 
@@ -629,7 +629,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                 fcp._PREV_SIGTERM_HANDLER = _prev_handler
                 fcp._handle_sigterm(_signal.SIGTERM, None)
                 self.assertEqual(len(calls), 1)
-                self.assertEqual(calls[0][0][:3], ["lease", "release", "ws-3090"])
+                self.assertEqual(calls[0][0][:4], ["cap", "release", "--node", "ws-3090"])
                 self.assertLessEqual(calls[0][1], 5)
                 self.assertEqual(len(prev_called), 1)
                 self.assertEqual(prev_called[0][0], _signal.SIGTERM)
@@ -695,7 +695,7 @@ class FleetCudaPoolTests(unittest.TestCase):
                 self.assertTrue(lock1.closed)
                 self.assertTrue(lock2.closed)
                 self.assertEqual(len(calls), 1)
-                self.assertEqual(calls[0][:3], ["lease", "release", "ws-4090"])
+                self.assertEqual(calls[0][:4], ["cap", "release", "--node", "ws-4090"])
             finally:
                 pool.close()
                 self.assertTrue(pool._closed)
@@ -708,7 +708,7 @@ class FleetCudaPoolTests(unittest.TestCase):
 
         def _fake_fleet(args: list[str], timeout: int = 35):
             calls.append(list(args))
-            if args[:2] == ["lease", "renew"]:
+            if args[:2] == ["cap", "renew"]:
                 return (0, {"lease": {"lease_id": "fl-att-1", "generation": 12, "nonce": "n-12"}}, "")
             return (0, {"ok": True}, "")
 
@@ -735,13 +735,87 @@ class FleetCudaPoolTests(unittest.TestCase):
                 # Duplicate node_id must be rejected cleanly
                 self.assertFalse(pool.attach_node(node))
                 deadline = _time.monotonic() + 1.5
-                while _time.monotonic() < deadline and not any(c[:2] == ["lease", "renew"] for c in calls):
+                while _time.monotonic() < deadline and not any(c[:2] == ["cap", "renew"] for c in calls):
                     _time.sleep(0.02)
-                self.assertTrue(any(c[:2] == ["lease", "renew"] for c in calls))
-            rel_cmd = next(c for c in calls if c[:2] == ["lease", "release"])
+                self.assertTrue(any(c[:2] == ["cap", "renew"] for c in calls))
+            rel_cmd = next(c for c in calls if c[:2] == ["cap", "release"])
             self.assertEqual(rel_cmd[rel_cmd.index("--generation") + 1], "12")
             self.assertEqual(rel_cmd[rel_cmd.index("--nonce") + 1], "n-12")
             self.assertFalse(pool.attach_node(node))
+
+
+
+    def test_idle_comfy_evicted_via_cap_acquire_while_busy_comfy_fails_over(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            worker_py = Path(td) / "tts_worker.py"
+            worker_py.write_text("# stub worker\n", encoding="utf-8")
+            nodes_meta = {
+                "ws-4090": {"approved": True, "labels": ["cuda", "gpu", "windows", "wsl"], "scheduling": {"priority": 900}},
+                "ws-3090": {"approved": True, "labels": ["cuda", "gpu", "windows", "wsl"], "scheduling": {"priority": 600}},
+            }
+            routes_map = {
+                "ws-4090": {"ssh": "ws-4090", "lan_ssh": "ws-4090-lan", "lan_host": "192.0.2.11"},
+                "ws-3090": {"ssh": "ws-3090", "lan_ssh": "ws-3090-lan", "lan_host": "192.0.2.12"},
+            }
+            probe_count = {"ws-4090": 0}
+            def _probe_case_a(nid: str, route=None, timeout: float = 1.5):
+                probe_count[nid] = probe_count.get(nid, 0) + 1
+                fv = 9800 if probe_count[nid] == 1 else 256
+                return ("ht" + "tp://127.0.0.1:18941", {
+                    "ok": True, "workers_max": 1, "workers_busy": 0, "streams_max": 2, "streams_busy": 0,
+                    "gpu_name": "NVIDIA GeForce RTX 4090" if nid == "ws-4090" else "NVIDIA GeForce RTX 3090",
+                    "temp_c": 42, "total_vram_mib": 24564, "foreign_vram_mib": fv, "formats": ["json", "tar"],
+                })
+            seen_fleet_cmds: list[list[str]] = []
+            def _fleet_case_a(args: list[str], timeout: int = 35):
+                seen_fleet_cmds.append(list(args))
+                self.assertNotIn("--json", args)
+                self.assertNotIn("--allow-interactive", args)
+                if args[:3] == ["cap", "acquire", "tts.zh"]:
+                    return (0, {"ok": True, "evicted_services": ["comfy"], "lease": {"lease_id": "cap-4090-1", "generation": 1, "nonce": "n1"}}, "")
+                return (0, {"ok": True}, "")
+            with (
+                mock.patch.object(fcp, "GAMING_YIELD_STATE_PATH", Path(td) / "no_game.json"),
+                mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)),
+                mock.patch.object(fcp, "_read_cached_lease_snapshot", return_value={"leases": []}),
+                mock.patch.object(fcp, "_fast_screen_lan_node", return_value=(True, True)),
+                mock.patch.object(fcp, "_probe_tts_daemon", side_effect=_probe_case_a),
+                mock.patch.object(fcp, "_sync_worker_and_anchors"),
+                mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+                mock.patch.object(fcp, "_stop_lease_keepawake"),
+                mock.patch.object(fcp, "_run_fleet_json", side_effect=_fleet_case_a),
+            ):
+                with fcp.acquire_cuda_pool(owner_prefix="evict-idle", local_worker_py=worker_py, max_nodes=1, allow_wake=False, wait_if_busy=False) as p_a:
+                    self.assertEqual(p_a.nodes[0].node_id, "ws-4090")
+                    self.assertEqual(p_a.nodes[0].lease_id, "cap-4090-1")
+
+            def _fleet_case_b(args: list[str], timeout: int = 35):
+                if args[:3] == ["cap", "acquire", "tts.zh"]:
+                    target = args[args.index("--node") + 1]
+                    if target == "ws-4090":
+                        return (1, {"ok": False, "code": 409, "status": "busy", "holder": "opl-image-active"}, "busy")
+                    return (0, {"ok": True, "evicted_services": [], "lease": {"lease_id": "cap-3090-2", "generation": 1, "nonce": "n2"}}, "")
+                return (0, {"ok": True}, "")
+            def _probe_case_b(nid: str, route=None, timeout: float = 1.5):
+                return ("ht" + "tp://127.0.0.1:18942", {
+                    "ok": True, "workers_max": 1, "workers_busy": 0, "streams_max": 2, "streams_busy": 0,
+                    "gpu_name": "NVIDIA GeForce RTX 4090" if nid == "ws-4090" else "NVIDIA GeForce RTX 3090",
+                    "temp_c": 42, "total_vram_mib": 24564, "foreign_vram_mib": 9800 if nid == "ws-4090" else 256, "formats": ["json", "tar"],
+                })
+            with (
+                mock.patch.object(fcp, "GAMING_YIELD_STATE_PATH", Path(td) / "no_game.json"),
+                mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)),
+                mock.patch.object(fcp, "_read_cached_lease_snapshot", return_value={"leases": []}),
+                mock.patch.object(fcp, "_fast_screen_lan_node", return_value=(True, True)),
+                mock.patch.object(fcp, "_probe_tts_daemon", side_effect=_probe_case_b),
+                mock.patch.object(fcp, "_sync_worker_and_anchors"),
+                mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+                mock.patch.object(fcp, "_stop_lease_keepawake"),
+                mock.patch.object(fcp, "_run_fleet_json", side_effect=_fleet_case_b),
+            ):
+                with fcp.acquire_cuda_pool(owner_prefix="busy-fo", local_worker_py=worker_py, max_nodes=1, allow_wake=False, wait_if_busy=False) as p_b:
+                    self.assertEqual(p_b.nodes[0].node_id, "ws-3090")
+                    self.assertEqual(p_b.nodes[0].lease_id, "cap-3090-2")
 
 
 if __name__ == "__main__":

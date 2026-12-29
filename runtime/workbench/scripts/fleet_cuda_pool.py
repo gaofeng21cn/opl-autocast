@@ -187,6 +187,7 @@ def _opl_fleet_bin() -> str:
     explicit = os.environ.get("OPL_FLEET_BIN", "").strip()
     candidates = [
         *([Path(explicit).expanduser()] if explicit else []),
+        Path.home() / ".local/bin/opl-fleet-core",
         Path.home() / ".local/bin/opl-fleet",
         Path.home() / "workspace/opl-flow/scripts/opl_fleet.py",
     ]
@@ -763,6 +764,26 @@ def try_cooperative_comfy_vram_yield(
     if not _node_confirmed_unleased_gpu(node_id):
         return False
 
+    if int(comfy_port) == 28189 and str((route or {}).get("lan_host") or "") != "127.0.0.1":
+        ev_rc, ev_pay, _ = _run_fleet_json(["gpu", "evict", "--node", node_id, "--service", "comfy"], timeout=10)
+        if ev_rc == 0 and isinstance(ev_pay, dict) and ev_pay.get("ok") is True:
+            evicted_list = ev_pay.get("evicted") if isinstance(ev_pay.get("evicted"), list) else []
+            if evicted_list:
+                print(f"[FLEET CUDA COOP-YIELD] opl-fleet gpu evict comfy on {node_id}: {evicted_list}", flush=True)
+                if wait_sec > 0:
+                    rt_chk = route or {}
+                    deadline = time.monotonic() + max(wait_sec, max_wait_sec)
+                    first_sleep = True
+                    while time.monotonic() < deadline:
+                        time.sleep(min(wait_sec if first_sleep else 1.5, max(0.1, deadline - time.monotonic())))
+                        first_sleep = False
+                        _du, dsnap = _probe_tts_daemon(node_id, rt_chk, timeout=1.5)
+                        if not isinstance(dsnap, dict) or "foreign_vram_mib" not in dsnap:
+                            break
+                        if int(dsnap.get("foreign_vram_mib") or 0) <= MAX_PREEXISTING_VRAM_MIB:
+                            break
+                return True
+
     rt = route or {}
     hosts: list[str] = []
     for key in ("lan_host", "tailscale_host"):
@@ -1232,8 +1253,9 @@ class FleetCudaLeasePool:
                 with node._lock:
                     rc, payload, _ = _run_fleet_json(
                         [
-                            "lease",
+                            "cap",
                             "renew",
+                            "--node",
                             node.node_id,
                             "--lease-id",
                             node.lease_id,
@@ -1260,22 +1282,23 @@ class FleetCudaLeasePool:
     def _release_single_node(self, node: LeasedCudaNode) -> None:
         with node._lock:
             if not node.local_coexec_only:
-                _run_fleet_json(
-                    [
-                        "lease",
-                        "release",
-                        node.node_id,
-                        "--lease-id",
-                        node.lease_id,
-                        "--generation",
-                        str(node.generation),
-                        "--nonce",
-                        node.nonce,
-                        "--owner-task",
-                        node.owner_task,
-                    ],
-                    timeout=15,
-                )
+                rel_args = [
+                    "cap",
+                    "release",
+                    "--node",
+                    node.node_id,
+                    "--lease-id",
+                    node.lease_id,
+                    "--generation",
+                    str(node.generation),
+                    "--nonce",
+                    node.nonce,
+                    "--owner-task",
+                    node.owner_task,
+                ]
+                if os.environ.get("OPL_TTS_UNLOAD_ON_CLOSE", "0").strip() == "1":
+                    rel_args.append("--unload-self")
+                _run_fleet_json(rel_args, timeout=15)
             if node.local_lock_fh is not None:
                 try:
                     node.local_lock_fh.close()
@@ -1347,8 +1370,9 @@ class FleetCudaLeasePool:
                     try:
                         _run_fleet_json(
                             [
-                                "lease",
+                                "cap",
                                 "release",
+                                "--node",
                                 node.node_id,
                                 "--lease-id",
                                 node.lease_id,
@@ -1535,7 +1559,8 @@ def acquire_cuda_pool(
                     _fenced = bool(required_sub_engines and not sub_engines_satisfy(_snap.get("sub_engines"), required_sub_engines))
                     _temp_ok = int(_snap.get("temp_c") or 0) < MAX_GPU_TEMP_CELSIUS
                     _vram_ok = int(_snap.get("foreign_vram_mib") or 0) <= MAX_PREEXISTING_VRAM_MIB
-                    if not _fenced and _temp_ok and _vram_ok:
+                    _unleased = not (isinstance(lease_snap, dict) and _lease_list_blocks_gpu_node(lease_snap.get("leases") or [], _nid))
+                    if not _fenced and _temp_ok and (_vram_ok or _unleased):
                         _raw_smax = _snap.get("streams_max")
                         _slot_cap = max(1, int(_raw_smax if _raw_smax is not None else (_snap.get("workers_max") or 2)))
                         _raw_sbusy = _snap.get("streams_busy")
@@ -1543,7 +1568,7 @@ def acquire_cuda_pool(
                         _fleet_slots = _count_fleet_active_slots(_nid, lease_snap)
                         _eff_busy = max(_d_busy, _count_held_daemon_slots(_nid, slot_cap=_slot_cap), _fleet_slots)
                         _saturated = 1 if _eff_busy >= _slot_cap else 0
-                        _throttled = 1 if _snap.get("thermal_throttled") else 0
+                        _throttled = (1 if _snap.get("thermal_throttled") else 0) + (0 if _vram_ok else 1)
                         return (0, _saturated, _throttled, round(_eff_busy / float(_slot_cap), 4), _eff_busy, -int(c_obj.get("score") or 500), _nid)
                 return (0, 2, 0, 2.0, 999, -int(c_obj.get("score") or 500), _nid)
 
@@ -1610,13 +1635,6 @@ def acquire_cuda_pool(
                         if d_temp >= MAX_GPU_TEMP_CELSIUS:
                             skip_reasons.append(f"{node_id}:gpu_temp_high({d_temp}C)")
                             continue
-                        if d_foreign > MAX_PREEXISTING_VRAM_MIB:
-                            if (not is_mps_spill) and try_cooperative_comfy_vram_yield(node_id, route, lease_snap=lease_snap):
-                                fast_d_url, fast_d_snap = _probe_tts_daemon(node_id, route, timeout=3.0)
-                                d_foreign = int((fast_d_snap or {}).get("foreign_vram_mib") or 0)
-                            if (not fast_d_url) or d_foreign > MAX_PREEXISTING_VRAM_MIB:
-                                skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
-                                continue
                         raw_smax = fast_d_snap.get("streams_max")
                         d_wmax = max(
                             1,
@@ -1643,24 +1661,22 @@ def acquire_cuda_pool(
                         if use_fleet_shared:
                             l_rc, l_pay, l_err = _run_fleet_json(
                                 [
-                                    "lease",
+                                    "cap",
                                     "acquire",
+                                    "tts.zh",
+                                    "--node",
                                     node_id,
-                                    "--owner-task",
-                                    owner_task,
-                                    "--workload-class",
-                                    "background",
+                                    "--on-busy",
+                                    "reject",
                                     "--priority",
                                     str(priority),
-                                    "--ttl-seconds",
+                                    "--ttl",
                                     str(eff_shared_ttl),
-                                    "--slots",
-                                    "1",
-                                    "--shared-node",
-                                    "--allow-drifted",
-                                    "--allow-interactive",
+                                    "--owner-task",
+                                    owner_task,
+                                    "--include-on-demand",
                                 ],
-                                timeout=12,
+                                timeout=15,
                             )
                             lease_doc = (l_pay.get("lease") if isinstance(l_pay, dict) else None) or {}
                             if l_rc == 0 and isinstance(lease_doc, dict) and lease_doc.get("lease_id"):
@@ -1668,17 +1684,57 @@ def acquire_cuda_pool(
                                 lease_gen_eff = int(lease_doc.get("generation") or 1)
                                 lease_nonce_eff = str(lease_doc.get("nonce") or "")
                                 local_coexec_only_eff = False
+                                if d_foreign > MAX_PREEXISTING_VRAM_MIB:
+                                    if not (l_pay.get("evicted_services") if isinstance(l_pay, dict) else None):
+                                        try_cooperative_comfy_vram_yield(node_id, route, lease_snap=lease_snap)
+                                    fast_d_url, fast_d_snap = _probe_tts_daemon(node_id, route, timeout=3.0)
+                                    d_foreign = int((fast_d_snap or {}).get("foreign_vram_mib") or 0)
+                                    if (not fast_d_url) or d_foreign > MAX_PREEXISTING_VRAM_MIB:
+                                        _run_fleet_json(
+                                            [
+                                                "cap",
+                                                "release",
+                                                "--node",
+                                                node_id,
+                                                "--lease-id",
+                                                lease_id_eff,
+                                                "--generation",
+                                                str(lease_gen_eff),
+                                                "--nonce",
+                                                lease_nonce_eff,
+                                                "--owner-task",
+                                                owner_task,
+                                            ],
+                                            timeout=10,
+                                        )
+                                        skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
+                                        continue
                             else:
-                                err_blob = f"{(l_pay or {}).get('error_code') if isinstance(l_pay, dict) else ''} {l_err}".lower()
-                                if any(tok in err_blob for tok in ("slot_capacity_exceeded", "active_lease", "exclusive_tag_conflict")):
+                                pay_status = str((l_pay or {}).get("status") or "").lower() if isinstance(l_pay, dict) else ""
+                                pay_code = (l_pay or {}).get("code") if isinstance(l_pay, dict) else None
+                                err_blob = f"{(l_pay or {}).get('error_code') if isinstance(l_pay, dict) else ''} {pay_status} {l_err}".lower()
+                                if pay_code == 409 or any(tok in err_blob for tok in ("slot_capacity_exceeded", "active_lease", "exclusive_tag_conflict", "busy")):
                                     skip_reasons.append(f"{node_id}:fleet_slot_rejected")
                                     continue
-                                # Fail-open to local flock when opl-fleet CLI is unavailable or returns non-capacity errors.
+                                if d_foreign > MAX_PREEXISTING_VRAM_MIB:
+                                    if try_cooperative_comfy_vram_yield(node_id, route, lease_snap=lease_snap):
+                                        fast_d_url, fast_d_snap = _probe_tts_daemon(node_id, route, timeout=3.0)
+                                        d_foreign = int((fast_d_snap or {}).get("foreign_vram_mib") or 0)
+                                    if (not fast_d_url) or d_foreign > MAX_PREEXISTING_VRAM_MIB:
+                                        skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
+                                        continue
                                 dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
                                 if dslot_fh is None:
                                     skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
                                     continue
                         else:
+                            if d_foreign > MAX_PREEXISTING_VRAM_MIB:
+                                if (not is_mps_spill) and try_cooperative_comfy_vram_yield(node_id, route, lease_snap=lease_snap):
+                                    fast_d_url, fast_d_snap = _probe_tts_daemon(node_id, route, timeout=3.0)
+                                    d_foreign = int((fast_d_snap or {}).get("foreign_vram_mib") or 0)
+                                if (not fast_d_url) or d_foreign > MAX_PREEXISTING_VRAM_MIB:
+                                    skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
+                                    continue
                             dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
                             if dslot_fh is None:
                                 skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
@@ -1699,8 +1755,9 @@ def acquire_cuda_pool(
                             if not local_coexec_only_eff:
                                 _run_fleet_json(
                                     [
-                                        "lease",
+                                        "cap",
                                         "release",
+                                        "--node",
                                         node_id,
                                         "--lease-id",
                                         lease_id_eff,
@@ -1760,7 +1817,7 @@ def acquire_cuda_pool(
                     _record_wake_attempt(node_id)
                     print(f"[FLEET CUDA] Waking sleeping CUDA node {node_id} via WoL (no online peer)...", flush=True)
                     w_rc, w_pay, w_err = _run_fleet_json(
-                        ["power", "wake", node_id, "--wait", "45", "--json"],
+                        ["power", "wake", node_id, "--wait", "45"],
                         timeout=55,
                     )
                     _FAST_LAN_SCREEN_CACHE.pop(node_id, None)
@@ -1794,7 +1851,7 @@ def acquire_cuda_pool(
                         _record_wake_attempt(node_id)
                         print(f"[FLEET CUDA] Waking sleeping CUDA node {node_id} via WoL...", flush=True)
                         w_rc, w_pay, w_err = _run_fleet_json(
-                            ["power", "wake", node_id, "--wait", "45", "--json"],
+                            ["power", "wake", node_id, "--wait", "45"],
                             timeout=55,
                         )
                         if w_rc != 0 or not w_pay.get("online", True):
@@ -1862,30 +1919,21 @@ def acquire_cuda_pool(
 
                 owner_task = f"{owner_prefix}-{uuid.uuid4().hex[:8]}"
                 acquire_args = [
-                    "lease",
+                    "cap",
                     "acquire",
+                    "tts.zh",
+                    "--node",
                     node_id,
-                    "--owner-task",
-                    owner_task,
-                    "--owner-thread",
-                    owner_task,
-                    "--owner-run",
-                    owner_task,
-                    "--workload-class",
-                    "job",
+                    "--on-busy",
+                    "reject",
                     "--priority",
                     str(priority),
-                    "--shared-node",
-                    "--slots",
-                    "1",
-                    "--exclusive-tags",
-                    "gpu-exclusive",
-                    "--ttl-seconds",
+                    "--ttl",
                     str(eff_shared_ttl),
-                    "--allow-drifted",
+                    "--owner-task",
+                    owner_task,
+                    "--include-on-demand",
                 ]
-                if woken:
-                    acquire_args.append("--allow-interactive")
                 l_rc, l_pay, l_err = _run_fleet_json(acquire_args, timeout=35)
 
                 local_coexec_only = False
@@ -1959,8 +2007,9 @@ def acquire_cuda_pool(
                     if not local_coexec_only:
                         _run_fleet_json(
                             [
-                                "lease",
+                                "cap",
                                 "release",
+                                "--node",
                                 node_id,
                                 "--lease-id",
                                 lease_id,
@@ -1992,8 +2041,9 @@ def acquire_cuda_pool(
                 if not n.local_coexec_only:
                     _run_fleet_json(
                         [
-                            "lease",
+                            "cap",
                             "release",
+                            "--node",
                             n.node_id,
                             "--lease-id",
                             n.lease_id,
