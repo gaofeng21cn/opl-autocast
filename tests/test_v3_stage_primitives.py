@@ -238,6 +238,43 @@ class TestV3StagePrimitives(unittest.TestCase):
             d_gen = v3p.compile_effective_digest(ep_gen)
             self.assertEqual(d_gen["compliance_ok"], 1, f"general profile should not block {bad_tag}")
 
+    def test_upstream_chapter_fingerprint_invalidates_video_only_without_affecting_standard_shots(self) -> None:
+        base_ep = self._sample_spec("测试标准单集")
+        std_shot = {"layout": "papercut_stage", "assets": ["a1"], "camera": "parallax_25d", "headline": "标题"}
+        ep_std = {**base_ep, "shots": [std_shot]}
+        d_std = v3p.compile_effective_digest(ep_std)["stage_digests"]
+        expected_video_in = {
+            "audio_digest": d_std["audio"],
+            "srt_digest": d_std["srt"],
+            "shots": [{"index": 0, "layout": "papercut_stage", "assets": ["a1"], "camera": "parallax_25d", "headline": "标题"}],
+            "dimensions": "1920x1080",
+            "edition_std": str(ep_std.get("edition_std") or "2.4"),
+        }
+        self.assertEqual(d_std["video"], "v3:video:" + v3p._canonical_sha256(expected_video_in)[:32])
+
+        bili_shot_v1 = {
+            "shot_index": 1,
+            "composition_mode": "reauthored_omnibus",
+            "source_kind": "vault_episode",
+            "series_id": "demo_s01",
+            "item_id": "01_ep",
+            "trim_start_sec": 0.0,
+            "transition_card": {"enabled": True, "duration_sec": 2.8, "title": "第一章", "subtitle": ""},
+            "upstream_primary_sha256": "11111111111111111111111111111111",
+            "upstream_voice_engine": "3.0.0",
+            "upstream_stage_plugins": {"puppet_theatre": "3.0.0"},
+        }
+        bili_shot_v2 = {
+            **bili_shot_v1,
+            "upstream_primary_sha256": "22222222222222222222222222222222",
+            "upstream_stage_plugins": {"puppet_theatre": "3.0.1"},
+        }
+        d_b1 = v3p.compile_effective_digest({**base_ep, "shots": [bili_shot_v1]})["stage_digests"]
+        d_b2 = v3p.compile_effective_digest({**base_ep, "shots": [bili_shot_v2]})["stage_digests"]
+        self.assertEqual(d_b1["audio"], d_b2["audio"])
+        self.assertEqual(d_b1["srt"], d_b2["srt"])
+        self.assertNotEqual(d_b1["video"], d_b2["video"])
+
 
 if __name__ == "__main__":
     unittest.main()

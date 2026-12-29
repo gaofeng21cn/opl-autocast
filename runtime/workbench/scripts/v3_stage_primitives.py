@@ -647,15 +647,29 @@ def compile_effective_digest(
     for idx, sh in enumerate(raw_shots):
         if not isinstance(sh, dict):
             continue
-        effective_shots.append(
-            {
-                "index": idx,
-                "layout": str(sh.get("layout") or sh.get("template") or "papercut_stage"),
-                "assets": sorted(str(a) for a in (sh.get("asset_sha256s") or sh.get("assets") or [])),
-                "camera": str(sh.get("camera") or "parallax_25d"),
-                "headline": str(sh.get("headline") or ""),
-            }
-        )
+        shot_obj: dict[str, Any] = {
+            "index": idx,
+            "layout": str(sh.get("layout") or sh.get("template") or "papercut_stage"),
+            "assets": sorted(str(a) for a in (sh.get("asset_sha256s") or sh.get("assets") or [])),
+            "camera": str(sh.get("camera") or "parallax_25d"),
+            "headline": str(sh.get("headline") or ""),
+        }
+        if "upstream_primary_sha256" in sh or "source_kind" in sh:
+            for extra_k in (
+                "composition_mode",
+                "source_kind",
+                "series_id",
+                "item_id",
+                "trim_start_sec",
+                "trim_end_sec",
+                "transition_card",
+                "upstream_primary_sha256",
+                "upstream_voice_engine",
+                "upstream_stage_plugins",
+            ):
+                if extra_k in sh and sh[extra_k] is not None:
+                    shot_obj[extra_k] = sh[extra_k]
+        effective_shots.append(shot_obj)
     if not effective_shots:
         effective_shots.append(
             {
