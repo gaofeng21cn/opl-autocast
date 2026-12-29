@@ -1,0 +1,38 @@
+services:
+  opl-tts-cuda:
+    image: ${OPL_TTS_IMAGE:-opl-autocast-tts-cuda:3.0.0}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.tts-cuda
+    container_name: ${OPL_TTS_CONTAINER_NAME:-opl-tts-cuda}
+    network_mode: host
+    ipc: host
+    shm_size: 4gb
+    restart: unless-stopped
+    environment:
+      OPL_TTS_HOST: ${OPL_TTS_HOST:-0.0.0.0}
+      OPL_TTS_PORT: ${OPL_TTS_PORT:-18940}
+      OPL_TTS_WORKERS: ${OPL_TTS_WORKERS:-1}
+      OPL_BREEZE_MAX_BATCH_SIZE: ${OPL_BREEZE_MAX_BATCH_SIZE:-24}
+      OPL_TTS_IDLE_UNLOAD_SEC: ${OPL_TTS_IDLE_UNLOAD_SEC:-180}
+      OPL_TTS_LAN_ONLY: ${OPL_TTS_LAN_ONLY:-1}
+      OPL_TTS_SYNC_IMAGE_SCRIPTS: ${OPL_TTS_SYNC_IMAGE_SCRIPTS:-1}
+      OPL_VOXCPM_INFERENCE_TIMESTEPS: ${OPL_VOXCPM_INFERENCE_TIMESTEPS:-25}
+      OPL_VOXCPM_STREAMS_PER_WORKER: ${OPL_VOXCPM_STREAMS_PER_WORKER:-2}
+      OPL_BREEZE_MODEL_DIR: /data/checkpoints/Breeze-TTS-2
+      OPL_VOXCPM_MODEL_DIR: /data/voxcpm/models/VoxCPM2
+      OPL_SEED_VC_ROOT: /data/seed-vc
+      HF_HOME: /data/hf_cache
+    volumes:
+      - ${OPL_TTS_RUNTIME_DIR}:/data/runtime:rw
+      - ${OPL_BREEZE_CHECKPOINTS_DIR}:/data/checkpoints:ro
+      - ${OPL_VOXCPM_MODEL_DIR}:/data/voxcpm/models/VoxCPM2:ro
+      - ${OPL_SEED_VC_HOST_DIR}:/data/seed-vc:rw
+      - ${OPL_HF_CACHE_DIR}:/data/hf_cache:rw
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

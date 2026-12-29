@@ -297,10 +297,14 @@ class BreezeTTS2Backend:
         self._audio_token_cache: dict[tuple[str, int, int], Any] = {}
 
         if breeze_repo_root is None:
-            cand_repo = self.model_root.parents[1] / "breeze-tts"
-            if not cand_repo.is_dir():
-                cand_repo = Path.home() / "ai/breeze-tts-prod/breeze-tts"
-            breeze_repo_root = cand_repo
+            env_repo = os.environ.get("OPL_BREEZE_TTS_REPO", "").strip()
+            if env_repo and Path(env_repo).expanduser().is_dir():
+                breeze_repo_root = Path(env_repo).expanduser()
+            else:
+                cand_repo = self.model_root.parents[1] / "breeze-tts"
+                if not cand_repo.is_dir():
+                    cand_repo = Path.home() / "ai/breeze-tts-prod/breeze-tts"
+                breeze_repo_root = cand_repo
         self.breeze_repo_root = Path(breeze_repo_root).expanduser()
         if str(self.breeze_repo_root) not in sys.path:
             sys.path.insert(0, str(self.breeze_repo_root))

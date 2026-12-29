@@ -1,0 +1,140 @@
+# Multi-venv CUDA runtime image for OPL AutoCast unified TTS daemon (:18940).
+# Bundles three strictly isolated Python virtual environments to avoid torch/transformers clashes:
+#   - /opt/venvs/breeze          (Python 3.12, torch 2.9.1+cu128, Breeze TTS 2 + daemon host)
+#   - /opt/venvs/voxcpm-nanovllm (Python 3.12, torch 2.8.0+cu128, flash-attn 2.8.3, NanoVLLM VoxCPM2)
+#   - /opt/venvs/polyglot        (Python 3.11, torch 2.6.0+cu124, Edge-TTS >= 7.4.3 + Seed-VC DiT)
+# Large model weights, anchors, and runtime scratch directories are bind-mounted at runtime (never baked in).
+
+FROM rust:1-slim-bookworm AS dsp-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 \
+      python3-pip \
+      pkg-config \
+  && rm -rf /var/lib/apt/lists/* \
+  && python3 -m pip install --no-cache-dir --break-system-packages maturin
+
+WORKDIR /build
+COPY crates/opl-audio-dsp ./crates/opl-audio-dsp
+RUN maturin build --release --compatibility linux \
+      --manifest-path crates/opl-audio-dsp/Cargo.toml \
+      --out /wheels
+
+FROM ghcr.io/astral-sh/uv:0.6.14 AS uv-bin
+
+FROM nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04 AS runtime
+
+ARG BREEZE_TTS_REF=a43d19e718b322e1cb3b2aa66f6d37d7945f4b21
+ARG SEED_VC_REF=51383efd921027683c89e5348211d93ff12ac2a8
+ARG FLASH_ATTN_WHEEL_URL=https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
+ARG INSTALL_CHATTERBOX=0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    PATH="/usr/local/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg \
+      libsndfile1 \
+      sox \
+      git \
+      curl \
+      ca-certificates \
+      tini \
+      libgomp1 \
+      build-essential \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY --from=uv-bin /uv /usr/local/bin/uv
+COPY --from=dsp-builder /wheels /tmp/wheels
+
+RUN uv python install 3.12.13 3.11.13
+
+# Pinned inference codebases (code only; checkpoints are bind-mounted at runtime).
+RUN git clone https://github.com/breezeblue-ai/breeze-tts.git /opt/breeze-tts \
+  && git -C /opt/breeze-tts checkout --detach "${BREEZE_TTS_REF}" \
+  && rm -rf /opt/breeze-tts/.git \
+  && git clone https://github.com/Plachtaa/seed-vc.git /opt/seed-vc \
+  && git -C /opt/seed-vc checkout --detach "${SEED_VC_REF}" \
+  && rm -rf /opt/seed-vc/.git
+
+# Venv 1: Breeze TTS 2 + unified daemon host (:18940)
+RUN uv venv --python 3.12.13 /opt/venvs/breeze \
+  && uv pip install --no-cache --python /opt/venvs/breeze/bin/python \
+       --index-url https://download.pytorch.org/whl/cu128 \
+       "torch==2.9.1" "torchaudio==2.9.1" \
+  && uv pip install --no-cache --python /opt/venvs/breeze/bin/python \
+       "transformers==4.57.3" "accelerate==1.12.0" "qwen-tts==0.1.1" \
+       "fastapi" "uvicorn" "librosa==1.0.1" "soundfile==0.14.0" "scipy==1.18.1" \
+       "numpy" "pypinyin==0.56.0" "jieba==0.42.1" "einops==0.8.2" \
+       "safetensors==0.8.0" "pyyaml==6.0.5" "pydantic==2.14.4" "httpx==0.29.0" \
+       /tmp/wheels/opl_audio_dsp_rs-*.whl
+
+# Venv 2: VoxCPM2 NanoVLLM + FlashAttention 2.8.3 (CUDA 12.8 / torch 2.8 / cxx11abiTRUE)
+RUN uv venv --python 3.12.13 /opt/venvs/voxcpm-nanovllm \
+  && uv pip install --no-cache --python /opt/venvs/voxcpm-nanovllm/bin/python \
+       --index-url https://download.pytorch.org/whl/cu128 \
+       "torch==2.8.0" "torchaudio==2.8.0" \
+  && uv pip install --no-cache --python /opt/venvs/voxcpm-nanovllm/bin/python \
+       "nano-vllm-voxcpm==2.0.5" "${FLASH_ATTN_WHEEL_URL}" \
+       "librosa==1.0.1" "soundfile==0.14.0" "scipy==1.18.1" "numpy" \
+       "einops==0.8.2" "safetensors==0.8.0" "pyyaml==6.0.5" "pydantic==2.14.4" \
+       "pypinyin==0.56.0" "jieba==0.42.1" \
+       /tmp/wheels/opl_audio_dsp_rs-*.whl
+
+# Venv 3: Polyglot Seed-VC (Edge-TTS >= 7.4.3 + Seed-VC DiT 48 kHz timbre transfer)
+RUN uv venv --python 3.11.13 /opt/venvs/polyglot \
+  && uv pip install --no-cache --python /opt/venvs/polyglot/bin/python \
+       --index-url https://download.pytorch.org/whl/cu124 \
+       "torch==2.6.0" "torchaudio==2.6.0" \
+  && uv pip install --no-cache --python /opt/venvs/polyglot/bin/python \
+       "transformers==4.57.6" "accelerate==1.16.0" "edge-tts==7.4.3" \
+       "descript-audio-codec==1.0.0" "descript-audiotools==0.7.2" \
+       "munch==4.0.0" "hydra-core==1.3.8" "omegaconf==2.3.1" "julius==0.2.8" \
+       "pydub==0.25.1" "pyloudnorm==0.2.0" "protobuf==3.19.6" \
+       "librosa==0.11.0" "soundfile==0.14.0" "scipy==1.17.1" "numpy" \
+       "einops==0.8.2" "safetensors==0.8.0" "pyyaml==6.0.5" \
+       "huggingface-hub==0.36.2" "pypinyin==0.56.0" "jieba==0.42.1" \
+       /tmp/wheels/opl_audio_dsp_rs-*.whl
+
+# Optional experimental plugin (disabled by default to keep image lean).
+RUN if [ "${INSTALL_CHATTERBOX}" = "1" ]; then \
+      uv venv --python 3.11.13 /opt/venvs/chatterbox \
+      && uv pip install --no-cache --python /opt/venvs/chatterbox/bin/python \
+           --index-url https://download.pytorch.org/whl/cu124 \
+           "torch==2.6.0" "torchaudio==2.6.0" \
+      && uv pip install --no-cache --python /opt/venvs/chatterbox/bin/python \
+           "chatterbox-tts==0.1.7" "transformers==5.2.0" "numpy==1.26.4" \
+           "safetensors==0.5.3" "librosa==0.11.0" "soundfile==0.14.0" "scipy==1.17.1" \
+           "pyyaml==6.0.5" "fastapi" "uvicorn" "pydantic==2.14.4" "httpx==0.29.0"; \
+    fi \
+  && rm -rf /tmp/wheels
+
+WORKDIR /app
+COPY runtime/workbench /app/runtime/workbench
+COPY deploy/entrypoint-tts-cuda.sh /usr/local/bin/entrypoint-tts-cuda.sh
+RUN chmod +x /usr/local/bin/entrypoint-tts-cuda.sh \
+  && mkdir -p /data/runtime/anchors /data/runtime/runs /data/hf_cache
+
+ENV OPL_BREEZE_TTS_REPO=/opt/breeze-tts \
+    OPL_BREEZE_PYTHON=/opt/venvs/breeze/bin/python \
+    OPL_BREEZE_MODEL_DIR=/data/checkpoints/Breeze-TTS-2 \
+    OPL_VOXCPM_ROOT=/data/voxcpm \
+    OPL_VOXCPM_MODEL_DIR=/data/voxcpm/models/VoxCPM2 \
+    OPL_VOXCPM_NANOVLLM_PYTHON=/opt/venvs/voxcpm-nanovllm/bin/python \
+    OPL_POLYGLOT_PYTHON=/opt/venvs/polyglot/bin/python \
+    OPL_SEED_VC_ROOT=/data/seed-vc \
+    OPL_CHATTERBOX_VENV=/opt/venvs/chatterbox \
+    HF_HOME=/data/hf_cache \
+    OPL_TTS_PORT=18940
+
+EXPOSE 18940
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD curl -sf "http://127.0.0.1:${OPL_TTS_PORT:-18940}/healthz" >/dev/null
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["/usr/local/bin/entrypoint-tts-cuda.sh"]

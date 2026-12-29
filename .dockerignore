@@ -2,6 +2,7 @@
 **/node_modules
 **/__pycache__
 runtime/opl-renderd/target
+crates/opl-audio-dsp/target
 *.mp4
 *.wav
 *.flac

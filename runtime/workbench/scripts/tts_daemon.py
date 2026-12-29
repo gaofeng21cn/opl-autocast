@@ -733,6 +733,33 @@ async def synthesize_shard(
     return await asyncio.to_thread(_synthesize_shard_sync, job, format, queue_wait_sec)
 
 
+def _remap_container_anchor_path(raw: str | None, runtime_root: pathlib.Path) -> str | None:
+    """Remap missing host-side anchor paths into `<runtime_root>/anchors/<basename>` inside containers."""
+    val = str(raw or "").strip()
+    if not val:
+        return raw
+    if pathlib.Path(val).is_file():
+        return val
+    name = pathlib.Path(val).name
+    for cand in (runtime_root / "anchors" / name, runtime_root / name):
+        if cand.is_file():
+            return str(cand)
+    return val
+
+
+def _remap_obj_anchor_fields(obj: dict[str, Any], runtime_root: pathlib.Path) -> dict[str, Any]:
+    out = dict(obj)
+    for k in ("reference_audio", "prompt_wav_path"):
+        if k in out and isinstance(out[k], str) and out[k].strip():
+            out[k] = _remap_container_anchor_path(out[k], runtime_root)
+    if "brand_anchor_pair" in out and isinstance(out["brand_anchor_pair"], list):
+        out["brand_anchor_pair"] = [
+            _remap_container_anchor_path(p, runtime_root) if isinstance(p, str) else p
+            for p in out["brand_anchor_pair"]
+        ]
+    return out
+
+
 def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: float) -> Response:
     assert POOL is not None
     req_sub = job.get("required_sub_engines")
@@ -753,13 +780,14 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
     for i, b in enumerate(job.get("beats") or []):
         if not isinstance(b, dict):
             continue
-        bc = dict(b)
+        bc = _remap_obj_anchor_fields(b, POOL.runtime_root)
         key = str(bc.get("key") or bc.get("id") or f"b{i:03d}")
         bc["output"] = str(run_dir / f"{key}.wav")
         patched_beats.append(bc)
     req_backend = _plugins.canonicalize_plugin_id(
         job.get("tts_backend") or (job.get("runtime_profile") or {}).get("tts_backend") or "breeze_tts_2"
     )
+    job = _remap_obj_anchor_fields(job, POOL.runtime_root)
     job = {**job, "beats": patched_beats, "runtime_root": str(POOL.runtime_root), "tts_backend": req_backend}
     if req_backend == "breeze_tts_2":
         job["model_root"] = str(POOL.model_root)
@@ -868,7 +896,12 @@ def main() -> None:
     w_py = (args.worker_py.expanduser().resolve() if args.worker_py else (rt / "tts_worker.py"))
     if not w_py.is_file():
         w_py = SCRIPT_DIR / "tts_worker.py"
-    v_py = args.venv_py if args.venv_py else (rt / ".venv/bin/python")
+    env_breeze_py = os.environ.get("OPL_BREEZE_PYTHON", "").strip()
+    v_py = (
+        args.venv_py
+        if args.venv_py
+        else (pathlib.Path(env_breeze_py).expanduser() if env_breeze_py else (rt / ".venv/bin/python"))
+    )
     v_py = pathlib.Path(os.path.abspath(str(v_py)))
 
     tuning = _load_daemon_tuning_override(rt)
