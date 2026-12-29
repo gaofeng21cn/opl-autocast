@@ -116,7 +116,8 @@ RUN if [ "${INSTALL_CHATTERBOX}" = "1" ]; then \
 WORKDIR /app
 COPY runtime/workbench /app/runtime/workbench
 COPY deploy/entrypoint-tts-cuda.sh /usr/local/bin/entrypoint-tts-cuda.sh
-RUN chmod +x /usr/local/bin/entrypoint-tts-cuda.sh \
+RUN chmod 0755 /usr/local/bin/entrypoint-tts-cuda.sh \
+  && chmod -R a+rX /app/runtime/workbench \
   && mkdir -p /data/runtime/anchors /data/runtime/runs /data/hf_cache
 
 ENV OPL_BREEZE_TTS_REPO=/opt/breeze-tts \
