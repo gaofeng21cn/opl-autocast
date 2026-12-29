@@ -765,11 +765,15 @@ def try_cooperative_comfy_vram_yield(
         return False
 
     if int(comfy_port) == 28189 and str((route or {}).get("lan_host") or "") != "127.0.0.1":
-        ev_rc, ev_pay, _ = _run_fleet_json(["gpu", "evict", "--node", node_id, "--service", "comfy"], timeout=10)
+        ev_rc, ev_pay, _ = _run_fleet_json(
+            ["gpu", "evict", "--node", node_id, "--exclude", "tts", "--force-idle-only"],
+            timeout=10,
+        )
         if ev_rc == 0 and isinstance(ev_pay, dict) and ev_pay.get("ok") is True:
-            evicted_list = ev_pay.get("evicted") if isinstance(ev_pay.get("evicted"), list) else []
+            raw_ev = ev_pay.get("evicted_services") if "evicted_services" in ev_pay else ev_pay.get("evicted")
+            evicted_list = raw_ev if isinstance(raw_ev, list) else []
             if evicted_list:
-                print(f"[FLEET CUDA COOP-YIELD] opl-fleet gpu evict comfy on {node_id}: {evicted_list}", flush=True)
+                print(f"[FLEET CUDA COOP-YIELD] opl-fleet gpu evict on {node_id}: {evicted_list}", flush=True)
                 if wait_sec > 0:
                     rt_chk = route or {}
                     deadline = time.monotonic() + max(wait_sec, max_wait_sec)
