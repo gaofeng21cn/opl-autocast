@@ -1,6 +1,12 @@
 import type { Point, ShotContext } from "./types";
 import { clamp, mix } from "./motion";
 import { contactShadow } from "./staging";
+import {
+  makeOverlayBox,
+  placeOverlayBox,
+  registerOverlayBox,
+  type OverlayBounds,
+} from "./overlayLayout";
 
 export type StoryPuppetArchetype =
   | "historical_doctor"
@@ -144,6 +150,7 @@ export type StoryPuppetVignetteOpts = {
   cy?: number;
   floorY?: number;
   layout?: "confrontation" | "discovery" | "assembly_chaos" | "teahouse_chat" | "solo_mime";
+  stageBounds?: OverlayBounds;
   actors: readonly StoryPuppetActorSpec[];
 };
 
@@ -322,10 +329,11 @@ function smoothCos01(u: number): number {
   return 0.5 - 0.5 * Math.cos(c * Math.PI);
 }
 
-function stableHash(str: string): number {
+function stableHash(str = ""): number {
   let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
+  const s = String(str ?? "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
   return Math.abs(h >>> 0);
@@ -1254,6 +1262,12 @@ function drawPuppetSpeechBubble(
   headPt: Point,
   bubble: StoryPuppetSpeechBubble & { at: number; duration: number },
   accent: string,
+  opts?: {
+    stageBounds?: OverlayBounds;
+    peerHeadXs?: readonly number[];
+    actorId?: string;
+    peerHeadBoxes?: ReadonlyArray<{ x1: number; y1: number; x2: number; y2: number }>;
+  },
 ): void {
   if (c.clean) return;
   const txt = bubble.text.trim().slice(0, 12);
@@ -1266,23 +1280,103 @@ function drawPuppetSpeechBubble(
   const fadeOut = rem < 0.18 ? clamp(rem / 0.18, 0, 1) : 1;
   const sc = popU < 1 ? 0.65 + 0.35 * (1 - Math.pow(1 - popU, 3)) : 1;
   const style = bubble.style ?? "speech";
-  const side = bubble.side ?? (headPt.x < 640 ? "right" : "left");
-
   const g = c.stage.g;
-  const fontSize = txt.length <= 5 ? 18 : txt.length <= 8 ? 16 : 14;
-  const estW = txt.length * (fontSize * 1.05) + 34;
-  const bw = clamp(estW, 88, 224);
-  const bh = 44;
 
-  const rawX =
-    side === "top"
+  const bounds: OverlayBounds = opts?.stageBounds ?? {
+    minX: 112,
+    minY: 98,
+    maxX: 1168,
+    maxY: 310,
+  };
+  const availW = Math.max(88, bounds.maxX - bounds.minX - 12);
+
+  // Measure actual glyph width with adaptive font sizing so text never clips or misestimates collision size
+  let fontSize = txt.length <= 5 ? 18 : txt.length <= 8 ? 16 : 14;
+  let textW = txt.length * fontSize * 1.05;
+  const fontFamily = '"PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",sans-serif';
+  const weight = style === "shout" ? 860 : 780;
+  for (const candSz of [fontSize, Math.min(fontSize, 16), Math.min(fontSize, 14), 12]) {
+    fontSize = candSz;
+    g.save();
+    g.font = `${weight} ${fontSize}px ${fontFamily}`;
+    const mw = typeof g.measureText === "function" ? g.measureText(txt).width : txt.length * fontSize;
+    g.restore();
+    textW = mw;
+    if (textW + 34 <= Math.min(248, availW)) break;
+  }
+  const bw = clamp(Math.ceil(textW) + 34, 88, Math.min(248, availW));
+  const bh = 44;
+  const colW = style === "shout" ? bw * 1.12 : bw;
+  const colH = (style === "shout" ? bh * 1.44 : bh) + 12;
+
+  // Resolve preferred outward direction so facing puppets never collide bubbles in the center
+  const peerXs = (opts?.peerHeadXs ?? []).filter((px) => Math.abs(px - headPt.x) > 12);
+  let inferredSide: "left" | "right" | "top";
+  if (peerXs.length > 0) {
+    const meanPeerX = peerXs.reduce((acc, v) => acc + v, 0) / peerXs.length;
+    if (meanPeerX > headPt.x + 28) inferredSide = "left";
+    else if (meanPeerX < headPt.x - 28) inferredSide = "right";
+    else inferredSide = "top";
+  } else {
+    inferredSide = "top";
+  }
+  const primarySide: "left" | "right" | "top" = bubble.side ?? inferredSide;
+
+  const sideX = (s: "left" | "right" | "top"): number =>
+    s === "top"
       ? headPt.x
-      : side === "right"
-        ? headPt.x + bw * 0.48 + 18
-        : headPt.x - bw * 0.48 - 18;
-  const rawY = side === "top" ? headPt.y - 68 : headPt.y - 54;
-  const bx = clamp(rawX, 116 + bw * 0.5, 1164 - bw * 0.5);
-  const by = clamp(rawY, 112, 266);
+      : s === "right"
+        ? headPt.x + colW * 0.48 + 18
+        : headPt.x - colW * 0.48 - 18;
+  const oppSide = (s: "left" | "right" | "top"): "left" | "right" =>
+    s === "right" ? "left" : "right";
+
+  const yLow = headPt.y - 58;
+  const yTop = headPt.y - 68;
+  const yHigh = headPt.y - 118;
+  const yMidHigh = headPt.y - 98;
+  const candidates: Array<{ x: number; y: number }> = [
+    { x: sideX(primarySide), y: primarySide === "top" ? yTop : yLow },
+    { x: sideX(inferredSide), y: inferredSide === "top" ? yTop : yLow },
+    { x: headPt.x, y: yTop },
+    { x: sideX(oppSide(primarySide)), y: yLow },
+    { x: headPt.x, y: yHigh },
+    { x: headPt.x - colW * 0.55 - 22, y: yHigh + 4 },
+    { x: headPt.x + colW * 0.55 + 22, y: yHigh + 4 },
+    { x: sideX(inferredSide), y: yMidHigh },
+    { x: headPt.x - colW * 0.42, y: yLow },
+    { x: headPt.x + colW * 0.42, y: yLow },
+  ];
+  // Safe upper horizontal rails inside stageBounds as deterministic fallback
+  const railYs = [
+    Math.max(bounds.minY + colH * 0.5 + 2, headPt.y - 58),
+    Math.max(bounds.minY + colH * 0.5 + 2, headPt.y - 116),
+    bounds.minY + colH * 0.5 + 2,
+  ];
+  for (const ry of railYs) {
+    for (const frac of [0.18, 0.35, 0.5, 0.65, 0.82]) {
+      candidates.push({ x: mix(bounds.minX + colW * 0.5, bounds.maxX - colW * 0.5, frac), y: ry });
+    }
+  }
+
+  const placed = placeOverlayBox(c, {
+    w: colW,
+    h: colH,
+    candidates,
+    bounds,
+    kind: "bubble",
+    avoidKinds: ["bubble", "metric", "stamp", "callout", "fx_badge", "panel_badge", "puppet"],
+    extraObstacles: opts?.peerHeadBoxes,
+    padX: 10,
+    padY: 8,
+    id: opts?.actorId ? `bubble:${opts.actorId}` : undefined,
+    text: txt,
+  });
+  const bx = placed.cx;
+  const by = placed.cy;
+
+  // Dynamic pointer tail tracks the speaking puppet even when the bubble is nudged outward/upward
+  const tailReach = clamp(headPt.y - (by + bh * 0.5), 11, 28);
 
   g.save();
   g.globalAlpha = fadeOut;
@@ -1310,11 +1404,10 @@ function drawPuppetSpeechBubble(
     g.strokeStyle = "#b53126";
     g.lineWidth = 2.8;
     g.stroke();
-    // Pointer tail toward speaker head
-    const txS = clamp((headPt.x - bx) * 0.45, -bw * 0.25, bw * 0.25);
+    const txS = clamp((headPt.x - bx) * 0.52, -bw * 0.34, bw * 0.34);
     g.beginPath();
     g.moveTo(txS - 6, bh * 0.48);
-    g.lineTo(txS, bh * 0.78);
+    g.lineTo(clamp((headPt.x - bx) * 0.68, -bw * 0.42, bw * 0.42), bh * 0.48 + Math.max(12, tailReach * 0.65));
     g.lineTo(txS + 7, bh * 0.48);
     g.closePath();
     g.fillStyle = "#fff3d6";
@@ -1327,8 +1420,7 @@ function drawPuppetSpeechBubble(
     g.strokeStyle = "#486073";
     g.lineWidth = 2.2;
     g.stroke();
-    // Trailing thought dots
-    const dotDir = side === "left" ? 1 : -1;
+    const dotDir = headPt.x < bx ? -1 : 1;
     g.fillStyle = "#f9f5eb";
     g.beginPath();
     g.arc(dotDir * (bw * 0.25), bh * 0.5 + 8, 5, 0, Math.PI * 2);
@@ -1346,11 +1438,11 @@ function drawPuppetSpeechBubble(
     }
     g.stroke();
     g.setLineDash([]);
-    // Tail pointing down toward puppet head
-    const tx = clamp((headPt.x - bx) * 0.55, -bw * 0.28, bw * 0.28);
+    const tx = clamp((headPt.x - bx) * 0.52, -bw * 0.34, bw * 0.34);
+    const tipX = clamp((headPt.x - bx) * 0.68, -bw * 0.44, bw * 0.44);
     g.beginPath();
     g.moveTo(tx - 8, bh * 0.5 - 2);
-    g.lineTo(tx, bh * 0.5 + 11);
+    g.lineTo(tipX, bh * 0.5 + tailReach);
     g.lineTo(tx + 9, bh * 0.5 - 2);
     g.closePath();
     g.fillStyle = style === "whisper" ? "#f4efe4" : "#fff8e8";
@@ -1361,7 +1453,7 @@ function drawPuppetSpeechBubble(
   g.shadowColor = "transparent";
   // Already translated to (bx, by): draw centered at local (0, 1) to avoid double-translation!
   c.stage.text(txt, 0, 1, fontSize, style === "shout" ? "#91231b" : "#2a1f16", {
-    weight: style === "shout" ? 860 : 780,
+    weight,
   });
   g.restore();
 }
@@ -1701,6 +1793,11 @@ function drawStoryPuppetFace(
 export function drawStoryPuppet(
   c: ShotContext,
   spec: StoryPuppetActorSpec,
+  renderOpts?: {
+    suppressBubble?: boolean;
+    stageBounds?: OverlayBounds;
+    peerHeadXs?: readonly number[];
+  },
 ): { headPt: Point; handPt: Point; footPt: Point } {
   const span = Math.max(2.0, c.beat.end - c.beat.start);
   const beatState = resolveStoryPuppetBeatState(c.t, spec);
@@ -2005,9 +2102,13 @@ export function drawStoryPuppet(
     g.restore(); // end torso
     g.restore(); // end actor
 
-    // Optional comic speech bubble (suppressed in `?clean=1` verification renders)
-    if (beatState.activeSpeechBubble && !c.clean) {
-      drawPuppetSpeechBubble(c, headPt, beatState.activeSpeechBubble, accent);
+    // Optional comic speech bubble (suppressed in `?clean=1` verification renders or vignette pass 1)
+    if (beatState.activeSpeechBubble && !c.clean && !renderOpts?.suppressBubble) {
+      drawPuppetSpeechBubble(c, headPt, beatState.activeSpeechBubble, accent, {
+        stageBounds: renderOpts?.stageBounds,
+        peerHeadXs: renderOpts?.peerHeadXs,
+        actorId: spec.id,
+      });
     }
 
     // Optional clean role badge below feet (suppressed in `?clean=1` verification renders)
@@ -2015,20 +2116,47 @@ export function drawStoryPuppet(
       const lbl = spec.label.trim().slice(0, 8);
       if (lbl) {
         const bw = Math.max(72, lbl.length * 17 + 26);
-        const bx = clamp(pose.curX, 90, 1190) - bw * 0.5;
-        const by = Math.min(506, pose.footY + 8);
+        const bh = 28;
+        const lblBounds: OverlayBounds = renderOpts?.stageBounds
+          ? {
+              minX: renderOpts.stageBounds.minX,
+              minY: Math.min(renderOpts.stageBounds.maxY - bh, Math.max(renderOpts.stageBounds.minY, pose.footY + 2)),
+              maxX: renderOpts.stageBounds.maxX,
+              maxY: Math.max(renderOpts.stageBounds.maxY, Math.min(542, pose.footY + 42)),
+            }
+          : { minX: 86, minY: 460, maxX: 1194, maxY: 542 };
+        const baseY = Math.min(520, pose.footY + 22);
+        const placedLbl = placeOverlayBox(c, {
+          w: bw,
+          h: bh,
+          candidates: [
+            { x: pose.curX, y: baseY },
+            { x: pose.curX - bw * 0.55, y: baseY },
+            { x: pose.curX + bw * 0.55, y: baseY },
+            { x: pose.curX, y: baseY + bh + 6 },
+          ],
+          bounds: lblBounds,
+          kind: "actor_label",
+          avoidKinds: ["actor_label", "puppet"],
+          padX: 6,
+          padY: 4,
+          id: `label:${spec.id}`,
+          text: lbl,
+        });
+        const bx = placedLbl.cx - bw * 0.5;
+        const by = placedLbl.cy - bh * 0.5;
         g.save();
         g.shadowColor = "rgba(18, 12, 8, 0.22)";
         g.shadowBlur = 4;
         g.shadowOffsetY = 2;
-        roundedRect(g, bx, by, bw, 28, 6);
+        roundedRect(g, bx, by, bw, bh, 6);
         g.fillStyle = "#faf2e2";
         g.fill();
         g.strokeStyle = accent;
         g.lineWidth = 2;
         g.stroke();
         g.restore();
-        c.stage.text(lbl, bx + bw * 0.5, by + 15.5, 15, "#2c2219", { weight: 780 });
+        c.stage.text(lbl, placedLbl.cx, placedLbl.cy + 1.5, 15, "#2c2219", { weight: 780 });
       }
     }
   } finally {
@@ -2040,6 +2168,8 @@ export function drawStoryPuppet(
 
 /**
  * Coordinate 1–3 modular papercut story puppets in a clean theatrical vignette.
+ * Uses two-pass rendering so all puppet bodies/heads render first and active speech bubbles
+ * resolve outward directions & collision avoidance against every peer head and stage metric.
  */
 export function actStoryPuppetVignette(
   c: ShotContext,
@@ -2054,6 +2184,17 @@ export function actStoryPuppetVignette(
   let rightPt: Point = { x: cx + 160, y: floorY - 120 };
   let centerPt: Point = { x: cx, y: floorY - 120 };
 
+  type PendingBubble = {
+    id: string;
+    headPt: Point;
+    bubble: StoryPuppetSpeechBubble & { at: number; duration: number };
+    accent: string;
+    scale: number;
+  };
+  const pendingBubbles: PendingBubble[] = [];
+  const headBoxes: Array<{ id: string; x: number; box: { x1: number; y1: number; x2: number; y2: number } }> = [];
+
+  // Pass 1: Draw all puppet bodies & collect active head points / speech bubbles
   opts.actors.forEach((rawSpec, idx) => {
     const rawDefaultX =
       count === 1
@@ -2069,12 +2210,62 @@ export function actStoryPuppetVignette(
       x: rawSpec.x || defaultX,
       y: rawSpec.y || floorY,
     };
-    const out = drawStoryPuppet(c, spec);
+    const out = drawStoryPuppet(c, spec, {
+      suppressBubble: true,
+      stageBounds: opts.stageBounds,
+    });
     actorHeadPts[spec.id] = out.headPt;
     if (idx === 0) leftPt = out.headPt;
     if (idx === count - 1) rightPt = out.headPt;
     if (idx === Math.floor(count / 2)) centerPt = out.headPt;
+
+    const beatState = resolveStoryPuppetBeatState(c.t, spec);
+    const sc = spec.scale ?? 1;
+    const span = Math.max(2.0, c.beat.end - c.beat.start);
+    const enterAt = spec.enterAt ?? 0;
+    if (c.t >= enterAt && span > 0) {
+      headBoxes.push({
+        id: spec.id,
+        x: out.headPt.x,
+        box: makeOverlayBox(out.headPt.x, out.headPt.y - 6 * sc, 64 * sc, 72 * sc),
+      });
+    }
+    if (beatState.activeSpeechBubble && !c.clean) {
+      const pal = ARCHETYPE_PALETTES[spec.archetype];
+      pendingBubbles.push({
+        id: spec.id,
+        headPt: out.headPt,
+        bubble: beatState.activeSpeechBubble,
+        accent: spec.accentColor ?? pal.badgeColor,
+        scale: sc,
+      });
+    }
   });
+
+  // Pass 2: Draw active speech bubbles on top with full peer head awareness
+  if (pendingBubbles.length > 0 && !c.clean) {
+    const prevTrack = c.stage.tracking;
+    c.stage.tracking = false;
+    try {
+      const allHeadXs = headBoxes.map((h) => h.x);
+      for (const pb of pendingBubbles) {
+        const peerHeadBoxes = headBoxes
+          .filter((h) => h.id !== pb.id)
+          .map((h) => h.box);
+        const peerHeadXs = headBoxes
+          .filter((h) => h.id !== pb.id)
+          .map((h) => h.x);
+        drawPuppetSpeechBubble(c, pb.headPt, pb.bubble, pb.accent, {
+          stageBounds: opts.stageBounds,
+          peerHeadXs: peerHeadXs.length > 0 ? peerHeadXs : allHeadXs,
+          peerHeadBoxes,
+          actorId: pb.id,
+        });
+      }
+    } finally {
+      c.stage.tracking = prevTrack;
+    }
+  }
 
   return { leftPt, centerPt, rightPt, actorHeadPts };
 }

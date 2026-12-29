@@ -22,6 +22,13 @@ import {
   type StoryPuppetActorSpec,
 } from "./storyPuppets";
 import {
+  getOverlayBoxes,
+  makeOverlayBox,
+  placeOverlayBox,
+  registerOverlayBox,
+  type OverlayBounds,
+} from "./overlayLayout";
+import {
   drawAdaptiveRevealOrCompare,
   drawCrossBadge,
   drawEaselStandee,
@@ -278,6 +285,17 @@ export function registerShotLayoutFrame(c: ShotContext, blocking: HostBlockingMo
       w: sr.w,
       h: sr.h,
     });
+    registerOverlayBox(
+      c,
+      {
+        x1: wx - ww * 0.5,
+        y1: wy - wh * 0.5,
+        x2: wx + ww * 0.5,
+        y2: wy + wh * 0.5,
+      },
+      "puppet",
+      { id: `host:${blocking}:${Math.round(wx)}` },
+    );
   };
 
   if (blocking === "duet_walk_in" || blocking === "duet_stand" || blocking === "duet_desk") {
@@ -2756,25 +2774,66 @@ export function drawNarrativePointCard(
         const f0 = fitCanvasFontSize(g, lines[0], 30, w - 64, { minSize: 22, weight: 820 });
         const f1 = fitCanvasFontSize(g, lines[1], 30, w - 64, { minSize: 22, weight: 820 });
         const sz = Math.min(f0.size, f1.size);
-        c.stage.text(lines[0], 0, -10, sz, "#2a1f16", { weight: 820 });
-        c.stage.text(lines[1], 0, 32, sz, "#2a1f16", { weight: 820 });
+        const y0 = opts.stampText ? 2 : -10;
+        const y1 = opts.stampText ? 42 : 32;
+        c.stage.text(lines[0], 0, y0, sz, "#2a1f16", { weight: 820 });
+        c.stage.text(lines[1], 0, y1, sz, "#2a1f16", { weight: 820 });
       }
 
       if (opts.stampText) {
         const lbl = opts.stampText.trim().slice(0, 6);
-        const sw = Math.max(76, lbl.length * 22 + 24);
+        const lines = splitScrollTitleLines(opts.headline.slice(0, 24));
+        const isTwoLine = lines.length > 1;
+        const stampFont = isTwoLine ? 17 : 19;
+        const sh = isTwoLine ? 32 : 36;
+        const sw = Math.max(isTwoLine ? 68 : 76, lbl.length * (isTwoLine ? 19 : 22) + (isTwoLine ? 20 : 24));
+        const stampLocalY = -h * 0.5 + (isTwoLine ? 70 : 78);
+        const stampLocalX = -w * 0.5 + sw * 0.5 + 22;
+        const stampRot = isTwoLine ? -0.08 : -0.12;
         g.save();
         // Place seal strictly on the cream card body below the colored header band (y > -h/2 + 50)
-        g.translate(-w * 0.5 + sw * 0.5 + 22, -h * 0.5 + 78);
-        g.rotate(-0.12);
-        roundRectPath(g, -sw * 0.5, -18, sw, 36, 6);
+        g.translate(stampLocalX, stampLocalY);
+        g.rotate(stampRot);
+        roundRectPath(g, -sw * 0.5, -sh * 0.5, sw, sh, 6);
         g.fillStyle = "rgba(196, 63, 49, 0.94)";
         g.fill();
         g.strokeStyle = "#fff1dc";
         g.lineWidth = 2.2;
         g.stroke();
-        c.stage.text(lbl, 0, 1, 19, "#fff7e8", { weight: 820 });
+        c.stage.text(lbl, 0, 1, stampFont, "#fff7e8", { weight: 820 });
         g.restore();
+
+        // Register rotated stamp & headline bounds for automated overlap checks
+        const cosA = Math.abs(Math.cos(stampRot));
+        const sinA = Math.abs(Math.sin(stampRot));
+        const effSw = sw * cosA + sh * sinA;
+        const effSh = sw * sinA + sh * cosA;
+        registerOverlayBox(
+          c,
+          makeOverlayBox(cx + stampLocalX, cy + stampLocalY, effSw, effSh),
+          "stamp",
+          { id: "point_card:stamp", text: lbl },
+        );
+        if (isTwoLine) {
+          const f0 = fitCanvasFontSize(g, lines[0], 30, w - 64, { minSize: 22, weight: 820 });
+          const f1 = fitCanvasFontSize(g, lines[1], 30, w - 64, { minSize: 22, weight: 820 });
+          const sz = Math.min(f0.size, f1.size);
+          const hw = Math.max(f0.width, f1.width);
+          registerOverlayBox(
+            c,
+            makeOverlayBox(cx, cy + 20, hw, sz * 2 + 16),
+            "headline",
+            { id: "point_card:headline", text: lines.join(" ") },
+          );
+        } else {
+          const f = fitCanvasFontSize(g, lines[0], 34, w - 68, { minSize: 24, weight: 820 });
+          registerOverlayBox(
+            c,
+            makeOverlayBox(cx, cy + 10, f.width, f.size + 6),
+            "headline",
+            { id: "point_card:headline", text: lines[0] },
+          );
+        }
       }
       c.stage.text("剧场笔记 · 核心悬念", 0, h * 0.5 - 28, 17, "#6b4d34", { weight: 650 });
     }
@@ -2801,15 +2860,45 @@ export function drawChapterScrollInterlude(
     dark?: boolean;
   },
 ): { centerPt: Point; sealPt: Point } {
-  const cx = 640;
+  // Dodge any registered host presenter puppet so storyteller desk / closeup never occludes the left scroll roller
+  const puppets = getOverlayBoxes(c, ["puppet"]);
+  let cx = 640;
+  let w = 780;
   const cy = 296;
-  const w = 780;
   const h = 290;
+  const leftHost = puppets
+    .filter((p) => (p.x1 + p.x2) * 0.5 < 640 && p.x2 > 240)
+    .sort((a, b) => b.x2 - a.x2)[0];
+  const rightHost = puppets
+    .filter((p) => (p.x1 + p.x2) * 0.5 >= 640 && p.x1 < 1040)
+    .sort((a, b) => a.x1 - b.x1)[0];
+  if (leftHost && !rightHost) {
+    const minLeft = Math.max(250, leftHost.x2 + 28);
+    const maxRight = 1208;
+    w = clamp(maxRight - minLeft, 520, 740);
+    cx = (minLeft + maxRight) * 0.5;
+  } else if (rightHost && !leftHost) {
+    const minLeft = 72;
+    const maxRight = Math.min(1030, rightHost.x1 - 28);
+    w = clamp(maxRight - minLeft, 520, 740);
+    cx = (minLeft + maxRight) * 0.5;
+  } else if (leftHost && rightHost) {
+    const minLeft = Math.max(250, leftHost.x2 + 24);
+    const maxRight = Math.min(1030, rightHost.x1 - 24);
+    w = clamp(maxRight - minLeft, 480, 740);
+    cx = (minLeft + maxRight) * 0.5;
+  }
   const accent = opts.accent ?? "#9b2f24";
   const gavelAt = opts.gavelAt ?? 0.32;
   const unfoldU = smooth01(c, 0.04, 0.65);
   const sealU = springEase(clamp((c.t - gavelAt) / 0.3, 0, 1), SPRING.card);
-  const sealPt: Point = { x: cx + w * 0.34, y: cy + h * 0.24 };
+  const titleLinesProbe = splitScrollTitleLines(opts.title);
+  const divYProbe = titleLinesProbe.length > 1 ? cy + 52 : cy + 36;
+  const subMaxW = Math.max(220, w - 210);
+  const sealPt: Point = {
+    x: cx + w * 0.5 - 66,
+    y: Math.max(divYProbe + 34, cy + h * 0.25),
+  };
 
   const g = c.stage.g;
   const prev = c.stage.tracking;
@@ -2890,11 +2979,18 @@ export function drawChapterScrollInterlude(
       g.fill();
 
       if (opts.subtitle) {
-        const subFit = fitCanvasFontSize(g, opts.subtitle, 22, w - 180, { minSize: 16, weight: 650 });
-        c.stage.text(opts.subtitle, cx, divY + 34, subFit.size, "#5e4633", { weight: 650 });
+        const subClearW = Math.min(subMaxW, Math.max(160, (sealPt.x - 52 - (cx - w * 0.5 + 32)) * 2));
+        const subFit = fitCanvasFontSize(g, opts.subtitle, 22, Math.max(160, Math.min(w - 180, subClearW)), { minSize: 15, weight: 650 });
+        c.stage.text(opts.subtitle, cx - (subFit.width > subClearW - 12 ? 30 : 0), divY + 34, subFit.size, "#5e4633", { weight: 650 });
       }
       g.restore();
     }
+    registerOverlayBox(
+      c,
+      makeOverlayBox(cx, cy, w + 24, h + 28),
+      "headline",
+      { id: "chapter_scroll:body", text: opts.title },
+    );
 
     // Rosewood seal stamp (`篆印`) + acoustic gavel ring
     if (c.t >= gavelAt) {
@@ -3028,6 +3124,12 @@ export function drawComicPanelStrip(
         g.fillRect(px + 14, py + panelH - 64 + dy, pw - 28, 22);
       }
       const im = panel.assetId ? c.stage.images[panel.assetId] : undefined;
+      const panelInnerBounds: OverlayBounds = {
+        minX: px + 18,
+        minY: py + 18 + dy,
+        maxX: px + pw - 18,
+        maxY: py + panelH - 52 + dy,
+      };
       if (im) {
         const iw = im.naturalWidth || 1024;
         const ih = im.naturalHeight || 768;
@@ -3066,14 +3168,26 @@ export function drawComicPanelStrip(
         g.fillRect(innerX, innerY, innerW, innerH);
       } else if (panel.actor) {
         c.stage.tracking = false;
-        drawStoryPuppet(c, {
-          ...panel.actor,
-          x: pCenter.x,
-          y: py + panelH - 58 + dy,
-          scale: Math.min(1.0, panel.actor.scale ?? 0.94),
-          label: undefined,
-          enterAt: 0,
-        });
+        // Reserve top-left index badge and top-right fxBadge before actor bubble placement
+        registerOverlayBox(c, { x1: px + 14, y1: py + 14 + dy, x2: px + 50, y2: py + 46 + dy }, "panel_badge", { id: `${panel.id}:idx` });
+        if (panel.fxBadge && isRevealed) {
+          registerOverlayBox(c, makeOverlayBox(px + pw - 38, py + 44 + dy, 36, 36), "fx_badge", { id: `${panel.id}:fx` });
+        }
+        drawStoryPuppet(
+          c,
+          {
+            ...panel.actor,
+            x: pCenter.x,
+            y: py + panelH - 58 + dy,
+            scale: Math.min(1.0, panel.actor.scale ?? 0.94),
+            label: undefined,
+            enterAt: 0,
+          },
+          {
+            suppressBubble: Boolean(panel.speechBubble),
+            stageBounds: panelInnerBounds,
+          },
+        );
       } else {
         g.fillStyle = panel.accent ?? "#c3934d";
         g.globalAlpha = 0.28;
@@ -3089,9 +3203,31 @@ export function drawComicPanelStrip(
           const bFont = bTxt.length <= 5 ? 15 : 13;
           const bw = Math.min(pw - 44, Math.max(82, bTxt.length * (bFont + 1) + 22));
           const bh = 28;
-          // Sit cleanly above panel caption strip so faces/eyes in upper frame stay 100% unobstructed
-          const bx = pCenter.x;
-          const by = py + panelH - 68 + dy;
+          const useUpperBubble = Boolean(panel.actor && !im);
+          const placedPB = placeOverlayBox(c, {
+            w: bw,
+            h: bh,
+            candidates: useUpperBubble
+              ? [
+                  { x: pCenter.x, y: py + 58 + dy },
+                  { x: pCenter.x - 16, y: py + 42 + dy },
+                  { x: pCenter.x, y: py + 82 + dy },
+                  { x: pCenter.x, y: py + panelH - 68 + dy },
+                ]
+              : [
+                  { x: pCenter.x, y: py + panelH - 68 + dy },
+                  { x: pCenter.x, y: py + 52 + dy },
+                ],
+            bounds: panelInnerBounds,
+            kind: "bubble",
+            avoidKinds: ["panel_badge", "fx_badge", "bubble"],
+            padX: 4,
+            padY: 4,
+            id: `${panel.id}:bubble`,
+            text: bTxt,
+          });
+          const bx = placedPB.cx;
+          const by = placedPB.cy;
           g.save();
           g.shadowColor = "rgba(18, 12, 8, 0.34)";
           g.shadowBlur = 6;
@@ -3641,7 +3777,31 @@ export function drawStoryPuppetTheatreStage(
     c.stage.tracking = prev;
   }
 
-  // Coordinate live articulated StoryPuppets on the inner stage planks
+  // Pre-register top-right metric placard BEFORE laying out actors/bubbles/fxBadges so nothing collides with it
+  const innerBounds: OverlayBounds = {
+    minX: bx + 12,
+    minY: by + 12,
+    maxX: bx + boxW - 12,
+    maxY: by + boxH - 12,
+  };
+  let metricLayout: { mw: number; mh: number; mx: number; my: number; metricTxt: string; labelTxt: string } | null = null;
+  if (!c.clean && opts.evidenceMetric) {
+    const metricTxt = opts.evidenceMetric.trim().slice(0, 14);
+    const labelTxt = (opts.metricLabel ?? "").trim().slice(0, 10);
+    const mw = Math.max(158, metricTxt.length * 18 + 46);
+    const mh = labelTxt ? 72 : 52;
+    const mx = bx + boxW - mw - 22;
+    const my = by + 20;
+    metricLayout = { mw, mh, mx, my, metricTxt, labelTxt };
+    registerOverlayBox(
+      c,
+      { x1: mx, y1: my, x2: mx + mw, y2: my + mh },
+      "metric",
+      { id: "theatre_stage:metric", text: metricTxt },
+    );
+  }
+
+  // Coordinate live articulated StoryPuppets on the inner stage planks (bubbles dodge metric & peers)
   const remappedActors = opts.actors.map((act) => ({
     ...act,
     y: Math.min(floorY + 2, act.y || floorY + 2),
@@ -3649,40 +3809,62 @@ export function drawStoryPuppetTheatreStage(
   const vig = actStoryPuppetVignette(c, {
     cx,
     floorY: floorY + 2,
+    stageBounds: innerBounds,
     actors: remappedActors,
   });
 
   if (opts.fxBadges) {
-    for (const fx of opts.fxBadges) {
+    opts.fxBadges.forEach((fx, fxIdx) => {
       const anchor = fx.anchorActorId ? vig.actorHeadPts[fx.anchorActorId] : undefined;
-      const fxX = fx.x ?? (anchor ? anchor.x + 42 : cx);
-      const fxY = fx.y ?? (anchor ? anchor.y - 26 : by + 96);
+      const prefX = fx.x ?? (anchor ? anchor.x + 42 : cx);
+      const prefY = fx.y ?? (anchor ? anchor.y - 26 : by + 96);
+      const fxSize = 44;
+      const placedFx = placeOverlayBox(c, {
+        w: fxSize,
+        h: fxSize,
+        candidates: [
+          { x: prefX, y: prefY },
+          ...(anchor
+            ? [
+                { x: anchor.x - 44, y: anchor.y - 26 },
+                { x: anchor.x + 44, y: anchor.y + 8 },
+                { x: anchor.x - 44, y: anchor.y + 8 },
+                { x: anchor.x, y: anchor.y - 54 },
+                { x: anchor.x + 62, y: anchor.y - 54 },
+                { x: anchor.x - 62, y: anchor.y - 54 },
+              ]
+            : []),
+        ],
+        bounds: innerBounds,
+        kind: "fx_badge",
+        avoidKinds: ["bubble", "metric", "fx_badge", "stamp"],
+        padX: 6,
+        padY: 4,
+        id: `fx:${fxIdx}`,
+        text: fx.kind,
+      });
       drawComicFxBadge(c, {
         kind: fx.kind,
-        x: fxX,
-        y: fxY,
+        x: placedFx.cx,
+        y: placedFx.cy,
         at: fx.at,
         stampText: fx.stampText,
         scale: 0.72,
       });
-    }
+    });
   }
 
   // Optional clean factual metric placard (hidden on `?clean=1`)
-  if (!c.clean && opts.evidenceMetric) {
-    const metricTxt = opts.evidenceMetric.trim().slice(0, 14);
-    const labelTxt = (opts.metricLabel ?? "").trim().slice(0, 10);
+  if (metricLayout) {
+    const { mw, mh, mx, my, metricTxt, labelTxt } = metricLayout;
     const prevM = c.stage.tracking;
     c.stage.tracking = false;
     try {
-      const mw = Math.max(158, metricTxt.length * 18 + 46);
-      const mx = bx + boxW - mw - 22;
-      const my = by + 20;
       g.save();
       g.shadowColor = "rgba(18, 10, 6, 0.28)";
       g.shadowBlur = 8;
       g.shadowOffsetY = 3;
-      roundRectPath(g, mx, my, mw, labelTxt ? 72 : 52, 8);
+      roundRectPath(g, mx, my, mw, mh, 8);
       g.fillStyle = "#faf1de";
       g.fill();
       g.strokeStyle = "#9b2f24";
@@ -3780,19 +3962,149 @@ function drawVectorCalloutPins(
   const prev = c.stage.tracking;
   c.stage.tracking = false;
   try {
+    const calloutBounds: OverlayBounds = {
+      minX: bx + 12,
+      minY: by + 12,
+      maxX: bx + bw - 12,
+      maxY: by + bh - 14,
+    };
+
+    // Pass 1: Compute pin positions (de-overlap near-identical target pins) and register all pins first
+    type ResolvedPin = {
+      idx: number;
+      px: number;
+      py: number;
+      at: number;
+      ease: number;
+      acc: string;
+      lbl: string;
+      active: boolean;
+    };
+    const pins: ResolvedPin[] = [];
     callouts.forEach((co, idx) => {
       const at = co.at ?? 0.45 + idx * 0.75;
-      if (c.t < at) return;
-      const u = clamp((c.t - at) / 0.34, 0, 1);
-      const ease = springEase(u, SPRING.card);
-      const px = bx + clamp(co.xRatio, 0.08, 0.92) * bw;
-      const py = by + clamp(co.yRatio, 0.14, 0.86) * bh;
+      const active = c.t >= at;
+      const u = active ? clamp((c.t - at) / 0.34, 0, 1) : 0;
+      const ease = active ? springEase(u, SPRING.card) : 0;
+      let px = bx + clamp(co.xRatio, 0.08, 0.92) * bw;
+      let py = by + clamp(co.yRatio, 0.14, 0.86) * bh;
+      // Nudge coincident pins apart slightly so target rings never stack identically
+      for (const prevPin of pins) {
+        const dx = px - prevPin.px;
+        const dy = py - prevPin.py;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 32) {
+          const ang = dist > 1e-2 ? Math.atan2(dy, dx) : (idx % 2 === 0 ? 0.35 : -2.79);
+          const push = 34 - dist;
+          px = clamp(px + Math.cos(ang) * push, calloutBounds.minX + 18, calloutBounds.maxX - 18);
+          py = clamp(py + Math.sin(ang) * push, calloutBounds.minY + 18, calloutBounds.maxY - 18);
+        }
+      }
       const acc = co.accent ?? "#b8362a";
       const lbl = co.label.trim().slice(0, 12);
+      pins.push({ idx, px, py, at, ease, acc, lbl, active });
+      if (active) {
+        registerOverlayBox(c, makeOverlayBox(px, py, 32, 32), "pin", { id: `callout_pin:${idx}`, text: lbl });
+      }
+    });
+
+    // Pass 2: Place labels outward away from peer pins & avoid pins/stamps/metrics/bubbles/other callouts
+    const activePins = pins.filter((p) => p.active);
+    for (const p of activePins) {
+      const { idx, px, py, ease, acc, lbl } = p;
       const pulse = 1 + Math.sin(c.t * 4.5 + idx) * 0.14;
+
+      let labelPlacement: { lx: number; ly: number; lw: number; lh: number; fontSize: number } | null = null;
+      if (lbl) {
+        const fitProbe = fitCanvasFontSize(g, lbl, 16, 196, { minSize: 13, weight: 800 });
+        const lw = clamp(Math.ceil(fitProbe.width) + 24, 86, 224);
+        const lh = 30;
+        const peers = activePins.filter((o) => o.idx !== idx);
+        const sideRight =
+          peers.length > 0
+            ? px >= peers.reduce((sum, o) => sum + o.px, 0) / peers.length
+            : px < bx + bw * 0.56;
+        const dir = sideRight ? 1 : -1;
+        const rCx = px + dir * (28 + lw * 0.5);
+        const oCx = px - dir * (28 + lw * 0.5);
+        const candidates: Array<{ x: number; y: number }> = [
+          // Preferred outward side (above, level, below)
+          { x: rCx, y: py - 28 },
+          { x: rCx, y: py },
+          { x: rCx, y: py + 32 },
+          // Directly above / below pin
+          { x: px, y: py - 46 },
+          { x: px, y: py + 48 },
+          // Opposite side (above, level, below)
+          { x: oCx, y: py - 28 },
+          { x: oCx, y: py },
+          { x: oCx, y: py + 32 },
+          // Further vertical escape rows
+          { x: rCx, y: py - 74 },
+          { x: oCx, y: py - 74 },
+          { x: px, y: py - 84 },
+          { x: px, y: py + 84 },
+          // Safe outer side rails near top/mid/bottom
+          { x: bx + 20 + lw * 0.5, y: py - 28 },
+          { x: bx + bw - 20 - lw * 0.5, y: py - 28 },
+          { x: bx + 20 + lw * 0.5, y: by + 40 },
+          { x: bx + bw - 20 - lw * 0.5, y: by + 40 },
+          { x: bx + bw * 0.5, y: by + bh - 44 },
+          { x: bx + bw * 0.5, y: by + 40 },
+        ];
+        const placed = placeOverlayBox(c, {
+          w: lw,
+          h: lh,
+          candidates,
+          bounds: calloutBounds,
+          kind: "callout",
+          avoidKinds: ["callout", "pin", "stamp", "metric", "bubble", "puppet"],
+          padX: 10,
+          padY: 8,
+          id: `callout_box:${idx}`,
+          text: lbl,
+        });
+        labelPlacement = {
+          lx: placed.cx - lw * 0.5,
+          ly: placed.cy - lh * 0.5,
+          lw,
+          lh,
+          fontSize: fitCanvasFontSize(g, lbl, 16, lw - 16, { minSize: 13, weight: 800 }).size,
+        };
+      }
 
       g.save();
       g.globalAlpha = ease;
+
+      // Connector line attaches to the nearest edge midpoint of the label box (never crossing label text)
+      if (labelPlacement) {
+        const { lx, ly, lw, lh } = labelPlacement;
+        const edgePts: Array<[number, number]> = [
+          [lx, ly + lh * 0.5],
+          [lx + lw, ly + lh * 0.5],
+          [lx + lw * 0.5, ly],
+          [lx + lw * 0.5, ly + lh],
+        ];
+        let ax = edgePts[0][0];
+        let ay = edgePts[0][1];
+        let bestD = Number.POSITIVE_INFINITY;
+        for (const [ex, ey] of edgePts) {
+          const d = Math.hypot(ex - px, ey - py);
+          if (d < bestD) {
+            bestD = d;
+            ax = ex;
+            ay = ey;
+          }
+        }
+        const ang = Math.atan2(ay - py, ax - px);
+        g.strokeStyle = acc;
+        g.lineWidth = 2;
+        g.beginPath();
+        g.moveTo(px + Math.cos(ang) * 14, py + Math.sin(ang) * 14);
+        g.lineTo(ax, ay);
+        g.stroke();
+      }
+
       // Pulsing outer vector target ring
       g.strokeStyle = acc;
       g.lineWidth = 2.4;
@@ -3805,24 +4117,8 @@ function drawVectorCalloutPins(
       g.fill();
       g.stroke();
 
-      if (lbl) {
-        const lw = clamp(lbl.length * 16 + 26, 86, 220);
-        const lh = 30;
-        const sideRight = px < bx + bw * 0.56;
-        const lxRaw = sideRight ? px + 26 : px - 26 - lw;
-        const lyRaw = py - 42;
-        const lx = clamp(lxRaw, bx + 16, bx + bw - lw - 16);
-        const ly = clamp(lyRaw, by + 16, by + bh - lh - 18);
-        const anchorX = sideRight ? lx : lx + lw;
-        const anchorY = ly + lh * 0.5;
-
-        g.strokeStyle = acc;
-        g.lineWidth = 2;
-        g.beginPath();
-        g.moveTo(px + (sideRight ? 10 : -10), py - 4);
-        g.lineTo(anchorX, anchorY);
-        g.stroke();
-
+      if (labelPlacement) {
+        const { lx, ly, lw, lh, fontSize } = labelPlacement;
         g.shadowColor = "rgba(18, 12, 8, 0.30)";
         g.shadowBlur = 7;
         g.shadowOffsetY = 3;
@@ -3833,11 +4129,10 @@ function drawVectorCalloutPins(
         g.lineWidth = 2.2;
         g.stroke();
         g.shadowColor = "transparent";
-        const fit = fitCanvasFontSize(g, lbl, 16, lw - 16, { minSize: 13, weight: 800 });
-        c.stage.text(lbl, lx + lw * 0.5, ly + lh * 0.5 + 1, fit.size, "#2a1f16", { weight: 800 });
+        c.stage.text(lbl, lx + lw * 0.5, ly + lh * 0.5 + 1, fontSize, "#2a1f16", { weight: 800 });
       }
       g.restore();
-    });
+    }
   } finally {
     c.stage.tracking = prev;
   }
@@ -4010,9 +4305,15 @@ export function drawStoryMapRoute(
       g.setLineDash([]);
     }
 
-    // Corner compass rose
+    // Corner compass rose (register as chrome so node tags dodge it)
     const rx = bx + w - 58;
     const ry = by + h - 54;
+    registerOverlayBox(
+      c,
+      { x1: rx - 28, y1: ry - 28, x2: rx + 28, y2: ry + 28 },
+      "map_chrome",
+      { id: "map:compass" },
+    );
     g.strokeStyle = "#7a5330";
     g.lineWidth = 1.8;
     g.beginPath();
@@ -4072,18 +4373,41 @@ export function drawStoryMapRoute(
     // Header band inside parchment
     if (!c.clean && opts.title) {
       const titleTxt = opts.title.trim().slice(0, 20);
-      roundRectPath(g, bx + 18, by + 16, clamp(titleTxt.length * 22 + 44, 180, w - 40), 40, 8);
+      const ttw = clamp(titleTxt.length * 22 + 44, 180, w - 40);
+      roundRectPath(g, bx + 18, by + 16, ttw, 40, 8);
       g.fillStyle = "rgba(63, 36, 25, 0.88)";
       g.fill();
-      c.stage.text(titleTxt, bx + 18 + clamp(titleTxt.length * 22 + 44, 180, w - 40) * 0.5, by + 37, 19, "#faf0dc", { weight: 800 });
+      c.stage.text(titleTxt, bx + 18 + ttw * 0.5, by + 37, 19, "#faf0dc", { weight: 800 });
+      registerOverlayBox(
+        c,
+        { x1: bx + 18, y1: by + 16, x2: bx + 18 + ttw, y2: by + 56 },
+        "map_chrome",
+        { id: "map:title", text: titleTxt },
+      );
     }
 
-    // Nodes & wax pins
+    // Pre-register bottom subtitle bar before placing node tags so tags never overlap subtitle
+    let subBar: { sw: number; text: string } | null = null;
+    if (!c.clean && opts.subtitle) {
+      const sub = opts.subtitle.trim().slice(0, 24);
+      const sw = clamp(sub.length * 16 + 28, 120, w - 56);
+      subBar = { sw, text: sub };
+      registerOverlayBox(
+        c,
+        { x1: bx + (w - sw) * 0.5, y1: by + h - 42, x2: bx + (w + sw) * 0.5, y2: by + h - 16 },
+        "map_chrome",
+        { id: "map:subtitle", text: sub },
+      );
+    }
+
+    // Pass 1: Register all wax pins & draw route dots first so labels avoid neighboring pins too
+    const reachedFlags: boolean[] = nodes.map((_nd, idx) => {
+      const threshold = segCount > 0 ? idx / segCount : 0;
+      return progress + 0.02 >= threshold;
+    });
     nodes.forEach((nd, idx) => {
       const pt = nodePts[idx];
-      const threshold = segCount > 0 ? idx / segCount : 0;
-      const reached = progress + 0.02 >= threshold;
-      if (!reached) {
+      if (!reachedFlags[idx]) {
         g.fillStyle = "rgba(104, 82, 50, 0.35)";
         g.beginPath();
         g.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
@@ -4091,6 +4415,7 @@ export function drawStoryMapRoute(
         return;
       }
       const acc = nd.accent ?? (idx === nodes.length - 1 ? "#a32e24" : "#244d63");
+      registerOverlayBox(c, makeOverlayBox(pt.x, pt.y, 28, 28), "pin", { id: `map_pin:${idx}`, text: nd.label });
       g.fillStyle = acc;
       g.strokeStyle = "#fff5df";
       g.lineWidth = 2.6;
@@ -4098,23 +4423,84 @@ export function drawStoryMapRoute(
       g.arc(pt.x, pt.y, 11, 0, Math.PI * 2);
       g.fill();
       g.stroke();
-      if (!c.clean) {
+    });
+
+    // Pass 2: Place node tags with 12-direction collision avoidance against tags, pins & chrome
+    if (!c.clean) {
+      const mapTagBounds: OverlayBounds = {
+        minX: bx + 12,
+        minY: by + (opts.title ? 62 : 14),
+        maxX: bx + w - 12,
+        maxY: by + h - (subBar ? 48 : 14),
+      };
+      nodes.forEach((nd, idx) => {
+        if (!reachedFlags[idx]) return;
+        const pt = nodePts[idx];
+        const acc = nd.accent ?? (idx === nodes.length - 1 ? "#a32e24" : "#244d63");
         const lbl = nd.label.trim().slice(0, 10);
-        const lw = clamp(lbl.length * 16 + 24, 80, 184);
-        const tagY = clamp(pt.y + (idx % 2 === 0 ? 28 : -38), by + 74, by + h - 32);
-        const tagX = clamp(pt.x, bx + lw * 0.5 + 14, bx + w - lw * 0.5 - 14);
-        roundRectPath(g, tagX - lw * 0.5, tagY - 14, lw, nd.year ? 42 : 28, 6);
+        const fitL = fitCanvasFontSize(g, lbl, 15, 168, { minSize: 12, weight: 800 });
+        const lw = clamp(Math.ceil(fitL.width) + 24, 80, 188);
+        const lh = nd.year ? 42 : 28;
+        const prefDirY = idx % 2 === 0 ? 1 : -1;
+        const yOff = lh * 0.5 + 18;
+        const xOff = lw * 0.5 + 18;
+        const candidates: Array<{ x: number; y: number }> = [
+          { x: pt.x, y: pt.y + prefDirY * yOff },
+          { x: pt.x, y: pt.y - prefDirY * yOff },
+          { x: pt.x + xOff, y: pt.y },
+          { x: pt.x - xOff, y: pt.y },
+          { x: pt.x + xOff * 0.72, y: pt.y + prefDirY * yOff },
+          { x: pt.x - xOff * 0.72, y: pt.y + prefDirY * yOff },
+          { x: pt.x + xOff * 0.72, y: pt.y - prefDirY * yOff },
+          { x: pt.x - xOff * 0.72, y: pt.y - prefDirY * yOff },
+          { x: pt.x, y: pt.y + prefDirY * (yOff + lh + 10) },
+          { x: pt.x, y: pt.y - prefDirY * (yOff + lh + 10) },
+          { x: pt.x + xOff + 26, y: pt.y + prefDirY * (yOff * 0.5) },
+          { x: pt.x - xOff - 26, y: pt.y - prefDirY * (yOff * 0.5) },
+          { x: bx + w * 0.25, y: mapTagBounds.minY + lh * 0.5 + 4 },
+          { x: bx + w * 0.5, y: mapTagBounds.minY + lh * 0.5 + 4 },
+          { x: bx + w * 0.75, y: mapTagBounds.minY + lh * 0.5 + 4 },
+        ];
+        const placed = placeOverlayBox(c, {
+          w: lw,
+          h: lh,
+          candidates,
+          bounds: mapTagBounds,
+          kind: "map_tag",
+          avoidKinds: ["map_tag", "pin", "map_chrome"],
+          padX: 8,
+          padY: 6,
+          id: `map_tag:${idx}`,
+          text: lbl,
+        });
+        const dist = Math.hypot(placed.cx - pt.x, placed.cy - pt.y);
+        if (dist > 34) {
+          const ang = Math.atan2(placed.cy - pt.y, placed.cx - pt.x);
+          g.save();
+          g.strokeStyle = acc;
+          g.lineWidth = 1.6;
+          g.setLineDash([4, 3]);
+          g.beginPath();
+          g.moveTo(pt.x + Math.cos(ang) * 12, pt.y + Math.sin(ang) * 12);
+          g.lineTo(placed.cx, placed.cy);
+          g.stroke();
+          g.setLineDash([]);
+          g.restore();
+        }
+        roundRectPath(g, placed.cx - lw * 0.5, placed.cy - lh * 0.5, lw, lh, 6);
         g.fillStyle = "#faf3e4";
         g.fill();
         g.strokeStyle = acc;
         g.lineWidth = 1.9;
         g.stroke();
-        c.stage.text(lbl, tagX, tagY + (nd.year ? -2 : 1), 15, "#2a1f16", { weight: 800 });
         if (nd.year) {
-          c.stage.text(nd.year.slice(0, 10), tagX, tagY + 17, 12, acc, { weight: 760 });
+          c.stage.text(lbl, placed.cx, placed.cy - 8, fitL.size, "#2a1f16", { weight: 800 });
+          c.stage.text(nd.year.slice(0, 10), placed.cx, placed.cy + 11, 12, acc, { weight: 760 });
+        } else {
+          c.stage.text(lbl, placed.cx, placed.cy + 1, fitL.size, "#2a1f16", { weight: 800 });
         }
-      }
-    });
+      });
+    }
 
     // Traveling papercut marker (parks cleanly offset above-right at arrival so final wax pin stays 100% visible)
     const tk = opts.travelerKind ?? "ship";
@@ -4162,13 +4548,11 @@ export function drawStoryMapRoute(
     }
     g.restore();
 
-    if (!c.clean && opts.subtitle) {
-      const sub = opts.subtitle.trim().slice(0, 24);
-      const sw = clamp(sub.length * 16 + 28, 120, w - 56);
-      roundRectPath(g, bx + (w - sw) * 0.5, by + h - 42, sw, 26, 6);
+    if (subBar) {
+      roundRectPath(g, bx + (w - subBar.sw) * 0.5, by + h - 42, subBar.sw, 26, 6);
       g.fillStyle = "rgba(250, 243, 228, 0.88)";
       g.fill();
-      c.stage.text(sub, bx + w * 0.5, by + h - 28, 15, "#4e3927", { weight: 760 });
+      c.stage.text(subBar.text, bx + w * 0.5, by + h - 28, 15, "#4e3927", { weight: 760 });
     }
     g.restore();
   } finally {
@@ -4245,15 +4629,39 @@ export function drawSplitContrastStage(
       } else {
         drawStoryBackdropScenery(g, spec.backdropTheme ?? "generic_theatre", sx, by, hw, h, c.t);
       }
+      if (!c.clean) {
+        registerOverlayBox(c, { x1: sx, y1: by, x2: sx + hw, y2: by + 52 }, "map_chrome", { id: `split:${side}:header` });
+        if (spec.caption) {
+          registerOverlayBox(c, { x1: sx + 22, y1: by + h - 46, x2: sx + hw - 22, y2: by + h - 12 }, "map_chrome", { id: `split:${side}:caption` });
+        }
+        if (spec.badge) {
+          const stTxt = spec.badge.trim().slice(0, 6);
+          const sw = Math.max(78, stTxt.length * 19 + 24);
+          const bSx = sx + (side === "left" ? 68 : hw - 68);
+          registerOverlayBox(c, makeOverlayBox(bSx, by + 84, sw + 10, 46), "stamp", { id: `split:${side}:badge`, text: stTxt });
+        }
+        // Central VS medallion reservation
+        registerOverlayBox(c, makeOverlayBox(cx, cy, 72, 72), "panel_badge", { id: "split:vs" });
+      }
       if (spec.actor) {
         c.stage.tracking = false;
-        drawStoryPuppet(c, {
-          ...spec.actor,
-          x: sx + hw * 0.5,
-          y: by + h - (spec.caption && !c.clean ? 56 : 42),
-          scale: Math.min(0.95, spec.actor.scale ?? 0.92),
-          label: undefined,
-        });
+        const halfBounds: OverlayBounds = {
+          minX: sx + 10,
+          minY: by + 56,
+          maxX: sx + hw - 10,
+          maxY: by + h - (spec.caption && !c.clean ? 52 : 14),
+        };
+        drawStoryPuppet(
+          c,
+          {
+            ...spec.actor,
+            x: sx + hw * 0.5,
+            y: by + h - (spec.caption && !c.clean ? 56 : 42),
+            scale: Math.min(0.95, spec.actor.scale ?? 0.92),
+            label: undefined,
+          },
+          { stageBounds: halfBounds },
+        );
       }
       // Top & bottom contrast bars
       if (!c.clean) {
@@ -4437,13 +4845,30 @@ export function drawArtifactLedgerBoard(
       const tTxt = opts.title.trim().slice(0, 18);
       const tFit = fitCanvasFontSize(g, tTxt, 22, w - 60, { minSize: 16, weight: 860 });
       c.stage.text(tTxt, cx, by + 36, tFit.size, "#fff6e3", { weight: 860 });
+      registerOverlayBox(
+        c,
+        makeOverlayBox(cx, by + 36, tFit.width, tFit.size + 6),
+        "headline",
+        { id: "ledger:title", text: tTxt },
+      );
       if (opts.subtitle) {
-        c.stage.text(opts.subtitle.trim().slice(0, 26), cx, by + 76, 15, "#5c4a38", { weight: 740 });
+        const subTxt = opts.subtitle.trim().slice(0, 26);
+        const subFit = fitCanvasFontSize(g, subTxt, 15, w - 60, { minSize: 12, weight: 740 });
+        c.stage.text(subTxt, cx, by + 74, subFit.size, "#5c4a38", { weight: 740 });
+        registerOverlayBox(
+          c,
+          makeOverlayBox(cx, by + 74, subFit.width, subFit.size + 6),
+          "headline",
+          { id: "ledger:subtitle", text: subTxt },
+        );
       }
 
       // Rows reveal progressively (already revealed on continuation sub-shots so nothing vanishes and replays)
-      const startY = by + (opts.subtitle ? 104 : 84);
-      const rowStep = Math.min(44, (h - (startY - by) - 52) / Math.max(1, rows.length));
+      const startY = by + (opts.subtitle ? 102 : 82);
+      const bottomReserve = opts.footerNote ? 48 : 26;
+      const rowStep = Math.min(44, (h - (startY - by) - bottomReserve) / Math.max(1, rows.length));
+      const leftColMaxW = Math.floor((w - 104) * 0.54);
+      const rightColMaxW = Math.floor((w - 104) * 0.40);
       rows.forEach((row, idx) => {
         const at = subIdx > 0 ? -1 : 0.25 + idx * 0.34;
         if (c.t < at) return;
@@ -4479,15 +4904,29 @@ export function drawArtifactLedgerBoard(
 
         const lbl = row.label.trim().slice(0, 16);
         const val = row.value.trim().slice(0, 14);
-        // stage.text() overrides g.textAlign from options.align (defaults to "center")
         const leftX = bx + 44;
         const rightX = bx + w - 42;
-        c.stage.text(lbl, leftX, ry, 18, "#2a1f16", { align: "left", weight: row.highlight ? 840 : 740 });
-        c.stage.text(val, rightX, ry, 19, row.highlight ? "#9b2f24" : "#2f5756", { align: "right", weight: 860 });
+        const lblWeight = row.highlight ? 840 : 740;
+        const lblFit = fitCanvasFontSize(g, lbl, 18, leftColMaxW, { minSize: 12, weight: lblWeight });
+        const valFit = fitCanvasFontSize(g, val, 19, rightColMaxW, { minSize: 12, weight: 860 });
+        c.stage.text(lbl, leftX, ry, lblFit.size, "#2a1f16", { align: "left", weight: lblWeight });
+        c.stage.text(val, rightX, ry, valFit.size, row.highlight ? "#9b2f24" : "#2f5756", { align: "right", weight: 860 });
+        registerOverlayBox(
+          c,
+          { x1: leftX, y1: ry - lblFit.size * 0.6, x2: leftX + lblFit.width, y2: ry + lblFit.size * 0.6 },
+          "headline",
+          { id: `ledger:lbl:${idx}`, text: lbl },
+        );
+        registerOverlayBox(
+          c,
+          { x1: rightX - valFit.width, y1: ry - valFit.size * 0.6, x2: rightX, y2: ry + valFit.size * 0.6 },
+          "headline",
+          { id: `ledger:val:${idx}`, text: val },
+        );
 
         if (row.strike && c.t >= at + 0.55) {
           const su = clamp((c.t - (at + 0.55)) / 0.28, 0, 1);
-          const estValW = Math.max(54, val.length * 19 + 8);
+          const estValW = Math.max(44, valFit.width + 6);
           g.strokeStyle = "#b53126";
           g.lineWidth = 3;
           g.beginPath();
@@ -4499,21 +4938,71 @@ export function drawArtifactLedgerBoard(
       });
 
       if (opts.footerNote) {
-        c.stage.text(opts.footerNote.trim().slice(0, 26), cx, by + h - 26, 14, "#6c5640", { weight: 740 });
+        const fnTxt = opts.footerNote.trim().slice(0, 26);
+        const fnFit = fitCanvasFontSize(g, fnTxt, 14, w - 72, { minSize: 11, weight: 740 });
+        c.stage.text(fnTxt, cx, by + h - 24, fnFit.size, "#6c5640", { weight: 740 });
+        registerOverlayBox(
+          c,
+          makeOverlayBox(cx, by + h - 24, fnFit.width, fnFit.size + 6),
+          "headline",
+          { id: "ledger:footer", text: fnTxt },
+        );
       }
       if (opts.stampText) {
-        drawTiltedWaxSeal(c, bx + w - 88, by + h - 54, opts.stampText, subIdx > 0 ? 0.0 : (opts.sealAt ?? 1.2), "#a32e24");
+        const stTxt = opts.stampText.trim().slice(0, 6);
+        const sw = Math.max(78, stTxt.length * 19 + 24);
+        const sh = 46;
+        const ledgerBounds: OverlayBounds = {
+          minX: bx + 8,
+          minY: by - 26,
+          maxX: bx + w + (opts.sideActor || opts.propAssetId ? 24 : 56),
+          maxY: by + h + 16,
+        };
+        const placedSt = placeOverlayBox(c, {
+          w: sw + 8,
+          h: sh,
+          candidates: [
+            { x: bx + w - sw * 0.5 - 26, y: by + h - 54 },
+            { x: bx + w - sw * 0.5 - 24, y: by + 76 },
+            { x: bx + sw * 0.5 + 24, y: by + 76 },
+            { x: bx + sw * 0.5 + 26, y: by + h - 54 },
+            // Title-bar corners & upper frame lip fallback when body rows are dense
+            { x: bx + w - sw * 0.5 - 14, y: by + 35 },
+            { x: bx + sw * 0.5 + 14, y: by + 35 },
+            { x: bx + w - sw * 0.5 - 14, y: by - 2 },
+            { x: bx + sw * 0.5 + 14, y: by - 2 },
+          ],
+          bounds: ledgerBounds,
+          kind: "stamp",
+          avoidKinds: ["headline"],
+          padX: 6,
+          padY: 4,
+          id: "ledger:stamp",
+          text: stTxt,
+        });
+        drawTiltedWaxSeal(c, placedSt.cx, placedSt.cy, stTxt, subIdx > 0 ? 0.0 : (opts.sealAt ?? 1.2), "#a32e24");
       }
     }
 
-    // Optional right-hand actor or cutout prop
+    // Optional right-hand actor or cutout prop (keep speech bubbles strictly outside ledger board)
     if (opts.sideActor) {
-      drawStoryPuppet(c, {
-        ...opts.sideActor,
-        x: Math.min(1090, bx + w + 128),
-        y: by + h + 6,
-        scale: opts.sideActor.scale ?? 1.0,
-      });
+      drawStoryPuppet(
+        c,
+        {
+          ...opts.sideActor,
+          x: Math.min(1090, bx + w + 128),
+          y: by + h + 6,
+          scale: opts.sideActor.scale ?? 1.0,
+        },
+        {
+          stageBounds: {
+            minX: bx + w + 12,
+            minY: 94,
+            maxX: 1218,
+            maxY: 468,
+          },
+        },
+      );
     } else if (opts.propAssetId && c.stage.images[opts.propAssetId]) {
       placePhysicalCutout(c, opts.propAssetId, Math.min(1070, bx + w + 132), cy + 12, 220, 220, { at: 0.22 });
     }
@@ -4602,10 +5091,46 @@ export function drawIllustratedStoryStage(
     drawStageAtmosphereOverlay(g, opts.atmosphere ?? "dust", bx, by, w, h, c.t);
     g.restore();
 
+    // Pre-register fixed stamp seal & evidence metric BEFORE placing actors/bubbles/callout pins
+    const stageBounds: OverlayBounds = {
+      minX: bx + 12,
+      minY: by + 12,
+      maxX: bx + w - 12,
+      maxY: by + h - 12,
+    };
+    const stampAtEff = subIdx > 0 ? 0.0 : (opts.stampAt ?? 0.65);
+    if (!c.clean && opts.stampText && opts.stampText.trim() && c.t >= stampAtEff) {
+      const stTxt = opts.stampText.trim().slice(0, 6);
+      const sw = Math.max(78, stTxt.length * 19 + 24);
+      registerOverlayBox(
+        c,
+        makeOverlayBox(bx + 84, by + 56, sw + 10, 48),
+        "stamp",
+        { id: "illustrated:stamp", text: stTxt },
+      );
+    }
+    let metricBox: { mx: number; my: number; mw: number; mh: number; mTxt: string; lTxt: string } | null = null;
+    if (!c.clean && opts.evidenceMetric) {
+      const mTxt = opts.evidenceMetric.trim().slice(0, 14);
+      const lTxt = (opts.metricLabel ?? "").trim().slice(0, 10);
+      const mw = Math.max(158, mTxt.length * 18 + 46);
+      const mh = lTxt ? 68 : 50;
+      const mx = bx + w - mw - 20;
+      const my = by + 20;
+      metricBox = { mx, my, mw, mh, mTxt, lTxt };
+      registerOverlayBox(
+        c,
+        { x1: mx, y1: my, x2: mx + mw, y2: my + mh },
+        "metric",
+        { id: "illustrated:metric", text: mTxt },
+      );
+    }
+
     if (opts.actors && opts.actors.length > 0) {
       actStoryPuppetVignette(c, {
         cx,
         floorY: by + h - 38,
+        stageBounds,
         actors: opts.actors,
       });
     }
@@ -4616,15 +5141,11 @@ export function drawIllustratedStoryStage(
       drawVectorCalloutPins(c, bx, by, w, h, adjCallouts);
     }
     if (opts.stampText) {
-      drawTiltedWaxSeal(c, bx + 84, by + 56, opts.stampText, subIdx > 0 ? 0.0 : (opts.stampAt ?? 0.65));
+      drawTiltedWaxSeal(c, bx + 84, by + 56, opts.stampText, stampAtEff);
     }
-    if (!c.clean && opts.evidenceMetric) {
-      const mTxt = opts.evidenceMetric.trim().slice(0, 14);
-      const lTxt = (opts.metricLabel ?? "").trim().slice(0, 10);
-      const mw = Math.max(158, mTxt.length * 18 + 46);
-      const mx = bx + w - mw - 20;
-      const my = by + 20;
-      roundRectPath(g, mx, my, mw, lTxt ? 68 : 50, 8);
+    if (metricBox) {
+      const { mx, my, mw, mh, mTxt, lTxt } = metricBox;
+      roundRectPath(g, mx, my, mw, mh, 8);
       g.fillStyle = "rgba(250, 241, 222, 0.94)";
       g.fill();
       g.strokeStyle = "#9b2f24";
@@ -4772,11 +5293,31 @@ export function drawParallaxDioramaStage(
       g.restore();
     }
 
+    // Pre-register stamp seal before actors/bubbles/callouts in parallax diorama stage
+    const parallaxBounds: OverlayBounds = {
+      minX: bx + 12,
+      minY: by + 12,
+      maxX: bx + w - 12,
+      maxY: by + h - 12,
+    };
+    const stampAtEff = subIdx > 0 ? 0.0 : (opts.stampAt ?? 0.7);
+    if (!c.clean && opts.stampText && opts.stampText.trim() && c.t >= stampAtEff) {
+      const stTxt = opts.stampText.trim().slice(0, 6);
+      const sw = Math.max(78, stTxt.length * 19 + 24);
+      registerOverlayBox(
+        c,
+        makeOverlayBox(bx + 86, by + 56, sw + 10, 48),
+        "stamp",
+        { id: "parallax:stamp", text: stTxt },
+      );
+    }
+
     // Optional puppet actors standing between midground and foreground lip
     if (opts.actors && opts.actors.length > 0) {
       actStoryPuppetVignette(c, {
         cx,
         floorY: by + h - 36,
+        stageBounds: parallaxBounds,
         actors: opts.actors,
       });
     }
@@ -4830,7 +5371,7 @@ export function drawParallaxDioramaStage(
       drawVectorCalloutPins(c, bx, by, w, h, adjCallouts);
     }
     if (opts.stampText) {
-      drawTiltedWaxSeal(c, bx + 86, by + 56, opts.stampText, subIdx > 0 ? 0.0 : (opts.stampAt ?? 0.7));
+      drawTiltedWaxSeal(c, bx + 86, by + 56, opts.stampText, stampAtEff);
     }
   } finally {
     c.stage.tracking = prev;
