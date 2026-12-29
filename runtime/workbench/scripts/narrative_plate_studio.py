@@ -35,7 +35,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-PUPPET_THEATRE_ENGINE_SEMVER = "3.0.0"
+PUPPET_THEATRE_ENGINE_SEMVER = "3.0.1"
 
 import numpy as np
 from PIL import Image, ImageFilter
