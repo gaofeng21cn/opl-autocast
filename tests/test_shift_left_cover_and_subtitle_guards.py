@@ -225,6 +225,7 @@ class TestShiftLeftCoverAndSubtitleGuards(unittest.TestCase):
             rev = "abcdef01"
             for slug in (
                 "urea_breath_test_active_vs_antibody_memory_card_papercut_v1",
+                "rx_named_followup_instrument_papercut_v2",
                 "uterus_ovary_normal_papercut_v1",
             ):
                 pdir = med_root / "payloads" / "paper-theatre" / slug / rev / "files"
@@ -239,6 +240,16 @@ class TestShiftLeftCoverAndSubtitleGuards(unittest.TestCase):
                     "discovery": {"category": "prop", "tags": ["card"]},
                 },
                 {
+                    "id": f"paper:rx_named_followup_instrument_papercut_v2@{rev}",
+                    "revision": rev,
+                    "content_bounds": [20, 20, 300, 300],
+                    "discovery": {
+                        "category": "prop",
+                        "display_title": "阿司匹林与优甲乐复查量表",
+                        "tags": ["followup"],
+                    },
+                },
+                {
                     "id": f"paper:uterus_ovary_normal_papercut_v1@{rev}",
                     "revision": rev,
                     "content_bounds": [20, 20, 300, 300],
@@ -246,7 +257,7 @@ class TestShiftLeftCoverAndSubtitleGuards(unittest.TestCase):
                 },
             ]
             (med_root / "catalog" / "assets.jsonl").write_text(
-                "\n".join(json.dumps(r) for r in assets_rows) + "\n",
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in assets_rows) + "\n",
                 encoding="utf-8",
             )
             (med_root / "collections" / "discovery.json").write_text(
@@ -257,6 +268,9 @@ class TestShiftLeftCoverAndSubtitleGuards(unittest.TestCase):
                             "urea_breath_test_active_vs_antibody_memory_card_papercut_v1": {
                                 "cover_eligible": False,
                                 "cover_ineligible_reason": "opaque_dark_box_frame",
+                            },
+                            "rx_named_followup_instrument_papercut_v2": {
+                                "cover_eligible": True,
                             },
                             "uterus_ovary_normal_papercut_v1": {
                                 "cover_eligible": True,
@@ -277,8 +291,11 @@ class TestShiftLeftCoverAndSubtitleGuards(unittest.TestCase):
                 rejected = avr.get_med_rejected_stage_slugs()
                 idx = avr.get_med_assets_index()
                 self.assertIn("urea_breath_test_active_vs_antibody_memory_card_papercut_v1", rejected)
+                self.assertIn("rx_named_followup_instrument_papercut_v2", rejected)
                 self.assertNotIn("urea_breath_test_active_vs_antibody_memory_card_papercut_v1", by_slug)
+                self.assertNotIn("rx_named_followup_instrument_papercut_v2", by_slug)
                 self.assertNotIn("urea_breath_test_active_vs_antibody_memory_card_papercut_v1", idx)
+                self.assertNotIn("rx_named_followup_instrument_papercut_v2", idx)
                 self.assertIn("uterus_ovary_normal_papercut_v1", by_slug)
                 self.assertIn("uterus_ovary_normal_papercut_v1", idx)
             finally:

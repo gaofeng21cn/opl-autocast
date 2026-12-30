@@ -397,7 +397,9 @@ def get_med_curated_catalog() -> tuple[list[dict[str, Any]], dict[str, dict[str,
                 if narration_text_guard.audit_platform_compliance_text(
                     f"{slug} {disp} {' '.join(aliases)}",
                     surface="project/asset_manifest.json",
+                    compliance_profile="medical-science",
                 ):
+                    rejected_slugs.add(slug)
                     continue
                 med_sys = [str(x) for x in (disc.get("medical_systems") or []) if str(x).strip()]
                 pair_gid = str(disc.get("pair_group_id") or "").strip() or None
@@ -802,7 +804,21 @@ def curate_and_stage_episode_assets(
             continue
         if (
             _is_bad_prop_entry(a)
-            or (is_medical and not is_puppet and (_XHS_RESTRICTED_MEDICAL_PROP_RE.search(aid) or aid in get_med_rejected_stage_slugs()))
+            or (
+                is_medical
+                and not is_puppet
+                and (
+                    _XHS_RESTRICTED_MEDICAL_PROP_RE.search(aid)
+                    or aid in get_med_rejected_stage_slugs()
+                    or bool(
+                        narration_text_guard.audit_platform_compliance_text(
+                            f"{aid} {a.get('visual_meaning') or ''}",
+                            surface="project/asset_manifest.json",
+                            compliance_profile="medical-science",
+                        )
+                    )
+                )
+            )
             or (is_medical and not is_puppet and str(rel_p).startswith("assets/") and force_med_purge)
         ):
             (project_dir / rel_p).unlink(missing_ok=True)
@@ -4946,23 +4962,24 @@ def _rebuild_episode_v2_inner(pdir: Path, *, compile_bundle: bool = True, is_med
             )
         return out
 
+    _eff_comp_prof = "medical-science" if is_medical else "general"
     raw_sc_title = str(score_doc.get("title") or "")
-    if raw_sc_title and narration_text_guard.audit_platform_compliance_text(raw_sc_title, surface="project/preproduction/storyboard.json"):
+    if raw_sc_title and narration_text_guard.audit_platform_compliance_text(raw_sc_title, surface="project/preproduction/storyboard.json", compliance_profile=_eff_comp_prof):
         healed_sc_title = _scrub_legacy_gore_terms(raw_sc_title, visual_surface=True)
-        if narration_text_guard.audit_platform_compliance_text(healed_sc_title, surface="project/preproduction/storyboard.json"):
+        if narration_text_guard.audit_platform_compliance_text(healed_sc_title, surface="project/preproduction/storyboard.json", compliance_profile=_eff_comp_prof):
             healed_sc_title = storyboard_shots[0]["heading"] if storyboard_shots else "临床科普物证推演"
         score_doc["title"] = healed_sc_title
         ep_title = healed_sc_title
         score_changed = True
-    if ep_title and narration_text_guard.audit_platform_compliance_text(ep_title, surface="project/preproduction/storyboard.json"):
+    if ep_title and narration_text_guard.audit_platform_compliance_text(ep_title, surface="project/preproduction/storyboard.json", compliance_profile=_eff_comp_prof):
         ep_title = _scrub_legacy_gore_terms(ep_title, visual_surface=True)
-        if narration_text_guard.audit_platform_compliance_text(ep_title, surface="project/preproduction/storyboard.json"):
+        if narration_text_guard.audit_platform_compliance_text(ep_title, surface="project/preproduction/storyboard.json", compliance_profile=_eff_comp_prof):
             ep_title = storyboard_shots[0]["heading"] if storyboard_shots else "临床科普物证推演"
     for cue_obj in (score_doc.get("cues") or []):
         if isinstance(cue_obj, dict):
             for cfld in ("text", "subtext"):
                 cval = str(cue_obj.get(cfld) or "")
-                if cval and narration_text_guard.audit_platform_compliance_text(cval, surface="project/score.json"):
+                if cval and narration_text_guard.audit_platform_compliance_text(cval, surface="project/score.json", compliance_profile=_eff_comp_prof):
                     cue_obj[cfld] = _scrub_legacy_gore_terms(cval, visual_surface=False)
                     score_changed = True
     for meta_rel, is_vis in (
@@ -4978,9 +4995,9 @@ def _rebuild_episode_v2_inner(pdir: Path, *, compile_bundle: bool = True, is_med
         if mp_file.is_file():
             raw_meta_txt = mp_file.read_text(encoding="utf-8")
             surf_name = "project/asset_manifest.json" if is_vis else f"project/{meta_rel}"
-            if narration_text_guard.audit_platform_compliance_text(raw_meta_txt, surface=surf_name):
+            if narration_text_guard.audit_platform_compliance_text(raw_meta_txt, surface=surf_name, compliance_profile=_eff_comp_prof):
                 healed_txt = _scrub_legacy_gore_terms(raw_meta_txt, visual_surface=is_vis)
-                if narration_text_guard.audit_platform_compliance_text(healed_txt, surface=surf_name):
+                if narration_text_guard.audit_platform_compliance_text(healed_txt, surface=surf_name, compliance_profile=_eff_comp_prof):
                     healed_txt = _scrub_legacy_gore_terms(
                         narration_text_guard.ANNOTATION_RE.sub(lambda m: m.group(1), raw_meta_txt),
                         visual_surface=is_vis,
