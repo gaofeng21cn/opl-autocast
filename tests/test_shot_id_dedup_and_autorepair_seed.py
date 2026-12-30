@@ -248,6 +248,39 @@ class TestShotIdDedupAndAutorepairSeed(unittest.TestCase):
                 self.assertTrue(all(sid.startswith("B02") for sid in sent_ids), f"Unexpected beats synthesized: {sent_ids}")
                 self.assertEqual(len(sent_ids), 2, f"Expected B02 comma-split into 2 sub-segments, got: {sent_ids}")
 
+                # Pass 2: removing B03's cache must fail strictly by default, yet auto-rebuild when _allow_missing_unselected_rebuild=True
+                seg_dir = out_dir / "segments"
+                for fp in seg_dir.glob("*.json"):
+                    meta = json.loads(fp.read_text(encoding="utf-8"))
+                    if meta.get("text") == "第三句未选中旁白。":
+                        fp.unlink()
+                        fp.with_suffix(".wav").unlink(missing_ok=True)
+                with self.assertRaisesRegex(ValueError, "未选择的声段 B03"):
+                    rn.synthesize(
+                        root,
+                        rep_p,
+                        out_dir,
+                        selected=["B02"],
+                        force=True,
+                        skip_text_guard=True,
+                        auto_repair_passes=0,
+                        _suppress_vc_gate_raise=True,
+                    )
+                captured_reqs.clear()
+                rn.synthesize(
+                    root,
+                    rep_p,
+                    out_dir,
+                    selected=["B02"],
+                    force=True,
+                    skip_text_guard=True,
+                    auto_repair_passes=0,
+                    _suppress_vc_gate_raise=True,
+                    _allow_missing_unselected_rebuild=True,
+                )
+                rebuilt_ids = [jb["id"] for req in captured_reqs for jb in req.get("beats") or []]
+                self.assertIn("B03", rebuilt_ids)
+
     def test_autorepair_multisence_zh_beat_preserves_next_beat_cache(self) -> None:
         import http.client
         import math
