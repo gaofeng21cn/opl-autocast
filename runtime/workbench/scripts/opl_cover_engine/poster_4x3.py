@@ -965,22 +965,39 @@ def wrap_subtitle_lossless(draw: Any, sub_raw: str, font: Any, max_w: int) -> li
     ):
         return lines
 
-    # 3. Char-by-char wrap fallback with orphan-tail rebalancer (prevents 1-3 char orphan last lines).
+    # 3. jieba(HMM=False) word-boundary-aware multi-line wrap fallback with orphan-tail rebalancer.
     out: list[str] = []
-    cur = ""
-    for ch in text:
-        cand = cur + ch
-        if cur and _text_size(draw, cand, font)[0] > max_w:
-            if ch in CLOSING_PUNCT:
-                out.append(cur + ch)
-                cur = ""
+    remaining = text
+    while remaining:
+        if _text_size(draw, remaining, font)[0] <= max_w:
+            out.append(remaining.strip())
+            break
+        hi = 0
+        for idx in range(1, len(remaining) + 1):
+            if _text_size(draw, remaining[:idx], font)[0] <= max_w:
+                hi = idx
             else:
-                out.append(cur.rstrip())
-                cur = ch.lstrip()
-        else:
-            cur = cand
-    if cur.strip():
-        out.append(cur.strip())
+                break
+        if hi <= 1:
+            out.append(remaining[:1])
+            remaining = remaining[1:].lstrip()
+            continue
+        if hi < len(remaining) and remaining[hi] in CLOSING_PUNCT and _text_size(draw, remaining[: hi + 1], font)[0] <= max_w + 8:
+            hi += 1
+        best_cut = hi
+        min_cut = max(2, int(hi * 0.55))
+        for cut in range(hi, min_cut - 1, -1):
+            if not _violates_word_or_quote_boundary(remaining, cut):
+                best_cut = cut
+                break
+        chunk = remaining[:best_cut].rstrip()
+        rest = remaining[best_cut:].lstrip()
+        if not chunk:
+            chunk = remaining[:hi].rstrip()
+            rest = remaining[hi:].lstrip()
+        out.append(chunk)
+        remaining = rest
+    out = [ln for ln in out if ln]
     if len(out) >= 2 and _display_units(out[-1]) <= 3.5 and len(out[-2]) >= 8:
         prev_ln = out[-2]
         tail_ln = out[-1]
@@ -1001,28 +1018,76 @@ def wrap_subtitle_lossless(draw: Any, sub_raw: str, font: Any, max_w: int) -> li
     return out
 
 
-def _graceful_clause_ellipsis(draw: Any, text: str, font: Any, max_w: int, max_lines: int) -> list[str]:
-    """Last-resort clause-boundary condensing with balanced closing brackets + ellipsis (never mid-word/unclosed)."""
-    clean = _normalize_cjk_spacing(text)
+_ELLIPSIS_STRIP_RE = re.compile(r"(?:…+|\.{2,})+")
+_SEMANTIC_CLAUSE_SPLIT_RE = re.compile(r"[。！？!?；;｜|：:，,、]")
+
+
+def distill_subtitle_semantic_clauses(
+    draw: Any,
+    text: str,
+    font: Any,
+    max_w: int,
+    max_lines: int,
+    *,
+    avoid_text: str = "",
+) -> list[str]:
+    """Condense an overlong subtitle along complete semantic clauses with jieba(HMM=False) word-boundary
+    protection and ZERO ellipsis ('…' / '...') truncation."""
+    clean = _normalize_cjk_spacing(_ELLIPSIS_STRIP_RE.sub("", str(text or ""))).strip(_TRAILING_DANGLING_PUNCT)
     if not clean:
         return []
-    # Prefer cutting at natural clause separators from longest to shortest.
-    clause_breaks = [m.start() for m in re.finditer(r"[：:；;，,、。！？!?]", clean) if m.start() >= 4]
+    avoid_norm = _normalize_cjk_spacing(avoid_text)
+
+    # 0. Try full cleaned text first.
+    full_lines, full_ok = _wrap_text_lines_balanced(
+        draw,
+        clean,
+        font,
+        max_w,
+        max_lines=max_lines,
+        prefer_single=(max_lines == 1),
+    )
+    if full_ok and full_lines and not any("…" in ln or "..." in ln for ln in full_lines):
+        return full_lines
+
+    # 1. Build candidate complete semantic clauses: longest multi-clause prefixes first, then individual clauses
+    #    (prioritizing clauses carrying quoted core concepts or question/exclamation hooks, then leading clauses).
+    clause_breaks = [m.start() for m in re.finditer(r"[：:；;｜|。！？!?，,、]", clean)]
     candidates: list[str] = []
     for pos in reversed(clause_breaks):
-        prefix = clean[:pos].rstrip(_TRAILING_DANGLING_PUNCT)
-        if not prefix:
-            continue
-        cond = _close_unbalanced_brackets(prefix) + "…"
-        candidates.append(cond)
-    # Word-boundary fallback if no punctuation separator fits.
+        keep_end = 1 if clean[pos] in "！？!?" else 0
+        prefix = _close_unbalanced_brackets(clean[: pos + keep_end].strip(_TRAILING_DANGLING_PUNCT))
+        if prefix and _display_units(prefix) >= 4.5 and prefix != avoid_norm and prefix not in candidates:
+            candidates.append(prefix)
+
+    raw_clauses = [
+        _close_unbalanced_brackets(seg.strip(_TRAILING_DANGLING_PUNCT))
+        for seg in _SEMANTIC_CLAUSE_SPLIT_RE.split(clean)
+    ]
+    valid_clauses = [
+        c for c in raw_clauses
+        if c and _display_units(c) >= 4.5 and c != avoid_norm and not _unbalanced_brackets(c)
+    ]
+    quoted_clauses = [c for c in valid_clauses if any(q in c for q in ("“", "《", "「", "『"))]
+    for c in quoted_clauses + valid_clauses:
+        if c not in candidates:
+            candidates.append(c)
+
+    # 2. If a single long unpunctuated clause still exceeds width, trim cleanly at a lexical word boundary
+    #    before auxiliary/trailing particles without appending any ellipsis.
     if not candidates:
-        for pos in range(len(clean) - 1, 3, -1):
-            if not _violates_word_or_quote_boundary(clean, pos):
-                prefix = clean[:pos].rstrip(_TRAILING_DANGLING_PUNCT)
-                if prefix:
-                    candidates.append(_close_unbalanced_brackets(prefix) + "…")
+        for pos in range(len(clean) - 1, 4, -1):
+            if _violates_word_or_quote_boundary(clean, pos):
+                continue
+            if clean[pos - 1] in "的与和及或在于对把被让给向从":
+                continue
+            cand = _close_unbalanced_brackets(clean[:pos].strip(_TRAILING_DANGLING_PUNCT))
+            if cand and _display_units(cand) >= 4.5 and cand != avoid_norm:
+                candidates.append(cand)
+
     for cand in candidates:
+        if "…" in cand or "..." in cand:
+            continue
         lines, ok = _wrap_text_lines_balanced(
             draw,
             cand,
@@ -1031,14 +1096,14 @@ def _graceful_clause_ellipsis(draw: Any, text: str, font: Any, max_w: int, max_l
             max_lines=max_lines,
             prefer_single=(max_lines == 1),
         )
-        if ok and lines:
+        if ok and lines and not any("…" in ln or "..." in ln for ln in lines):
             return lines
-    # Absolute safety trim with guaranteed balanced quotes and fitting width.
-    for pos in range(len(clean) - 1, 2, -1):
-        cand = _close_unbalanced_brackets(clean[:pos].rstrip(_TRAILING_DANGLING_PUNCT)) + "…"
-        if _text_size(draw, cand, font)[0] <= max_w:
-            return [cand]
-    return ["…"]
+    return []
+
+
+def _graceful_clause_ellipsis(draw: Any, text: str, font: Any, max_w: int, max_lines: int) -> list[str]:
+    """Backward-compatible alias routing to ellipsis-free semantic clause distillation."""
+    return distill_subtitle_semantic_clauses(draw, text, font, max_w, max_lines)
 
 
 def _prepare_headline_and_subtitle(
@@ -1083,13 +1148,13 @@ def _prepare_headline_and_subtitle(
             if not sub or sub == raw_xhs or sub == raw_full:
                 sub = right
 
-    # Strip trailing dangling punctuation (never strip closing brackets/quotes/question/exclamation marks).
-    hook = hook.rstrip("，、：:；;,·- ").strip()
+    # Strip any upstream ellipsis truncation & trailing dangling punctuation.
+    hook = _ELLIPSIS_STRIP_RE.sub("", hook).rstrip("，、：:；;,·- ").strip()
     if not hook:
         hook = "核心拆解"
 
     # Deduplicate subtitle if identical to headline or repeating the exact headline prefix.
-    sub_norm = sub.rstrip("，、：:；;,·- 。").strip()
+    sub_norm = _ELLIPSIS_STRIP_RE.sub("", sub).rstrip("，、：:；;,·- 。").strip()
     if not sub_norm or sub_norm == hook:
         if raw_full and raw_full != hook:
             sub_norm = raw_full.rstrip("，、：:；;,·- 。").strip()
@@ -1377,6 +1442,10 @@ def _verify_layout_bounds(
             issues.append(f"dangling_punct:{clean_ln}")
     joined_head = "".join(head_lines)
     joined_sub = "".join(sub_lines)
+    if "…" in joined_head or "..." in joined_head:
+        issues.append(f"headline_ellipsis_truncated:{joined_head}")
+    if "…" in joined_sub or "..." in joined_sub:
+        issues.append(f"subtitle_ellipsis_truncated:{joined_sub}")
     if _unbalanced_brackets(joined_head):
         issues.append(f"unbalanced_head_brackets:{joined_head}")
     if _unbalanced_brackets(joined_sub):
@@ -1849,7 +1918,11 @@ def _render_heterogeneous_canvas(
             h_total = len(h_lines) * h_step
             sub_w_lim = (max_text_w - 580) if (lm == 6 and is_horizontal) else max_text_w
             f_sub = _load_font(25, serif=False, weight="medium")
-            s_lines = _graceful_clause_ellipsis(draw, sub_clean, f_sub, sub_w_lim, max_sub_lines) if has_sub else []
+            s_lines = (
+                distill_subtitle_semantic_clauses(draw, sub_clean, f_sub, sub_w_lim, max_sub_lines, avoid_text=hook_raw)
+                if has_sub
+                else []
+            )
             s_total = len(s_lines) * 36
             if h_total + (28 if s_lines else 0) + s_total <= avail_h:
                 best_layout = (f_head, h_lines, h_sz, f_sub if s_lines else None, s_lines, 25 if s_lines else 0)
@@ -2195,7 +2268,7 @@ def _render_cover_canvas(
                             next_short = cand
                             break
             pill_s_short = next_short if next_short else pill_s_short[:-1].rstrip("与、及和的 ")
-            pill_text = f"{pill_s_short}… · {ep_badge}" if pill_s_short else ep_badge
+            pill_text = f"{pill_s_short} · {ep_badge}" if pill_s_short else ep_badge
             pw_txt, ph_txt, pb = _text_size(draw, pill_text, f_pill)
     pw, ph = pw_txt + pad_x * 2, ph_txt + pad_y * 2
     pill_box = (text_x, pill_y, text_x + pw, pill_y + ph)
@@ -2279,7 +2352,11 @@ def _render_cover_canvas(
             eff_max_sub_lines = 2 if (is_horizontal and len(h_lines) == 1) else max_sub_lines
             s_sz = 24 if (is_horizontal and eff_max_sub_lines > 1) else (23 if is_horizontal else 25)
             f_sub = _load_font(s_sz, serif=False, weight="medium")
-            s_lines = _graceful_clause_ellipsis(draw, sub_clean, f_sub, max_text_w, eff_max_sub_lines) if has_sub else []
+            s_lines = (
+                distill_subtitle_semantic_clauses(draw, sub_clean, f_sub, max_text_w, eff_max_sub_lines, avoid_text=hook_raw)
+                if has_sub
+                else []
+            )
             s_step = int(s_sz * (1.34 if (is_horizontal and len(s_lines) > 1) else 1.42))
             s_total = len(s_lines) * s_step
             if h_total + (accent_gap if s_lines else 0) + s_total <= avail_h:
@@ -2517,7 +2594,19 @@ def compose_episode_cover(
             if parsed_ep >= 1 and int(ep_num) != parsed_ep:
                 raise ValueError(f"cover_ep_num_mismatch:episode_id={episode_id}:ep_num={ep_num}:expected={parsed_ep}")
 
-    valid_cutouts = [Path(p) for p in (cutout_paths or []) if Path(p).is_file()]
+    from .cutout_selector import inspect_cutout_alpha_and_border as _inspect_cutout_border
+
+    raw_cutouts = [Path(p) for p in (cutout_paths or []) if Path(p).is_file()]
+    valid_cutouts: list[Path] = []
+    rejected_cutout_reasons: list[str] = []
+    for cp_cand in raw_cutouts:
+        b_qa = _inspect_cutout_border(cp_cand)
+        if b_qa.get("ok", False):
+            valid_cutouts.append(cp_cand)
+        else:
+            rejected_cutout_reasons.append(f"{cp_cand.name}:{b_qa.get('reason')}")
+    if raw_cutouts and not valid_cutouts and not allow_missing_cutouts and not (tfam == "cinema_fullbleed" and vframe_p is not None):
+        raise ValueError(f"cover_ineligible_cutout_border:series={series_id}:episode={episode_id}:{rejected_cutout_reasons}")
     if not valid_cutouts and not allow_missing_cutouts and not (tfam == "cinema_fullbleed" and vframe_p is not None):
         raise ValueError(f"cover_missing_cutouts:series={series_id}:episode={episode_id}")
 
@@ -2953,12 +3042,17 @@ def stamp_locked_cover_into_bundle_doc(
             bdoc["cover_template_family"] = fam_v
         if "palette_index" in cover_res:
             bdoc["cover_palette_id"] = int(cover_res["palette_index"])
+        if "cutout_ids" in cover_res:
+            bdoc["cover_cutout_ids"] = [str(x) for x in (cover_res.get("cutout_ids") or []) if str(x).strip()]
         if isinstance(cover_res.get("layout_qa"), dict):
             lq = cover_res["layout_qa"]
+            c_ids = [str(x) for x in (cover_res.get("cutout_ids") or []) if str(x).strip()]
+            if "cover_cutout_ids" not in bdoc:
+                bdoc["cover_cutout_ids"] = list(c_ids)
             bdoc["cover_layout_qa"] = {
                 "ok": bool(lq.get("ok")),
                 "cutout_count": int(cover_res.get("cutout_count") or 0),
-                "cutout_ids": list(cover_res.get("cutout_ids") or []),
+                "cutout_ids": c_ids,
             }
             if lq.get("wcag_min_ratio") is not None:
                 bdoc["cover_wcag_min_ratio"] = float(lq["wcag_min_ratio"])
