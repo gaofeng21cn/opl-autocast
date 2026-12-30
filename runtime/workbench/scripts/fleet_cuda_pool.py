@@ -12,7 +12,9 @@ sharding across dedicated CUDA nodes (`ws-4090` + `ws-3090`, plus P1 Apple Silic
 from __future__ import annotations
 
 import atexit
+from collections import deque
 import concurrent.futures as cf
+import datetime as dt
 import fcntl
 import getpass
 import hashlib
@@ -57,6 +59,8 @@ _ACTIVE_POOLS: weakref.WeakSet["FleetCudaLeasePool"] = weakref.WeakSet()
 _ATEXIT_REGISTERED = False
 _SIGTERM_HOOK_INSTALLED = False
 _PREV_SIGTERM_HANDLER: Any = None
+_GPU_DEMAND_CACHE_LOCK = threading.Lock()
+_GPU_DEMAND_CACHE: tuple[str, int, int, dict[str, Any]] | None = None
 
 
 def _effective_lease_ttl(requested_ttl: int, *, shared_node: bool = True) -> int:
@@ -1194,6 +1198,179 @@ def _stop_lease_keepawake(ssh_alias: str, pid: str | None) -> None:
     _ssh_run(ssh_alias, f"kill {pid} >/dev/null 2>&1 || true", timeout=6)
 
 
+def _resolve_gpu_demand_path() -> Path:
+    explicit = os.environ.get("OPL_FLEET_GPU_DEMAND_PATH", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    state_root = os.environ.get("OPL_FLEET_STATE_ROOT", "").strip()
+    if state_root:
+        return Path(state_root).expanduser() / "controller/gpu_demand.json"
+    home = Path.home()
+    share_p = home / ".local/share/opl-flow/fleet/controller/gpu_demand.json"
+    if share_p.is_file():
+        return share_p
+    state_p = home / ".local/state/opl-flow/fleet/controller/gpu_demand.json"
+    if state_p.is_file():
+        return state_p
+    return share_p
+
+
+def _parse_iso_utc_ts(raw: Any) -> float | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def read_raw_gpu_demand_doc(demand_path: Path | None = None) -> dict[str, Any] | None:
+    """<1ms stat-cached reader for `<state_root>/controller/gpu_demand.json` (`SE-R5`)."""
+    global _GPU_DEMAND_CACHE
+    path = demand_path if demand_path is not None else _resolve_gpu_demand_path()
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    path_key = str(path)
+    with _GPU_DEMAND_CACHE_LOCK:
+        if (
+            _GPU_DEMAND_CACHE is not None
+            and _GPU_DEMAND_CACHE[0] == path_key
+            and _GPU_DEMAND_CACHE[1] == st.st_mtime_ns
+            and _GPU_DEMAND_CACHE[2] == st.st_size
+        ):
+            doc = _GPU_DEMAND_CACHE[3]
+        else:
+            try:
+                parsed = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if not isinstance(parsed, dict):
+                return None
+            _GPU_DEMAND_CACHE = (path_key, st.st_mtime_ns, st.st_size, parsed)
+            doc = parsed
+    raw_tickets = doc.get("tickets")
+    if not isinstance(raw_tickets, list):
+        return None
+    now_ts = time.time()
+    active_tickets: list[dict[str, Any]] = []
+    for t in raw_tickets:
+        if not isinstance(t, dict):
+            continue
+        exp_ts = _parse_iso_utc_ts(t.get("expires_at"))
+        if exp_ts is not None and exp_ts > now_ts:
+            active_tickets.append(t)
+    return {**doc, "tickets": active_tickets, "active": bool(active_tickets)}
+
+
+def read_gpu_demand_directive_for_tts(
+    cuda_nodes: list["LeasedCudaNode"],
+    *,
+    demand_path: Path | None = None,
+    scaled_down_already: bool = False,
+) -> dict[str, Any] | None:
+    """Evaluate `<1ms` cross-service elastic yield directive for currently held shared CUDA nodes."""
+    if not cuda_nodes:
+        return None
+    doc = read_raw_gpu_demand_doc(demand_path)
+    if not doc or not doc.get("tickets"):
+        return None
+    cross_tickets = [
+        t
+        for t in doc["tickets"]
+        if str(t.get("service_id") or "").strip() not in ("", "tts")
+    ]
+    if not cross_tickets:
+        return None
+
+    directives = doc.get("directives") if isinstance(doc.get("directives"), dict) else None
+    tts_dir = directives.get("tts") if isinstance(directives, dict) else None
+    held_count = len(cuda_nodes)
+
+    if held_count >= 2:
+        hinted_yield: set[str] = set()
+        if isinstance(tts_dir, dict) and isinstance(tts_dir.get("yield_nodes"), list):
+            hinted_yield = {str(x) for x in tts_dir["yield_nodes"] if x}
+        pinned_nodes = {
+            str(t.get("requested_node") or "").strip()
+            for t in cross_tickets
+            if str(t.get("requested_node") or "").strip().lower() not in ("", "auto")
+        }
+        ordered = sorted(
+            cuda_nodes,
+            key=lambda n: (
+                n.node_id not in pinned_nodes,
+                (n.node_id not in hinted_yield) if hinted_yield else False,
+                n.inflight_shards > 0,
+                int(n.score),
+                float(n.weight),
+                n.node_id,
+            ),
+        )
+        yield_count = held_count - 1
+        yield_nodes = [n.node_id for n in ordered[:yield_count]]
+        retain_nodes = [n.node_id for n in ordered[yield_count:]]
+        return {
+            "yield_mode": "scale_down_to_one",
+            "target_max_cards": 1,
+            "yield_nodes": yield_nodes,
+            "retain_nodes": retain_nodes,
+            "waiting_services": sorted({str(t.get("service_id") or "") for t in cross_tickets}),
+            "tickets": cross_tickets,
+        }
+
+    # held_count == 1: single_card_turn_yield ONLY when sole online card & foreground ticket waiting,
+    # NEVER right after scaling down 2 -> 1 while the freed sibling card is waiting for pickup!
+    if scaled_down_already:
+        return None
+    sole = cuda_nodes[0]
+    fg_tickets = [
+        t
+        for t in cross_tickets
+        if int(t.get("priority") if t.get("priority") is not None else 500) >= 500
+        and str(t.get("requested_node") or "auto").strip().lower() in ("", "auto", sole.node_id.lower())
+    ]
+    if not fg_tickets:
+        return None
+    if isinstance(tts_dir, dict):
+        if tts_dir.get("yield_mode") == "single_card_turn_yield":
+            return {
+                "yield_mode": "single_card_turn_yield",
+                "target_max_cards": 0,
+                "yield_nodes": [sole.node_id],
+                "retain_nodes": [],
+                "waiting_services": sorted({str(t.get("service_id") or "") for t in fg_tickets}),
+                "tickets": fg_tickets,
+            }
+        return None
+    if directives is not None:
+        # Authoritative directives map present and omitted `tts` because free_online_gpu_count >= 1
+        return None
+    free_cnt = int(doc.get("free_online_gpu_count") or 0)
+    online_cnt = int(doc.get("online_gpu_count") or 1)
+    pinned_here = any(
+        str(t.get("requested_node") or "").strip().lower() == sole.node_id.lower()
+        for t in fg_tickets
+    )
+    if free_cnt == 0 and (online_cnt <= 1 or pinned_here or "online_gpu_count" not in doc):
+        return {
+            "yield_mode": "single_card_turn_yield",
+            "target_max_cards": 0,
+            "yield_nodes": [sole.node_id],
+            "retain_nodes": [],
+            "waiting_services": sorted({str(t.get("service_id") or "") for t in fg_tickets}),
+            "tickets": fg_tickets,
+        }
+    return None
+
+
 @dataclass
 class LeasedCudaNode:
     node_id: str
@@ -1213,14 +1390,29 @@ class LeasedCudaNode:
     daemon_formats: tuple[str, ...] = ("json", "tar")
     local_coexec_only: bool = False
     local_lock_fh: Any = field(default=None, repr=False)
+    draining: bool = False
+    renew_forced_drain: bool = False
+    released: bool = False
+    inflight_shards: int = 0
+    yield_mode: str | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 class FleetCudaLeasePool:
-    """Context-managed multi-node OPL Fleet Lease v3 (`gpu-exclusive`) pool with background renewal."""
+    """Context-managed multi-node OPL Fleet Lease v3 (`gpu-exclusive`) pool with background renewal & elastic yield."""
 
-    def __init__(self, nodes: list[LeasedCudaNode], renew_interval_sec: float | None = None) -> None:
+    def __init__(
+        self,
+        nodes: list[LeasedCudaNode],
+        renew_interval_sec: float | None = None,
+        *,
+        desired_max_nodes: int | None = None,
+    ) -> None:
         self.nodes = nodes
+        self.desired_max_nodes = max(1, int(desired_max_nodes if desired_max_nodes is not None else max(1, len(nodes))))
+        self.scaled_down_in_wave = False
+        self.yield_events: list[dict[str, Any]] = []
+        self._reacquire_factory: Callable[[int, set[str], bool], list[LeasedCudaNode]] | None = None
         if renew_interval_sec is not None:
             self._renew_interval_sec = float(renew_interval_sec)
         else:
@@ -1235,6 +1427,10 @@ class FleetCudaLeasePool:
             with _ACTIVE_POOLS_LOCK:
                 _ACTIVE_POOLS.add(self)
             _install_process_release_hooks()
+
+    def active_cuda_nodes(self) -> list[LeasedCudaNode]:
+        with self._close_lock:
+            return [n for n in self.nodes if not n.local_coexec_only and not n.released]
 
     def __enter__(self) -> "FleetCudaLeasePool":
         if self.nodes and not self._closed and (self._renew_thread is None or not self._renew_thread.is_alive()):
@@ -1251,10 +1447,14 @@ class FleetCudaLeasePool:
 
     def _renew_loop(self) -> None:
         while not self._stop_event.wait(self._renew_interval_sec):
-            for node in list(self.nodes):
-                if node.local_coexec_only:
+            snapshot_nodes = list(self.nodes)
+            cuda_count = sum(1 for x in snapshot_nodes if not x.local_coexec_only and not x.released)
+            for node in snapshot_nodes:
+                if node.local_coexec_only or node.released:
                     continue
                 with node._lock:
+                    if node.released:
+                        continue
                     rc, payload, _ = _run_fleet_json(
                         [
                             "cap",
@@ -1274,7 +1474,7 @@ class FleetCudaLeasePool:
                         ],
                         timeout=15,
                     )
-                    if rc == 0:
+                    if rc == 0 and isinstance(payload, dict):
                         lease_obj = payload.get("lease") or {}
                         next_gen = lease_obj.get("generation")
                         if isinstance(next_gen, int):
@@ -1282,9 +1482,31 @@ class FleetCudaLeasePool:
                         next_nonce = lease_obj.get("nonce")
                         if isinstance(next_nonce, str) and next_nonce:
                             node.nonce = next_nonce
+                        raw_ynodes = payload.get("yield_nodes")
+                        yield_nodes_list = [str(x) for x in raw_ynodes if x] if isinstance(raw_ynodes, list) else []
+                        ymode = str(payload.get("yield_mode") or "") or None
+                        if yield_nodes_list:
+                            for peer in snapshot_nodes:
+                                if peer.node_id in yield_nodes_list and not peer.released:
+                                    peer.draining = True
+                                    peer.renew_forced_drain = True
+                                    peer.yield_mode = ymode or (
+                                        "scale_down_to_one" if cuda_count >= 2 else "single_card_turn_yield"
+                                    )
+                        elif bool(payload.get("yield_requested")) and (
+                            bool(payload.get("this_node_yield_recommended"))
+                            or cuda_count <= 1
+                        ):
+                            node.draining = True
+                            node.renew_forced_drain = True
+                            node.yield_mode = ymode or "single_card_turn_yield"
 
-    def _release_single_node(self, node: LeasedCudaNode) -> None:
+    def _release_single_node(self, node: LeasedCudaNode, *, force_unload_self: bool = False) -> None:
+        should_unload = force_unload_self or os.environ.get("OPL_TTS_UNLOAD_ON_CLOSE", "0").strip() == "1"
+        unloaded_by_fleet = False
         with node._lock:
+            node.released = True
+            node.draining = False
             if not node.local_coexec_only:
                 rel_args = [
                     "cap",
@@ -1300,24 +1522,169 @@ class FleetCudaLeasePool:
                     "--owner-task",
                     node.owner_task,
                 ]
-                if os.environ.get("OPL_TTS_UNLOAD_ON_CLOSE", "0").strip() == "1":
+                if should_unload:
                     rel_args.append("--unload-self")
-                _run_fleet_json(rel_args, timeout=15)
+                rc_rel, pay_rel, _ = _run_fleet_json(rel_args, timeout=15)
+                if rc_rel == 0 and isinstance(pay_rel, dict) and pay_rel.get("unloaded_self") is True:
+                    unloaded_by_fleet = True
             if node.local_lock_fh is not None:
                 try:
                     node.local_lock_fh.close()
                 except Exception:
                     pass
                 node.local_lock_fh = None
-            if os.environ.get("OPL_TTS_UNLOAD_ON_CLOSE", "0").strip() == "1":
+            if should_unload and not unloaded_by_fleet:
                 _unload_tts_daemon(node.daemon_url)
             _stop_lease_keepawake(node.ssh_alias, node.keepawake_pid)
-            # Leave a 15-min post-lease render keepawake (throttled once per 300s on micro-batch daemon fast-path)
             now_ka = time.monotonic()
             if not node.daemon_url or (now_ka - _POST_KEEPAWAKE_CACHE.get(node.ssh_alias, -999.0)) >= 300.0:
                 _POST_KEEPAWAKE_CACHE[node.ssh_alias] = now_ka
                 _start_lease_keepawake(node.ssh_alias, 900)
             node.keepawake_pid = None
+
+    def release_node(self, node: LeasedCudaNode, *, unload_self: bool = False, reason: str = "elastic_yield") -> bool:
+        """Atomically detach and release a single leased GPU node (optionally unloading VRAM weights)."""
+        removed = False
+        with self._close_lock:
+            if node in self.nodes:
+                self.nodes.remove(node)
+                removed = True
+        if not removed and node.released:
+            return False
+        self.yield_events.append(
+            {
+                "node_id": node.node_id,
+                "lease_id": node.lease_id,
+                "unload_self": unload_self,
+                "reason": reason,
+                "yield_mode": node.yield_mode or reason,
+                "timestamp": time.time(),
+            }
+        )
+        print(
+            f"[FLEET CUDA YIELD] Releasing {node.node_id} ({node.gpu_name}, reason={reason}, unload_self={unload_self})",
+            flush=True,
+        )
+        self._release_single_node(node, force_unload_self=unload_self)
+        return True
+
+    def check_and_apply_yield_directives(self, *, demand_path: Path | None = None) -> dict[str, Any] | None:
+        """<1ms shard-boundary check: mark draining nodes and release any idle draining cards immediately."""
+        cuda_nodes = self.active_cuda_nodes()
+        raw_doc = read_raw_gpu_demand_doc(demand_path)
+        has_cross_tickets = bool(
+            raw_doc
+            and any(
+                str(t.get("service_id") or "").strip() not in ("", "tts")
+                for t in (raw_doc.get("tickets") or [])
+            )
+        )
+        if not has_cross_tickets:
+            self.scaled_down_in_wave = False
+
+        directive = read_gpu_demand_directive_for_tts(
+            cuda_nodes,
+            demand_path=demand_path,
+            scaled_down_already=self.scaled_down_in_wave,
+        )
+        if directive is not None:
+            ymode = str(directive.get("yield_mode") or "scale_down_to_one")
+            yield_set = {str(x) for x in (directive.get("yield_nodes") or [])}
+            for n in cuda_nodes:
+                if n.node_id in yield_set:
+                    n.draining = True
+                    n.yield_mode = ymode
+                elif not n.renew_forced_drain:
+                    n.draining = False
+                    n.yield_mode = None
+            for n in list(cuda_nodes):
+                if n.draining and n.inflight_shards <= 0:
+                    if ymode == "scale_down_to_one":
+                        self.scaled_down_in_wave = True
+                    self.release_node(n, unload_self=True, reason=ymode)
+            return directive
+
+        # No file-backed directive: honor any explicit `_renew_loop` forced drain once in-flight shard finishes,
+        # otherwise clear transient draining flags.
+        for n in list(cuda_nodes):
+            if n.renew_forced_drain:
+                if n.inflight_shards <= 0:
+                    ym = n.yield_mode or ("scale_down_to_one" if len(cuda_nodes) >= 2 else "single_card_turn_yield")
+                    if ym == "scale_down_to_one":
+                        self.scaled_down_in_wave = True
+                    self.release_node(n, unload_self=True, reason=ym)
+            else:
+                n.draining = False
+                n.yield_mode = None
+        return None
+
+    def try_reexpand_pool(self, *, demand_path: Path | None = None) -> int:
+        """Re-expand back up to `desired_max_nodes` once cross-service demand clears."""
+        if self._closed or self._reacquire_factory is None:
+            return 0
+        raw_doc = read_raw_gpu_demand_doc(demand_path)
+        if raw_doc and any(
+            str(t.get("service_id") or "").strip() not in ("", "tts")
+            for t in (raw_doc.get("tickets") or [])
+        ):
+            return 0
+        with self._close_lock:
+            held_ids = {n.node_id for n in self.nodes if not n.released}
+        needed = self.desired_max_nodes - len(held_ids)
+        if needed <= 0:
+            return 0
+        try:
+            new_nodes = self._reacquire_factory(needed, held_ids, False)
+        except Exception:
+            return 0
+        added = 0
+        for nn in new_nodes:
+            if self.attach_node(nn):
+                added += 1
+        if added > 0:
+            self.scaled_down_in_wave = False
+            print(
+                f"[FLEET CUDA RE-EXPAND] Demand cleared; expanded pool back to {len(self.nodes)} GPU node(s)",
+                flush=True,
+            )
+        return added
+
+    def reacquire_after_turn_yield(
+        self,
+        *,
+        demand_path: Path | None = None,
+        min_pause_sec: float = 0.35,
+        max_wait_sec: float = 45.0,
+        poll_sec: float = 0.25,
+    ) -> int:
+        """After `single_card_turn_yield`, pause 1 turn for foreground pickup, then boundedly re-acquire."""
+        if self._closed or self._reacquire_factory is None:
+            return 0
+        if min_pause_sec > 0:
+            time.sleep(min_pause_sec)
+        deadline = time.monotonic() + max(0.2, float(max_wait_sec))
+        while time.monotonic() < deadline:
+            raw_doc = read_raw_gpu_demand_doc(demand_path)
+            fg_waiting = bool(
+                raw_doc
+                and any(
+                    str(t.get("service_id") or "").strip() not in ("", "tts")
+                    and int(t.get("priority") if t.get("priority") is not None else 500) >= 500
+                    for t in (raw_doc.get("tickets") or [])
+                )
+            )
+            if not fg_waiting:
+                try:
+                    new_nodes = self._reacquire_factory(self.desired_max_nodes, set(), False)
+                except Exception:
+                    new_nodes = []
+                added = sum(1 for nn in new_nodes if self.attach_node(nn))
+                if added > 0:
+                    return added
+            time.sleep(min(poll_sec, max(0.05, deadline - time.monotonic())))
+        # Final bounded attempt after wait window
+        new_nodes = self._reacquire_factory(self.desired_max_nodes, set(), True)
+        return sum(1 for nn in new_nodes if self.attach_node(nn))
 
     def release_all_nodes(self) -> int:
         """Release all currently attached node leases while keeping this pool open for future `attach_node()` calls."""
@@ -1337,6 +1704,9 @@ class FleetCudaLeasePool:
                 return False
             if any(existing.node_id == node.node_id for existing in self.nodes):
                 return False
+            node.released = False
+            node.draining = False
+            node.renew_forced_drain = False
             self.nodes.append(node)
             if not node.local_coexec_only:
                 ttl_val = int(node.ttl_seconds or DEFAULT_LEASE_TTL_SECONDS)
@@ -1370,7 +1740,7 @@ class FleetCudaLeasePool:
             self.nodes.clear()
             _ACTIVE_POOLS.discard(self)
             for node in nodes_to_release:
-                if not node.local_coexec_only:
+                if not node.local_coexec_only and not node.released:
                     try:
                         _run_fleet_json(
                             [
@@ -1412,7 +1782,8 @@ class FleetCudaLeasePool:
         if self._renew_thread and self._renew_thread.is_alive():
             self._renew_thread.join(timeout=3.0)
         for node in nodes_to_release:
-            self._release_single_node(node)
+            if not node.released:
+                self._release_single_node(node)
 
 
 def _discover_cuda_candidates(nodes_meta: dict[str, Any], allow_wake: bool) -> tuple[list[dict[str, Any]], str]:
@@ -1502,14 +1873,22 @@ def acquire_cuda_pool(
     poll_seconds: float = 12.0,
     should_yield: Callable[[int], str | None] | None = None,
     on_wait: Callable[[str], None] | None = None,
+    exclude_node_ids: set[str] | None = None,
 ) -> FleetCudaLeasePool:
-    """Discover, safety-gate, wake if needed, and acquire up to `max_nodes` CUDA (+ optional MPS spillover) leases."""
+    """Discover, safety-gate, wake if needed, and acquire up to `max_nodes` CUDA (+ optional MPS spillover) leases.
+
+    SSOT v2.2 Hard Redline: Shared CUDA nodes strictly require a real `opl-fleet cap acquire` lease
+    (one lease instance per shared CUDA card) and Fail-Closed on rejection or timeout.
+    """
     anchors = local_anchor_wavs or {}
+    excluded = set(exclude_node_ids or ())
     eff_shared_ttl = _effective_lease_ttl(ttl_seconds, shared_node=True)
     keepawake_sec = _effective_keepawake_seconds(ttl_seconds)
     while True:
         nodes_meta, routes_map = _load_fleet_registry_and_routes()
         candidates, sel_err = _discover_cuda_candidates(nodes_meta, allow_wake)
+        if excluded:
+            candidates = [c for c in candidates if str(c.get("node_id") or "").strip() not in excluded]
 
         if should_yield is not None:
             yield_reason = should_yield(len(candidates))
@@ -1648,21 +2027,13 @@ def acquire_cuda_pool(
                         raw_sbusy = fast_d_snap.get("streams_busy")
                         d_busy = int(raw_sbusy if raw_sbusy is not None else (fast_d_snap.get("workers_busy") or 0))
                         fleet_busy_now = _count_fleet_active_slots(node_id, lease_snap) if not is_mps_spill else 0
-                        if not is_mps_spill and max(d_busy, fleet_busy_now) >= slot_cap:
-                            skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
+                        if not is_mps_spill and (fleet_busy_now >= 1 or d_busy >= slot_cap):
+                            skip_reasons.append(f"{node_id}:fleet_slot_rejected")
                             continue
 
                         owner_task = f"{owner_prefix}-{uuid.uuid4().hex[:8]}"
-                        lease_id_eff = f"daemon-slot-{uuid.uuid4().hex[:8]}"
-                        lease_gen_eff = 1
-                        lease_nonce_eff = "daemon"
-                        local_coexec_only_eff = True
                         dslot_fh: Any = None
-                        use_fleet_shared = (
-                            (not is_mps_spill)
-                            and (os.environ.get("OPL_CUDA_USE_FLEET_SHARED_SLOTS", "1").strip() != "0")
-                        )
-                        if use_fleet_shared:
+                        if not is_mps_spill:
                             l_rc, l_pay, l_err = _run_fleet_json(
                                 [
                                     "cap",
@@ -1683,66 +2054,59 @@ def acquire_cuda_pool(
                                 timeout=15,
                             )
                             lease_doc = (l_pay.get("lease") if isinstance(l_pay, dict) else None) or {}
-                            if l_rc == 0 and isinstance(lease_doc, dict) and lease_doc.get("lease_id"):
-                                lease_id_eff = str(lease_doc["lease_id"])
-                                lease_gen_eff = int(lease_doc.get("generation") or 1)
-                                lease_nonce_eff = str(lease_doc.get("nonce") or "")
-                                local_coexec_only_eff = False
-                                if d_foreign > MAX_PREEXISTING_VRAM_MIB:
-                                    if not (l_pay.get("evicted_services") if isinstance(l_pay, dict) else None):
-                                        try_cooperative_comfy_vram_yield(node_id, route, lease_snap=lease_snap)
-                                    fast_d_url, fast_d_snap = _probe_tts_daemon(node_id, route, timeout=3.0)
-                                    d_foreign = int((fast_d_snap or {}).get("foreign_vram_mib") or 0)
-                                    if (not fast_d_url) or d_foreign > MAX_PREEXISTING_VRAM_MIB:
-                                        _run_fleet_json(
-                                            [
-                                                "cap",
-                                                "release",
-                                                "--node",
-                                                node_id,
-                                                "--lease-id",
-                                                lease_id_eff,
-                                                "--generation",
-                                                str(lease_gen_eff),
-                                                "--nonce",
-                                                lease_nonce_eff,
-                                                "--owner-task",
-                                                owner_task,
-                                            ],
-                                            timeout=10,
-                                        )
-                                        skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
-                                        continue
-                            else:
-                                pay_status = str((l_pay or {}).get("status") or "").lower() if isinstance(l_pay, dict) else ""
-                                pay_code = (l_pay or {}).get("code") if isinstance(l_pay, dict) else None
-                                err_blob = f"{(l_pay or {}).get('error_code') if isinstance(l_pay, dict) else ''} {pay_status} {l_err}".lower()
-                                if pay_code == 409 or any(tok in err_blob for tok in ("slot_capacity_exceeded", "active_lease", "exclusive_tag_conflict", "busy")):
-                                    skip_reasons.append(f"{node_id}:fleet_slot_rejected")
-                                    continue
-                                if d_foreign > MAX_PREEXISTING_VRAM_MIB:
-                                    if try_cooperative_comfy_vram_yield(node_id, route, lease_snap=lease_snap):
-                                        fast_d_url, fast_d_snap = _probe_tts_daemon(node_id, route, timeout=3.0)
-                                        d_foreign = int((fast_d_snap or {}).get("foreign_vram_mib") or 0)
-                                    if (not fast_d_url) or d_foreign > MAX_PREEXISTING_VRAM_MIB:
-                                        skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
-                                        continue
-                                dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
-                                if dslot_fh is None:
-                                    skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
-                                    continue
-                        else:
+                            lease_id_raw = str(lease_doc.get("lease_id") or "") if isinstance(lease_doc, dict) else ""
+                            lease_nonce_raw = str(lease_doc.get("nonce") or "") if isinstance(lease_doc, dict) else ""
+                            lease_gen_raw = lease_doc.get("generation") if isinstance(lease_doc, dict) else None
+                            if l_rc != 0 or not lease_id_raw or not lease_nonce_raw or not isinstance(lease_gen_raw, int):
+                                err_code = (
+                                    str((l_pay or {}).get("error_code") or "")
+                                    if isinstance(l_pay, dict)
+                                    else ""
+                                ).strip() or "fleet_slot_rejected"
+                                skip_reasons.append(f"{node_id}:{err_code}")
+                                continue
+                            lease_id_eff = lease_id_raw
+                            lease_gen_eff = int(lease_gen_raw)
+                            lease_nonce_eff = lease_nonce_raw
+                            local_coexec_only_eff = False
                             if d_foreign > MAX_PREEXISTING_VRAM_MIB:
-                                if (not is_mps_spill) and try_cooperative_comfy_vram_yield(node_id, route, lease_snap=lease_snap):
-                                    fast_d_url, fast_d_snap = _probe_tts_daemon(node_id, route, timeout=3.0)
-                                    d_foreign = int((fast_d_snap or {}).get("foreign_vram_mib") or 0)
+                                if not (l_pay.get("evicted_services") if isinstance(l_pay, dict) else None):
+                                    try_cooperative_comfy_vram_yield(node_id, route, lease_snap=lease_snap)
+                                fast_d_url, fast_d_snap = _probe_tts_daemon(node_id, route, timeout=3.0)
+                                d_foreign = int((fast_d_snap or {}).get("foreign_vram_mib") or 0)
                                 if (not fast_d_url) or d_foreign > MAX_PREEXISTING_VRAM_MIB:
+                                    _run_fleet_json(
+                                        [
+                                            "cap",
+                                            "release",
+                                            "--node",
+                                            node_id,
+                                            "--lease-id",
+                                            lease_id_eff,
+                                            "--generation",
+                                            str(lease_gen_eff),
+                                            "--nonce",
+                                            lease_nonce_eff,
+                                            "--owner-task",
+                                            owner_task,
+                                        ],
+                                        timeout=10,
+                                    )
                                     skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
                                     continue
+                        else:
+                            # Tier 0 Local Apple Silicon MPS spillover only (never shared CUDA nodes)
+                            if d_foreign > MAX_PREEXISTING_VRAM_MIB:
+                                skip_reasons.append(f"{node_id}:gpu_vram_busy({d_foreign}MiB)")
+                                continue
                             dslot_fh = _try_acquire_daemon_slot_lock(node_id, slot_cap=slot_cap)
                             if dslot_fh is None:
                                 skip_reasons.append(f"{node_id}:daemon_slots_full({slot_cap})")
                                 continue
+                            lease_id_eff = f"local-mps-{uuid.uuid4().hex[:8]}"
+                            lease_gen_eff = 1
+                            lease_nonce_eff = "mps"
+                            local_coexec_only_eff = True
 
                         fast_ssh = (
                             "local"
@@ -1942,7 +2306,7 @@ def acquire_cuda_pool(
 
                 local_coexec_only = False
                 if l_rc == 0:
-                    lease_obj = l_pay.get("lease") or {}
+                    lease_obj = (l_pay.get("lease") if isinstance(l_pay, dict) else None) or {}
                     lease_id = str(lease_obj.get("lease_id") or "")
                     nonce = str(lease_obj.get("nonce") or "")
                     gen = lease_obj.get("generation")
@@ -1952,24 +2316,16 @@ def acquire_cuda_pool(
                         skip_reasons.append(f"{node_id}:malformed_lease")
                         continue
                 else:
-                    # Self-WSL2 Render Non-Starvation: if lease acquire rejected ONLY due to WSL2 CPU render `busy`
-                    # while live Windows idle, GPU VRAM/thermal, and `opl-fleet lease show` confirm zero active lease,
-                    # co-execute GPU VoxCPM2 safely under `local_lock_fh`.
-                    err_low = l_err.lower()
-                    only_self_wsl_busy = (
-                        "lease admission rejected" in err_low
-                        and "interactive" not in err_low
-                        and _node_confirmed_unleased_gpu(node_id)
-                    )
-                    if not only_self_wsl_busy:
-                        _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
-                        local_lock_fh.close()
-                        skip_reasons.append(f"{node_id}:lease_busy")
-                        continue
-                    local_coexec_only = True
-                    lease_id = f"wsl-coexec-{uuid.uuid4().hex[:10]}"
-                    nonce = "local"
-                    gen = 1
+                    # SSOT v2.2 Fail-Closed: never bypass Fleet GPU lease on shared CUDA nodes.
+                    _stop_lease_keepawake(ssh_alias, early_keepawake_pid)
+                    local_lock_fh.close()
+                    err_code = (
+                        str((l_pay or {}).get("error_code") or "")
+                        if isinstance(l_pay, dict)
+                        else ""
+                    ).strip() or "lease_busy"
+                    skip_reasons.append(f"{node_id}:{err_code}")
+                    continue
 
                 keepawake_pid = early_keepawake_pid or _start_lease_keepawake(
                     ssh_alias, keepawake_sec
@@ -2039,7 +2395,31 @@ def acquire_cuda_pool(
                     for n in leased
                 )
                 print(f"[FLEET CUDA LEASED] Active pool ({len(leased)} GPU node(s)): {summary}", flush=True)
-                return FleetCudaLeasePool(leased)
+                pool_obj = FleetCudaLeasePool(leased, desired_max_nodes=max(1, max_nodes))
+
+                def _reacq(count: int, skip_ids: set[str], wait_flag: bool) -> list[LeasedCudaNode]:
+                    sub = acquire_cuda_pool(
+                        owner_prefix=owner_prefix,
+                        local_worker_py=local_worker_py,
+                        local_anchor_wavs=anchors,
+                        required_sub_engines=required_sub_engines,
+                        max_nodes=max(1, int(count)),
+                        priority=priority,
+                        ttl_seconds=ttl_seconds,
+                        allow_wake=False,
+                        wait_if_busy=wait_flag,
+                        poll_seconds=min(poll_seconds, 0.5),
+                        exclude_node_ids=skip_ids,
+                    )
+                    picked = list(sub.nodes)
+                    sub.nodes.clear()
+                    sub._closed = True
+                    with _ACTIVE_POOLS_LOCK:
+                        _ACTIVE_POOLS.discard(sub)
+                    return picked
+
+                pool_obj._reacquire_factory = _reacq
+                return pool_obj
         except Exception:
             for n in leased:
                 if not n.local_coexec_only:
@@ -2150,50 +2530,30 @@ def dispatch_episode_buckets_across_pool(
     download_dir.mkdir(parents=True, exist_ok=True)
     remote_dir = f"{REMOTE_TTS_ROOT}/runs/{wave_slug}"
 
-    ordered_nodes = sorted(pool.nodes, key=lambda n: (-n.weight, -n.score, n.node_id))
-    assigned_by_node: dict[str, list[tuple[str, dict[str, Any], list[dict[str, Any]]]]] = {
-        n.node_id: [] for n in ordered_nodes
-    }
-    weighted_load: dict[str, float] = {n.node_id: 0.0 for n in ordered_nodes}
+    initial_nodes = sorted(pool.nodes, key=lambda n: (-n.weight, -n.score, n.node_id))
+    unique_styles: dict[str, list[tuple[dict[str, Any], list[dict[str, Any]]]]] = {}
+    for v_style, ep_set, beat_items in episode_groups:
+        if beat_items:
+            unique_styles.setdefault(v_style, []).append((ep_set, beat_items))
 
-    indexed_groups = list(enumerate(episode_groups))
-    indexed_groups.sort(key=lambda item: (-len(item[1][2]), item[0]))
-    for _orig_idx, grp in indexed_groups:
-        target_node = min(
-            ordered_nodes,
-            key=lambda n: (weighted_load[n.node_id] / max(0.1, n.weight), len(assigned_by_node[n.node_id])),
-        )
-        assigned_by_node[target_node.node_id].append(grp)
-        weighted_load[target_node.node_id] += float(max(1, len(grp[2])))
-
-    active_nodes = [n for n in ordered_nodes if assigned_by_node[n.node_id]]
-    shard_tasks: list[tuple[LeasedCudaNode, int, dict[str, Any], list[dict[str, Any]]]] = []
+    atomic_shards: list[tuple[int, dict[str, Any], list[dict[str, Any]]]] = []
     shard_seq = 0
-
-    for node in active_nodes:
-        node_eps = assigned_by_node[node.node_id]
-        by_style: dict[str, list[tuple[dict[str, Any], list[dict[str, Any]]]]] = {}
-        for v_style, ep_set, beat_items in node_eps:
-            by_style.setdefault(v_style, []).append((ep_set, beat_items))
-
-        num_styles = len(by_style)
-        for _v_style, style_eps in by_style.items():
-            tmpl_settings = style_eps[0][0]
-            if node.max_shards <= 1 or len(style_eps) == 1 or num_styles >= node.max_shards:
-                merged_items = [it for _es, items in style_eps for it in items]
-                if merged_items:
-                    shard_tasks.append((node, shard_seq, tmpl_settings, merged_items))
-                    shard_seq += 1
-            else:
-                mid = (len(style_eps) + 1) // 2
-                sh_a = [it for _es, items in style_eps[:mid] for it in items]
-                sh_b = [it for _es, items in style_eps[mid:] for it in items]
-                if sh_a:
-                    shard_tasks.append((node, shard_seq, tmpl_settings, sh_a))
-                    shard_seq += 1
-                if sh_b:
-                    shard_tasks.append((node, shard_seq, tmpl_settings, sh_b))
-                    shard_seq += 1
+    if (
+        len(initial_nodes) == 1
+        and len(unique_styles) >= max(2, int(initial_nodes[0].max_shards))
+        and all(len(items) <= 2 for _vs, _es, items in episode_groups)
+    ):
+        for _v_style, style_eps in unique_styles.items():
+            merged_items = [it for _es, items in style_eps for it in items]
+            if merged_items:
+                atomic_shards.append((shard_seq, style_eps[0][0], merged_items))
+                shard_seq += 1
+    else:
+        # Keep every single episode contiguous inside 1 atomic shard (3-15s boundary for elastic auto-yield)
+        for _v_style, ep_set, beat_items in episode_groups:
+            if beat_items:
+                atomic_shards.append((shard_seq, ep_set, list(beat_items)))
+                shard_seq += 1
 
     with tempfile.TemporaryDirectory(prefix=f"{wave_slug}_fleet_cuda_") as tmp_stage_str:
         tmp_stage = Path(tmp_stage_str)
@@ -2315,7 +2675,7 @@ def dispatch_episode_buckets_across_pool(
                         pass
 
         daemon_payloads: dict[int, dict[str, Any]] = {}
-        for node, s_idx, tmpl_set, sh_items in shard_tasks:
+        for s_idx, tmpl_set, sh_items in atomic_shards:
             patched_items = [{**it, "output": f"{remote_dir}/{it['key']}.wav"} for it in sh_items]
             remote_settings: dict[str, Any] = {
                 **tmpl_set,
@@ -2333,17 +2693,6 @@ def dispatch_episode_buckets_across_pool(
                 "beats": patched_items,
             }
             daemon_payloads[s_idx] = payload_doc
-            job_file = tmp_stage / f"job_shard_{node.node_id}_{s_idx}.json"
-            job_file.write_text(json.dumps(payload_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-        node_semaphores: dict[str, threading.Semaphore] = {
-            n.node_id: threading.Semaphore(max(1, int(n.max_shards))) for n in active_nodes
-        }
-
-        def _exec_remote_shard(task: tuple[LeasedCudaNode, int, dict[str, Any], list[dict[str, Any]]]) -> dict[str, Any]:
-            node, s_idx, _tset, sh_items = task
-            with node_semaphores[node.node_id]:
-                return _exec_remote_shard_bounded(node, s_idx, sh_items)
 
         def _salvage_completed_remote_wavs(node: LeasedCudaNode) -> set[str]:
             if node.ssh_alias in ("local", "127.0.0.1"):
@@ -2403,14 +2752,14 @@ def dispatch_episode_buckets_across_pool(
                         "seconds": 0.1,
                         "transport": "tts_daemon_http",
                     }
-                if str(node.lease_id).startswith("daemon-slot-"):
-                    # Never spawn unguarded raw SSH `tts_worker.py --job` on top of opl-tts-daemon workers!
+                if str(node.lease_id).startswith(("daemon-slot-", "local-mps-")):
                     raise RuntimeError(
                         f"opl-tts-daemon HTTP failed after 3 attempts on {node.node_id} ({node.daemon_url}); refusing unguarded SSH --job fallback"
                     )
 
             _ssh_run(node.ssh_alias, f"mkdir -p {remote_dir}", timeout=15)
             job_file = tmp_stage / f"job_shard_{node.node_id}_{s_idx}.json"
+            job_file.write_text(json.dumps(daemon_payloads[s_idx], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             for _scp_att in range(1, 4):
                 scp_cp = subprocess.run(
                     ["scp", "-q", "-o", "ControlMaster=no", str(job_file), f"{node.ssh_alias}:{remote_dir}/job_shard_{s_idx}.json"],
@@ -2484,14 +2833,67 @@ def dispatch_episode_buckets_across_pool(
             }
 
         shard_receipts: list[dict[str, Any]] = []
-        with cf.ThreadPoolExecutor(max_workers=max(1, len(shard_tasks))) as executor:
-            futures = [executor.submit(_exec_remote_shard, t) for t in shard_tasks]
-            for fut in cf.as_completed(futures):
-                shard_receipts.append(fut.result())
+        ever_used_nodes: dict[str, LeasedCudaNode] = {}
+        pending_q: deque[tuple[int, dict[str, Any], list[dict[str, Any]]]] = deque(atomic_shards)
+        sched_lock = threading.Lock()
+
+        def _run_one_shard(node: LeasedCudaNode, s_idx: int, sh_items: list[dict[str, Any]]) -> dict[str, Any]:
+            try:
+                return _exec_remote_shard_bounded(node, s_idx, sh_items)
+            finally:
+                with sched_lock:
+                    node.inflight_shards = max(0, node.inflight_shards - 1)
+                pool.check_and_apply_yield_directives()
+
+        max_pool_threads = max(2, sum(max(1, int(n.max_shards)) for n in initial_nodes) + 2)
+        inflight_futs: dict[cf.Future[dict[str, Any]], LeasedCudaNode] = {}
+        with cf.ThreadPoolExecutor(max_workers=max_pool_threads) as executor:
+            while pending_q or inflight_futs:
+                pool.check_and_apply_yield_directives()
+                if (
+                    len(pending_q) >= 2
+                    and len(pool.active_cuda_nodes()) < pool.desired_max_nodes
+                ):
+                    pool.try_reexpand_pool()
+
+                dispatched_any = False
+                with sched_lock:
+                    candidates_now = sorted(
+                        [n for n in pool.nodes if not n.released and not n.draining],
+                        key=lambda n: (
+                            n.inflight_shards / max(1.0, float(n.max_shards)),
+                            -float(n.weight),
+                            -int(n.score),
+                            n.node_id,
+                        ),
+                    )
+                    for cand_node in candidates_now:
+                        while pending_q and cand_node.inflight_shards < max(1, int(cand_node.max_shards)):
+                            s_idx, _tset, sh_items = pending_q.popleft()
+                            cand_node.inflight_shards += 1
+                            ever_used_nodes[cand_node.node_id] = cand_node
+                            fut = executor.submit(_run_one_shard, cand_node, s_idx, sh_items)
+                            inflight_futs[fut] = cand_node
+                            dispatched_any = True
+
+                if inflight_futs:
+                    done_set, _ = cf.wait(list(inflight_futs.keys()), timeout=0.25, return_when=cf.FIRST_COMPLETED)
+                    for dfut in done_set:
+                        inflight_futs.pop(dfut, None)
+                        shard_receipts.append(dfut.result())
+                    continue
+
+                if pending_q and not dispatched_any:
+                    # All previously held cards drained/yielded (`single_card_turn_yield`); pause 1 turn & re-acquire.
+                    reacquired = pool.reacquire_after_turn_yield()
+                    if reacquired <= 0 and not pool.nodes:
+                        raise RuntimeError(
+                            "FleetCudaLeasePool yielded sole GPU card and could not re-acquire within turn-yield budget"
+                        )
 
         ssh_fallback_node_ids = {r["node_id"] for r in shard_receipts if r.get("transport") != "tts_daemon_http"}
-        for node in active_nodes:
-            if node.node_id not in ssh_fallback_node_ids:
+        for node_id_used, node in ever_used_nodes.items():
+            if node_id_used not in ssh_fallback_node_ids:
                 continue
             tar_cmd = f"cd {remote_dir} && tar -czf - *.wav"
             cp = _ssh_run(node.ssh_alias, tar_cmd, timeout=180)
@@ -2505,8 +2907,9 @@ def dispatch_episode_buckets_across_pool(
         "wave_slug": wave_slug,
         "nodes_used": [
             {"node_id": n.node_id, "gpu_name": n.gpu_name, "lease_id": n.lease_id, "woken": n.woken}
-            for n in active_nodes
+            for n in ever_used_nodes.values()
         ],
+        "yield_events": list(pool.yield_events),
         "shards": sorted(shard_receipts, key=lambda r: r["shard_index"]),
     }
 

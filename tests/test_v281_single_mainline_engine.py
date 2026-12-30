@@ -371,20 +371,41 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                     },
                 )
 
+            active_fleet_holders: dict[str, dict[str, object]] = {}
+            seq_counter = {"n": 0}
+
+            def _fake_fleet_strict(args, timeout=15):
+                if args[:3] == ["cap", "acquire", "tts.zh"]:
+                    nid = args[args.index("--node") + 1]
+                    if nid in active_fleet_holders:
+                        return (2, {"ok": False, "code": 409, "error_code": "gpu_busy"}, "busy")
+                    seq_counter["n"] += 1
+                    lid = f"fl-lb-{seq_counter['n']}"
+                    rec = {"node_id": nid, "state": "leased", "exclusive_node": False, "exclusive_tags": ["gpu-exclusive"], "slots": 1}
+                    active_fleet_holders[nid] = rec
+                    return (0, {"ok": True, "lease": {"lease_id": lid, "generation": seq_counter["n"], "nonce": f"n-{seq_counter['n']}"}}, "")
+                if args[:2] == ["cap", "release"]:
+                    nid = args[args.index("--node") + 1]
+                    active_fleet_holders.pop(nid, None)
+                    return (0, {"ok": True}, "")
+                return (0, {"ok": True}, "")
+
             held_pools = []
-            with mock.patch.dict(os.environ, {"OPL_CUDA_USE_FLEET_SHARED_SLOTS": "0"}, clear=False), mock.patch.object(
+            with mock.patch.object(
                 fcp, "LOCAL_GPU_COEXEC_LOCK_DIR", lock_dir
             ), mock.patch.object(
-                fcp, "_read_cached_lease_snapshot", return_value={"leases": []}
+                fcp, "_read_cached_lease_snapshot", side_effect=lambda *a, **k: {"leases": list(active_fleet_holders.values())}
             ), mock.patch.object(
                 fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)
             ), mock.patch.object(
                 fcp, "_discover_cuda_candidates", return_value=(list(cands), "")
             ), mock.patch.object(fcp, "_fast_screen_lan_node", return_value=(True, True)), mock.patch.object(
                 fcp, "_probe_tts_daemon", side_effect=_probe_zero
-            ), mock.patch.object(fcp, "_sync_worker_and_anchors", return_value=None):
+            ), mock.patch.object(fcp, "_sync_worker_and_anchors", return_value=None), mock.patch.object(
+                fcp, "_run_fleet_json", side_effect=_fake_fleet_strict
+            ):
                 try:
-                    for _ in range(4):
+                    for _ in range(2):
                         p = fcp.acquire_cuda_pool(
                             owner_prefix="lb-test",
                             local_worker_py=worker_py,
@@ -395,13 +416,27 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                         p.__enter__()
                         held_pools.append(p)
                     picked = [p.nodes[0].node_id for p in held_pools]
-                    self.assertEqual(picked, ["ws-4090", "ws-3090", "ws-4090", "ws-3090"])
+                    self.assertEqual(picked, ["ws-4090", "ws-3090"])
+                    # 3rd concurrent acquire on 2 shared CUDA GPUs MUST Fail-Closed (1 lease per shared GPU card)
+                    with self.assertRaises(RuntimeError):
+                        fcp.acquire_cuda_pool(
+                            owner_prefix="lb-test-3",
+                            local_worker_py=worker_py,
+                            max_nodes=1,
+                            wait_if_busy=False,
+                            allow_wake=False,
+                        )
 
-                    # Lock-contention must NOT truncate the active holder PID.
-                    lock_0 = lock_dir / "ws-4090_dslot_0.lock"
-                    self.assertEqual(lock_0.read_text(encoding="utf-8").strip(), str(os.getpid()))
-                    self.assertIsNone(fcp._try_acquire_daemon_slot_lock("ws-4090", slot_cap=2))
-                    self.assertEqual(lock_0.read_text(encoding="utf-8").strip(), str(os.getpid()))
+                    # Local Tier-0 MPS lock helper still preserves active holder PID under contention.
+                    fh_a = fcp._try_acquire_daemon_slot_lock("local-mps", slot_cap=1)
+                    self.assertIsNotNone(fh_a)
+                    try:
+                        lock_0 = lock_dir / "local-mps_dslot_0.lock"
+                        self.assertEqual(lock_0.read_text(encoding="utf-8").strip(), str(os.getpid()))
+                        self.assertIsNone(fcp._try_acquire_daemon_slot_lock("local-mps", slot_cap=1))
+                        self.assertEqual(lock_0.read_text(encoding="utf-8").strip(), str(os.getpid()))
+                    finally:
+                        fh_a.close()
                 finally:
                     for p in held_pools:
                         p.__exit__(None, None, None)
@@ -515,22 +550,17 @@ class TestV281SingleMainlineEngine(unittest.TestCase):
                 self.assertNotIn("--allow-interactive", fleet_calls[0])
                 self.assertEqual(fleet_calls[1][:4], ["cap", "release", "--node", "ws-3090"])
 
-                # Transient CLI error fails open to local flock cleanly
+                # SSOT v2.2 Hard Redline: CLI failure/timeout on shared CUDA nodes MUST Fail-Closed (never bypass via local flock)
                 fleet_calls.clear()
                 with mock.patch.object(fcp, "_run_fleet_json", return_value=(1, {}, "timeout")):
-                    p2 = fcp.acquire_cuda_pool(
-                        owner_prefix="fleet-fallback",
-                        local_worker_py=worker_py,
-                        max_nodes=1,
-                        wait_if_busy=False,
-                        allow_wake=False,
-                    )
-                    p2.__enter__()
-                    try:
-                        self.assertEqual(p2.nodes[0].node_id, "ws-3090")
-                        self.assertTrue(p2.nodes[0].local_coexec_only)
-                    finally:
-                        p2.__exit__(None, None, None)
+                    with self.assertRaises(RuntimeError):
+                        fcp.acquire_cuda_pool(
+                            owner_prefix="fleet-fail-closed",
+                            local_worker_py=worker_py,
+                            max_nodes=1,
+                            wait_if_busy=False,
+                            allow_wake=False,
+                        )
 
                 # Explicit capacity rejection MUST be respected (skip node, do not bypass via flock)
                 with mock.patch.object(

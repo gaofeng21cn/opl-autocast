@@ -469,12 +469,18 @@ class FleetCudaWholeEpisodeProxy:
 
 
 class DualCudaRoundRobinRouter:
-    """Round-robin localhost `/synthesize-shard` router across leased Dual-CUDA proxies."""
+    """Round-robin localhost `/synthesize-shard` router across leased Dual-CUDA proxies with v2.2 elastic yield."""
 
-    def __init__(self, proxies: list[FleetCudaWholeEpisodeProxy]) -> None:
+    def __init__(
+        self,
+        proxies: list[FleetCudaWholeEpisodeProxy],
+        cuda_pool: _fcp.FleetCudaLeasePool | None = None,
+    ) -> None:
         if not proxies:
             raise ValueError("No FleetCudaWholeEpisodeProxy backends supplied")
         self.proxies = list(proxies)
+        self.cuda_pool = cuda_pool
+        self._extra_proxies: list[FleetCudaWholeEpisodeProxy] = []
         self._idx = 0
         self._lock = threading.Lock()
         self.last_receipt: dict[str, Any] = {}
@@ -486,8 +492,14 @@ class DualCudaRoundRobinRouter:
 
             def do_GET(self) -> None:
                 if self.path.startswith("/healthz"):
+                    active_px = [
+                        px
+                        for px in outer.proxies
+                        if not getattr(getattr(px, "node", None), "released", False)
+                        and not getattr(getattr(px, "node", None), "draining", False)
+                    ]
                     raw = json.dumps(
-                        {"ok": True, "backends": [px.short_id for px in outer.proxies]}
+                        {"ok": True, "backends": [px.short_id for px in active_px]}
                     ).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -500,14 +512,78 @@ class DualCudaRoundRobinRouter:
             def do_POST(self) -> None:
                 clen = int(self.headers.get("Content-Length") or "0")
                 body = self.rfile.read(clen)
+
+                if outer.cuda_pool is not None and hasattr(outer.cuda_pool, "check_and_apply_yield_directives"):
+                    outer.cuda_pool.check_and_apply_yield_directives()
+                    if len(outer.cuda_pool.active_cuda_nodes()) < outer.cuda_pool.desired_max_nodes:
+                        added = outer.cuda_pool.try_reexpand_pool()
+                        if added > 0:
+                            with outer._lock:
+                                known_ids = {
+                                    getattr(p, "node").node_id
+                                    for p in outer.proxies
+                                    if getattr(p, "node", None) is not None
+                                    and not getattr(getattr(p, "node", None), "released", False)
+                                }
+                                for cn in list(outer.cuda_pool.nodes):
+                                    if cn.daemon_url and cn.node_id not in known_ids and not cn.released:
+                                        npx = FleetCudaWholeEpisodeProxy(cn)
+                                        outer.proxies.append(npx)
+                                        outer._extra_proxies.append(npx)
+
+                def _usable_proxies() -> list[FleetCudaWholeEpisodeProxy]:
+                    with outer._lock:
+                        return [
+                            px
+                            for px in outer.proxies
+                            if not getattr(getattr(px, "node", None), "released", False)
+                            and not getattr(getattr(px, "node", None), "draining", False)
+                        ]
+
+                usable = _usable_proxies()
+                if not usable and outer.cuda_pool is not None and hasattr(outer.cuda_pool, "reacquire_after_turn_yield"):
+                    reacq = outer.cuda_pool.reacquire_after_turn_yield()
+                    if reacq > 0:
+                        with outer._lock:
+                            outer.proxies = [
+                                px
+                                for px in outer.proxies
+                                if not getattr(getattr(px, "node", None), "released", False)
+                            ]
+                            known_ids = {
+                                getattr(p, "node").node_id
+                                for p in outer.proxies
+                                if getattr(p, "node", None) is not None
+                            }
+                            for cn in list(outer.cuda_pool.nodes):
+                                if cn.daemon_url and cn.node_id not in known_ids and not cn.released:
+                                    npx = FleetCudaWholeEpisodeProxy(cn)
+                                    outer.proxies.append(npx)
+                                    outer._extra_proxies.append(npx)
+                        usable = _usable_proxies()
+
+                if not usable:
+                    err_raw = b'{"ok":false,"error":"all_cuda_backends_yielded_or_unavailable"}'
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_raw)))
+                    self.end_headers()
+                    self.wfile.write(err_raw)
+                    return
+
                 with outer._lock:
-                    start_i = outer._idx
-                    outer._idx = (outer._idx + 1) % len(outer.proxies)
+                    start_i = outer._idx % len(usable)
+                    outer._idx = (outer._idx + 1) % max(1, len(usable))
+
                 def _append_queue_wait(path_s: str, q_sec: float) -> str:
                     sep = "&" if "?" in path_s else "?"
                     return f"{path_s}{sep}queue_wait_sec={q_sec:g}"
 
                 def _try_proxy(px_obj: FleetCudaWholeEpisodeProxy, req_path: str) -> tuple[int, bytes]:
+                    px_node = getattr(px_obj, "node", None)
+                    if px_node is not None:
+                        with outer._lock:
+                            px_node.inflight_shards = int(getattr(px_node, "inflight_shards", 0)) + 1
                     conn = http.client.HTTPConnection("127.0.0.1", px_obj.port, timeout=1800)
                     try:
                         conn.request(
@@ -522,17 +598,25 @@ class DualCudaRoundRobinRouter:
                         return 502, json.dumps({"ok": False, "error": repr(exc)}).encode("utf-8")
                     finally:
                         conn.close()
+                        if px_node is not None:
+                            with outer._lock:
+                                px_node.inflight_shards = max(0, int(getattr(px_node, "inflight_shards", 1)) - 1)
+                        if outer.cuda_pool is not None and hasattr(outer.cuda_pool, "check_and_apply_yield_directives"):
+                            outer.cuda_pool.check_and_apply_yield_directives()
 
                 last_status = 502
                 last_raw = b'{"ok":false,"error":"all_cuda_backends_failed"}'
-                use_fast_failover = len(outer.proxies) >= 2 and "queue_wait_sec=" not in self.path
+                use_fast_failover = len(usable) >= 2 and "queue_wait_sec=" not in self.path
                 try:
                     q_wait_cfg = max(0.0, float(os.environ.get("OPL_CUDA_ROUTER_QUEUE_WAIT_SEC", "12") or "12"))
                 except ValueError:
                     q_wait_cfg = 12.0
                 all_busy = True if use_fast_failover and q_wait_cfg > 0 else False
-                for off in range(len(outer.proxies)):
-                    px = outer.proxies[(start_i + off) % len(outer.proxies)]
+                for off in range(len(usable)):
+                    px = usable[(start_i + off) % len(usable)]
+                    pnode = getattr(px, "node", None)
+                    if getattr(pnode, "released", False) or getattr(pnode, "draining", False):
+                        continue
                     eff_path = _append_queue_wait(self.path, q_wait_cfg) if (use_fast_failover and q_wait_cfg > 0) else self.path
                     last_status, last_raw = _try_proxy(px, eff_path)
                     if last_status == 200:
@@ -552,16 +636,17 @@ class DualCudaRoundRobinRouter:
                     if _is_deterministic_worker_error(last_status, raw_txt):
                         break
                 if all_busy and use_fast_failover:
-                    px_fb = outer.proxies[start_i]
-                    last_status, last_raw = _try_proxy(px_fb, self.path)
-                    if last_status == 200:
-                        try:
-                            rdoc = json.loads(last_raw.decode("utf-8"))
-                            if isinstance(rdoc.get("cuda_receipt"), dict):
-                                with outer._lock:
-                                    outer.last_receipt = dict(rdoc["cuda_receipt"])
-                        except Exception:
-                            pass
+                    px_fb = usable[start_i % len(usable)]
+                    if not getattr(getattr(px_fb, "node", None), "released", False):
+                        last_status, last_raw = _try_proxy(px_fb, self.path)
+                        if last_status == 200:
+                            try:
+                                rdoc = json.loads(last_raw.decode("utf-8"))
+                                if isinstance(rdoc.get("cuda_receipt"), dict):
+                                    with outer._lock:
+                                        outer.last_receipt = dict(rdoc["cuda_receipt"])
+                            except Exception:
+                                pass
                 self.send_response(last_status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(last_raw)))
@@ -581,6 +666,8 @@ class DualCudaRoundRobinRouter:
             self._server.server_close()
         except Exception:
             pass
+        for epx in list(self._extra_proxies):
+            epx.close()
 
 
 def should_auto_route_fleet_cuda(settings: dict[str, Any]) -> bool:
@@ -650,7 +737,7 @@ def auto_fleet_cuda_proxy_scope(
             proxies.append(FleetCudaWholeEpisodeProxy(cnode))
         if not proxies:
             raise RuntimeError("Fleet Dual-CUDA auto-routing acquired 0 daemon-backed CUDA nodes")
-        router = DualCudaRoundRobinRouter(proxies)
+        router = DualCudaRoundRobinRouter(proxies, cuda_pool=cuda_pool)
         os.environ["OPL_LOCAL_TTS_PORT"] = str(router.port)
         os.environ["OPL_FLEET_CUDA_PROXY_ACTIVE"] = "1"
         yield router

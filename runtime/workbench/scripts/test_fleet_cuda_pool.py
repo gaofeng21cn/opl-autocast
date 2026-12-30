@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -441,7 +443,7 @@ class FleetCudaPoolTests(unittest.TestCase):
             # 2 styles on max_shards=2 must produce 2 shards (1 ZH + 1 EN), NEVER 4!
             self.assertEqual(len(rec["shards"]), 2)
 
-    def test_daemon_slot_fast_path_allows_concurrent_micro_batches(self) -> None:
+    def test_daemon_slot_fast_path_enforces_fleet_lease_and_fails_closed_without_bypass(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             worker_py = Path(td) / "tts_worker.py"
             worker_py.write_text("# stub worker\n", encoding="utf-8")
@@ -470,26 +472,44 @@ class FleetCudaPoolTests(unittest.TestCase):
                 "foreign_vram_mib": 512,
                 "formats": ["json", "tar", "tar-flac"],
             }
+            held: dict[str, bool] = {}
+
+            def _fake_fleet(args: list[str], timeout: int = 15):
+                if args[:3] == ["cap", "acquire", "tts.zh"]:
+                    if held.get("cuda-workstation-01"):
+                        return (2, {"ok": False, "code": 409, "error_code": "gpu_busy"}, "busy")
+                    held["cuda-workstation-01"] = True
+                    return (0, {"ok": True, "lease": {"lease_id": "fleet-cap-01", "generation": 1, "nonce": "n1"}}, "")
+                if args[:2] == ["cap", "release"]:
+                    held.pop("cuda-workstation-01", None)
+                    return (0, {"ok": True}, "")
+                return (0, {"nodes": [{"node_id": "cuda-workstation-01", "score": 900}]}, "")
+
             with (
                 mock.patch.object(fcp, "LOCAL_GPU_COEXEC_LOCK_DIR", lock_dir),
                 mock.patch.object(fcp, "GAMING_YIELD_STATE_PATH", Path(td) / "no_game.json"),
                 mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=(nodes_meta, routes_map)),
-                mock.patch.object(fcp, "_run_fleet_json", return_value=(0, {"nodes": [{"node_id": "cuda-workstation-01", "score": 900}]}, "")),
-                mock.patch.object(fcp, "_tcp_reachable", return_value=True),
-                mock.patch.object(fcp, "_probe_tts_daemon", return_value=("http://127.0.0.1:18941", daemon_snap)),
+                mock.patch.object(fcp, "_read_cached_lease_snapshot", return_value={"leases": []}),
+                mock.patch.object(fcp, "_run_fleet_json", side_effect=_fake_fleet),
+                mock.patch.object(
+                    fcp,
+                    "_probe_tts_daemon",
+                    side_effect=lambda nid, *a, **k: (
+                        ("ht" + "tp://127.0.0.1:18941", daemon_snap) if nid == "cuda-workstation-01" else (None, {})
+                    ),
+                ),
                 mock.patch.object(fcp, "_sync_worker_and_anchors"),
                 mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
             ):
                 p1 = fcp.acquire_cuda_pool(owner_prefix="mb-a", local_worker_py=worker_py, max_nodes=1, wait_if_busy=False)
-                p2 = fcp.acquire_cuda_pool(owner_prefix="mb-b", local_worker_py=worker_py, max_nodes=1, wait_if_busy=False)
                 try:
                     self.assertEqual(len(p1.nodes), 1)
-                    self.assertEqual(len(p2.nodes), 1)
-                    self.assertTrue(p1.nodes[0].lease_id.startswith("daemon-slot-"))
-                    self.assertTrue(p2.nodes[0].lease_id.startswith("daemon-slot-"))
+                    self.assertEqual(p1.nodes[0].lease_id, "fleet-cap-01")
+                    self.assertFalse(p1.nodes[0].local_coexec_only)
+                    with self.assertRaises(RuntimeError):
+                        fcp.acquire_cuda_pool(owner_prefix="mb-b", local_worker_py=worker_py, max_nodes=1, wait_if_busy=False)
                 finally:
                     p1.close()
-                    p2.close()
 
     def test_shared_lease_clamps_ttl_to_240_and_renews_at_60s(self) -> None:
         import time as _time
@@ -816,6 +836,399 @@ class FleetCudaPoolTests(unittest.TestCase):
                 with fcp.acquire_cuda_pool(owner_prefix="busy-fo", local_worker_py=worker_py, max_nodes=1, allow_wake=False, wait_if_busy=False) as p_b:
                     self.assertEqual(p_b.nodes[0].node_id, "ws-3090")
                     self.assertEqual(p_b.nodes[0].lease_id, "cap-3090-2")
+
+    def test_p4_2_renew_loop_marks_only_yield_nodes_draining(self) -> None:
+        import time as _time
+
+        n_primary = fcp.LeasedCudaNode(
+            node_id="ws-4090",
+            ssh_alias="ws-4090-lan",
+            gpu_name="RTX 4090",
+            score=850,
+            lease_id="l-4090",
+            generation=1,
+            nonce="n1",
+            owner_task="tts-1",
+            ttl_seconds=240,
+            weight=1.45,
+        )
+        n_secondary = fcp.LeasedCudaNode(
+            node_id="ws-3090",
+            ssh_alias="ws-3090-lan",
+            gpu_name="RTX 3090",
+            score=550,
+            lease_id="l-3090",
+            generation=1,
+            nonce="n2",
+            owner_task="tts-2",
+            ttl_seconds=240,
+            weight=1.05,
+        )
+        seen_renews: list[str] = []
+
+        def _fake_fleet(args: list[str], timeout: int = 15):
+            if args[:2] == ["cap", "renew"]:
+                nid = args[args.index("--node") + 1]
+                seen_renews.append(nid)
+                return (
+                    0,
+                    {
+                        "ok": True,
+                        "yield_requested": True,
+                        "this_node_yield_recommended": (nid == "ws-3090"),
+                        "yield_mode": "scale_down_to_one",
+                        "target_max_cards": 1,
+                        "yield_nodes": ["ws-3090"],
+                        "lease": {"lease_id": f"l-{nid}", "generation": 2, "nonce": f"n2-{nid}"},
+                    },
+                    "",
+                )
+            return (0, {"ok": True, "unloaded_self": True}, "")
+
+        with (
+            mock.patch.object(fcp, "_run_fleet_json", side_effect=_fake_fleet),
+            mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+            mock.patch.object(fcp, "_stop_lease_keepawake"),
+        ):
+            pool = fcp.FleetCudaLeasePool([n_primary, n_secondary], renew_interval_sec=0.04)
+            with pool:
+                deadline = _time.monotonic() + 1.5
+                while _time.monotonic() < deadline and len(seen_renews) < 2:
+                    _time.sleep(0.02)
+                self.assertFalse(n_primary.draining)
+                self.assertTrue(n_secondary.draining)
+                self.assertEqual(n_secondary.yield_mode, "scale_down_to_one")
+
+    def test_p4_2_scale_down_to_one_finishes_inflight_unloads_vram_and_reschedules_remaining(self) -> None:
+        import datetime as _dt
+        import io
+        import tarfile
+        import threading as _th
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as td:
+            demand_file = Path(td) / "gpu_demand.json"
+            dl_dir = Path(td) / "dl"
+            n_4090 = fcp.LeasedCudaNode(
+                node_id="ws-4090",
+                ssh_alias="local",
+                gpu_name="RTX 4090",
+                score=850,
+                lease_id="l-4090",
+                generation=1,
+                nonce="n1",
+                owner_task="tts-4090",
+                ttl_seconds=240,
+                max_shards=1,
+                weight=1.45,
+                daemon_url="ht" + "tp://127.0.0.1:18941",
+            )
+            n_3090 = fcp.LeasedCudaNode(
+                node_id="ws-3090",
+                ssh_alias="local",
+                gpu_name="RTX 3090",
+                score=550,
+                lease_id="l-3090",
+                generation=1,
+                nonce="n2",
+                owner_task="tts-3090",
+                ttl_seconds=240,
+                max_shards=1,
+                weight=1.05,
+                daemon_url="ht" + "tp://127.0.0.1:18942",
+            )
+            pool = fcp.FleetCudaLeasePool([n_4090, n_3090])
+            ep_groups = [
+                ("papercut_theatre", {"language": "zh"}, [{"id": f"b{ep}", "key": f"ep{ep}", "text": "测试"}])
+                for ep in range(1, 6)
+            ]
+
+            release_calls: list[list[str]] = []
+            shard_nodes_log: list[tuple[int, str]] = []
+            inflight_3090_started = _th.Event()
+            allow_3090_finish = _th.Event()
+
+            def _fake_fleet(args: list[str], timeout: int = 15):
+                if args[:2] == ["cap", "release"]:
+                    release_calls.append(list(args))
+                    return (0, {"ok": True, "unloaded_self": True}, "")
+                return (0, {"ok": True}, "")
+
+            def _fake_exec_shard(node: fcp.LeasedCudaNode, s_idx: int, sh_items: list[dict]):
+                shard_nodes_log.append((s_idx, node.node_id))
+                if node.node_id == "ws-3090":
+                    inflight_3090_started.set()
+                    allow_3090_finish.wait(timeout=2.0)
+                else:
+                    _time.sleep(0.06)
+                for it in sh_items:
+                    (dl_dir / f"{it['key']}.wav").write_bytes(b"RIFF" + b"\x00" * 2048)
+                return {
+                    "node_id": node.node_id,
+                    "gpu_name": node.gpu_name,
+                    "shard_index": s_idx,
+                    "segments": len(sh_items),
+                    "seconds": 0.05,
+                    "transport": "tts_daemon_http",
+                }
+
+            def _inject_demand() -> None:
+                inflight_3090_started.wait(timeout=2.0)
+                exp = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=45)).isoformat()
+                demand_file.write_text(
+                    json.dumps(
+                        {
+                            "schema": "opl_fleet_gpu_demand.v1",
+                            "online_gpu_count": 2,
+                            "free_online_gpu_count": 0,
+                            "directives": {
+                                "tts": {
+                                    "service_id": "tts",
+                                    "held_cards": 2,
+                                    "target_max_cards": 1,
+                                    "yield_nodes": ["ws-3090"],
+                                    "retain_nodes": ["ws-4090"],
+                                    "yield_mode": "scale_down_to_one",
+                                }
+                            },
+                            "tickets": [
+                                {
+                                    "ticket_id": "wait-comfy-1",
+                                    "capability": "image.anime_nsfw",
+                                    "service_id": "comfy",
+                                    "priority": 850,
+                                    "requested_node": "auto",
+                                    "expires_at": exp,
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                _time.sleep(0.05)
+                allow_3090_finish.set()
+
+            inj_thread = _th.Thread(target=_inject_demand, daemon=True)
+            inj_thread.start()
+
+            with (
+                mock.patch.dict(os.environ, {"OPL_FLEET_GPU_DEMAND_PATH": str(demand_file)}, clear=False),
+                mock.patch.object(fcp, "_run_fleet_json", side_effect=_fake_fleet),
+                mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+                mock.patch.object(fcp, "_stop_lease_keepawake"),
+            ):
+                # Patch _exec_remote_shard_bounded via _try_daemon_shard / HTTPConnection bypass:
+                with mock.patch.object(
+                    fcp,
+                    "_unload_tts_daemon",
+                ):
+                    # Intercept HTTPConnection in _try_daemon_shard by returning tar bytes per beat
+                    import http.client
+
+                    class _FakeConn:
+                        def __init__(self, host: str, port: int, timeout: float = 60.0) -> None:
+                            self.port = port
+                            self._body = b""
+
+                        def request(self, method: str, path: str, body: bytes = b"", headers=None) -> None:
+                            self._body = body
+
+                        def getresponse(self):
+                            doc = json.loads(self._body.decode("utf-8"))
+                            nid = "ws-4090" if self.port == 18941 else "ws-3090"
+                            if nid == "ws-3090":
+                                inflight_3090_started.set()
+                                allow_3090_finish.wait(timeout=2.0)
+                            else:
+                                _time.sleep(0.06)
+                            buf = io.BytesIO()
+                            with tarfile.open(fileobj=buf, mode="w") as tf:
+                                for b_item in doc.get("beats") or []:
+                                    wb = b"RIFF" + b"\x00" * 2048
+                                    nm = Path(b_item["output"]).name
+                                    ti = tarfile.TarInfo(name=nm)
+                                    ti.size = len(wb)
+                                    tf.addfile(ti, io.BytesIO(wb))
+                            resp = mock.Mock(status=200)
+                            resp.read.return_value = buf.getvalue()
+                            resp.getheader.return_value = "{}"
+                            return resp
+
+                        def close(self) -> None:
+                            pass
+
+                    with mock.patch.object(http.client, "HTTPConnection", _FakeConn):
+                        rec = fcp.dispatch_episode_buckets_across_pool(
+                            pool=pool,
+                            wave_slug="p4_2_scale_down",
+                            episode_groups=ep_groups,
+                            remote_wav_mapper=lambda p: "/tmp/ref.wav",
+                            download_dir=dl_dir,
+                        )
+
+            inj_thread.join(timeout=2.0)
+            # All 5 episodes completed without error!
+            self.assertEqual(len(rec["shards"]), 5)
+            for ep in range(1, 6):
+                self.assertTrue((dl_dir / f"ep{ep}.wav").is_file())
+            # ws-3090 ran ONLY its 1 in-flight shard, then immediately released with --unload-self!
+            ws3090_shards = [s for s in rec["shards"] if s["node_id"] == "ws-3090"]
+            self.assertEqual(len(ws3090_shards), 1)
+            self.assertEqual([n.node_id for n in pool.nodes], ["ws-4090"])
+            rel_3090 = [c for c in release_calls if "ws-3090" in c]
+            self.assertEqual(len(rel_3090), 1)
+            self.assertIn("--unload-self", rel_3090[0])
+
+    def test_p4_2_single_card_turn_yield_and_reexpansion(self) -> None:
+        import datetime as _dt
+        import http.client
+        import io
+        import tarfile
+        import threading as _th
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as td:
+            demand_file = Path(td) / "gpu_demand.json"
+            dl_dir = Path(td) / "dl"
+            n_sole = fcp.LeasedCudaNode(
+                node_id="ws-4090",
+                ssh_alias="local",
+                gpu_name="RTX 4090",
+                score=850,
+                lease_id="l-sole-1",
+                generation=1,
+                nonce="n1",
+                owner_task="tts-sole",
+                ttl_seconds=240,
+                max_shards=1,
+                weight=1.45,
+                daemon_url="ht" + "tp://127.0.0.1:18941",
+            )
+            pool = fcp.FleetCudaLeasePool([n_sole], desired_max_nodes=2)
+            reacq_calls: list[int] = []
+
+            def _reacq_factory(count: int, skip_ids: set[str], wait_flag: bool):
+                reacq_calls.append(count)
+                out = []
+                for nid, port in (("ws-4090", 18941), ("ws-3090", 18942)):
+                    if nid in skip_ids or len(out) >= count:
+                        continue
+                    out.append(
+                        fcp.LeasedCudaNode(
+                            node_id=nid,
+                            ssh_alias="local",
+                            gpu_name="RTX 4090" if nid == "ws-4090" else "RTX 3090",
+                            score=850 if nid == "ws-4090" else 550,
+                            lease_id=f"l-reacq-{nid}",
+                            generation=2,
+                            nonce="n2",
+                            owner_task=f"reacq-{nid}",
+                            ttl_seconds=240,
+                            max_shards=1,
+                            weight=1.45 if nid == "ws-4090" else 1.05,
+                            daemon_url="ht" + f"tp://127.0.0.1:{port}",
+                        )
+                    )
+                return out
+
+            pool._reacquire_factory = _reacq_factory
+            release_calls: list[list[str]] = []
+
+            def _fake_fleet(args: list[str], timeout: int = 15):
+                if args[:2] == ["cap", "release"]:
+                    release_calls.append(list(args))
+                    # Simulate foreground immediately picking up the yielded card and clearing its ticket!
+                    demand_file.write_text(
+                        json.dumps({"schema": "opl_fleet_gpu_demand.v1", "tickets": [], "directives": {}}),
+                        encoding="utf-8",
+                    )
+                    return (0, {"ok": True, "unloaded_self": True}, "")
+                return (0, {"ok": True}, "")
+
+            exp = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=45)).isoformat()
+            first_shard_entered = _th.Event()
+
+            class _FakeConn:
+                def __init__(self, host: str, port: int, timeout: float = 60.0) -> None:
+                    self.port = port
+                    self._body = b""
+
+                def request(self, method: str, path: str, body: bytes = b"", headers=None) -> None:
+                    self._body = body
+
+                def getresponse(self):
+                    doc = json.loads(self._body.decode("utf-8"))
+                    if not first_shard_entered.is_set():
+                        first_shard_entered.set()
+                        # Inject single_card_turn_yield while shard 0 is running on sole online card
+                        demand_file.write_text(
+                            json.dumps(
+                                {
+                                    "schema": "opl_fleet_gpu_demand.v1",
+                                    "online_gpu_count": 1,
+                                    "free_online_gpu_count": 0,
+                                    "directives": {
+                                        "tts": {
+                                            "service_id": "tts",
+                                            "held_cards": 1,
+                                            "target_max_cards": 0,
+                                            "yield_nodes": ["ws-4090"],
+                                            "retain_nodes": [],
+                                            "yield_mode": "single_card_turn_yield",
+                                        }
+                                    },
+                                    "tickets": [
+                                        {
+                                            "ticket_id": "fg-sole-1",
+                                            "capability": "image.realistic_nsfw",
+                                            "service_id": "comfy",
+                                            "priority": 850,
+                                            "requested_node": "auto",
+                                            "expires_at": exp,
+                                        }
+                                    ],
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                    buf = io.BytesIO()
+                    with tarfile.open(fileobj=buf, mode="w") as tf:
+                        for b_item in doc.get("beats") or []:
+                            wb = b"RIFF" + b"\x00" * 2048
+                            ti = tarfile.TarInfo(name=Path(b_item["output"]).name)
+                            ti.size = len(wb)
+                            tf.addfile(ti, io.BytesIO(wb))
+                    resp = mock.Mock(status=200)
+                    resp.read.return_value = buf.getvalue()
+                    resp.getheader.return_value = "{}"
+                    return resp
+
+                def close(self) -> None:
+                    pass
+
+            ep_groups = [
+                ("papercut_theatre", {"language": "zh"}, [{"id": f"s{ep}", "key": f"sole{ep}", "text": "测试"}])
+                for ep in range(1, 5)
+            ]
+            with (
+                mock.patch.dict(os.environ, {"OPL_FLEET_GPU_DEMAND_PATH": str(demand_file)}, clear=False),
+                mock.patch.object(fcp, "_run_fleet_json", side_effect=_fake_fleet),
+                mock.patch.object(fcp, "_start_lease_keepawake", return_value=None),
+                mock.patch.object(fcp, "_stop_lease_keepawake"),
+                mock.patch.object(http.client, "HTTPConnection", _FakeConn),
+            ):
+                rec = fcp.dispatch_episode_buckets_across_pool(
+                    pool=pool,
+                    wave_slug="p4_2_turn_yield",
+                    episode_groups=ep_groups,
+                    remote_wav_mapper=lambda p: "/tmp/ref.wav",
+                    download_dir=dl_dir,
+                )
+            # Sole card yielded with --unload-self after shard 0, paused 1 turn, then re-expanded to 2 cards and finished all 4 shards!
+            self.assertEqual(len(rec["shards"]), 4)
+            self.assertTrue(any("--unload-self" in c for c in release_calls))
+            self.assertGreaterEqual(len(reacq_calls), 1)
+            self.assertEqual(len(pool.nodes), 2)
 
 
 if __name__ == "__main__":
