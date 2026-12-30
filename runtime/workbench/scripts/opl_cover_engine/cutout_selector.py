@@ -23,11 +23,57 @@ try:
 except Exception:  # pragma: no cover
     jieba = None
 
+GRAPHIC_PATHOLOGY_COVER_TOKENS: tuple[str, ...] = (
+    "plantar_ulcer",
+    "foot_ulcer",
+    "skin_ulcer",
+    "open_ulcer",
+    "pressure_ulcer",
+    "bedsore",
+    "bed_sore",
+    "ulcerated",
+    "keloid",
+    "melena",
+    "tarry_stool",
+    "bloody_stool",
+    "hematochezia",
+    "purulent",
+    "abscess",
+    "necrosis",
+    "necrotic",
+    "gangrene",
+    "open_wound",
+    "intracerebral_hematoma",
+    "rupture_intracerebral",
+    "pus_",
+    "_pus",
+    "足底溃疡",
+    "溃烂",
+    "褥疮",
+    "压疮",
+    "流脓",
+    "化脓",
+    "脓液",
+    "脓肿",
+    "黑便",
+    "柏油样黑便",
+    "柏油黑便",
+    "便血",
+    "坏疽",
+    "瘢痕疙瘩",
+    "出血创面",
+)
+
 MEDICAL_HAZARD_ASSET_TOKENS: tuple[str, ...] = (
     "iv_hydration",
     "iv_bag",
+    "iv_drip",
+    "infusion_bag",
+    "thiamine_bag",
     "syringe",
+    "hypodermic",
     "injection",
+    "autoinjector",
     "needle",
     "blood_draw_needle",
     "glp1_pen",
@@ -36,9 +82,16 @@ MEDICAL_HAZARD_ASSET_TOKENS: tuple[str, ...] = (
     "insulin_pen",
     "prefilled_pen",
     "注射笔",
+    "注射器",
+    "针管",
+    "针头",
+    "采血针",
+    "输液袋",
+    "吊瓶",
     "减重针",
     "减肥针",
     "瘦瘦针",
+    *GRAPHIC_PATHOLOGY_COVER_TOKENS,
 )
 
 GENERIC_TEMPLATE_ASSET_SUFFIXES: tuple[str, ...] = (
@@ -196,6 +249,162 @@ ONTOLOGY_CLUSTERS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
 
 _CUTOUT_DHASH_CACHE: OrderedDict[tuple[str, int, int], int | None] = OrderedDict()
 _CUTOUT_DHASH_CACHE_MAX = 2048
+_CUTOUT_BORDER_QA_CACHE: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
+_CUTOUT_BORDER_QA_CACHE_MAX = 2048
+
+
+def has_cover_hazard_tokens(asset_id: str, hay: str = "") -> bool:
+    """Return True when asset ID or semantic metadata hits medical-device or graphic-pathology cover hazards."""
+    aid_low = str(asset_id or "").lower()
+    if aid_low and any(tok in aid_low for tok in MEDICAL_HAZARD_ASSET_TOKENS):
+        return True
+    hay_low = str(hay or "").lower()
+    if hay_low and any(tok in hay_low for tok in GRAPHIC_PATHOLOGY_COVER_TOKENS):
+        return True
+    if hay_low and any(
+        tok in hay_low
+        for tok in (
+            "iv_hydration", "iv_bag", "iv_drip", "infusion_bag", "syringe", "hypodermic",
+            "autoinjector", "blood_draw_needle", "glp1_pen", "incretin_pen", "injection_pen",
+            "insulin_pen", "prefilled_pen", "注射笔", "注射器", "针管", "采血针", "输液袋", "吊瓶",
+            "减重针", "减肥针", "瘦瘦针",
+        )
+    ):
+        return True
+    return False
+
+
+def inspect_cutout_alpha_and_border(
+    path: Path | str | None,
+    *,
+    max_corner_alpha: int = 16,
+    min_transparent_ratio: float = 0.04,
+) -> dict[str, Any]:
+    """Hard-gate cutout RGBA transparency: reject opaque 4-corners and padded unmatted dark-box/rectangular cards."""
+    if path is None:
+        return {"ok": False, "reason": "missing_cutout_path"}
+    if Image is None:
+        return {"ok": True, "reason": "pillow_unavailable"}
+    try:
+        rp = os.path.realpath(str(path))
+        st = os.stat(rp)
+    except OSError:
+        return {"ok": False, "reason": "unreadable_cutout_path"}
+    ck = (rp, st.st_mtime_ns, st.st_size)
+    if ck in _CUTOUT_BORDER_QA_CACHE:
+        _CUTOUT_BORDER_QA_CACHE.move_to_end(ck)
+        return _CUTOUT_BORDER_QA_CACHE[ck]
+
+    res: dict[str, Any]
+    try:
+        import numpy as np
+
+        with Image.open(rp) as raw:
+            arr = np.asarray(raw.convert("RGBA"))
+        h, w, _ = arr.shape
+        if h < 8 or w < 8:
+            res = {"ok": False, "reason": "cutout_too_small"}
+        else:
+            a = arr[..., 3]
+            corners = [int(a[0, 0]), int(a[0, w - 1]), int(a[h - 1, 0]), int(a[h - 1, w - 1])]
+            trans_ratio = float((a < 16).mean())
+            ys, xs = np.nonzero(a >= 25)
+            if any(c > max_corner_alpha for c in corners):
+                res = {"ok": False, "reason": "opaque_image_corners", "corners": corners}
+            elif len(ys) == 0:
+                res = {"ok": False, "reason": "empty_foreground_alpha", "corners": corners}
+            elif trans_ratio < min_transparent_ratio:
+                res = {"ok": False, "reason": "insufficient_transparency", "transparent_ratio": round(trans_ratio, 4)}
+            else:
+                y0, y1 = int(ys.min()), int(ys.max()) + 1
+                x0, x1 = int(xs.min()), int(xs.max()) + 1
+                sub = arr[y0:y1, x0:x1]
+                sub_a = sub[..., 3]
+                bh, bw, _ = sub.shape
+                fill_ratio = float((sub_a >= 220).mean())
+                if bh >= 32 and bw >= 32:
+                    k = max(3, min(16, bh // 16, bw // 16))
+                    bbox_corners = [
+                        float((sub_a[:k, :k] >= 200).mean()),
+                        float((sub_a[:k, -k:] >= 200).mean()),
+                        float((sub_a[-k:, :k] >= 200).mean()),
+                        float((sub_a[-k:, -k:] >= 200).mean()),
+                    ]
+                    s = max(2, min(10, bh // 20, bw // 20))
+                    strips = [sub[:s, :, :], sub[-s:, :, :], sub[:, :s, :], sub[:, -s:, :]]
+                    strip_op = [float((st_arr[..., 3] >= 200).mean()) for st_arr in strips]
+                    strip_dark: list[float] = []
+                    for st_arr in strips:
+                        m = st_arr[..., 3] >= 180
+                        if np.any(m):
+                            rgb = st_arr[m][:, :3].astype(np.float32)
+                            lum = 0.299 * rgb[:, 0] + 0.587 * rgb[:, 1] + 0.114 * rgb[:, 2]
+                            strip_dark.append(float((lum < 68.0).mean()))
+                        else:
+                            strip_dark.append(0.0)
+                    is_dark_box = (
+                        (
+                            fill_ratio >= 0.90
+                            and sum(1 for c in bbox_corners if c >= 0.75) >= 3
+                            and sum(1 for o in strip_op if o >= 0.80) >= 3
+                            and sum(1 for d in strip_dark if d >= 0.45) >= 2
+                        )
+                        or (
+                            sum(1 for o, d in zip(strip_op, strip_dark) if o >= 0.85 and d >= 0.60) >= 3
+                            and sum(1 for c in bbox_corners if c >= 0.65) >= 3
+                        )
+                    )
+                    is_solid_rect = (
+                        fill_ratio >= 0.975
+                        and all(c >= 0.90 for c in bbox_corners)
+                        and all(o >= 0.92 for o in strip_op)
+                    )
+                    if is_dark_box:
+                        res = {
+                            "ok": False,
+                            "reason": "opaque_dark_box_frame",
+                            "fill_ratio": round(fill_ratio, 3),
+                            "bbox_corners": [round(c, 2) for c in bbox_corners],
+                            "strip_dark": [round(d, 2) for d in strip_dark],
+                        }
+                    elif is_solid_rect:
+                        res = {
+                            "ok": False,
+                            "reason": "unmatted_rectangular_box",
+                            "fill_ratio": round(fill_ratio, 3),
+                            "bbox_corners": [round(c, 2) for c in bbox_corners],
+                        }
+                    else:
+                        res = {"ok": True, "reason": "ok", "corners": corners, "fill_ratio": round(fill_ratio, 3)}
+                else:
+                    res = {"ok": True, "reason": "ok", "corners": corners, "fill_ratio": round(fill_ratio, 3)}
+    except Exception as exc:
+        res = {"ok": False, "reason": f"cutout_decode_error:{type(exc).__name__}"}
+
+    _CUTOUT_BORDER_QA_CACHE[ck] = res
+    while len(_CUTOUT_BORDER_QA_CACHE) > _CUTOUT_BORDER_QA_CACHE_MAX:
+        _CUTOUT_BORDER_QA_CACHE.popitem(last=False)
+    return res
+
+
+def is_record_cover_eligible(rec: dict[str, Any], *, verify_pixels: bool = True) -> bool:
+    """Unified cover-eligibility gate checking catalog flag, hazard tokens, and 4-corner/dark-box pixel alpha."""
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("cover_eligible") is False:
+        return False
+    disc = rec.get("discovery")
+    if isinstance(disc, dict) and disc.get("cover_eligible") is False:
+        return False
+    aid = str(rec.get("asset_id") or rec.get("id") or "").strip()
+    hay = str(rec.get("hay") or "")
+    if has_cover_hazard_tokens(aid, hay):
+        return False
+    if verify_pixels:
+        p = rec.get("path")
+        if p is not None and not inspect_cutout_alpha_and_border(p).get("ok", False):
+            return False
+    return True
 
 
 _ORGAN_DOMAIN_CLUSTERS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -402,6 +611,8 @@ class SemanticCutoutRanker:
             aid = str(rec.get("asset_id") or "")
             if not aid or aid in avoid_set or rec.get("is_exclusive_hero"):
                 continue
+            if not is_record_cover_eligible(rec, verify_pixels=True):
+                continue
             hay = self._hays[idx]
             if anat_conflict_fn is not None and anat_conflict_fn(q_low, hay):
                 continue
@@ -521,6 +732,8 @@ def select_cutouts_from_records(
         ):
             return False
         rec = rec_by_id[cid_s]
+        if not is_record_cover_eligible(rec, verify_pixels=True):
+            return False
         if not allow_generic_curated:
             if rec.get("is_generic_template") or any(cl.endswith(sfx) for sfx in GENERIC_TEMPLATE_ASSET_SUFFIXES):
                 return False
@@ -658,6 +871,8 @@ def select_cutouts_from_records(
     for idx, rec in enumerate(records):
         aid = rec["asset_id"]
         if aid in seen_ids or aid in avoid_ids_set:
+            continue
+        if not is_record_cover_eligible(rec, verify_pixels=True):
             continue
         if anat_conflict_fn is not None and anat_conflict_fn(query_text, rec["hay"]):
             continue

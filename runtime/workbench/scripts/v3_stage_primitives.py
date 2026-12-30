@@ -343,10 +343,15 @@ def _get_compiled_rule195_audit_plan(
     pre_re: re.Pattern[str] | None = None
     suf_re: re.Pattern[str] | None = None
     direct_res: list[re.Pattern[str]] = []
+    visual_surface_re: re.Pattern[str] | None = None
     med_non_subtitle_rules: list[tuple[str, re.Pattern[str], int | None]] = []
     med_all_surface_rules: list[tuple[str, re.Pattern[str]]] = []
     med_guideline_guard: tuple[str, str, re.Pattern[str]] | None = None
     if isinstance(r195, dict):
+        vis = r195.get("visual_surface_rule")
+        if isinstance(vis, dict) and vis.get("pattern"):
+            fl_v = re.IGNORECASE if "i" in str(vis.get("flags") or "").lower() else 0
+            visual_surface_re = re.compile(str(vis["pattern"]), fl_v)
         inh = r195.get("inhalant_slang")
         if isinstance(inh, dict) and inh.get("pattern"):
             fl_i = re.IGNORECASE if "i" in str(inh.get("flags") or "").lower() else 0
@@ -394,6 +399,7 @@ def _get_compiled_rule195_audit_plan(
 
     plan = {
         "terms": tuple(dict.fromkeys(t for t in terms if t)),
+        "visual_surface_re": visual_surface_re,
         "inhalant_re": inhalant_re,
         "ctrl_re": ctrl_re,
         "rec_re": rec_re,
@@ -767,6 +773,27 @@ def compile_effective_digest(
     ):
         if v_tok not in violations:
             violations.append(v_tok)
+    if eff_profile != "off":
+        vis_plan = _get_compiled_rule195_audit_plan(active_pack_doc, explicit_terms, cache_tag=active_policy_sha)
+        vis_re = vis_plan.get("visual_surface_re")
+        if vis_re is not None:
+            vis_candidates: list[str] = []
+            for k_vis in ("curated_asset_ids", "curated_props", "cover_cutout_ids"):
+                raw_vis = episode_spec.get(k_vis) or ep_raw.get(k_vis)
+                if isinstance(raw_vis, (list, tuple)):
+                    vis_candidates.extend(str(x) for x in raw_vis if str(x).strip())
+            cov_obj = episode_spec.get("cover") or ep_raw.get("cover")
+            if isinstance(cov_obj, dict) and isinstance(cov_obj.get("curated_asset_ids"), (list, tuple)):
+                vis_candidates.extend(str(x) for x in cov_obj["curated_asset_ids"] if str(x).strip())
+            for sh_item in (episode_spec.get("shots") or ep_raw.get("shots") or []):
+                if isinstance(sh_item, dict):
+                    for a_tok in (sh_item.get("assets") or sh_item.get("props") or ()):
+                        if str(a_tok).strip():
+                            vis_candidates.append(str(a_tok).strip())
+            for vc in vis_candidates:
+                m_vis = vis_re.search(vc)
+                if m_vis and m_vis.group(0) not in violations:
+                    violations.append(m_vis.group(0))
     compliance_ok = 0 if violations else 1
     eff_policy_sha = str(policy_sha256 or episode_spec.get("policy_sha256") or active_policy_sha)
     raw_eval_files = evaluated_files_sha256 if evaluated_files_sha256 is not None else episode_spec.get("evaluated_files_sha256")
