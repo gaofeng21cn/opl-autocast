@@ -4363,6 +4363,7 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
 
 
 def _rebuild_episode_v2_inner(pdir: Path, *, compile_bundle: bool = True, is_medical: bool = False) -> dict[str, Any]:
+    score_p = pdir / "score.json"
     score_doc = json.loads(score_p.read_text(encoding="utf-8"))
     nar_p = next((pdir / r for r in ("preproduction/narration.json", "narration.json") if (pdir / r).is_file()), pdir / "preproduction/narration.json")
     nar_doc = json.loads(nar_p.read_text(encoding="utf-8")) if nar_p.is_file() else {}

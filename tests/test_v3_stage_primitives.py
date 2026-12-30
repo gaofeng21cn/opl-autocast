@@ -220,7 +220,7 @@ class TestV3StagePrimitives(unittest.TestCase):
 
         pack_path = REPO_ROOT / "compliance_packs" / "xiaohongshu_rule195.json"
         pack_doc = _json.loads(pack_path.read_text(encoding="utf-8"))
-        self.assertEqual(pack_doc.get("version"), "2026.12.25-rev2.1")
+        self.assertEqual(pack_doc.get("version"), "2026.12.30-rev2.2")
 
         v3p._reset_rule195_caches_for_tests()
         for bad_tag in ("#司美格鲁肽", "#保命", "#夺命"):
