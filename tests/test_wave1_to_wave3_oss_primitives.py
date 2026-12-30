@@ -53,12 +53,18 @@ class TestWave1ToWave3Primitives(unittest.TestCase):
         self.assertNotIn('from "remotion"', motion_ts)
 
     def test_rule195_v2_clean_pack_and_unified_env_vars(self) -> None:
-        pack_path = REPO_ROOT / "compliance_packs/xiaohongshu_rule195.json"
-        raw = pack_path.read_text(encoding="utf-8")
-        data = json.loads(raw)
+        import compliance_pack_loader as cpl
+        self.assertFalse((REPO_ROOT / "compliance_packs/xiaohongshu_rule195.json").exists())
+        _, _, _, data = cpl.load_rule195_pack_with_meta()
+        raw = json.dumps(data, ensure_ascii=False)
         self.assertEqual(data["version"], "2026.12.30-rev2.2")
         self.assertNotIn("replacement_py", raw)
         self.assertLess(len(raw.encode("utf-8")), 20_000)
+
+        tmp_dir_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir_obj.cleanup)
+        pack_path = Path(tmp_dir_obj.name) / "xiaohongshu_rule195.json"
+        pack_path.write_text(raw, encoding="utf-8")
 
         old_r = os.environ.pop("OPL_RULE195_PACK_PATH", None)
         old_c = os.environ.pop("OPL_COMPLIANCE_PACK_PATH", None)

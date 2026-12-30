@@ -137,15 +137,10 @@ def _py_re_flags(js_flags: str) -> int:
 
 
 def resolve_shared_compliance_pack_path(explicit_path: Path | str | None = None) -> Path | None:
-    if explicit_path:
-        p = Path(explicit_path).expanduser().resolve()
-        if p.is_file():
-            return p
-    env_p = (_os.environ.get("OPL_RULE195_PACK_PATH") or _os.environ.get("OPL_COMPLIANCE_PACK_PATH") or "").strip()
-    if env_p:
-        p = Path(env_p).expanduser().resolve()
-        if p.is_file():
-            return p
+    import compliance_pack_loader as _cpl
+    resolved = _cpl.resolve_rule195_pack_path(explicit_path)
+    if resolved is not None:
+        return resolved
     for cand in _DEFAULT_COMPLIANCE_PACK_CANDIDATES:
         if cand.is_file():
             return cand
@@ -215,11 +210,28 @@ def _load_compiled_compliance_pack_cached(resolved_path_str: str, mtime_ns: int)
     }
 
 
+@_functools.lru_cache(maxsize=2)
+def _load_embedded_fallback_compliance_pack() -> dict[str, Any]:
+    import compliance_pack_loader as _cpl
+    import tempfile as _tf
+    _, sha, _, doc = _cpl.load_rule195_pack_with_meta(None)
+    with _tf.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:
+        json.dump(doc, tf, ensure_ascii=False)
+        tmp_p = Path(tf.name)
+    try:
+        res = dict(_load_compiled_compliance_pack_cached(str(tmp_p), 0))
+        res["source_path"] = f"embedded_ssot:{sha[:12]}"
+        return res
+    finally:
+        tmp_p.unlink(missing_ok=True)
+
+
 def load_shared_compliance_rules(pack_path: Path | str | None = None) -> dict[str, Any]:
     resolved = resolve_shared_compliance_pack_path(pack_path)
     if resolved is not None:
         st = resolved.stat()
         return _load_compiled_compliance_pack_cached(str(resolved), st.st_mtime_ns)
+    return _load_embedded_fallback_compliance_pack()
     return {
         "pack_id": "builtin_fallback",
         "version": "fallback",

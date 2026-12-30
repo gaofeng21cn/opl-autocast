@@ -218,8 +218,10 @@ class TestV3StagePrimitives(unittest.TestCase):
     def test_bundled_rule195_rev21_and_xhs_tags_gate(self) -> None:
         import json as _json
 
-        pack_path = REPO_ROOT / "compliance_packs" / "xiaohongshu_rule195.json"
-        pack_doc = _json.loads(pack_path.read_text(encoding="utf-8"))
+        import compliance_pack_loader as _cpl
+        self.assertFalse((REPO_ROOT / "compliance_packs" / "xiaohongshu_rule195.json").exists())
+        _, _, pack_ver, pack_doc = _cpl.load_rule195_pack_with_meta()
+        self.assertEqual(pack_ver, "2026.12.30-rev2.2")
         self.assertEqual(pack_doc.get("version"), "2026.12.30-rev2.2")
 
         v3p._reset_rule195_caches_for_tests()

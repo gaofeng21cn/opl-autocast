@@ -721,29 +721,13 @@ def _probe_tts_daemon(node_id: str, route: dict[str, Any] | None = None, timeout
 
 
 def _load_tts_bearer_token() -> str:
-    tok = os.environ.get("OPL_TTS_BEARER_TOKEN", "").strip()
-    if tok:
-        return tok
-    raw_file = os.environ.get("OPL_TTS_BEARER_TOKEN_FILE", "").strip()
-    cands = [Path(raw_file).expanduser()] if raw_file else []
-    cands.append(Path.home() / ".config" / "opl" / "tts.token")
-    for p in cands:
-        try:
-            if p.is_file():
-                val = p.read_text(encoding="utf-8").strip()
-                if val:
-                    return val
-        except OSError:
-            continue
-    return ""
+    import opl_tts_client as _otc
+    return _otc.resolve_tts_bearer_token()
 
 
 def _tts_auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    hdrs = dict(extra or {})
-    tok = _load_tts_bearer_token()
-    if tok:
-        hdrs["Authorization"] = f"Bearer {tok}"
-    return hdrs
+    import opl_tts_client as _otc
+    return _otc.build_tts_auth_headers(extra)
 
 
 def _unload_tts_daemon(daemon_url: str | None) -> None:
@@ -1000,6 +984,8 @@ RUNTIME_SYNC_MODULES: tuple[str, ...] = (
     "_opl_audio_codec.py",
     "chinese_prosody_lexicon.py",
     "narration_text_guard.py",
+    "compliance_pack_loader.py",
+    "opl_tts_client.py",
     "one_take_continuity.py",
     "voice_noise_guard.py",
     "conlang_proxies.json",

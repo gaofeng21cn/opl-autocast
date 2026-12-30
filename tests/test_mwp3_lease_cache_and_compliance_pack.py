@@ -24,9 +24,13 @@ import narration_text_guard as ntg  # noqa: E402
 
 class Mwp3LeaseCacheAndCompliancePackTests(unittest.TestCase):
     def test_shared_compliance_pack_single_source_and_hot_reload(self) -> None:
-        pack_file = REPO_ROOT / "compliance_packs/xiaohongshu_rule195.json"
-        self.assertTrue(pack_file.is_file(), "Shared compliance pack JSON must exist in opl-autocast")
-        loaded = ntg.load_shared_compliance_rules(pack_file)
+        import compliance_pack_loader as cpl
+        self.assertFalse(
+            (REPO_ROOT / "compliance_packs/xiaohongshu_rule195.json").exists(),
+            "Duplicate compliance_packs/xiaohongshu_rule195.json must be retired in V4-WP0",
+        )
+        _, _, _, base_pack_doc = cpl.load_rule195_pack_with_meta()
+        loaded = ntg.load_shared_compliance_rules()
         self.assertEqual(loaded["pack_id"], "xiaohongshu_rule195")
 
         # Verify default SSOT blocks Rule 195 manipulation & allows negated debunking medical superlative
@@ -41,7 +45,7 @@ class Mwp3LeaseCacheAndCompliancePackTests(unittest.TestCase):
         # Verify dynamic custom rule in an updated pack JSON takes effect immediately without code edit
         with tempfile.TemporaryDirectory() as td:
             custom_pack = Path(td) / "custom_rule195.json"
-            doc = json.loads(pack_file.read_text(encoding="utf-8"))
+            doc = json.loads(json.dumps(base_pack_doc))
             doc["shared_rule195_rules"]["direct_rules"].append(
                 {
                     "code": "xhs_custom_hotfix_phrase",
@@ -56,7 +60,7 @@ class Mwp3LeaseCacheAndCompliancePackTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             med_pack = Path(td) / "med_rule195.json"
-            doc = json.loads(pack_file.read_text(encoding="utf-8"))
+            doc = json.loads(json.dumps(base_pack_doc))
             doc["medical_science_rules"] = {
                 "non_subtitle_rules": [
                     {"code": "uncertified_doctor_persona_claim", "pattern": r"(?<![住出医])本院", "flags": "g"}
