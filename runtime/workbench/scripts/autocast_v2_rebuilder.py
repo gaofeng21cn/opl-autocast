@@ -130,6 +130,12 @@ _MED_CURATED_CATALOG_CACHE: list[dict[str, Any]] | None = None
 _MED_CURATED_BY_SLUG: dict[str, dict[str, Any]] | None = None
 _MED_MORPH_PAIRS_CACHE: list[tuple[str, str]] | None = None
 _MED_PAIR_PARTNER_BY_SLUG: dict[str, str] | None = None
+_MED_REJECTED_STAGE_SLUGS_CACHE: set[str] | None = None
+_STAGE_FORBIDDEN_INELIGIBLE_REASONS: frozenset[str] = frozenset({
+    "opaque_dark_box_frame",
+    "unmatted_rectangular_box",
+    "graphic_pathology_or_injection_hazard",
+})
 _MED_PLATTER_SLUG_RE = re.compile(
     r"(_trio_card_|_vs_.*_card_|_vs_.*_board_|_four_.*_card_|_five_zone_|_three_donts_|_compare_card_)"
 )
@@ -203,11 +209,11 @@ def _is_bad_prop_entry(a: dict[str, Any]) -> bool:
 
 
 _XHS_RESTRICTED_MEDICAL_PROP_RE = re.compile(
-    r"(?i)(?:^|_)(?:iv|syringe|hypodermic|injection|botox|infusion_bag|thiamine_bag|glp1_pen|incretin_pen|injection_pen|insulin_pen|prefilled_pen|needle)(?:_|$)|iv_hydration|iv_drip|iv_bag|glp1_pen|注射笔|减重针|减肥针|瘦瘦针"
+    r"(?i)(?:^|_)(?:iv|syringe|hypodermic|injection|botox|infusion_bag|thiamine_bag|glp1_pen|incretin_pen|injection_pen|insulin_pen|prefilled_pen|needle|melena|tarry_stool|open_wound|ulcer_pus|plantar_ulcer|foot_ulcer|hematochezia|purulent|gangrene)(?:_|$)|iv_hydration|iv_drip|iv_bag|glp1_pen|melena_tarry_stool|注射笔|减重针|减肥针|瘦瘦针"
 )
 _XHS_HAZARD_PROP_RE = re.compile(
     r"(?i)(?:warning|hazard|danger|dissection|stroke|bleed|hemorrhage|thrombus|clot|embol|rupture|tear"
-    r"|trap|myth|poison|toxin|infection|necrosis|fracture|iv_|syringe|injection|glp1_pen|incretin_pen|injection_pen|insulin_pen|prefilled_pen|needle|注射笔|减重针)"
+    r"|trap|myth|poison|toxin|infection|necrosis|fracture|melena|tarry_stool|open_wound|ulcer_pus|plantar_ulcer|foot_ulcer|purulent|gangrene|iv_|syringe|injection|glp1_pen|incretin_pen|injection_pen|insulin_pen|prefilled_pen|needle|注射笔|减重针)"
 )
 
 
@@ -273,10 +279,16 @@ def normalize_medical_series_stem(series_id: str) -> str:
     return _EN_SERIES_STEM_ALIASES.get(stem, stem)
 
 
+def get_med_rejected_stage_slugs() -> set[str]:
+    get_med_curated_catalog()
+    return set(_MED_REJECTED_STAGE_SLUGS_CACHE or set())
+
+
 def get_med_curated_catalog() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[tuple[str, str]], dict[str, str]]:
-    global _MED_CATALOG_MTIME_NS, _MED_ASSET_INDEX_CACHE, _MED_CURATED_CATALOG_CACHE, _MED_CURATED_BY_SLUG, _MED_MORPH_PAIRS_CACHE, _MED_PAIR_PARTNER_BY_SLUG
+    global _MED_CATALOG_MTIME_NS, _MED_ASSET_INDEX_CACHE, _MED_CURATED_CATALOG_CACHE, _MED_CURATED_BY_SLUG, _MED_MORPH_PAIRS_CACHE, _MED_PAIR_PARTNER_BY_SLUG, _MED_REJECTED_STAGE_SLUGS_CACHE
     ajl = MED_ASSETS_ROOT / "catalog/assets.jsonl"
-    mtime = ajl.stat().st_mtime_ns if ajl.is_file() else 0
+    disc_p = MED_ASSETS_ROOT / "collections/discovery.json"
+    mtime = (ajl.stat().st_mtime_ns if ajl.is_file() else 0) ^ (disc_p.stat().st_mtime_ns if disc_p.is_file() else 0)
     if _MED_CURATED_CATALOG_CACHE is None or mtime != _MED_CATALOG_MTIME_NS:
         _MED_CATALOG_MTIME_NS = mtime
         _MED_ASSET_INDEX_CACHE = None
@@ -290,6 +302,24 @@ def get_med_curated_catalog() -> tuple[list[dict[str, Any]], dict[str, dict[str,
             if quar_p.is_file()
             else set()
         )
+        disc_assets: dict[str, dict[str, Any]] = {}
+        if disc_p.is_file():
+            try:
+                _d_doc = json.loads(disc_p.read_text(encoding="utf-8"))
+                if isinstance(_d_doc.get("assets"), dict):
+                    disc_assets = _d_doc["assets"]
+            except (OSError, ValueError):
+                disc_assets = {}
+        rejected_slugs: set[str] = set()
+        for d_sid, d_info in disc_assets.items():
+            if not isinstance(d_info, dict):
+                continue
+            d_slug = d_sid.split(":", 1)[1].split("@", 1)[0] if (":" in d_sid and "@" in d_sid) else str(d_sid).strip()
+            d_rsns = set(d_info.get("cover_ineligible_reasons") or [])
+            if d_info.get("cover_ineligible_reason"):
+                d_rsns.add(str(d_info["cover_ineligible_reason"]))
+            if d_rsns & _STAGE_FORBIDDEN_INELIGIBLE_REASONS or _XHS_RESTRICTED_MEDICAL_PROP_RE.search(d_slug):
+                rejected_slugs.add(d_slug)
 
         rows: list[dict[str, Any]] = []
         by_slug: dict[str, dict[str, Any]] = {}
@@ -301,21 +331,36 @@ def get_med_curated_catalog() -> tuple[list[dict[str, Any]], dict[str, dict[str,
                 raw = json.loads(ln)
                 exact_id = str(raw.get("id") or "")
                 src_aid = str(((raw.get("delivery") or {}).get("source_asset_id")) or exact_id)
+                m = re.match(r"^paper:([a-z0-9_]+)@([0-9a-f]+)$", exact_id) or re.match(r"^paper:([a-z0-9_]+)@([0-9a-f]+)$", src_aid)
+                row_slug = m.group(1) if m else ""
                 if src_aid in excluded or exact_id in excluded:
+                    if row_slug:
+                        rejected_slugs.add(row_slug)
                     continue
                 c_info = curation.get(exact_id) or curation.get(src_aid) or {}
                 if c_info.get("status") in ("superseded", "rejected", "excluded"):
+                    if row_slug:
+                        rejected_slugs.add(row_slug)
                     continue
-                m = re.match(r"^paper:([a-z0-9_]+)@([0-9a-f]+)$", exact_id) or re.match(r"^paper:([a-z0-9_]+)@([0-9a-f]+)$", src_aid)
                 if not m:
                     continue
-                slug, rev = m.group(1), str(raw.get("revision") or m.group(2))
+                slug, rev = row_slug, str(raw.get("revision") or m.group(2))
                 if slug in by_slug:
                     continue
                 if any(x in slug for x in ("dr_mie", "character_", "fullbody", "desk_puppet", "atlas", "anthropologist")):
                     continue
+                disc = raw.get("discovery") or {}
+                disc_ov = disc_assets.get(slug) or disc_assets.get(exact_id) or disc_assets.get(src_aid) or {}
+                inelig_reasons = set(disc.get("cover_ineligible_reasons") or []) | set(disc_ov.get("cover_ineligible_reasons") or [])
+                for r_one in (disc.get("cover_ineligible_reason"), disc_ov.get("cover_ineligible_reason")):
+                    if r_one:
+                        inelig_reasons.add(str(r_one))
+                if inelig_reasons & _STAGE_FORBIDDEN_INELIGIBLE_REASONS:
+                    rejected_slugs.add(slug)
+                    continue
                 if (
                     _XHS_RESTRICTED_MEDICAL_PROP_RE.search(slug)
+                    or slug in rejected_slugs
                     or slug.startswith("reserve_")
                     or slug.endswith("_stage")
                     or "_environment" in slug
@@ -326,11 +371,12 @@ def get_med_curated_catalog() -> tuple[list[dict[str, Any]], dict[str, dict[str,
                         "pituitary_sagittal_layered_v1",
                     }
                 ):
+                    rejected_slugs.add(slug)
                     continue
                 cb = raw.get("content_bounds")
                 if isinstance(cb, list) and len(cb) == 4 and cb[0] == 0 and cb[1] == 0:
+                    rejected_slugs.add(slug)
                     continue
-                disc = raw.get("discovery") or {}
                 if "backdrop" in str(disc.get("category") or ""):
                     continue
                 webp_p = MED_ASSETS_ROOT / "payloads/paper-theatre" / slug / rev / "files/payload.webp"
@@ -410,6 +456,7 @@ def get_med_curated_catalog() -> tuple[list[dict[str, Any]], dict[str, dict[str,
         _MED_CURATED_BY_SLUG = by_slug
         _MED_MORPH_PAIRS_CACHE = pairs
         _MED_PAIR_PARTNER_BY_SLUG = partners
+        _MED_REJECTED_STAGE_SLUGS_CACHE = rejected_slugs - set(by_slug.keys())
     return (
         _MED_CURATED_CATALOG_CACHE or [],
         _MED_CURATED_BY_SLUG or {},
@@ -423,6 +470,7 @@ def get_med_assets_index() -> dict[str, Path]:
     if _MED_ASSET_INDEX_CACHE is None:
         idx: dict[str, Path] = {}
         _rows, by_slug, _pairs, _partners = get_med_curated_catalog()
+        rejected_slugs = get_med_rejected_stage_slugs()
         for slug, rec in by_slug.items():
             idx[slug] = rec["payload_path"]
         search_roots = [
@@ -449,7 +497,7 @@ def get_med_assets_index() -> dict[str, Path]:
                         continue
                     if any(x in stem for x in ("dr_mie", "anthropologist", "fullbody", "desk_puppet", "atlas")):
                         continue
-                    if _XHS_RESTRICTED_MEDICAL_PROP_RE.search(stem):
+                    if _XHS_RESTRICTED_MEDICAL_PROP_RE.search(stem) or stem in rejected_slugs:
                         continue
                     if stem not in idx:
                         idx[stem] = full_p
@@ -754,7 +802,7 @@ def curate_and_stage_episode_assets(
             continue
         if (
             _is_bad_prop_entry(a)
-            or (is_medical and not is_puppet and _XHS_RESTRICTED_MEDICAL_PROP_RE.search(aid))
+            or (is_medical and not is_puppet and (_XHS_RESTRICTED_MEDICAL_PROP_RE.search(aid) or aid in get_med_rejected_stage_slugs()))
             or (is_medical and not is_puppet and str(rel_p).startswith("assets/") and force_med_purge)
         ):
             (project_dir / rel_p).unlink(missing_ok=True)

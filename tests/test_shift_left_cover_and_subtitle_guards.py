@@ -199,6 +199,94 @@ class TestShiftLeftCoverAndSubtitleGuards(unittest.TestCase):
         self.assertEqual(dig["compliance_ok"], 0)
         self.assertTrue(dig["compliance_violations"], dig)
 
+        dig_melena = v3p.compile_effective_digest(
+            {
+                "title": "绝经激素二十年复盘",
+                "xhs_title": "绝经激素二十年复盘：时间窗与经皮优势",
+                "compliance_profile": "medical-science",
+                "curated_asset_ids": ["antithrombotic_melena_tarry_stool_peri_dental_papercut_v2"],
+                "segments": [{"spoken_text": "今天复盘经皮给药。", "subtitle_text": "今天复盘经皮给药。"}],
+            }
+        )
+        self.assertEqual(dig_melena["compliance_ok"], 0)
+        self.assertTrue(dig_melena["compliance_violations"], dig_melena)
+
+    def test_rebuilder_blocks_graphic_melena_and_opaque_dark_box_stage_props(self) -> None:
+        import json
+        import autocast_v2_rebuilder as avr
+
+        self.assertIsNotNone(
+            avr._XHS_RESTRICTED_MEDICAL_PROP_RE.search("antithrombotic_melena_tarry_stool_peri_dental_papercut_v2")
+        )
+        with tempfile.TemporaryDirectory() as td:
+            med_root = Path(td)
+            (med_root / "catalog").mkdir(parents=True)
+            (med_root / "collections").mkdir(parents=True)
+            rev = "abcdef01"
+            for slug in (
+                "urea_breath_test_active_vs_antibody_memory_card_papercut_v1",
+                "uterus_ovary_normal_papercut_v1",
+            ):
+                pdir = med_root / "payloads" / "paper-theatre" / slug / rev / "files"
+                pdir.mkdir(parents=True)
+                _make_clean_diecut(pdir / "payload.webp")
+
+            assets_rows = [
+                {
+                    "id": f"paper:urea_breath_test_active_vs_antibody_memory_card_papercut_v1@{rev}",
+                    "revision": rev,
+                    "content_bounds": [20, 20, 300, 300],
+                    "discovery": {"category": "prop", "tags": ["card"]},
+                },
+                {
+                    "id": f"paper:uterus_ovary_normal_papercut_v1@{rev}",
+                    "revision": rev,
+                    "content_bounds": [20, 20, 300, 300],
+                    "discovery": {"category": "anatomy", "tags": ["uterus", "ovary"]},
+                },
+            ]
+            (med_root / "catalog" / "assets.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in assets_rows) + "\n",
+                encoding="utf-8",
+            )
+            (med_root / "collections" / "discovery.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "mac_asset_discovery/v1",
+                        "assets": {
+                            "urea_breath_test_active_vs_antibody_memory_card_papercut_v1": {
+                                "cover_eligible": False,
+                                "cover_ineligible_reason": "opaque_dark_box_frame",
+                            },
+                            "uterus_ovary_normal_papercut_v1": {
+                                "cover_eligible": True,
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            orig_root = avr.MED_ASSETS_ROOT
+            try:
+                avr.MED_ASSETS_ROOT = med_root
+                avr._MED_CATALOG_MTIME_NS = -1
+                avr._MED_CURATED_CATALOG_CACHE = None
+                avr._MED_ASSET_INDEX_CACHE = None
+                _, by_slug, _, _ = avr.get_med_curated_catalog()
+                rejected = avr.get_med_rejected_stage_slugs()
+                idx = avr.get_med_assets_index()
+                self.assertIn("urea_breath_test_active_vs_antibody_memory_card_papercut_v1", rejected)
+                self.assertNotIn("urea_breath_test_active_vs_antibody_memory_card_papercut_v1", by_slug)
+                self.assertNotIn("urea_breath_test_active_vs_antibody_memory_card_papercut_v1", idx)
+                self.assertIn("uterus_ovary_normal_papercut_v1", by_slug)
+                self.assertIn("uterus_ovary_normal_papercut_v1", idx)
+            finally:
+                avr.MED_ASSETS_ROOT = orig_root
+                avr._MED_CATALOG_MTIME_NS = -1
+                avr._MED_CURATED_CATALOG_CACHE = None
+                avr._MED_ASSET_INDEX_CACHE = None
+
 
 if __name__ == "__main__":
     unittest.main()
