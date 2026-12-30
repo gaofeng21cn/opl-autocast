@@ -75,6 +75,8 @@ _SYNC_FILES = (
     "_opl_audio_codec.py",
     "chinese_prosody_lexicon.py",
     "narration_text_guard.py",
+    "compliance_pack_loader.py",
+    "opl_tts_client.py",
     "one_take_continuity.py",
     "voice_noise_guard.py",
     "conlang_proxies.json",
