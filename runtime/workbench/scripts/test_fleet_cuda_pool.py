@@ -580,6 +580,8 @@ class FleetCudaPoolTests(unittest.TestCase):
                     acq_cmd = next(c for c in calls if c[:3] == ["cap", "acquire", "tts.zh"])
                     ttl_idx = acq_cmd.index("--ttl")
                     self.assertEqual(acq_cmd[ttl_idx + 1], "240")
+                    self.assertIn("--owner-pid", acq_cmd)
+                    self.assertEqual(acq_cmd[acq_cmd.index("--owner-pid") + 1], str(os.getpid()))
                 finally:
                     p.close()
 

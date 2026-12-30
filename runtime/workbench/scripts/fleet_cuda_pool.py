@@ -2049,6 +2049,8 @@ def acquire_cuda_pool(
                                     str(eff_shared_ttl),
                                     "--owner-task",
                                     owner_task,
+                                    "--owner-pid",
+                                    str(os.getpid()),
                                     "--include-on-demand",
                                 ],
                                 timeout=15,
@@ -2300,6 +2302,8 @@ def acquire_cuda_pool(
                     str(eff_shared_ttl),
                     "--owner-task",
                     owner_task,
+                    "--owner-pid",
+                    str(os.getpid()),
                     "--include-on-demand",
                 ]
                 l_rc, l_pay, l_err = _run_fleet_json(acquire_args, timeout=35)
