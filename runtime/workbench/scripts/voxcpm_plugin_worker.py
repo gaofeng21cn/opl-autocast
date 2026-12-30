@@ -1907,26 +1907,23 @@ def _run_daemon_worker_loop(
             backend.close()
 
 
+_LOCAL_DARWIN_VOXCPM_THREAD_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
-def _local_darwin_voxcpm_job_lock(lock_path: Path | None = None):
-    """Serialize standalone `--job` VoxCPM2 runs on macOS so unified memory cannot stack multiple 11-14 GiB models."""
-    if sys.platform != "darwin" or os.environ.get("OPL_LOCAL_VOXCPM_LOCK_DISABLED", "0").strip().lower() in ("1", "true", "yes", "on"):
+def _local_darwin_voxcpm_job_lock(lock_path: Path | None = None, timeout_sec: float = 900.0):
+    """In-process MPS serialization guard (cross-process MPS slots are governed solely by :18950 resource_grants)."""
+    del lock_path
+    if sys.platform != "darwin":
         yield
         return
-    import fcntl
-
-    lp = lock_path or Path(os.environ.get("OPL_LOCAL_VOXCPM_LOCK_PATH") or "/tmp/opl_local_voxcpm_mps.lock")
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = _LOCAL_DARWIN_VOXCPM_THREAD_LOCK.acquire(timeout=max(0.1, float(timeout_sec)))
+    if not acquired:
+        raise TimeoutError(f"local_voxcpm_mps_inproc_lock_timeout:{timeout_sec}s")
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-
+        _LOCAL_DARWIN_VOXCPM_THREAD_LOCK.release()
 
 def main() -> None:
     parser = argparse.ArgumentParser()
