@@ -951,6 +951,7 @@ class FleetCudaPoolTests(unittest.TestCase):
             def _fake_fleet(args: list[str], timeout: int = 15):
                 if args[:2] == ["cap", "release"]:
                     release_calls.append(list(args))
+                    release_calls_gate.append(list(args))
                     return (0, {"ok": True, "unloaded_self": True}, "")
                 return (0, {"ok": True}, "")
 
@@ -1106,8 +1107,12 @@ class FleetCudaPoolTests(unittest.TestCase):
             )
             pool = fcp.FleetCudaLeasePool([n_sole], desired_max_nodes=2)
             reacq_calls: list[int] = []
+            release_calls_gate: list[list[str]] = []
 
             def _reacq_factory(count: int, skip_ids: set[str], wait_flag: bool):
+                # Phase 1: before sole card yields 1 turn, ws-3090 is sleeping/unavailable
+                if not release_calls_gate:
+                    return []
                 reacq_calls.append(count)
                 out = []
                 for nid, port in (("ws-4090", 18941), ("ws-3090", 18942)):

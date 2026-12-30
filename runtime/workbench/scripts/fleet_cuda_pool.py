@@ -2851,7 +2851,8 @@ def dispatch_episode_buckets_across_pool(
             while pending_q or inflight_futs:
                 pool.check_and_apply_yield_directives()
                 if (
-                    len(pending_q) >= 2
+                    len(pending_q) >= 1
+                    and (len(pending_q) + len(inflight_futs)) >= 2
                     and len(pool.active_cuda_nodes()) < pool.desired_max_nodes
                 ):
                     pool.try_reexpand_pool()
