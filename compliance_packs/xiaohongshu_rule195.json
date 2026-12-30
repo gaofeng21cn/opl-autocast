@@ -148,7 +148,7 @@
     ],
     "visual_surface_rule": {
       "code": "visual_injection_or_iv_prop",
-      "pattern": "(?:(?:iv[_\\s-]+hydration|iv[_\\s-]+drip|iv[_\\s-]+bag|thiamine[_\\s-]+bag|infusion[_\\s-]+bag|glp1[_\\s-]*pen|incretin[_\\s-]*pen|injection[_\\s-]*pen|insulin[_\\s-]*pen|prefilled[_\\s-]*pen|syringe|hypodermic|botox|hyaluronic[_\\s-]+injection))|输液袋|吊瓶|注射器|针管|注射笔|减重针|减肥针|瘦瘦针",
+      "pattern": "(?:(?:iv[_\\s-]+hydration|iv[_\\s-]+drip|iv[_\\s-]+bag|thiamine[_\\s-]+bag|infusion[_\\s-]+bag|glp1[_\\s-]*pen|incretin[_\\s-]*pen|injection[_\\s-]*pen|insulin[_\\s-]*pen|prefilled[_\\s-]*pen|syringe|hypodermic|botox|hyaluronic[_\\s-]+injection|open[_\\s-]+wound|ulcer[_\\s-]+pus|plantar[_\\s-]+ulcer|foot[_\\s-]+ulcer|melena[_\\s-]+tarry[_\\s-]+stool|tarry[_\\s-]+stool))|输液袋|吊瓶|注射器|针管|注射笔|减重针|减肥针|瘦瘦针",
       "flags": "gi"
     }
   },
