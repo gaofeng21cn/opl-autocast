@@ -273,9 +273,10 @@ def _discover_active_rule195_pack(domain_pack: dict[str, Any] | None = None) -> 
     candidates: list[Path] = []
     if dp_comp:
         candidates.append(Path(dp_comp).expanduser())
-    repo_root = SCRIPT_DIR.parents[2]
-    candidates.append(repo_root / "compliance_packs" / "xiaohongshu_rule195.json")
-    candidates.append(repo_root.parent / "app" / "rednote-steward" / "compliance_packs" / "xiaohongshu_rule195.json")
+    import compliance_pack_loader as _cpl
+    ssot_p = _cpl.resolve_rule195_pack_path(None)
+    if ssot_p is not None:
+        candidates.append(ssot_p)
     scored: list[tuple[tuple[int, ...], Path, str, str, dict[str, Any]]] = []
     seen_paths: set[str] = set()
     for cand in candidates:
@@ -307,7 +308,8 @@ def _discover_active_rule195_pack(domain_pack: dict[str, Any] | None = None) -> 
                 _RULE195_PACK_DISCOVERY_CACHE.clear()
             _RULE195_PACK_DISCOVERY_CACHE[cache_key] = (now_m + _RULE195_DISCOVERY_TTL_SEC, best_sig, res_best)
         return res_best
-    res_fb: tuple[Path | None, str, str, dict[str, Any]] = (None, _DEFAULT_PROHIBITED_SHA256, "builtin-fallback", {})
+    _, fb_sha, fb_ver, fb_doc = _cpl.load_rule195_pack_with_meta(None)
+    res_fb: tuple[Path | None, str, str, dict[str, Any]] = (None, fb_sha, fb_ver, fb_doc)
     with _STAGE_CACHE_LOCK:
         if len(_RULE195_PACK_DISCOVERY_CACHE) > 64:
             _RULE195_PACK_DISCOVERY_CACHE.clear()

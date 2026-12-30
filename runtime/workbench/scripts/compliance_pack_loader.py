@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Unified Rule 195 compliance pack loader (`V4-WP0` Single Compliance SSOT).
+
+Resolves `xiaohongshu_rule195.json` exclusively from:
+  1. Explicit `pack_path` argument (if provided)
+  2. `RuntimeConfig.compliance_pack_path` / `OPL_RULE195_PACK_PATH` / `OPL_COMPLIANCE_PACK_PATH`
+  3. Installed `opl_content_matrix` package resource (`opl_content_matrix/schemas/xiaohongshu_rule195.json`)
+  4. Sibling `opl-content-matrix/src/opl_content_matrix/schemas/xiaohongshu_rule195.json` checkout
+  5. Embedded `2026.12.30-rev2.2` read-only fallback dictionary when running standalone CI without `opl-content-matrix`.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.resources as pkg_resources
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+_FALLBACK_PACK_JSON = '{"humanities_editorial_rules": [{"code": "rule116_third_party_platform_promo", "flags": "gi", "pattern": "(?<![天周日])一休|(?<![A-Za-z0-9_])(?:Ikyu|Jalan|Booking|Agoda|Expedia|Airbnb|Tabelog|Gurunavi|OpenTable|Yelp|iShopChangi|Flightradar24|FlightAware|ExpertFlyer|SeatGuru|Skyscanner|Jorudan|NAVITIME|SmartEX|Ekinet|ChatGPT|Cursor|DeepSeek|Kimi|Copilot|Midjourney|Coze|Dify|n8n|Zapier|Notion|Obsidian|NotebookLM|Perplexity|Slidev|Marp|GitHub|GitLab|Vercel|Playwright)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])Claude(?![A-Za-z0-9_])(?!\\\\s+(?:Schaeffer|L[eé]vi-Strauss|Bernard|Shannon|Monet|Debussy))|じゃらん|楽天トラベル|乐天旅游|爱彼迎|携程|去哪儿(?:网|App|平台)|飞猪|马蜂窝|大众点评|(?<!英|欧|中|日|俄|德|法)美团(?!队|体|代表)|食べログ|航旅纵横|飞常准|Google\\\\s*(?:Flights|Maps|Opal)|谷歌地图|百度地图|高德地图|乘换案内|換乗案内|腾讯元宝|通义千问|文心一言|扣子(?:平台|工作流|智能体|Bot)|飞书(?:多维表格|文档)?|(?<!铆)钉钉(?!死)|语雀|Hugging\\\\s*Face|VS\\\\s*Code|公众号|微信号|加微信|微信搜|小程序|淘宝|天猫|(?<!东|南)京东(?!西|路)|拼多多|闲鱼|(?<!花)得物(?!超所值)|支付宝|抖音|快手(?:App|平台|短视频|直播)|哔哩哔哩|(?<!A站到)B站(?:视频|UP主|平台|账号)|知乎|微博|(?<!郫县)豆瓣(?!酱)"}, {"code": "rule116_offsite_redirect_instruction", "flags": "gi", "pattern": "(?:打开|登录|下载|安装|跳转|访问|前往|直接去|先去|再去|切到|点开|进入)[^，。！？；\\\\n]{0,12}(?:App|APP|小程序|官网|官方主页|网站|平台|客户端|插件|代码仓|仓库)|进入本仓库|(?:搜|搜索|输入|复制)[^，。！？；\\\\n]{0,18}(?:官网|公式|官方主页|网址|链接|代码仓|repo)|日文(?:版)?官网|英文(?:版)?官网|(?:日本|本土|国际|海外|第三方|国民)(?:订房|预订|比价|购票)平台|订房平台|比价平台|(?:打开|上(?![线海市班车床午演映升]))(?:酒店预订|购票|机票|国际)(?:网站|App|平台)|https?://\\\\S+|(?<![A-Za-z0-9_])www\\\\.[a-z0-9.-]+(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])[a-z0-9-]+\\\\.(?:com|org|net|jp|io|ai|dev|cn)(?![A-Za-z0-9_])"}, {"code": "rule116_commercial_promo_hook", "flags": "g", "pattern": "最低价|全网最低|最低底价|早鸟套餐|早鸟优惠|早鸟价|当场立减|下单立减|积分立减|勾选积分|抵扣现金|(?<!折)返现(?!场)|返佣|薅羊毛|羊毛攻略|白嫖|免费领|专属优惠|折扣码|优惠码|隐藏优惠|挑战白金|白金卡挑战|刷房保级"}, {"code": "clickbait_or_sensitive_term", "flags": "g", "pattern": "天花板|封神(?!榜|演义)|王炸|吊打|碾压|秒杀|绝杀|终极指南|终极答案|99%的人|100%必|无脑冲|闭眼入|必看攻略|罢课|游行示威"}], "limits": {"max_body_chars": 1000, "max_title_chars": 20}, "markdown_rules": [{"code": "raw_markdown_bold", "flags": "g", "pattern": "\\\\*\\\\*[^*\\\\n]{1,120}\\\\*\\\\*"}, {"code": "raw_markdown_code", "flags": "g", "pattern": "`[^`\\\\n]{1,120}`"}, {"code": "raw_markdown_heading", "flags": "g", "pattern": "(?:^|\\\\n)\\\\s*#{1,6}\\\\s+\\\\S[^\\\\n]{0,80}"}, {"code": "raw_markdown_link", "flags": "g", "pattern": "\\\\[[^\\\\]\\\\n]{1,80}\\\\]\\\\((?:https?:\\\\/\\\\/|\\\\/)[^)\\\\s]+\\\\)"}, {"code": "raw_platform_topic_token", "flags": "g", "pattern": "#[^\\\\s#]{1,40}\\\\[话题\\\\]#"}], "medical_disclaimer": "健康科普仅供参考，不替代个体化面诊与医嘱。", "medical_science_rules": {"all_surface_rules": [{"code": "medical_efficacy_or_drug_absolute", "flags": "g", "pattern": "立竿见影|神药|免钱神方|神方|特效方|偏方|三年保证|保证催出|保证不复发|保证有效|一辈子清清爽爽|一辈子不复发|一辈子远离|一辈子(?:没事|都不会得|不被啃坏|都是健康人|不用挨刀|不用管|手指笔直|腰杆笔直|不用再挨一刀|都是良民|都不会癌变)|拉断悬韧带|活血防下垂|零成瘾|绝不伤智商?|吃成傻子|吃坏脑子|绝对安全|神效|铁律|(?:^|[^不非])百分(?:之)?百(?:板上钉钉|不切错|断根|排干净|安全|真实存在|恢复如初|对得上号|保住|没事|有效|治愈|不复发|保证|会)|根本不碰大脑成瘾通路|绝不会产生|绝不成瘾|不会吃傻|肠癌接班人|离早癌只差临门一脚|争分夺秒抢救|立刻禁食禁水|绝不会平躺几十秒就自己满血清醒|致命心律失常|保命|救命|特效药"}, {"code": "rule30_high_risk_injectable_rx_all_surface", "flags": "gi", "pattern": "司美[-\\\\s]*格鲁肽|替尔[-\\\\s]*泊肽|利拉[-\\\\s]*鲁肽|度拉[-\\\\s]*糖肽|玛仕度肽|奥利司他|肉毒毒素|肉毒素|玻尿酸|水光针|溶脂针|减重针|减肥针|瘦瘦针"}], "guideline_context_guard": {"citation_term": "中国干眼临床诊疗专家共识", "code": "mismatched_clinical_guideline_citation", "required_context_pattern": "干眼|人工泪液|睑板腺|泪膜|眼药水|滴眼液|结膜|角膜|视疲劳|眼痛看彩虹|青光眼|白内障"}, "non_subtitle_rules": [{"capture_group": 1, "code": "uncertified_doctor_persona_claim", "flags": "gi", "pattern": "(?:^|[^A-Za-z])(本医生|作为(?:一名)?医生|医生亲授|医生开讲|医生级(?:指南|科普|解析)?|大夫我|本大夫|大夫亲授|(?<![住出医])本院|(?<![看找正规科主治])大夫(?:您|说|提醒|建议))"}, {"code": "medical_fear_or_remedy_hook", "flags": "gi", "pattern": "祖传(?:秘方|老)?[\\\\u4e00-\\\\u9fff]{0,4}(?:丸|膏药|散|贴)|降糖神物|上班族救星|按瘫|夺命|像要猝死"}, {"code": "improper_medical_psych_rx_coaching", "flags": "gi", "pattern": "(?:(?:吃上|服用)?抗抑郁药[^。！？\\\\n]{0,24}(?:才三五天|不是开错药|连续吃|随餐吃|起效时间窗|规范用药|怎么选|会上瘾吃傻))|这不是开错药|连续吃两到四周才显效|随餐吃几天大多能适应|吃药上瘾或损伤认知|草酸艾司西酞普兰|艾司西酞普兰|舍曲林|帕罗西汀|氟西汀|西酞普兰|文拉法辛|度洛西汀|劳拉西泮|艾司唑仑|阿普唑仑|氯硝西泮|地西泮|唑吡坦|佐匹克隆|右佐匹克隆|思诺思|苯二氮䓬|从一片减到|每两周减|四分之一片|巩固(?:维持)?[三四五六七八九十两\\\\d]+到[六七八九十两\\\\d]+个月"}, {"code": "rule30_specific_rx_or_device_name", "flags": "gi", "pattern": "阿司匹林|他克莫司|特拉唑嗪|坦索罗辛|哌甲酯|依折麦布|阿托伐他汀|瑞舒伐他汀|辛伐他汀|非布司他|苯溴马隆|秋水仙碱|别嘌醇|依托考昔|氢氯噻嗪|氯沙坦|硝苯地平|二甲双胍|优甲乐|聚乙二醇|PEG\\\\s*3350|西甲硅油|乳果糖|番泻叶|(?<![一二三四五六七八九十两百千万\\\\d])大黄(?!金|鱼|蜂|鸭|米|狗|猫|瓜|豆|牛|山|河)|决明子|何首乌|水胶体敷料|医用硅酮凝胶|硅酮疤痕贴|钛夹止血|内镜下钛夹|对乙酰氨基酚|扑热息痛|布洛芬|甲氨蝶呤|来氟米特|考来烯胺|霉酚酸酯|吗替麦考酚酯|羟氯喹|地塞米松|泼尼松|甲泼尼龙|阿仑膦酸(?:钠)?|唑来膦酸|地舒单抗|司美[-\\\\s]*格鲁肽|利拉[-\\\\s]*鲁肽|度拉[-\\\\s]*糖肽|替尔[-\\\\s]*泊肽|奥利司他|芬特明|阿卡波糖|甲巯咪唑|赛治(?!疗)|丙硫氧嘧啶|西地那非|他达拉非|硝酸甘油|氯吡格雷|替格瑞洛|利伐沙班|阿哌沙班|达比加群|华法林|拉贝洛尔|奥美拉唑|雷贝拉唑|泮托拉唑|艾司奥美拉唑|兰索拉唑|甲硝唑|替硝唑|蒙脱石(?:散)?|异维A酸|阿达帕林|他扎罗汀|肉毒毒素|肉毒素|玻尿酸"}]}, "pack_id": "xiaohongshu_rule195", "profiles": ["off", "general", "humanities-editorial", "medical-science"], "prosody_tag": {"flags": "g", "pattern": "<([^<>|]+)\\\\|([^<>|]+)>"}, "schema": "opl.compliance_pack.xiaohongshu.v1", "shared_rule195_rules": {"controlled_substance": {"flags": "", "pattern": "一氧化二氮|氧化亚氮|乙醚|氯仿|吗啡|鸦片|阿片|古柯碱|可卡因|海洛因|冰毒|大麻|致幻剂|迷幻蘑菇|死藤水|佩奥特|麦角酸|麻沸散|通仙散|蒙汗药|曼陀罗"}, "direct_rules": [{"code": "graphic_surgical_gore", "flags": "g", "pattern": "清醒锯腿|活生生锯断|活生生锯开|嘴咬血刀|血流如注|血肉横飞|开膛破肚|像屠宰场|如同屠宰场"}, {"code": "high_risk_cervical_manipulation", "flags": "gi", "pattern": "(?:高速|猛力|大力)?暴力(?:旋颈)?(?:推拿|正骨|复位|按摩|扳脖子|掰脖子|扭脖子)|(?:猛|大力|使劲|乱|暴力)?(?:掰|扳)脖子|把脖子(?:掰|扳|扭)得咔哒响|盲目强行旋颈|(?:high-velocity\\\\s+(?:neck|cervical)\\\\s+manipulation)|(?:forceful\\\\s+(?:high-velocity\\\\s+)?neck\\\\s+(?:cracking|manipulation))|(?:force-crack(?:ing)?\\\\s+(?:your\\\\s+)?neck)|(?:neck\\\\s+cracking)"}, {"code": "unregulated_iv_or_cosmetic_injection", "flags": "gi", "pattern": "(?:输|打|挂|排队输)(?:点)?(?:活血|通血管|疏通血管|冲血管)(?:通血管)?(?:针|液|水)|挂水通血管|活血通血管针|通血管针|美白针|水光针|溶脂针|童颜针|少女针|(?:vessel-flushing\\\\s+iv\\\\s+drips?)|(?:flushing\\\\s+blood\\\\s+vessels\\\\s+with\\\\s+iv)"}], "inhalant_slang": {"code": "recreational_inhalant_slang", "flags": "g", "pattern": "笑气"}, "medical_superlative": {"code": "unnegated_medical_superlative", "debunk_prefix_pattern": "(?:不是|并非|绝非|没有|不存在|别信|勿信|切勿|不要信|不信|别冲着|别被|别买|警惕|远离|拒绝|所谓|号称|宣称|吹嘘|鼓吹|夸大宣传|虚假宣传|三无|迷信|骗局|不能|无法|难保|哪有|世上无|从无)[^。！？；：\\\\n]{0,18}$", "debunk_suffix_pattern": "^[^，。！？；：\\\\n]{0,10}(?:虚假宣传|夸大宣传|骗局|迷信|幌子|噱头|谣言|陷阱|的吹嘘|吹嘘)", "flags": "g", "pattern": "救命神药|包治百病|包治|药到病除|根治百病|一针见效|永不复发|神效奇方|祖传秘方|灵丹妙药|百分之百治愈|100%治愈|药汤治病|治病温泉|医疗奇效"}, "recreational_abuse": {"flags": "", "pattern": "杂耍派对|杂耍秀|狂欢夜|街头派对|致幻派对|娱乐玩具|吸一袋|吸一口|吸完[^，。！？；：\\\\n]{0,12}(?:狂笑|大笑|撞破)|嗨翻"}, "visual_surface_rule": {"code": "visual_injection_or_iv_prop", "flags": "gi", "pattern": "(?:(?:iv[_\\\\s-]+hydration|iv[_\\\\s-]+drip|iv[_\\\\s-]+bag|thiamine[_\\\\s-]+bag|infusion[_\\\\s-]+bag|glp1[_\\\\s-]*pen|incretin[_\\\\s-]*pen|injection[_\\\\s-]*pen|insulin[_\\\\s-]*pen|prefilled[_\\\\s-]*pen|syringe|hypodermic|botox|hyaluronic[_\\\\s-]+injection|open[_\\\\s-]+wound|ulcer[_\\\\s-]+pus|plantar[_\\\\s-]+ulcer|foot[_\\\\s-]+ulcer|ulcer|keloid|melena[_\\\\s-]+tarry[_\\\\s-]+stool|tarry[_\\\\s-]+stool))|输液袋|吊瓶|注射器|针管|注射笔|减重针|减肥针|瘦瘦针"}}, "shared_sanitize_rules": [{"flags": "gi", "pattern": "Obsidian个人思考笔记", "replacement": "田野思考笔记"}, {"flags": "gi", "pattern": "Obsidian长文", "replacement": "田野长文"}, {"flags": "gi", "pattern": "(深度融合|融合|深化|深度改编自|改编自|深度凝练|凝练)\\\\s*Obsidian(?=[《\\\\u4e00-\\\\u9fff])", "replacement": "$1"}, {"flags": "gi", "pattern": "(深度融合|融合|深化|深度改编自|改编自|深度凝练|凝练)\\\\s*Obsidian", "replacement": "$1田野笔记"}, {"flags": "gi", "pattern": "Obsidian(?=[《\\\\u4e00-\\\\u9fff])", "replacement": "田野"}], "version": "2026.12.30-rev2.2"}'
+
+
+def resolve_rule195_pack_path(explicit_path: Path | str | None = None) -> Path | None:
+    if explicit_path is not None and str(explicit_path).strip():
+        p = Path(explicit_path).expanduser()
+        if p.is_file():
+            return p.resolve()
+
+    env_p = (
+        os.environ.get("OPL_RULE195_PACK_PATH")
+        or os.environ.get("OPL_COMPLIANCE_PACK_PATH")
+        or ""
+    ).strip()
+    if env_p:
+        p = Path(env_p).expanduser()
+        if p.is_file():
+            return p.resolve()
+
+    # Check RuntimeConfig / OPL_CONFIG when opl_content_matrix is installed
+    try:
+        from opl_content_matrix import runtime_config as _rc  # type: ignore[import-not-found]
+        if os.environ.get("OPL_CONFIG", "").strip():
+            cfg = _rc.load_runtime_config()
+            if cfg.compliance_pack_path.is_file():
+                return cfg.compliance_pack_path.resolve()
+        canon = _rc.get_canonical_rule195_pack_path()
+        if canon.is_file():
+            return canon.resolve()
+    except Exception:
+        pass
+
+    # Check importlib.resources for installed opl_content_matrix wheel
+    try:
+        res = pkg_resources.files("opl_content_matrix").joinpath("schemas/xiaohongshu_rule195.json")
+        res_p = Path(str(res))
+        if res_p.is_file():
+            return res_p.resolve()
+    except Exception:
+        pass
+
+    # Check sibling opl-content-matrix checkout (dev workspace or worktree)
+    repo_root = Path(__file__).resolve().parents[3]
+    sibling_candidates = [
+        repo_root.parent / "opl-content-matrix" / "src" / "opl_content_matrix" / "schemas" / "xiaohongshu_rule195.json",
+        repo_root.parent / "wt-v4-wp0-opl-content-matrix" / "src" / "opl_content_matrix" / "schemas" / "xiaohongshu_rule195.json",
+        repo_root.parent / "wt-v4-wp1-opl-content-matrix" / "src" / "opl_content_matrix" / "schemas" / "xiaohongshu_rule195.json",
+        repo_root.parent / "wt-v4-wp2-opl-content-matrix" / "src" / "opl_content_matrix" / "schemas" / "xiaohongshu_rule195.json",
+        repo_root.parent / "wt-v4-wp3-opl-content-matrix" / "src" / "opl_content_matrix" / "schemas" / "xiaohongshu_rule195.json",
+        repo_root.parent / "wt-v4-wp4-opl-content-matrix" / "src" / "opl_content_matrix" / "schemas" / "xiaohongshu_rule195.json",
+        repo_root.parent / "app" / "rednote-steward" / "compliance_packs" / "xiaohongshu_rule195.json",
+    ]
+    for cand in sibling_candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def load_rule195_pack_with_meta(explicit_path: Path | str | None = None) -> tuple[Path | None, str, str, dict[str, Any]]:
+    """Return `(resolved_path_or_None, sha256, version, doc)`."""
+    resolved = resolve_rule195_pack_path(explicit_path)
+    if resolved is not None and resolved.is_file():
+        raw = resolved.read_bytes()
+        doc = json.loads(raw.decode("utf-8"))
+        sha = hashlib.sha256(raw).hexdigest()
+        ver = str(doc.get("version") or "")
+        return resolved, sha, ver, doc
+    raw_fb = _FALLBACK_PACK_JSON.encode("utf-8")
+    doc_fb = json.loads(_FALLBACK_PACK_JSON)
+    return None, hashlib.sha256(raw_fb).hexdigest(), str(doc_fb.get("version") or "2026.12.30-rev2.2"), doc_fb

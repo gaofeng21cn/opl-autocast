@@ -11,7 +11,13 @@
     "display_name": "示例主讲",
     "desk_image_id": "persona_example_papercut_v1",
     "fullbody_image_id": "persona_example_papercut_fullbody_v1",
-    "role_aliases": ["presenter", "host", "narrator", "主讲", "学者"]
+    "role_aliases": [
+      "presenter",
+      "host",
+      "narrator",
+      "主讲",
+      "学者"
+    ]
   },
   "sound_palette": {
     "preferred_voice_profile": "persona_example_voice_v4_1_papercut_natural",
@@ -31,7 +37,7 @@
     "default_signature": "通识人文博物志",
     "bilingual_signature": "双语通识博物志"
   },
-  "compliance_pack_path": "contracts/compliance_packs/xiaohongshu_rule195.json",
+  "compliance_pack_path": "",
   "miniapp": {
     "workspace_namespace": "opl-autocast.workspace.v1",
     "data_schema": "med_autocast_miniapp/v1",
