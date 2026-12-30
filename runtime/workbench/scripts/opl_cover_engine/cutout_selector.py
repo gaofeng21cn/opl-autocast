@@ -30,6 +30,15 @@ MEDICAL_HAZARD_ASSET_TOKENS: tuple[str, ...] = (
     "injection",
     "needle",
     "blood_draw_needle",
+    "glp1_pen",
+    "incretin_pen",
+    "injection_pen",
+    "insulin_pen",
+    "prefilled_pen",
+    "注射笔",
+    "减重针",
+    "减肥针",
+    "瘦瘦针",
 )
 
 GENERIC_TEMPLATE_ASSET_SUFFIXES: tuple[str, ...] = (
