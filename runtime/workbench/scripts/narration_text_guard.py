@@ -7,6 +7,7 @@ import argparse
 import array
 import json
 import math
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -177,7 +178,7 @@ def _load_compiled_compliance_pack_cached(resolved_path_str: str, mtime_ns: int)
         "gore_re": re.compile(gore.get("pattern") or r"清醒锯腿|活生生锯断|活生生锯开|嘴咬血刀|血流如注|血肉横飞|开膛破肚|像屠宰场|如同屠宰场", _py_re_flags(gore.get("flags", ""))),
         "manip_re": re.compile(manip.get("pattern") or r"(?:高速|猛力|大力)?暴力(?:旋颈)?(?:推拿|正骨|复位|按摩|扳脖子|掰脖子|扭脖子)|(?:猛|大力|使劲|乱|暴力)?(?:掰|扳)脖子|把脖子(?:掰|扳|扭)得咔哒响|(?i:\bhigh-velocity\s+(?:neck|cervical)\s+manipulation\b)|(?i:\bforceful\s+(?:high-velocity\s+)?neck\s+(?:cracking|manipulation)\b)|(?i:\bforce-crack(?:ing)?\s+(?:your\s+)?neck\b)|(?i:\bneck\s+cracking\b)", _py_re_flags(manip.get("flags", "i"))),
         "iv_re": re.compile(iv_inf.get("pattern") or r"(?:输|打|挂|排队输)(?:点)?(?:活血|通血管|疏通血管|冲血管)(?:通血管)?(?:针|液|水)|活血通血管针|通血管针|美白针|水光针|溶脂针|童颜针|少女针|(?i:\bvessel-flushing\s+iv\s+drips?\b)|(?i:\bflushing\s+blood\s+vessels\s+with\s+iv\b)", _py_re_flags(iv_inf.get("flags", "i"))),
-        "visual_iv_re": re.compile(vis.get("pattern") or r"(?i:\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|thiamine[_\s-]+bag|infusion[_\s-]+bag|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b)|(?i:iv_hydration_[a-z0-9_]+|iv_bag_[a-z0-9_]+|syringe_[a-z0-9_]+)|输液袋|吊瓶|注射器|针管", _py_re_flags(vis.get("flags", "i"))),
+        "visual_iv_re": re.compile(vis.get("pattern") or r"(?i:\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|thiamine[_\s-]+bag|infusion[_\s-]+bag|glp1[_\s-]*pen|incretin[_\s-]*pen|injection[_\s-]*pen|insulin[_\s-]*pen|prefilled[_\s-]*pen|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b)|(?i:iv_hydration_[a-z0-9_]+|iv_bag_[a-z0-9_]+|syringe_[a-z0-9_]+|glp1_pen_[a-z0-9_]+)|输液袋|吊瓶|注射器|针管|注射笔|减重针|减肥针|瘦瘦针", _py_re_flags(vis.get("flags", "i"))),
         "custom_extra_rules": [
             (str(r.get("code") or "xhs_custom_rule"), re.compile(str(r["pattern"]), _py_re_flags(r.get("flags", ""))), str(r.get("message") or "违反共享合规规则"))
             for r in (shared.get("direct_rules") or [])
@@ -232,7 +233,7 @@ def load_shared_compliance_rules(pack_path: Path | str | None = None) -> dict[st
         "gore_re": re.compile(r"清醒锯腿|活生生锯断|活生生锯开|嘴咬血刀|血流如注|血肉横飞|开膛破肚|像屠宰场|如同屠宰场"),
         "manip_re": re.compile(r"(?:高速|猛力|大力)?暴力(?:旋颈)?(?:推拿|正骨|复位|按摩|扳脖子|掰脖子|扭脖子)|(?:猛|大力|使劲|乱|暴力)?(?:掰|扳)脖子|把脖子(?:掰|扳|扭)得咔哒响|(?i:\bhigh-velocity\s+(?:neck|cervical)\s+manipulation\b)|(?i:\bforceful\s+(?:high-velocity\s+)?neck\s+(?:cracking|manipulation)\b)|(?i:\bforce-crack(?:ing)?\s+(?:your\s+)?neck\b)|(?i:\bneck\s+cracking\b)"),
         "iv_re": re.compile(r"(?:输|打|挂|排队输)(?:点)?(?:活血|通血管|疏通血管|冲血管)(?:通血管)?(?:针|液|水)|活血通血管针|通血管针|美白针|水光针|溶脂针|童颜针|少女针|(?i:\bvessel-flushing\s+iv\s+drips?\b)|(?i:\bflushing\s+blood\s+vessels\s+with\s+iv\b)"),
-        "visual_iv_re": re.compile(r"(?i:\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|thiamine[_\s-]+bag|infusion[_\s-]+bag|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b)|(?i:iv_hydration_[a-z0-9_]+|iv_bag_[a-z0-9_]+|syringe_[a-z0-9_]+)|输液袋|吊瓶|注射器|针管"),
+        "visual_iv_re": re.compile(r"(?i:\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|thiamine[_\s-]+bag|infusion[_\s-]+bag|glp1[_\s-]*pen|incretin[_\s-]*pen|injection[_\s-]*pen|insulin[_\s-]*pen|prefilled[_\s-]*pen|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b)|(?i:iv_hydration_[a-z0-9_]+|iv_bag_[a-z0-9_]+|syringe_[a-z0-9_]+|glp1_pen_[a-z0-9_]+)|输液袋|吊瓶|注射器|针管|注射笔|减重针|减肥针|瘦瘦针"),
         "custom_extra_rules": [],
         "med_non_subtitle_rules": (),
         "med_all_surface_rules": (),
@@ -422,21 +423,68 @@ def audit_platform_compliance_text(
     return violations
 
 
+def _infer_delivery_compliance_profile(
+    publish_dir: Path | None,
+    project_dir: Path | None,
+    explicit: str | None = None,
+) -> str:
+    if explicit is not None and str(explicit).strip():
+        return _normalize_compliance_profile(explicit)
+    env_p = os.environ.get("OPL_COMPLIANCE_PROFILE", "").strip()
+    if env_p:
+        return _normalize_compliance_profile(env_p)
+    for base in (publish_dir, project_dir):
+        if not base or not base.is_dir():
+            continue
+        for rel in ("bundle.json", "preproduction/narration.json", "narration.json"):
+            fp = base / rel
+            if not fp.is_file():
+                continue
+            try:
+                doc = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            cp = doc.get("compliance_profile")
+            if isinstance(cp, str) and cp.strip():
+                return _normalize_compliance_profile(cp)
+            acct_s = str(doc.get("account_id") or doc.get("owner_account_id") or "").lower()
+            ch_s = str(doc.get("channel_id") or "").lower()
+            if acct_s in ("dr-mie", "clinician-pro") or ch_s in (
+                "medical-science-video",
+                "guideline-and-consult",
+                "trials-and-med-ai",
+                "clinical-field-notes",
+            ):
+                return "medical-science"
+    return "general"
+
+
 def audit_delivery_compliance(
     publish_dir: Path | None = None,
     project_dir: Path | None = None,
+    *,
+    compliance_profile: str | None = None,
 ) -> dict[str, Any]:
     """Audit all delivery copy, SRT subtitles, verbatim narration alignment, storyboard, manifest, and stage OCR source files before vault emission."""
     violations: list[dict[str, Any]] = []
     surfaces_checked: list[str] = []
+    eff_profile = _infer_delivery_compliance_profile(publish_dir, project_dir, explicit=compliance_profile)
 
     if publish_dir and publish_dir.is_dir():
         for fn in ("小红书文案.txt", "微信视频号文案.txt", "subtitles.srt", "字幕.srt", "发布交付包.md"):
             fp = publish_dir / fn
             if fp.is_file():
-                surfaces_checked.append(f"publish/{fn}")
+                is_sub = fn.endswith(".srt")
+                surf = f"subtitle/{fn}" if is_sub else f"publish/{fn}"
+                surfaces_checked.append(surf)
                 violations.extend(
-                    audit_platform_compliance_text(fp.read_text(encoding="utf-8", errors="ignore"), surface=f"publish/{fn}")
+                    audit_platform_compliance_text(
+                        fp.read_text(encoding="utf-8", errors="ignore"),
+                        surface=surf,
+                        compliance_profile=eff_profile,
+                    )
                 )
 
     if project_dir and project_dir.is_dir():
@@ -447,7 +495,11 @@ def audit_delivery_compliance(
                     rel = f"project/{ts_p.relative_to(project_dir).as_posix()}"
                     surfaces_checked.append(rel)
                     violations.extend(
-                        audit_platform_compliance_text(ts_p.read_text(encoding="utf-8", errors="ignore"), surface=rel)
+                        audit_platform_compliance_text(
+                            ts_p.read_text(encoding="utf-8", errors="ignore"),
+                            surface=rel,
+                            compliance_profile=eff_profile,
+                        )
                     )
         for jn in (
             "score.json",
@@ -460,10 +512,15 @@ def audit_delivery_compliance(
         ):
             jp = project_dir / jn
             if jp.is_file():
-                rel = f"project/{jn}"
+                is_sub = jn.endswith(".srt")
+                rel = f"subtitle/{jn}" if is_sub else f"project/{jn}"
                 surfaces_checked.append(rel)
                 violations.extend(
-                    audit_platform_compliance_text(jp.read_text(encoding="utf-8", errors="ignore"), surface=rel)
+                    audit_platform_compliance_text(
+                        jp.read_text(encoding="utf-8", errors="ignore"),
+                        surface=rel,
+                        compliance_profile=eff_profile,
+                    )
                 )
 
         nar_p = next(
@@ -473,6 +530,29 @@ def audit_delivery_compliance(
         if nar_p is not None:
             try:
                 nar_doc = json.loads(nar_p.read_text(encoding="utf-8"))
+                for b_idx, b in enumerate(nar_doc.get("beats") or []):
+                    if not isinstance(b, dict):
+                        continue
+                    bid = str(b.get("id") or f"B{b_idx + 1}")
+                    for fk in ("title", "goal"):
+                        fv = str(b.get(fk) or "")
+                        if fv:
+                            violations.extend(
+                                audit_platform_compliance_text(
+                                    fv,
+                                    surface=f"stage_title/{bid}.{fk}",
+                                    compliance_profile=eff_profile,
+                                )
+                            )
+                    tv = str(b.get("text") or "")
+                    if tv:
+                        violations.extend(
+                            audit_platform_compliance_text(
+                                tv,
+                                surface=f"subtitle/{bid}.text",
+                                compliance_profile=eff_profile,
+                            )
+                        )
                 sc_cues = None
                 if (project_dir / "score.json").is_file():
                     sc_cues = json.loads((project_dir / "score.json").read_text(encoding="utf-8")).get("cues")

@@ -203,11 +203,11 @@ def _is_bad_prop_entry(a: dict[str, Any]) -> bool:
 
 
 _XHS_RESTRICTED_MEDICAL_PROP_RE = re.compile(
-    r"(?i)(?:^|_)(?:iv|syringe|hypodermic|injection|botox|infusion_bag|thiamine_bag)(?:_|$)|iv_hydration|iv_drip|iv_bag"
+    r"(?i)(?:^|_)(?:iv|syringe|hypodermic|injection|botox|infusion_bag|thiamine_bag|glp1_pen|incretin_pen|injection_pen|insulin_pen|prefilled_pen|needle)(?:_|$)|iv_hydration|iv_drip|iv_bag|glp1_pen|注射笔|减重针|减肥针|瘦瘦针"
 )
 _XHS_HAZARD_PROP_RE = re.compile(
     r"(?i)(?:warning|hazard|danger|dissection|stroke|bleed|hemorrhage|thrombus|clot|embol|rupture|tear"
-    r"|trap|myth|poison|toxin|infection|necrosis|fracture|iv_|syringe|injection)"
+    r"|trap|myth|poison|toxin|infection|necrosis|fracture|iv_|syringe|injection|glp1_pen|incretin_pen|injection_pen|insulin_pen|prefilled_pen|needle|注射笔|减重针)"
 )
 
 
@@ -3066,10 +3066,18 @@ def _split_clauses_preserving_quotes(text: str, seps: str = "。！？；：，�
     return out
 
 
-def _moderation_scrub(text: str) -> str:
+_ACTIVE_COMPLIANCE_PROFILE: str | None = None
+
+
+def _moderation_scrub(text: str, *, compliance_profile: str | None = None) -> str:
     if not text:
         return ""
-    viols = narration_text_guard.audit_platform_compliance_text(text, surface="stage_tag")
+    eff_profile = compliance_profile or _ACTIVE_COMPLIANCE_PROFILE or os.environ.get("OPL_COMPLIANCE_PROFILE") or "general"
+    viols = narration_text_guard.audit_platform_compliance_text(
+        text,
+        surface="stage_tag",
+        compliance_profile=eff_profile,
+    )
     if not viols:
         return text
     cleaned = text
@@ -3078,7 +3086,11 @@ def _moderation_scrub(text: str) -> str:
         if term:
             cleaned = cleaned.replace(term, "")
     cleaned = cleaned.strip(" ，,。；;：:！!？?—-·")
-    if not cleaned or narration_text_guard.audit_platform_compliance_text(cleaned, surface="stage_tag"):
+    if not cleaned or narration_text_guard.audit_platform_compliance_text(
+        cleaned,
+        surface="stage_tag",
+        compliance_profile=eff_profile,
+    ):
         return ""
     return cleaned
 
@@ -4341,6 +4353,16 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
     from brand_rules import get_host_rig_file
     _med_rig = get_host_rig_file("medical-host-rig.json")
     is_medical = "med-science-video" in pdir.as_posix() or (pdir / "src" / _med_rig).is_file()
+    global _ACTIVE_COMPLIANCE_PROFILE
+    _prev_comp_prof = _ACTIVE_COMPLIANCE_PROFILE
+    _ACTIVE_COMPLIANCE_PROFILE = "medical-science" if is_medical else "general"
+    try:
+        return _rebuild_episode_v2_inner(pdir, compile_bundle=compile_bundle, is_medical=is_medical)
+    finally:
+        _ACTIVE_COMPLIANCE_PROFILE = _prev_comp_prof
+
+
+def _rebuild_episode_v2_inner(pdir: Path, *, compile_bundle: bool = True, is_medical: bool = False) -> dict[str, Any]:
     score_doc = json.loads(score_p.read_text(encoding="utf-8"))
     nar_p = next((pdir / r for r in ("preproduction/narration.json", "narration.json") if (pdir / r).is_file()), pdir / "preproduction/narration.json")
     nar_doc = json.loads(nar_p.read_text(encoding="utf-8")) if nar_p.is_file() else {}
@@ -5061,7 +5083,11 @@ export const shots: Shot[] = [
     if not gate_rep["ok"]:
         raise RuntimeError(f"v2 rebuild failed anti_ppt_gate on {pdir}: {json.dumps(gate_rep['violations'], ensure_ascii=False)}")
 
-    comp_rep = narration_text_guard.audit_delivery_compliance(publish_dir=None, project_dir=pdir)
+    comp_rep = narration_text_guard.audit_delivery_compliance(
+        publish_dir=None,
+        project_dir=pdir,
+        compliance_profile=("medical-science" if is_medical else "general"),
+    )
     if not comp_rep["ok"]:
         raise RuntimeError(f"v2 rebuild failed OCR compliance gate on {pdir}: {json.dumps(comp_rep['violations'][:5], ensure_ascii=False)}")
 
