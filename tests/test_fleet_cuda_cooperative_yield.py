@@ -119,5 +119,32 @@ class CooperativeComfyYieldTests(unittest.TestCase):
         self.assertFalse(ok)
 
 
+class LanFastScreenServicePortsTests(unittest.TestCase):
+    def test_fast_screen_accepts_service_port_when_ssh_port_unreachable(self) -> None:
+        route = {"lan_host": "192.0.2.10", "ssh": "gpu-node-a", "lan_ssh": "gpu-node-a-lan"}
+        with (
+            mock.patch.dict(fcp._FAST_LAN_SCREEN_CACHE, {}, clear=True),
+            mock.patch.object(fcp, "_tcp_reachable", side_effect=lambda _h, p, _t: p == 18940),
+            mock.patch.object(fcp, "_is_same_ipv4_24_subnet", return_value=True),
+        ):
+            self.assertEqual(fcp._fast_screen_lan_node("gpu-node-a", route), (True, True))
+
+    def test_fast_screen_returns_offline_when_all_probe_ports_unreachable(self) -> None:
+        route = {"lan_host": "192.0.2.10", "ssh": "gpu-node-a", "lan_ssh": "gpu-node-a-lan"}
+        with (
+            mock.patch.dict(fcp._FAST_LAN_SCREEN_CACHE, {}, clear=True),
+            mock.patch.object(fcp, "_tcp_reachable", return_value=False) as m_tcp,
+            mock.patch.object(fcp, "_is_same_ipv4_24_subnet", return_value=True),
+        ):
+            self.assertEqual(fcp._fast_screen_lan_node("gpu-node-a", route), (True, False))
+            probed_ports = [call.args[1] for call in m_tcp.call_args_list]
+            self.assertEqual(probed_ports, [22, 18940, 18930])
+
+    def test_resolve_fast_ssh_alias_falls_back_to_primary_ssh_when_port_22_closed(self) -> None:
+        route = {"lan_host": "192.0.2.10", "ssh": "gpu-node-a", "lan_ssh": "gpu-node-a-lan"}
+        with mock.patch.object(fcp, "_tcp_reachable", side_effect=lambda _h, p, _t: p == 18940):
+            self.assertEqual(fcp.resolve_fast_ssh_alias("gpu-node-a", route), "gpu-node-a")
+
+
 if __name__ == "__main__":
     unittest.main()

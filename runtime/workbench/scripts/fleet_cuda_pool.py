@@ -288,6 +288,27 @@ def _route_lan_endpoint(route: dict[str, Any]) -> tuple[str, int]:
     return lan_host, port
 
 
+def _route_lan_service_probe_ports(route: dict[str, Any]) -> tuple[int, ...]:
+    """Return deduplicated LAN TCP probe ports: primary SSH/probe port, TTS daemon port, and renderd port."""
+    import urllib.parse
+
+    _, primary_port = _route_lan_endpoint(route)
+    tts_port = 18940
+    raw_url = str(route.get("tts_daemon_url") or "").strip()
+    if raw_url:
+        try:
+            parsed = urllib.parse.urlparse(raw_url if "://" in raw_url else f"http://{raw_url}")
+            if parsed.port and 1 <= parsed.port <= 65535:
+                tts_port = int(parsed.port)
+        except ValueError:
+            tts_port = 18940
+    ports: list[int] = []
+    for p in (primary_port, tts_port, 18930):
+        if isinstance(p, int) and 1 <= p <= 65535 and p not in ports:
+            ports.append(p)
+    return tuple(ports)
+
+
 def _is_same_ipv4_24_subnet(lan_host: str) -> bool:
     parts = lan_host.split(".")
     if len(parts) != 4 or not all(p.isdigit() for p in parts):
@@ -306,11 +327,12 @@ def _fast_screen_lan_node(node_id: str, route: dict[str, Any], *, force_refresh:
 
     Returns `(has_lan_screen, is_online)`:
       - `(False, True)` when node has no same-subnet `lan_host` (defer to standard SSH route).
-      - `(True, True)` when `lan_host:port` answers TCP within `120ms` (~3.6ms on Home-LAN).
-      - `(True, False)` when same-subnet LAN host fails `120ms` TCP screen (sleeping/powered-off;
-        do NOT fall back to 19s Tailscale SSH timeout).
+      - `(True, True)` when `lan_host` answers TCP on the primary port or fallback service ports
+        (`18940`/`18930`) within `120ms` (~3.6ms on Home-LAN).
+      - `(True, False)` when same-subnet LAN host fails all probe ports within `120ms`
+        (sleeping/powered-off; do NOT fall back to 19s Tailscale SSH timeout).
     """
-    lan_host, port = _route_lan_endpoint(route)
+    lan_host, _ = _route_lan_endpoint(route)
     if not lan_host:
         return False, True
     now = time.monotonic()
@@ -319,7 +341,7 @@ def _fast_screen_lan_node(node_id: str, route: dict[str, Any], *, force_refresh:
         ttl = 8.0 if cached[1] else 3.0
         if (now - cached[0]) < ttl:
             return True, cached[1]
-    ok = _tcp_reachable(lan_host, port, FAST_LAN_TCP_TIMEOUT_SEC)
+    ok = any(_tcp_reachable(lan_host, p, FAST_LAN_TCP_TIMEOUT_SEC) for p in _route_lan_service_probe_ports(route))
     if ok:
         _FAST_LAN_SCREEN_CACHE[node_id] = (now, True)
         return True, True
@@ -2113,11 +2135,7 @@ def acquire_cuda_pool(
                         fast_ssh = (
                             "local"
                             if route.get("local") is True
-                            else (
-                                str(route.get("lan_ssh") or route.get("ssh") or node_id).strip()
-                                if (has_lan_screen and lan_awake and route.get("lan_ssh"))
-                                else resolve_fast_ssh_alias(node_id, route)
-                            )
+                            else resolve_fast_ssh_alias(node_id, route)
                         )
                         try:
                             _sync_worker_and_anchors(fast_ssh, local_worker_py, anchors, daemon_health=fast_d_snap, daemon_url=fast_d_url)
@@ -2199,11 +2217,7 @@ def acquire_cuda_pool(
                     ssh_alias = resolve_fast_ssh_alias(node_id, route)
                     early_keepawake_pid = _start_lease_keepawake(ssh_alias, keepawake_sec)
                 else:
-                    ssh_alias = (
-                        str(route.get("lan_ssh") or route.get("ssh") or node_id).strip()
-                        if (has_lan_screen and lan_awake and route.get("lan_ssh"))
-                        else resolve_fast_ssh_alias(node_id, route)
-                    )
+                    ssh_alias = resolve_fast_ssh_alias(node_id, route)
                     probe = _ssh_run(ssh_alias, "true", timeout=5, retries_on_255=1)
                     if probe.returncode != 0:
                         _FAST_LAN_SCREEN_CACHE[node_id] = (time.monotonic(), False)
