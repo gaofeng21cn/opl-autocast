@@ -174,6 +174,96 @@ class ZeroLossPerfTests(unittest.TestCase):
         self.assertEqual(td_mod._resolve_daemon_device("cuda"), "cuda")
         self.assertEqual(td_mod._resolve_daemon_device("mps"), "mps")
 
+    def test_router_proxy_forwards_tts_bearer_auth_and_fast_fails_401(self) -> None:
+        import io
+        import tarfile
+        import tempfile
+        import fleet_cuda_pool as fcp
+        import fleet_cuda_router as fcr
+
+        seen_auth: list[str] = []
+        hit_count = 0
+
+        def _mk_tar() -> bytes:
+            import wave
+            wbuf = io.BytesIO()
+            with wave.open(wbuf, "wb") as wf:
+                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(b"\x00\x00" * 240)
+            data = wbuf.getvalue()
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:") as tf:
+                ti = tarfile.TarInfo("k1.wav")
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            return buf.getvalue()
+
+        class _AuthStub(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_POST(self):
+                nonlocal hit_count
+                hit_count += 1
+                auth = self.headers.get("Authorization") or ""
+                seen_auth.append(auth)
+                ln = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(ln)
+                if auth != "Bearer abc-tok":
+                    raw = b'{"ok":false,"error":"unauthorized"}'
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                tb = _mk_tar()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-tar")
+                self.send_header("Content-Length", str(len(tb)))
+                self.send_header("x-opl-tts-receipt", json.dumps({"ok": True}))
+                self.end_headers()
+                self.wfile.write(tb)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AuthStub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            import types
+            node = types.SimpleNamespace(
+                node_id="gaofeng-workstation",
+                ssh_alias="gaofeng-workstation",
+                gpu_name="RTX 4090",
+                daemon_url=f"http://127.0.0.1:{srv.server_address[1]}",
+                daemon_formats=("tar",),
+                daemon_streams=1,
+                remote_py="/usr/bin/python3",
+            )
+            px = fcr.FleetCudaWholeEpisodeProxy(node)
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    body = json.dumps({"reference": "/tmp/ref.wav", "beats": [{"key": "k1", "output": str(Path(td) / "k1.wav")}]}).encode("utf-8")
+                    with mock.patch.dict(os.environ, {"OPL_TTS_BEARER_TOKEN": "abc-tok"}):
+                        c = http.client.HTTPConnection("127.0.0.1", px.port, timeout=10)
+                        c.request("POST", "/synthesize-shard", body=body, headers={"Content-Type": "application/json", "Content-Length": str(len(body))})
+                        r = c.getresponse()
+                        self.assertEqual(r.status, 200)
+                        r.read()
+                        c.close()
+                    self.assertEqual(seen_auth[-1], "Bearer abc-tok")
+                    hit_count = 0
+                    with mock.patch.dict(os.environ, {"OPL_TTS_BEARER_TOKEN": "wrong-tok"}):
+                        c2 = http.client.HTTPConnection("127.0.0.1", px.port, timeout=10)
+                        c2.request("POST", "/synthesize-shard", body=body, headers={"Content-Type": "application/json", "Content-Length": str(len(body))})
+                        r2 = c2.getresponse()
+                        self.assertEqual(r2.status, 502)
+                        r2.read()
+                        c2.close()
+                    self.assertEqual(hit_count, 1)
+            finally:
+                px.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

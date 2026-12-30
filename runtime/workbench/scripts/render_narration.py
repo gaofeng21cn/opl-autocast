@@ -1761,11 +1761,12 @@ def synthesize(
                                 _req_settings = {**settings, "seed": _override_seeds[0]} if _override_seeds else settings
                                 _body = json.dumps({**_req_settings, "beats": jobs}, ensure_ascii=False).encode("utf-8")
                                 _lconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=3600.0)
+                                from fleet_cuda_pool import _tts_auth_headers as _fcp_auth_hdrs
                                 _lconn.request(
                                     "POST",
                                     "/synthesize-shard?format=json",
                                     body=_body,
-                                    headers={"Content-Type": "application/json", "Content-Length": str(len(_body))},
+                                    headers=_fcp_auth_hdrs({"Content-Type": "application/json", "Content-Length": str(len(_body))}),
                                 )
                                 _sresp = _lconn.getresponse()
                                 _sraw = _sresp.read()
@@ -1880,11 +1881,12 @@ def synthesize(
                                                     _w_body = json.dumps(_w_req, ensure_ascii=False).encode("utf-8")
                                                     _wconn = _hclient.HTTPConnection("127.0.0.1", _lport, timeout=600.0)
                                                     try:
+                                                        from fleet_cuda_pool import _tts_auth_headers as _fcp_auth_hdrs
                                                         _wconn.request(
                                                             "POST",
                                                             "/synthesize-shard?format=json",
                                                             body=_w_body,
-                                                            headers={"Content-Type": "application/json", "Content-Length": str(len(_w_body))},
+                                                            headers=_fcp_auth_hdrs({"Content-Type": "application/json", "Content-Length": str(len(_w_body))}),
                                                         )
                                                         _wresp = _wconn.getresponse()
                                                         _wraw = _wresp.read()

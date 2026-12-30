@@ -343,11 +343,11 @@ class FleetCudaWholeEpisodeProxy:
                                     "POST",
                                     f"/synthesize-shard?format={req_fmt}{q_wait_suffix}",
                                     body=out_raw,
-                                    headers={
+                                    headers=_fcp._tts_auth_headers({
                                         "Content-Type": "application/json",
                                         "Content-Length": str(len(out_raw)),
                                         "Connection": "close",
-                                    },
+                                    }),
                                 )
                                 resp = conn.getresponse()
                                 tar_raw = resp.read()
@@ -357,6 +357,8 @@ class FleetCudaWholeEpisodeProxy:
                                     break
                                 err_text = tar_raw[:400].decode("utf-8", errors="replace")
                                 last_err = f"http_{status_code}:{err_text}"
+                                if status_code == 401:
+                                    break
                                 if status_code == 503 and q_wait_suffix and "daemon_streams_busy" in err_text:
                                     break
                                 if _is_deterministic_worker_error(status_code, err_text):
