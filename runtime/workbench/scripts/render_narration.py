@@ -908,6 +908,7 @@ def synthesize(
     seed_override=None,
     _orig_source=None,
     _suppress_vc_gate_raise=False,
+    _allow_missing_unselected_rebuild=False,
 ):
     root = Path(root).resolve()
     output = Path(output).resolve()
@@ -1658,7 +1659,7 @@ def synthesize(
                 and meta.get("model_text", meta.get("tts_text", meta.get("text"))) == actual
                 and not audio_rejected(meta)
             )
-        if selected and b["id"] not in selected and not valid:
+        if selected and b["id"] not in selected and not valid and not _allow_missing_unselected_rebuild:
             raise ValueError(
                 f"未选择的声段 {b['id']} 没有与当前文本和声线匹配的缓存；请先完整配音"
             )
@@ -2514,6 +2515,7 @@ def synthesize(
                                 auto_repair_passes=0,
                                 _orig_source=eff_source_path,
                                 _suppress_vc_gate_raise=True,
+                                _allow_missing_unselected_rebuild=True,
                             )
                         except Exception as rep_exc:
                             print(f"[voice-gate] AUTO_REPAIR pass={rep_pass} aborted: {rep_exc!r}", flush=True)
