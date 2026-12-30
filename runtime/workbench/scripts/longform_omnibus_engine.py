@@ -173,13 +173,14 @@ def probe_clip_stream_sig(clip_path: Path) -> dict[str, Any]:
     r = subprocess.run(
         [
             "ffprobe", "-v", "error",
-            "-show_entries", "stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,sample_rate,channels",
+            "-show_entries", "stream=codec_type,codec_name,profile,width,height,pix_fmt,color_range,color_space,r_frame_rate,time_base,sample_rate,channels",
             "-of", "json", str(clip_path),
         ],
         capture_output=True, text=True, timeout=30, check=False,
     )
     v_sig: tuple[Any, ...] | None = None
     a_sig: tuple[Any, ...] | None = None
+    v_meta: dict[str, str] = {}
     if r.returncode == 0:
         try:
             doc = json.loads(r.stdout or "{}")
@@ -193,6 +194,12 @@ def probe_clip_stream_sig(clip_path: Path) -> dict[str, Any]:
                         str(st.get("pix_fmt") or ""),
                         str(st.get("r_frame_rate") or ""),
                     )
+                    v_meta = {
+                        "profile": str(st.get("profile") or ""),
+                        "color_range": str(st.get("color_range") or ""),
+                        "color_space": str(st.get("color_space") or ""),
+                        "time_base": str(st.get("time_base") or ""),
+                    }
                 elif ct == "audio" and a_sig is None:
                     a_sig = (
                         str(st.get("codec_name") or ""),
@@ -201,7 +208,28 @@ def probe_clip_stream_sig(clip_path: Path) -> dict[str, Any]:
                     )
         except Exception:
             pass
-    return {"video": v_sig, "audio": a_sig}
+    return {"video": v_sig, "audio": a_sig, "video_meta": v_meta}
+
+
+def _is_selective_keep_conformant(
+    sig: dict[str, Any],
+    *,
+    target_w: int,
+    target_h: int,
+    target_fps: int,
+    target_timescale: int,
+) -> bool:
+    """Return True only when a clip can be stream-copied alongside h264_videotoolbox High/BT.709 encodes."""
+    target_v_sig = ("h264", int(target_w), int(target_h), "yuv420p", f"{int(target_fps)}/1")
+    if sig.get("video") != target_v_sig:
+        return False
+    meta = sig.get("video_meta") if isinstance(sig.get("video_meta"), dict) else {}
+    return (
+        str(meta.get("profile") or "") == "High"
+        and str(meta.get("color_range") or "") == "tv"
+        and str(meta.get("color_space") or "") == "bt709"
+        and str(meta.get("time_base") or "") == f"1/{int(target_timescale)}"
+    )
 
 
 def verify_mp4_3point_decode(mp4_path: Path, duration_sec: float) -> bool:
@@ -342,10 +370,16 @@ def concat_segments_robust(
     target_w: int = TARGET_W,
     target_h: int = TARGET_H,
     target_fps: int = TARGET_FPS,
+    target_timescale: int | None = None,
     target_sample_rate: int = TARGET_SAMPLE_RATE,
     probe_duration_fn: Callable[[Path], float] | None = None,
 ) -> str:
     """Concat segments safely without mixing heterogeneous AAC streams in one concat demuxer."""
+    reencode_timescale = (
+        int(target_timescale)
+        if (target_timescale is not None and int(target_timescale) > 0)
+        else (512 * int(target_fps))
+    )
     probe_dur = probe_duration_fn or _probe_media_duration_sec
     list_p = work_dir / "master_concat.txt"
     lines = [f"file '{str(cp.resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for cp in clip_paths]
@@ -439,9 +473,18 @@ def concat_segments_robust(
 
         if not v_ok:
             master_video_p.unlink(missing_ok=True)
-            target_v_sig = ("h264", int(target_w), int(target_h), "yuv420p", f"{int(target_fps)}/1")
             if not all_v_uniform:
-                to_reencode = [(idx, cp) for idx, cp in enumerate(clip_paths) if v_sigs[idx] != target_v_sig]
+                to_reencode = [
+                    (idx, cp)
+                    for idx, cp in enumerate(clip_paths)
+                    if not _is_selective_keep_conformant(
+                        sigs[idx],
+                        target_w=target_w,
+                        target_h=target_h,
+                        target_fps=target_fps,
+                        target_timescale=reencode_timescale,
+                    )
+                ]
             else:
                 to_reencode = list(enumerate(clip_paths))
 
@@ -452,9 +495,9 @@ def concat_segments_robust(
                     [
                         "ffmpeg", "-y", "-v", "error", "-i", str(cp), "-an",
                         "-vf", f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,scale=out_range=limited:out_color_matrix=bt709,format=yuv420p",
-                        "-c:v", "h264_videotoolbox", "-b:v", "5500k", "-pix_fmt", "yuv420p",
+                        "-c:v", "h264_videotoolbox", "-profile:v", "high", "-b:v", "5500k", "-pix_fmt", "yuv420p",
                         "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                        "-r", str(target_fps), "-video_track_timescale", str(TARGET_TIMESCALE),
+                        "-r", str(target_fps), "-video_track_timescale", str(reencode_timescale),
                         str(seg_v),
                     ],
                     check=True, timeout=300,
@@ -472,16 +515,49 @@ def concat_segments_robust(
                 for idx, cp in enumerate(clip_paths)
             ]
             video_norm_list_p.write_text("\n".join(v_lines) + "\n", encoding="utf-8")
-            subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(video_norm_list_p),
-                 "-an", "-c:v", "copy", str(master_video_p)],
-                check=True, timeout=300,
-            )
-            mode = (
-                "h264_videotoolbox_selective_audio_normalized"
-                if (not all_v_uniform and len(to_reencode) < len(clip_paths))
-                else "h264_videotoolbox_audio_normalized"
-            )
+            is_selective = (not all_v_uniform) and len(reencoded_map) < len(clip_paths)
+            if is_selective:
+                rv_sel = subprocess.run(
+                    ["ffmpeg", "-y", "-v", "warning", "-f", "concat", "-safe", "0", "-i", str(video_norm_list_p),
+                     "-an", "-c:v", "copy", str(master_video_p)],
+                    capture_output=True, text=True, timeout=300,
+                )
+                v_sel_dur = probe_dur(master_video_p) if (rv_sel.returncode == 0 and master_video_p.is_file()) else 0.0
+                ok_sel_stderr, _ = _is_video_copy_stderr_acceptable(rv_sel.stderr or "", len(clip_paths))
+                sel_ok = (
+                    rv_sel.returncode == 0
+                    and ok_sel_stderr
+                    and abs(v_sel_dur - expected_dur) <= 1.2
+                    and verify_mp4_3point_decode(master_video_p, v_sel_dur)
+                )
+                if sel_ok:
+                    mode = "h264_videotoolbox_selective_audio_normalized"
+                else:
+                    master_video_p.unlink(missing_ok=True)
+                    remaining = [(idx, cp) for idx, cp in enumerate(clip_paths) if idx not in reencoded_map]
+                    if remaining:
+                        with ThreadPoolExecutor(max_workers=min(3, max(1, len(remaining)))) as ex:
+                            for idx, seg_v in ex.map(_reencode_video, remaining):
+                                reencoded_map[idx] = seg_v
+                                cleanup_paths.append(seg_v)
+                    v_lines = [
+                        f"file '{str(reencoded_map[idx].resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+                        for idx in range(len(clip_paths))
+                    ]
+                    video_norm_list_p.write_text("\n".join(v_lines) + "\n", encoding="utf-8")
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(video_norm_list_p),
+                         "-an", "-c:v", "copy", str(master_video_p)],
+                        check=True, timeout=300,
+                    )
+                    mode = "h264_videotoolbox_audio_normalized"
+            else:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(video_norm_list_p),
+                     "-an", "-c:v", "copy", str(master_video_p)],
+                    check=True, timeout=300,
+                )
+                mode = "h264_videotoolbox_audio_normalized"
 
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", str(master_video_p), "-i", str(master_audio_p),

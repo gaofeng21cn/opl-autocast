@@ -28,7 +28,7 @@ def _has_cjk_fonts() -> bool:
 
 
 def _make_clip(path: Path, *, width: int = 1280, height: int = 720, fps: int = 24, dur: float = 1.5, color: str = "navy", ab: str = "192k", bf: int | None = None) -> None:
-    preset = "veryfast" if bf is not None else "ultrafast"
+    preset = "veryfast"
     bf_args = ["-bf", str(bf)] if bf is not None else []
     subprocess.run(
         [
@@ -160,6 +160,72 @@ class TestBiliEditorialBt709AndFastConcat(unittest.TestCase):
             )
             self.assertEqual(mode, "h264_videotoolbox_selective_audio_normalized")
             self.assertTrue(master.is_file())
+
+    def test_selective_keep_conformant_requires_profile_color_and_timescale(self) -> None:
+        base_sig = {
+            "video": ("h264", 1280, 720, "yuv420p", "24/1"),
+            "audio": ("aac", 48000, 2),
+            "video_meta": {
+                "profile": "High",
+                "color_range": "tv",
+                "color_space": "bt709",
+                "time_base": "1/12288",
+            },
+        }
+        self.assertTrue(loe._is_selective_keep_conformant(base_sig, target_w=1280, target_h=720, target_fps=24, target_timescale=12288))
+        for key, bad_val in (
+            ("profile", "Constrained Baseline"),
+            ("color_range", "pc"),
+            ("color_space", ""),
+            ("time_base", "1/15360"),
+        ):
+            mut = {**base_sig, "video_meta": {**base_sig["video_meta"], key: bad_val}}
+            self.assertFalse(loe._is_selective_keep_conformant(mut, target_w=1280, target_h=720, target_fps=24, target_timescale=12288))
+
+    @unittest.skipUnless(_has_videotoolbox(), "h264_videotoolbox encoder only available on macOS")
+    def test_three_clip_selective_and_baseline_heterogeneous_concat(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="t_sel3_") as td:
+            tdir = Path(td)
+            ok1 = tdir / "ok1.mp4"
+            bad = tdir / "bad.mp4"
+            ok2 = tdir / "ok2.mp4"
+            _make_clip(ok1, width=1280, height=720, fps=24, dur=1.5, color="navy")
+            _make_clip(bad, width=640, height=360, fps=30, dur=1.5, color="maroon")
+            _make_clip(ok2, width=1280, height=720, fps=24, dur=1.5, color="darkgreen")
+            out_sel = tdir / "sel3.mp4"
+            mode_sel = loe.concat_segments_robust(
+                [ok1, bad, ok2], out_sel, tdir, target_w=1280, target_h=720, target_fps=24, target_sample_rate=48000,
+            )
+            self.assertEqual(mode_sel, "h264_videotoolbox_selective_audio_normalized")
+            chk_sel = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out_sel), "-f", "null", "-"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(chk_sel.returncode, 0, chk_sel.stderr)
+            self.assertEqual((chk_sel.stderr or "").strip(), "")
+
+            b0 = tdir / "b0.mp4"
+            b1 = tdir / "b1.mp4"
+            b2 = tdir / "b2.mp4"
+            for cp, size, sr, layout in ((b0, "1280x720", 48000, "stereo"), (b1, "640x360", 24000, "mono"), (b2, "1280x720", 48000, "stereo")):
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-f", "lavfi", "-i", f"color=c=0x223344:s={size}:r=24:d=1.5",
+                        "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={sr}:duration=1.5",
+                        "-af", f"volume=-16dB,aformat=channel_layouts={layout}",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-r", "24",
+                        "-c:a", "aac", "-ar", str(sr), "-b:a", "128k",
+                        str(cp),
+                    ],
+                    check=True,
+                    timeout=30,
+                )
+            out_bl = tdir / "bl3.mp4"
+            mode_bl = loe.concat_segments_robust(
+                [b0, b1, b2], out_bl, tdir, target_w=1280, target_h=720, target_fps=24, target_sample_rate=48000,
+            )
+            self.assertEqual(mode_bl, "h264_videotoolbox_audio_normalized")
+            chk_bl = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out_bl), "-f", "null", "-"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(chk_bl.returncode, 0, chk_bl.stderr)
+            self.assertEqual((chk_bl.stderr or "").strip(), "")
 
 
 if __name__ == "__main__":
