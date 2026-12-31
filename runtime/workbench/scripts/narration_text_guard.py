@@ -107,7 +107,7 @@ UNANNOTATED_ASCII_RE = re.compile(r"[A-Za-z]+")
 UNANNOTATED_DIGIT_RE = re.compile(r"\d+")
 from brand_rules import get_brand_honorific_patterns, get_forbidden_aliases
 EXTERNAL_RECORDING_CLICHE_RE = re.compile(
-    r"(请听[^，。！？；：]{0,16}"
+    r"(请听(?!从|清|懂|医生|医嘱|专业|大夫)[^，。！？；：]{0,14}(?:原声|录音|音频|朗读|发音|读音|片段|下面|这段|这一段)"
     r"|(?:外语|母语|双语|三语|四语|多语|法语|德语|俄语|西语|西班牙语|意语|意大利语|日语|韩语|葡语|葡萄牙语|英语|英文|拉丁语|文献|档案|史料|纪录片|宣言|报告)[^，。！？；：]{0,6}原声"
     r"|(?:同听|聆听|再听|先听|听)[^，。！？；：]{0,14}原声"
     r"|(?:先听听|先听|再听听|再听)[^，。！？；：]{0,14}(?:语|文|如何读|怎么读|词源)"
