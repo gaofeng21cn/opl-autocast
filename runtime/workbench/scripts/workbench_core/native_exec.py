@@ -108,17 +108,6 @@ def run_native_cmd(
     )
     with _ACTIVE_PROCS_LOCK:
         _ACTIVE_PROCS.add(proc)
-    if input_data is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(input_data)
-        except Exception:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-
     out_chunks: list[Any] = []
     err_chunks: list[Any] = []
 
@@ -135,16 +124,34 @@ def run_native_cmd(
             except Exception:
                 pass
 
+    def _feed(stream: Any, payload: str | bytes) -> None:
+        try:
+            stream.write(payload)
+            stream.flush()
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
     t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
     t_out.start()
     t_err.start()
+    t_in: threading.Thread | None = None
+    if input_data is not None and proc.stdin is not None:
+        t_in = threading.Thread(target=_feed, args=(proc.stdin, input_data), daemon=True)
+        t_in.start()
     try:
         rc = proc.wait(timeout=eff_timeout)
     except subprocess.TimeoutExpired as exc:
         with _ACTIVE_PROCS_LOCK:
             _ACTIVE_PROCS.discard(proc)
         _reap_process_group(proc)
+        if t_in is not None:
+            t_in.join(timeout=1.0)
         t_out.join(timeout=1.0)
         t_err.join(timeout=1.0)
         out_partial = ("".join(out_chunks) if text else b"".join(out_chunks))
@@ -152,6 +159,8 @@ def run_native_cmd(
         raise NativeTimeoutError(argv, eff_timeout, stdout=out_partial, stderr=err_partial) from exc
     with _ACTIVE_PROCS_LOCK:
         _ACTIVE_PROCS.discard(proc)
+    if t_in is not None:
+        t_in.join(timeout=2.0)
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
     out_val = ("".join(out_chunks) if text else b"".join(out_chunks))
