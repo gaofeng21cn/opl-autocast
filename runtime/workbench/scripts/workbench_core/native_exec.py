@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,8 @@ from typing import Any, Mapping, Sequence
 
 
 def _load_canonical_native_exec():
+    if os.environ.get("OPL_FORCE_STANDALONE_NATIVE_EXEC") == "1":
+        return None
     try:
         from opl_content_matrix import native_exec as _cm_ne
         return _cm_ne
@@ -74,19 +77,26 @@ else:
         check: bool = False,
         text: bool = True,
         input_data: str | bytes | None = None,
+        capture_output: bool = True,
+        stdout: Any = None,
+        stderr: Any = None,
     ) -> NativeCmdResult:
         argv = [str(x) for x in cmd]
         t0 = time.monotonic()
-        cp = subprocess.run(
-            argv,
-            cwd=str(cwd) if cwd is not None else None,
-            env=dict(env) if env is not None else None,
-            input=input_data,
-            capture_output=True,
-            text=bool(text),
-            timeout=max(0.2, float(timeout_sec)),
-            start_new_session=True,
-        )
+        run_kw: dict[str, Any] = {
+            "cwd": str(cwd) if cwd is not None else None,
+            "env": dict(env) if env is not None else None,
+            "input": input_data,
+            "text": bool(text),
+            "timeout": max(0.2, float(timeout_sec)),
+            "start_new_session": True,
+        }
+        if stdout is not None or stderr is not None:
+            run_kw["stdout"] = stdout
+            run_kw["stderr"] = stderr
+        else:
+            run_kw["capture_output"] = bool(capture_output)
+        cp = subprocess.run(argv, **run_kw)
         res = NativeCmdResult(argv, int(cp.returncode), cp.stdout, cp.stderr, max(1, int((time.monotonic() - t0) * 1000)))
         if check and res.returncode != 0:
             raise NativeCommandError(res.returncode, argv, output=res.stdout, stderr=res.stderr)
@@ -94,6 +104,7 @@ else:
 
     def run_compat(cmd: Any, **kwargs: Any) -> NativeCmdResult:
         is_text = bool(kwargs.get("text") or kwargs.get("universal_newlines") or ("encoding" in kwargs))
+        cap = bool(kwargs.get("capture_output", False))
         return run_native_cmd(
             cmd,
             timeout_sec=float(kwargs.get("timeout") or kwargs.get("timeout_sec") or 600.0),
@@ -102,10 +113,15 @@ else:
             check=bool(kwargs.get("check", False)),
             text=is_text,
             input_data=kwargs.get("input", kwargs.get("input_data")),
+            capture_output=cap,
+            stdout=kwargs.get("stdout"),
+            stderr=kwargs.get("stderr"),
         )
 
     def check_output_compat(cmd: Any, **kwargs: Any) -> Any:
         kwargs["check"] = True
+        if "capture_output" not in kwargs and "stdout" not in kwargs:
+            kwargs["capture_output"] = True
         return run_compat(cmd, **kwargs).stdout
 
     def popen_compat(cmd: Sequence[str | Path], **kwargs: Any) -> subprocess.Popen[Any]:
