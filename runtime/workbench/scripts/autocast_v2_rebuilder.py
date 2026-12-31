@@ -32,17 +32,44 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+def _resolve_workspace_root(autocast_root: Path) -> Path:
+    """Resolve workspace root containing companion asset repos (safe under V4 release isolation)."""
+    explicit = str(_v4_cfg_get("workspace_root", None) or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    candidates: list[Path] = [autocast_root.parent]
+    for cfg_key in ("content_root", "matrix_data_root", "matrix_repo_root"):
+        raw = str(_v4_cfg_get(cfg_key, None) or "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            candidates.append(p.parent)
+            candidates.append(p)
+    candidates.append(Path.home() / "workspace")
+    for cand in candidates:
+        if (cand / "opl-autocast-assets").is_dir() or (cand / "med-autocast-assets").is_dir():
+            return cand
+    return autocast_root.parent
+
+
 _THIS_DIR = Path(__file__).resolve().parent
 if (_THIS_DIR.parent / "templates/animation/paper_theatre/src/kit").is_dir():
     OPL_AUTOCAST_ROOT = _THIS_DIR.parents[2]
-    WORKSPACE_ROOT = Path(_v4_cfg_get('workspace_root', None) or OPL_AUTOCAST_ROOT.parent)
 else:
-    WORKSPACE_ROOT = Path(_v4_cfg_get('workspace_root', None) or (Path.home() / "workspace"))
-    OPL_AUTOCAST_ROOT = WORKSPACE_ROOT / "opl-autocast"
+    OPL_AUTOCAST_ROOT = Path(str(_v4_cfg_get("workspace_root", None) or (Path.home() / "workspace"))).expanduser() / "opl-autocast"
+WORKSPACE_ROOT = _resolve_workspace_root(OPL_AUTOCAST_ROOT)
 MED_AUTOCAST_ROOT = WORKSPACE_ROOT / "med-autocast"
-OPL_ASSETS_ROOT = WORKSPACE_ROOT / "opl-autocast-assets"
-MED_ASSETS_ROOT = WORKSPACE_ROOT / "med-autocast-assets"
-MATRIX_ROOT = Path(_v4_cfg_get("matrix_data_root") or _v4_cfg_get("matrix_repo_root") or str(WORKSPACE_ROOT / "content-matrix")).expanduser()
+OPL_ASSETS_ROOT = Path(
+    str(_v4_cfg_get("opl_autocast_assets_root", None) or (WORKSPACE_ROOT / "opl-autocast-assets"))
+).expanduser()
+MED_ASSETS_ROOT = Path(
+    str(_v4_cfg_get("med_autocast_assets_root", None) or (WORKSPACE_ROOT / "med-autocast-assets"))
+).expanduser()
+MATRIX_ROOT = Path(
+    _v4_cfg_get("content_root")
+    or _v4_cfg_get("matrix_data_root")
+    or _v4_cfg_get("matrix_repo_root")
+    or str(WORKSPACE_ROOT / "content-matrix")
+).expanduser()
 GSV_ROOT = MATRIX_ROOT / "studios/general-science-video"
 MSV_ROOT = MATRIX_ROOT / "studios/med-science-video"
 
