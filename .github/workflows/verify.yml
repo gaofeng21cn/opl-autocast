@@ -9,6 +9,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: gaofeng21cn/opl-content-matrix
+          ref: main
+          path: .ci-opl-content-matrix
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -19,6 +24,7 @@ jobs:
       - name: Install System Audio Libs & Python Dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libsndfile1 ffmpeg
+          python3 -m pip install --no-deps ./.ci-opl-content-matrix && rm -rf ./.ci-opl-content-matrix
           python3 -m pip install maturin PyYAML numpy scipy soundfile pyloudnorm pedalboard pysubs2 jieba pypinyin pyahocorasick tinytag nvidia-ml-py Pillow httpx tenacity jsonschema packaging fastapi uvicorn
       - name: Install and verify media-review MCP App
         run: |
