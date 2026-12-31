@@ -39,6 +39,7 @@ RUNTIME_SYNC_MODULES: tuple[str, ...] = (
     'polyglot_seedvc.py', 'breeze_homophone_compiler.py', 'brand_rules.py', 'brand_pronunciation_gate.py',
     '_opl_audio_codec.py', 'chinese_prosody_lexicon.py', 'narration_text_guard.py', 'compliance_pack_loader.py',
     'opl_tts_client.py', 'one_take_continuity.py', 'voice_noise_guard.py', 'conlang_proxies.json',
+    'workbench_core/__init__.py', 'workbench_core/node_config.py', 'workbench_core/native_exec.py',
 )
 
 def select_daemon_wire_format(daemon_url: str, daemon_formats: tuple[str, ...] | None) -> str:
@@ -252,35 +253,28 @@ def _sync_worker_and_anchors(ssh_alias: str, local_worker_py: Path, local_anchor
     expected: dict[str, tuple[Path, str]] = {f'{REMOTE_TTS_ROOT}/tts_worker.py': (local_worker_py, _sha256_file(local_worker_py))}
     for mod_name in RUNTIME_SYNC_MODULES:
         if mod_name == 'tts_worker.py': continue
-        cand = local_worker_py.with_name(mod_name)
-        if not cand.is_file():
-            cand = local_worker_py.parent.parent / 'data' / mod_name
-        if cand.is_file():
-            expected[f'{REMOTE_TTS_ROOT}/{mod_name}'] = (cand, _sha256_file(cand))
+        cand = local_worker_py.parent / mod_name
+        if not cand.is_file(): cand = local_worker_py.parent.parent / 'data' / mod_name
+        if cand.is_file(): expected[f'{REMOTE_TTS_ROOT}/{mod_name}'] = (cand, _sha256_file(cand))
     se_cand = local_worker_py.parent.parent / 'worker_sub_engines.json'
-    if se_cand.is_file():
-        expected[f'{REMOTE_TTS_ROOT}/worker_sub_engines.json'] = (se_cand, _sha256_file(se_cand))
+    if se_cand.is_file(): expected[f'{REMOTE_TTS_ROOT}/worker_sub_engines.json'] = (se_cand, _sha256_file(se_cand))
     for rp, lp in local_anchor_wavs.items():
-        if lp.is_file():
-            expected[rp] = (lp, _sha256_file(lp))
+        if lp.is_file(): expected[rp] = (lp, _sha256_file(lp))
+    _rt_pfx = REMOTE_TTS_ROOT + '/'
+    _rel_rt = lambda rp_s: rp_s[len(_rt_pfx):] if rp_s.startswith(_rt_pfx) else Path(rp_s).name
     cache_key = (ssh_alias, tuple(sorted(((rp, dg) for rp, (_lp, dg) in expected.items()))))
     now_mono = time.monotonic()
-    with _ANCHOR_SYNC_LOCK:
-        last_sync = _ANCHOR_SYNC_CACHE.get(cache_key)
+    with _ANCHOR_SYNC_LOCK: last_sync = _ANCHOR_SYNC_CACHE.get(cache_key)
     if last_sync is not None and now_mono - last_sync < 900.0: return
     if isinstance(daemon_health, dict) and isinstance(daemon_health.get('runtime_files_sha256'), dict):
         rt_map = daemon_health['runtime_files_sha256']
         anc_map = daemon_health.get('anchors_sha256') if isinstance(daemon_health.get('anchors_sha256'), dict) else {}
         se_ok = True
         if se_cand.is_file():
-            try:
-                local_se = json.loads(se_cand.read_text(encoding='utf-8')).get('sub_engines') or {}
-                se_ok = daemon_health.get('sub_engines') == local_se
-            except Exception:
-                se_ok = False
-        if se_ok and all(((rt_map.get(Path(rp).name) if rp.endswith('.py') else anc_map.get(Path(rp).name)) == dg for rp, (_lp, dg) in expected.items() if not rp.endswith('worker_sub_engines.json'))):
-            with _ANCHOR_SYNC_LOCK:
-                _ANCHOR_SYNC_CACHE[cache_key] = now_mono
+            try: se_ok = daemon_health.get('sub_engines') == (json.loads(se_cand.read_text(encoding='utf-8')).get('sub_engines') or {})
+            except Exception: se_ok = False
+        if se_ok and all(((rt_map.get(_rel_rt(rp)) if rp.endswith('.py') else anc_map.get(Path(rp).name)) == dg for rp, (_lp, dg) in expected.items() if not rp.endswith('worker_sub_engines.json'))):
+            with _ANCHOR_SYNC_LOCK: _ANCHOR_SYNC_CACHE[cache_key] = now_mono
             return
     if ssh_alias in ('local', '127.0.0.1'):
         rt_from_health = str(daemon_health.get('runtime_root') or '').strip() if isinstance(daemon_health, dict) else ''
@@ -289,33 +283,29 @@ def _sync_worker_and_anchors(ssh_alias: str, local_worker_py: Path, local_anchor
         local_rt.mkdir(parents=True, exist_ok=True)
         py_updated = False
         for rp, (lp, dg) in sorted(expected.items(), key=lambda kv: 1 if kv[0].endswith('worker_sub_engines.json') else 0):
-            dst = local_rt / Path(rp).name
+            dst = local_rt / _rel_rt(rp)
             if dst.is_file() and _sha256_file(dst) == dg: continue
             if lp.resolve() != dst.resolve():
+                dst.parent.mkdir(parents=True, exist_ok=True)
                 tmp_dst = dst.with_name(f'.{dst.name}.tmp.{os.getpid()}')
                 try:
                     shutil.copy2(lp, tmp_dst)
                     os.replace(tmp_dst, dst)
-                finally:
-                    tmp_dst.unlink(missing_ok=True)
-            if dst.suffix == '.py':
-                py_updated = True
-        if py_updated and daemon_url:
-            _unload_tts_daemon(daemon_url)
-        with _ANCHOR_SYNC_LOCK:
-            _ANCHOR_SYNC_CACHE[cache_key] = time.monotonic()
+                finally: tmp_dst.unlink(missing_ok=True)
+            if dst.suffix == '.py': py_updated = True
+        if py_updated and daemon_url: _unload_tts_daemon(daemon_url)
+        with _ANCHOR_SYNC_LOCK: _ANCHOR_SYNC_CACHE[cache_key] = time.monotonic()
         return
     check_py = f'import hashlib, json, pathlib\ntargets = {json.dumps(list(expected.keys()))}\nprint(json.dumps({{p: (hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() if pathlib.Path(p).is_file() else None) for p in targets}}))\n'
     cp = _ssh_run(ssh_alias, 'python3 -', timeout=15, input_bytes=check_py.encode('utf-8'))
     remote_hashes = {}
     if cp.returncode == 0:
-        try:
-            remote_hashes = json.loads(cp.stdout.decode('utf-8', errors='replace').strip().splitlines()[-1])
-        except Exception:
-            remote_hashes = {}
+        try: remote_hashes = json.loads(cp.stdout.decode('utf-8', errors='replace').strip().splitlines()[-1])
+        except Exception: remote_hashes = {}
     py_updated = False
     for rp, (lp, dg) in expected.items():
         if remote_hashes.get(rp) == dg: continue
+        if '/' in _rel_rt(rp): _ssh_run(ssh_alias, f'mkdir -p {_shlex.quote(str(Path(rp).parent))}', timeout=15)
         subprocess.run(['scp', '-q', str(lp), f'{ssh_alias}:{rp}'], env=_fleet_env(), timeout=60, check=True)
         if rp.endswith('.py'):
             py_updated = True
