@@ -16,6 +16,11 @@ Root-cause fix for `build_srt < 2.0s` (SSOT Section 5.1 & 7 `M-WP2.3`):
   completing each episode in `< 50ms` (P50 `< 1.0s`, P95 `< 2.0s`).
 """
 from __future__ import annotations
+from pathlib import Path as _V4BootPath
+import sys as _v4_boot_sys
+_V4_SCRIPT_DIR = str(_V4BootPath(__file__).resolve().parent)
+if _V4_SCRIPT_DIR not in _v4_boot_sys.path:
+    _v4_boot_sys.path.insert(0, _V4_SCRIPT_DIR)
 from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
 from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 

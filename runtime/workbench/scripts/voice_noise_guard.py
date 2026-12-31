@@ -55,11 +55,13 @@ def _rust_dsp_mod() -> Any:
     return _opl_audio_dsp_rs
 
 
-ANCHOR_MAX_PAUSE_P12_DBFS = -58.0
-ANCHOR_MAX_PAUSE_MID_DB = -64.0
-TAKE_MAX_PAUSE_MID_DB = -62.0
-TAKE_MAX_PAUSE_HISS_DB = -65.0
-SANITIZED_ANCHOR_CACHE_MAX_FILES = 32
+from workbench_core.probabilistic_profiles import get_voice_defaults as _v4_voice_defaults
+_V4_VDEF = _v4_voice_defaults()
+ANCHOR_MAX_PAUSE_P12_DBFS = float(_V4_VDEF.get("anchor_max_pause_p12_dbfs", -58.0))
+ANCHOR_MAX_PAUSE_MID_DB = float(_V4_VDEF.get("anchor_max_pause_mid_db", -64.0))
+TAKE_MAX_PAUSE_MID_DB = float(_V4_VDEF.get("take_max_pause_mid_db", -62.0))
+TAKE_MAX_PAUSE_HISS_DB = float(_V4_VDEF.get("take_max_pause_hiss_db", -65.0))
+SANITIZED_ANCHOR_CACHE_MAX_FILES = int(_V4_VDEF.get("sanitized_anchor_cache_max_files", 32))
 
 _ANCHOR_CACHE_LOCK = threading.RLock()
 _ANCHOR_MEMO: dict[tuple[str, int, int], tuple[str, bool, dict[str, Any]]] = {}

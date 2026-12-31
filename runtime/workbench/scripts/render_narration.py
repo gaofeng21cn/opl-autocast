@@ -63,9 +63,13 @@ BREEZE_RUNTIME_PROFILE_KEYS = (
 )
 
 
+from workbench_core.probabilistic_profiles import get_named_voice_profile as _v4_named_voice_profile, get_voice_defaults as _v4_voice_defaults
+
+
 def _merge_breeze_runtime_profile(base_profile, *layers):
-    """Deterministically merge Breeze TTS 2 runtime_profile keys across backend < author.voice < style_profile < narration_doc."""
-    merged = dict(base_profile or {})
+    """Deterministically merge Breeze TTS 2 runtime_profile keys across voice_profiles.toml < backend < author.voice < style_profile < narration_doc."""
+    ext_defaults = {k: v for k, v in _v4_voice_defaults().items() if k in BREEZE_RUNTIME_PROFILE_KEYS}
+    merged = {**ext_defaults, **dict(base_profile or {})}
     for layer in layers:
         if not isinstance(layer, dict):
             continue

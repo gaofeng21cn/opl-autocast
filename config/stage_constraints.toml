@@ -1,0 +1,29 @@
+schema = "opl.autocast.stage_constraints.v4"
+version = "4.0.0"
+
+[canvas]
+width = 1280
+height = 720
+safe_margin_x_px = 56
+safe_margin_top_px = 48
+safe_margin_bottom_px = 96
+card_max_right_x = 1198
+
+[typography]
+subtitle_max_chars = 30
+mono_visual_units_cap = 21.5
+bilingual_top_units_cap = 36.0
+bilingual_bottom_units_cap = 54.0
+min_font_px = 24
+heading_max_chars = 22
+bubble_max_chars = 26
+bubble_padding_px = 18
+min_contrast_ratio = 4.5
+
+[choreography]
+checklist_card_max_ratio = 0.20
+flat_depth_max_ratio = 0.25
+camera_choreography_min_ratio = 0.70
+offstage_full_bleed_min_ratio = 0.20
+min_qa50_score = 43.0
+min_intra_shot_motion_l1 = 2.0

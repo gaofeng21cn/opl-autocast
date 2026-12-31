@@ -30,7 +30,9 @@ def split_caption_text(text: str) -> list[str]:
     # The legacy Chinese splitter removes whitespace. Protect meaningful word
     # spaces while keeping its existing editorial sentence-break behavior.
     text = re.sub(r'(?<=[A-Za-z0-9.])\s+(?=[A-Za-z0-9])', WORD_SPACE, text)
-    return [unit.replace(WORD_SPACE, ' ') for unit in split_units(text, max_chars=30)]
+    from workbench_core.probabilistic_profiles import get_stage_section as _v4_stage_sec
+    _max_c = int(_v4_stage_sec("typography").get("subtitle_max_chars", 30))
+    return [unit.replace(WORD_SPACE, ' ') for unit in split_units(text, max_chars=_max_c)]
 
 
 def caption_rows_text(expected: str, rows: list[dict]) -> str:

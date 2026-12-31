@@ -963,6 +963,17 @@ async fn render_http(
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|a| a == "--version" || a == "-V") {
+        println!("opl-renderd {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!(
+            "opl-renderd {} — AutoCast V4 Rust Render & Inline QA Daemon\nUsage: opl-renderd [--bind HOST:PORT] [--workbench DIR] [--render-config FILE] [--max-jobs N] [--workers-per-job N]",
+            env!("CARGO_PKG_VERSION")
+        );
+        return;
+    }
 
     let workbench_dir = parse_arg(&args, "--workbench")
         .map(PathBuf::from)
