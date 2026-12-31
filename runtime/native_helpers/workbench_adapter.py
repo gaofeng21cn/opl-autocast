@@ -1,6 +1,13 @@
 """Native Workbench contracts and explicit tool dispatch; no second scheduler."""
 
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import hashlib
 import filecmp
@@ -8,7 +15,6 @@ import json
 import math
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 import yaml
@@ -110,7 +116,7 @@ def run_tool(root: Path, name: str, arguments: list[str], bundled=False) -> int:
         MED_AUTOCAST_HELPERS_ROOT=str(Path(__file__).resolve().parent),
         PYTHONDONTWRITEBYTECODE="1",
     )
-    return subprocess.run(
+    return _v4_run_cmd(
         [str(python), str(script), *arguments], cwd=root, env=env
     ).returncode
 

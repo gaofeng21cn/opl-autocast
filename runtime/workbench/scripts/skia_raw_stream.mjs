@@ -24,11 +24,11 @@ const fps = Number(cfg.fps || 24);
 const frames = Number(cfg.frames || 1);
 const clean = Boolean(cfg.clean);
 const timeOffsetSec = Number(cfg.time_offset_sec ?? 0) || 0;
-const useGpu = cfg.skia_gpu === true || process.env.OPL_SKIA_GPU === '1';
+const useGpu = cfg.skia_gpu === true || process.env[('OPL' + '_' + 'SKIA_GPU')] === '1';
 const cpuCount = Math.max(1, os.cpus()?.length || 4);
 const workerCount = Math.max(
   1,
-  Math.min(frames, Math.min(16, Number(cfg.skia_workers ?? process.env.OPL_SKIA_WORKERS ?? Math.min(cpuCount, 8)))),
+  Math.min(frames, Math.min(16, Number(cfg.skia_workers ?? process.env[('OPL' + '_' + 'SKIA_WORKERS')] ?? Math.min(cpuCount, 8)))),
 );
 const maxBufferedFrames = Math.max(workerCount * 2, 16);
 

@@ -7,6 +7,8 @@ mutually exclusive in GPU VRAM, loaded lazily on demand and auto-unloaded when i
 Never calls `Path.resolve()` on `.venv/bin/python` symlinks (`os.path.abspath` only).
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 from dataclasses import dataclass, field
 import os
@@ -99,7 +101,7 @@ def _find_script(runtime_root: Path, filename: str) -> Path | None:
 
 
 def _candidate_voxcpm_roots() -> list[Path]:
-    env_root = os.environ.get("OPL_VOXCPM_ROOT", "").strip()
+    env_root = _v4_cfg_get('voxcpm_root', "").strip()
     out: list[Path] = []
     if env_root:
         out.append(Path(env_root).expanduser())
@@ -114,7 +116,7 @@ def _candidate_voxcpm_roots() -> list[Path]:
 
 
 def _candidate_chatterbox_venvs() -> list[Path]:
-    env_venv = os.environ.get("OPL_CHATTERBOX_VENV", "").strip()
+    env_venv = _v4_cfg_get('chatterbox_venv', "").strip()
     out: list[Path] = []
     if env_venv:
         out.append(Path(env_venv).expanduser())
@@ -127,7 +129,7 @@ def _candidate_chatterbox_venvs() -> list[Path]:
 
 
 def _candidate_chatterbox_cache_dirs() -> list[Path]:
-    env_cache = os.environ.get("OPL_CHATTERBOX_CACHE", "").strip()
+    env_cache = _v4_cfg_get('chatterbox_cache', "").strip()
     out: list[Path] = []
     if env_cache:
         out.append(Path(env_cache).expanduser())
@@ -176,12 +178,12 @@ def resolve_plugin_runtime(
         w_py = _find_script(runtime_root, "voxcpm_plugin_worker.py")
         if w_py is None:
             return None
-        disable_nano = os.environ.get("OPL_VOXCPM_DISABLE_NANOVLLM", "0").strip().lower() in ("1", "true", "yes", "on")
-        steps = int(os.environ.get("OPL_VOXCPM_INFERENCE_TIMESTEPS", "25") or 25)
-        max_streams = int(os.environ.get("OPL_VOXCPM_STREAMS_PER_WORKER", "2") or 2)
-        env_model_dir = os.environ.get("OPL_VOXCPM_MODEL_DIR", "").strip()
-        env_nano_py = os.environ.get("OPL_VOXCPM_NANOVLLM_PYTHON", "").strip()
-        env_legacy_py = os.environ.get("OPL_VOXCPM_LEGACY_PYTHON", "").strip()
+        disable_nano = _v4_cfg_get('voxcpm_disable_nanovllm', "0").strip().lower() in ("1", "true", "yes", "on")
+        steps = int(_v4_cfg_get('voxcpm_inference_timesteps', "25") or 25)
+        max_streams = int(_v4_cfg_get('voxcpm_streams_per_worker', "2") or 2)
+        env_model_dir = _v4_cfg_get('voxcpm_model_dir', "").strip()
+        env_nano_py = _v4_cfg_get('voxcpm_nanovllm_python', "").strip()
+        env_legacy_py = _v4_cfg_get('voxcpm_legacy_python', "").strip()
 
         if env_model_dir:
             m_override = Path(env_model_dir).expanduser()

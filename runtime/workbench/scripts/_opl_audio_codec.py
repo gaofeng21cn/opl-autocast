@@ -5,6 +5,8 @@ Supports zero-dependency fallback chain: `soundfile` -> `flac` CLI -> `ffmpeg` C
 All CAS operations are fail-open and store zero hardcoded private paths.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import hashlib
 import io
@@ -12,7 +14,6 @@ import json
 import os
 import pathlib
 import shutil
-import subprocess
 import tempfile
 import uuid
 import wave
@@ -74,7 +75,7 @@ def wav_file_to_flac_bytes(wav_path: pathlib.Path) -> bytes:
 
     flac_bin = shutil.which("flac")
     if flac_bin:
-        cp = subprocess.run(
+        cp = _v4_run_cmd(
             [flac_bin, "--silent", "-5", "-c", str(wav_path)],
             capture_output=True,
             timeout=60,
@@ -85,7 +86,7 @@ def wav_file_to_flac_bytes(wav_path: pathlib.Path) -> bytes:
 
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin:
-        cp = subprocess.run(
+        cp = _v4_run_cmd(
             [ffmpeg_bin, "-v", "error", "-i", str(wav_path), "-c:a", "flac", "-compression_level", "5", "-f", "flac", "-"],
             capture_output=True,
             timeout=60,
@@ -121,7 +122,7 @@ def flac_bytes_to_wav_file(flac_bytes: bytes, wav_path: pathlib.Path) -> None:
 
         flac_bin = shutil.which("flac")
         if flac_bin:
-            cp = subprocess.run(
+            cp = _v4_run_cmd(
                 [flac_bin, "--silent", "-d", "-f", "-o", str(tmp), "-"],
                 input=flac_bytes,
                 capture_output=True,
@@ -135,7 +136,7 @@ def flac_bytes_to_wav_file(flac_bytes: bytes, wav_path: pathlib.Path) -> None:
 
         ffmpeg_bin = shutil.which("ffmpeg")
         if ffmpeg_bin:
-            cp = subprocess.run(
+            cp = _v4_run_cmd(
                 [ffmpeg_bin, "-y", "-v", "error", "-f", "flac", "-i", "pipe:0", "-c:a", "pcm_s16le", str(tmp)],
                 input=flac_bytes,
                 capture_output=True,
@@ -159,7 +160,7 @@ def flac_file_to_wav_file(flac_path: pathlib.Path, wav_path: pathlib.Path) -> No
 
 def resolve_voice_cas_dir() -> pathlib.Path | None:
     """Resolve centralized Voice-Segment FLAC CAS root (fail-open -> None when unconfigured/unmounted)."""
-    explicit = os.environ.get("OPL_VOICE_CAS_DIR", "").strip()
+    explicit = _v4_cfg_get('voice_cas_dir', "").strip()
     if explicit:
         p = pathlib.Path(explicit)
         try:
@@ -167,7 +168,7 @@ def resolve_voice_cas_dir() -> pathlib.Path | None:
             return p if p.is_dir() else None
         except OSError:
             return None
-    vault_env = os.environ.get("OPL_CONTENT_VAULT_ROOT", "").strip()
+    vault_env = _v4_cfg_get("content_vault_root", "").strip()
     if vault_env:
         vr = pathlib.Path(vault_env)
         if (vr / "vault.manifest.json").is_file():

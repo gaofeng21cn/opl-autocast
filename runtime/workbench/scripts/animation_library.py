@@ -1,6 +1,8 @@
 """Versioned local element storage; curation and creative approval stay model-owned."""
 
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import copy
 import fcntl
@@ -12,7 +14,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -185,11 +186,11 @@ def archive(root, metadata, files):
                 tool = repository / 'tools/repository_media.py'
                 if tool.is_file():
                     try:
-                        completed = subprocess.run([sys.executable, '-B', str(tool), 'reconcile',
+                        completed = _v4_run_cmd([sys.executable, '-B', str(tool), 'reconcile',
                             '--root', str(repository), '--source-library', str(root),
                             '--source-record', str(root / result['record'])], capture_output=True, text=True, timeout=240)
                         result['repository_ingestion'] = json.loads(completed.stdout)
-                    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    except (OSError, ValueError, TimeoutError) as error:
                         result['repository_ingestion'] = {'status':'blocked', 'errors':[type(error).__name__]}
     return result
 

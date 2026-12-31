@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """复查登记单集的真实预览几何；只定位，不推断文字所属纸件或批准质量。"""
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 import argparse, json, subprocess
 from _opl_file_hash import sha256_file
 from pathlib import Path
@@ -35,7 +37,7 @@ for(const row of rows)for(const frame of row.frames)
   frame.findings=observeLayout(frame.layout,1280,720);
 process.stdout.write(JSON.stringify(rows));
 """
-    result = subprocess.run(["node", "--input-type=module", "-e", code],
+    result = _v4_run_cmd(["node", "--input-type=module", "-e", code],
                             cwd=workspace, input=json.dumps(inputs), text=True, capture_output=True, check=True)
     inputs = json.loads(result.stdout)
     episodes, cases = [], []

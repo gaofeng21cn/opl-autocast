@@ -1,5 +1,7 @@
 """File hashing helper delegating to opl_client with stdlib fallback."""
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import hashlib
 import os
@@ -12,7 +14,7 @@ def _try_opl_sha256():
         from opl_client.helpers import sha256_file as sdk_sha256_file
         return sdk_sha256_file
     except ModuleNotFoundError:
-        sdk_root = os.environ.get("OPL_PYTHON_SDK_ROOT", "").strip()
+        sdk_root = _v4_cfg_get('python_sdk_root', "").strip()
         if sdk_root:
             for cand in (Path(sdk_root) / "src", Path(sdk_root)):
                 if (cand / "opl_client/__init__.py").is_file():

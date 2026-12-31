@@ -1,6 +1,13 @@
 """Generic lockfile-fingerprinted shared Node.js dependency pool with file locking."""
 
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 from dataclasses import dataclass
 import hashlib
@@ -9,7 +16,6 @@ import os
 from pathlib import Path
 import platform
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -138,7 +144,7 @@ def ensure_shared_node_modules(
     *,
     workspace_root: Path | None = None,
     config: SharedNodeDepsConfig | None = None,
-    runner: Callable[..., Any] = subprocess.run,
+    runner: Callable[..., Any] = _v4_run_cmd,
 ) -> dict[str, Any]:
     """Install (once per lockfile fingerprint under flock) and return the shared node_modules path."""
     cfg = config or SharedNodeDepsConfig()
@@ -227,7 +233,7 @@ def build_shared_node_env(
     config: SharedNodeDepsConfig | None = None,
     resolve_hook_path: Path | None = None,
     base_env: dict[str, str] | None = None,
-    runner: Callable[..., Any] = subprocess.run,
+    runner: Callable[..., Any] = _v4_run_cmd,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """Prepare PATH, NODE_PATH, NODE_OPTIONS, and pool vars to run `project_dir` against the shared pool."""
     cfg = config or SharedNodeDepsConfig()

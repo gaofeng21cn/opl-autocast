@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 from functools import lru_cache
 import json
 import math
 import re
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,11 +58,11 @@ class Canvas:
 
 
 def run(command: list[str]) -> None:
-    subprocess.run(command, check=True)
+    _v4_run_cmd(command, check=True)
 
 
 def probe_duration(path: Path) -> float:
-    result = subprocess.run(
+    result = _v4_run_cmd(
         [
             "ffprobe",
             "-v",
@@ -260,13 +261,13 @@ def build_ass_filter(ass_path: Path, font: Path) -> str:
 @lru_cache(maxsize=1)
 def ffmpeg_supports_ass() -> bool:
     try:
-        result = subprocess.run(
+        result = _v4_run_cmd(
             ["ffmpeg", "-hide_banner", "-filters"],
             check=True,
             capture_output=True,
             text=True,
         )
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, Exception):
         return False
     return bool(re.search(r"^\s*[T.S]{2,3}\s+ass\s+V->V\b", result.stdout, re.MULTILINE))
 
@@ -703,7 +704,7 @@ def build_final(
 
 
 def audio_mean_db(path: Path, duration: float) -> float:
-    result = subprocess.run(
+    result = _v4_run_cmd(
         ["ffmpeg", "-hide_banner", "-i", str(path), "-t", str(duration),
          "-af", "volumedetect", "-vn", "-f", "null", "-"],
         check=True, capture_output=True, text=True,

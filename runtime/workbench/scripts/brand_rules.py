@@ -14,6 +14,8 @@ Whenever `brand_terms` declares a `Dr.<CJK>` persona (e.g. `Dr.云`), AutoCast n
 4. Blocks `刀客特<CJK>` regressions in editorial `text` / `tts_text` via `forbidden_cjk_dr_transliteration`.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import json
 import os
@@ -79,7 +81,7 @@ def _cached_rules(raw_env: str) -> dict[str, Any]:
 
 
 def get_brand_rules() -> dict[str, Any]:
-    return _cached_rules(os.environ.get("OPL_BRAND_RULES_JSON", ""))
+    return _cached_rules(_v4_cfg_get('brand_rules_json', ""))
 
 
 def get_brand_terms() -> tuple[str, ...]:
@@ -277,7 +279,7 @@ def get_vocative_head_patterns() -> tuple[re.Pattern[str], ...]:
 
 
 def get_host_rig_file(default: str = "medical-host-rig.json") -> str:
-    env_rig = os.environ.get("OPL_MEDICAL_HOST_RIG_FILE", "").strip()
+    env_rig = _v4_cfg_get('medical_host_rig_file', "").strip()
     if env_rig:
         return env_rig
     rule_rig = str(get_brand_rules().get("host_rig_file") or "").strip()

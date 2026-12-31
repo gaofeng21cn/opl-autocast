@@ -2,6 +2,8 @@
 """One local project entry: existing creative code remains the director's source."""
 
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 import argparse, hashlib, html, json, os, re, shutil, subprocess, sys, tempfile, time, uuid
 from _opl_file_hash import sha256_file
 from pathlib import Path
@@ -160,7 +162,7 @@ def run(cmd, cwd, workspace, *, extra_env=None):
     )
     if extra_env:
         env.update(extra_env)
-    subprocess.run(
+    _v4_run_cmd(
         [str(x) for x in cmd],
         cwd=cwd,
         check=True,
@@ -1088,19 +1090,19 @@ def _archive_mix_audio(audio: Path, history: Path) -> tuple[str, dict]:
                 temp_flac = history / f".audio.{os.getpid()}.tmp.flac"
                 temp_wav = history / f".audio.{os.getpid()}.verify.wav"
                 try:
-                    subprocess.run(
+                    _v4_run_cmd(
                         ["flac", "-s", "--verify", "--keep-foreign-metadata", "-8",
                          "-f", str(audio), "-o", str(temp_flac)],
                         check=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
+                        stdout=_V4_DEVNULL,
+                        stderr=_V4_DEVNULL,
                     )
-                    subprocess.run(
+                    _v4_run_cmd(
                         ["flac", "-s", "-d", "--keep-foreign-metadata", "-f",
                          str(temp_flac), "-o", str(temp_wav)],
                         check=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
+                        stdout=_V4_DEVNULL,
+                        stderr=_V4_DEVNULL,
                     )
                     if sha(temp_wav) == source_sha:
                         os.replace(temp_flac, flac_target)
@@ -1140,7 +1142,7 @@ def _archive_mix_audio(audio: Path, history: Path) -> tuple[str, dict]:
                 finally:
                     temp_flac.unlink(missing_ok=True)
                     temp_wav.unlink(missing_ok=True)
-        except (OSError, subprocess.CalledProcessError):
+        except (OSError, _v4_cmd_err):
             pass
     name = "audio" + audio.suffix
     clone_or_copy(audio, history / name)
@@ -1645,10 +1647,10 @@ def package(a):
             debt.append({'code': 'release_copy_pending', 'owner_stage': 'evidence-plan',
                          'blocks_stage_progress': False})
         try:
-            subprocess.run(['ffmpeg', '-y', '-v', 'error', '-ss', str(min(3.5, float(score['duration']) / 2)),
+            _v4_run_cmd(['ffmpeg', '-y', '-v', 'error', '-ss', str(min(3.5, float(score['duration']) / 2)),
                             '-i', str(source), '-frames:v', '1', str(user / '封面.jpg')], check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        except (OSError, subprocess.CalledProcessError):
+                           stdout=_V4_DEVNULL, stderr=_V4_PIPE)
+        except (OSError, _v4_cmd_err):
             debt.append({'code': 'cover_pending', 'owner_stage': 'review-handoff',
                          'blocks_stage_progress': False})
         attachments = {}

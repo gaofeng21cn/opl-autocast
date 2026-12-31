@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Unconstrained-duration looped BGM sidechain-ducked mixer, harmonic-preserved denoiser & LUFS master for OPL AutoCast."""
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import hashlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,7 @@ def sha256_file(p: Path) -> str:
 
 
 def probe_duration(media_path: Path) -> float:
-    cp = subprocess.run(
+    cp = _v4_run_cmd(
         [
             "ffprobe",
             "-v",
@@ -59,9 +60,9 @@ def mix_looped_bgm(
     eff_denoise = (
         bool(denoise_master)
         if denoise_master is not None
-        else (os.environ.get("OPL_BGM_MIX_DENOISE", "1").strip() != "0")
+        else (_v4_cfg_get('bgm_mix_denoise', "1").strip() != "0")
     )
-    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() not in ("1", "true", "yes", "on"):
+    if _v4_cfg_get('disable_rust_audio_dsp', "").strip().lower() not in ("1", "true", "yes", "on"):
         try:
             import numpy as _np
             import opl_audio_dsp_rs as _dsp  # type: ignore[import-not-found]
@@ -115,7 +116,7 @@ def mix_looped_bgm(
         f"[v_mix][bgm_duck]amix=inputs=2:duration=first:dropout_transition=0,"
         f"loudnorm=I={target_lufs}:TP={true_peak_db}:LRA=11[aout]"
     )
-    subprocess.run(
+    _v4_run_cmd(
         [
             "ffmpeg",
             "-y",
@@ -146,7 +147,7 @@ def mix_looped_bgm(
     eff_denoise = (
         bool(denoise_master)
         if denoise_master is not None
-        else (os.environ.get("OPL_BGM_MIX_DENOISE", "1").strip() != "0")
+        else (_v4_cfg_get('bgm_mix_denoise', "1").strip() != "0")
     )
     denoise_report: dict[str, Any] = {"enabled": eff_denoise, "denoised": False}
     if eff_denoise:

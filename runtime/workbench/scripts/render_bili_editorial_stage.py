@@ -9,12 +9,13 @@ sprawl, zero foreground focus steal), matching `1280x720`, `30fps`, `timescale=1
 matching `anti_ppt_gate.py`.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import json
 import mimetypes
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -174,7 +175,7 @@ def measure_stage_motion_and_apron(video_mp4: Path, duration_sec: float) -> dict
         p_e = Path(td) / "e.png"
         p_l = Path(td) / "l.png"
         for tv, dst in ((t_e, p_e), (t_l, p_l)):
-            subprocess.run(
+            _v4_run_cmd(
                 ["ffmpeg", "-y", "-v", "error", "-ss", f"{tv:.3f}", "-i", str(video_mp4), "-frames:v", "1", str(dst)],
                 check=True,
                 timeout=30,
@@ -263,7 +264,7 @@ def render_bili_editorial_segment(spec: dict[str, Any], *, node_bin: str = "/opt
                 encoding="utf-8",
             )
             t0 = time.monotonic()
-            proc = subprocess.run(
+            proc = _v4_run_cmd(
                 [node_bin, str(driver_mjs), str(cfg_json)],
                 capture_output=True,
                 text=True,

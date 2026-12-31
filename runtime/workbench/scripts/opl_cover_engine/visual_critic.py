@@ -4,6 +4,13 @@
 and realistic Xiaohongshu-style 2-column mobile feed contact-sheet renderer.
 """
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import base64
 import io
@@ -227,9 +234,9 @@ def evaluate_cover_with_vlm(
     if Image is None:
         return {"vlm_used": False, "skipped_reason": "pillow_missing"}
 
-    base_url = os.environ.get("OPL_COVER_VLM_BASE_URL", "").strip()
-    api_key = os.environ.get("OPL_COVER_VLM_API_KEY", "").strip()
-    model = os.environ.get("OPL_COVER_VLM_MODEL", "").strip()
+    base_url = _v4_cfg_get('cover_vlm_base_url', "").strip()
+    api_key = _v4_cfg_get('cover_vlm_api_key', "").strip()
+    model = _v4_cfg_get('cover_vlm_model', "").strip()
     provider = "openai_compat"
     if not (base_url and api_key and model):
         if os.environ.get("OPENAI_API_KEY", "").strip():

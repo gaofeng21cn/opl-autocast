@@ -2,11 +2,17 @@
 """Blender 5.3 Headless GP3 + Geometry Nodes (`clip_render`) producer with Skia CJK HUD overlay."""
 
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -369,7 +375,7 @@ fs.writeFileSync(outPng, canvas.toBufferSync('png'));
 
 
 def find_blender() -> str:
-    env_b = os.environ.get("OPL_BLENDER_BIN", "").strip()
+    env_b = _v4_cfg_get('blender_bin', "").strip()
     if env_b and Path(env_b).is_file():
         return env_b
     mac = Path("/Applications/Blender.app/Contents/MacOS/Blender")
@@ -408,7 +414,7 @@ def main() -> None:
         scene_py = work / "render_scene.py"
         scene_py.write_text(BLENDER_SCENE_SCRIPT, encoding="utf-8")
 
-        subprocess.check_call(
+        (lambda *a, **kw: _v4_run_cmd(*a, check=True, **kw).returncode)(
             [find_blender(), "--background", "--python-exit-code", "1", "--python", str(scene_py), "--", str(job_cfg)],
             stdout=sys.stderr,
             stderr=sys.stderr,
@@ -419,7 +425,7 @@ def main() -> None:
         hud_js = work / "make_hud.cjs"
         hud_js.write_text(HUD_NODE_SCRIPT, encoding="utf-8")
         node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
-        subprocess.check_call(
+        (lambda *a, **kw: _v4_run_cmd(*a, check=True, **kw).returncode)(
             [node_bin, str(hud_js), str(wb_dir), str(hud_png), str(width), str(height), mode],
             stdout=sys.stderr,
             stderr=sys.stderr,
@@ -449,7 +455,7 @@ def main() -> None:
             "yuv420p",
             str(clip_out),
         ]
-        subprocess.check_call(ff, stdout=sys.stderr, stderr=sys.stderr)
+        (lambda *a, **kw: _v4_run_cmd(*a, check=True, **kw).returncode)(ff, stdout=sys.stderr, stderr=sys.stderr)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

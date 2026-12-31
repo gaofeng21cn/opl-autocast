@@ -18,6 +18,8 @@ Parallax decomposition hierarchy (`decompose-parallax`, cloud-first v2.0):
      (with numpy/scipy edge-band fallback on non-macOS CI hosts)
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import base64
@@ -169,22 +171,22 @@ def _save_webp(im: Image.Image, target: Path, *, quality: int = 92, lossless: bo
 def _run_with_timeout_pg(cmd: list[str], *, timeout_sec: float = 25.0) -> subprocess.CompletedProcess[str]:
     proc = subprocess.Popen(
         cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=_V4_PIPE,
+        stderr=_V4_PIPE,
         text=True,
         start_new_session=True,
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout_sec)
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
-    except subprocess.TimeoutExpired:
+    except _v4_timeout_err:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
         try:
             proc.communicate(timeout=2.0)
-        except subprocess.TimeoutExpired:
+        except _v4_timeout_err:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -201,7 +203,7 @@ def _extract_vision_masks(img_path: Path, work_dir: Path) -> tuple[np.ndarray | 
     prefix = work_dir / "vmask"
     try:
         res = _run_with_timeout_pg(["swift", str(swift_file), str(img_path), str(prefix)], timeout_sec=35.0)
-    except subprocess.TimeoutExpired:
+    except _v4_timeout_err:
         return None, []
     if res.returncode != 0 or not res.stdout.strip():
         return None, []
@@ -757,7 +759,7 @@ def _call_gemini_nano_banana(prompt: str, out_path: Path, ref_paths: list[Path] 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return {"ok": False, "status": "skipped_unconfigured", "reason": "GEMINI_API_KEY missing"}
-    model = os.environ.get("OPL_GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image").strip()
+    model = _v4_cfg_get('gemini_image_model', "gemini-2.5-flash-image").strip()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     parts: list[dict[str, Any]] = []
     for rp in (ref_paths or []):
@@ -788,7 +790,7 @@ def _call_openai_gpt_image(prompt: str, out_path: Path) -> dict[str, Any]:
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key:
         return {"ok": False, "status": "skipped_unconfigured", "reason": "OPENAI_API_KEY missing"}
-    model = os.environ.get("OPL_OPENAI_IMAGE_MODEL", "gpt-image-2.6").strip()
+    model = _v4_cfg_get('openai_image_model', "gpt-image-2.6").strip()
     url = os.environ.get("OPENAI_IMAGE_URL", "https://api.openai.com/v1/images/generations").strip()
     body = json.dumps({"model": model, "prompt": prompt, "size": "1536x1024", "n": 1}).encode("utf-8")
     req = urllib.request.Request(
@@ -817,7 +819,7 @@ def cmd_generate(project_dir: Path, backend: str) -> dict[str, Any]:
     if backend == "staged":
         return {"ok": True, "backend": "staged", "note": "Using pre-staged images under preproduction/story_plates/raw/"}
     if backend == "qwen_image_local":
-        endpoint = os.environ.get("OPL_QWEN_IMAGE_URL") or os.environ.get("COMFYUI_URL") or ""
+        endpoint = _v4_cfg_get('qwen_image_url', None) or os.environ.get("COMFYUI_URL") or ""
         if not endpoint:
             return {"ok": False, "status": "skipped_unconfigured", "reason": "OPL_QWEN_IMAGE_URL / COMFYUI_URL missing"}
         return {"ok": False, "status": "skipped_unconfigured", "reason": "Local Qwen-Image workflow template not bound yet"}

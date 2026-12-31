@@ -16,6 +16,8 @@ from mechanical 3-column PPT slides to the full ideal AutoCast v2 design state:
 6. Verifies fail-closed `anti_ppt_gate.audit_project_anti_ppt` + platform OCR moderation compliance + TypeScript build.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import hashlib
@@ -24,7 +26,6 @@ import math
 import os
 import re
 import shutil
-import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -33,14 +34,14 @@ from typing import Any
 _THIS_DIR = Path(__file__).resolve().parent
 if (_THIS_DIR.parent / "templates/animation/paper_theatre/src/kit").is_dir():
     OPL_AUTOCAST_ROOT = _THIS_DIR.parents[2]
-    WORKSPACE_ROOT = Path(os.environ.get("OPL_WORKSPACE_ROOT") or OPL_AUTOCAST_ROOT.parent)
+    WORKSPACE_ROOT = Path(_v4_cfg_get('workspace_root', None) or OPL_AUTOCAST_ROOT.parent)
 else:
-    WORKSPACE_ROOT = Path(os.environ.get("OPL_WORKSPACE_ROOT") or (Path.home() / "workspace"))
+    WORKSPACE_ROOT = Path(_v4_cfg_get('workspace_root', None) or (Path.home() / "workspace"))
     OPL_AUTOCAST_ROOT = WORKSPACE_ROOT / "opl-autocast"
 MED_AUTOCAST_ROOT = WORKSPACE_ROOT / "med-autocast"
 OPL_ASSETS_ROOT = WORKSPACE_ROOT / "opl-autocast-assets"
 MED_ASSETS_ROOT = WORKSPACE_ROOT / "med-autocast-assets"
-MATRIX_ROOT = Path(os.environ.get("OPL_MATRIX_DATA_ROOT") or os.environ.get("OPL_MATRIX_REPO_ROOT") or str(WORKSPACE_ROOT / "content-matrix")).expanduser()
+MATRIX_ROOT = Path(_v4_cfg_get("matrix_data_root") or _v4_cfg_get("matrix_repo_root") or str(WORKSPACE_ROOT / "content-matrix")).expanduser()
 GSV_ROOT = MATRIX_ROOT / "studios/general-science-video"
 MSV_ROOT = MATRIX_ROOT / "studios/med-science-video"
 
@@ -3136,7 +3137,7 @@ _ACTIVE_COMPLIANCE_PROFILE: str | None = None
 def _moderation_scrub(text: str, *, compliance_profile: str | None = None) -> str:
     if not text:
         return ""
-    eff_profile = compliance_profile or _ACTIVE_COMPLIANCE_PROFILE or os.environ.get("OPL_COMPLIANCE_PROFILE") or "general"
+    eff_profile = compliance_profile or _ACTIVE_COMPLIANCE_PROFILE or _v4_cfg_get('compliance_profile', None) or "general"
     viols = narration_text_guard.audit_platform_compliance_text(
         text,
         surface="stage_tag",
@@ -4293,7 +4294,7 @@ def _discover_shared_esbuild_bin() -> Path | None:
         if cand.is_file():
             return cand
     search_bases: list[Path] = [GSV_ROOT, MSV_ROOT]
-    env_studio_root = (os.environ.get("OPL_STUDIO_REPO_ROOT") or "").strip()
+    env_studio_root = (_v4_cfg_get('studio_repo_root', None) or "").strip()
     if env_studio_root:
         sr = Path(env_studio_root).expanduser()
         search_bases.extend([sr / "studios/general-science-video", sr / "studios/med-science-video"])
@@ -4336,7 +4337,7 @@ def _discover_shared_node_path_dirs() -> list[str]:
             if sp not in entries:
                 entries.append(sp)
     bases: list[Path] = [GSV_ROOT, MSV_ROOT]
-    env_studio_root = (os.environ.get("OPL_STUDIO_REPO_ROOT") or "").strip()
+    env_studio_root = (_v4_cfg_get('studio_repo_root', None) or "").strip()
     if env_studio_root:
         sr = Path(env_studio_root).expanduser()
         bases.extend([sr / "studios/general-science-video", sr / "studios/med-science-video"])
@@ -4365,7 +4366,7 @@ def compile_project_film_bundle(project_dir: Path) -> Path:
     if os.environ.get("NODE_PATH"):
         node_path_entries.append(os.environ["NODE_PATH"])
     build_env = {**os.environ, "NODE_PATH": os.pathsep.join(node_path_entries)}
-    subprocess.run(
+    _v4_run_cmd(
         [
             str(esbuild_bin),
             "src/main.ts",

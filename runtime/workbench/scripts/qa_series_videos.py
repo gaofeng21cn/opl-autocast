@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Build technical QA reports and review contact sheets for finished episodes."""
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import difflib
 import json
 import re
-import subprocess
 from pathlib import Path
 
 try:
@@ -34,7 +35,7 @@ ALIGNMENT_IGNORED_RE = re.compile(r"[\s，。；：、！？,.!?;:、“”‘�
 
 
 def run(command: list[str]) -> None:
-    subprocess.run(command, check=True)
+    _v4_run_cmd(command, check=True)
 
 
 def alignment_text(text: str) -> str:
@@ -289,7 +290,7 @@ def paper_animation_gate(inputs: dict) -> dict:
 
 
 def probe(path: Path) -> dict:
-    result = subprocess.run(
+    result = _v4_run_cmd(
         ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
         check=True,
         capture_output=True,
@@ -306,7 +307,7 @@ def image_mean(path: Path) -> float:
                 return round(float(_PilImageStat.Stat(gray).mean[0]) / 255.0, 6)
         except Exception:
             pass
-    result = subprocess.run(
+    result = _v4_run_cmd(
         ["magick", "identify", "-format", "%[fx:mean]", str(path)],
         check=True,
         capture_output=True,

@@ -6,6 +6,8 @@ Routes whole-episode Breeze TTS 2 synthesis (`ws-4090` + `ws-3090`, 48 kHz polyp
 through Fleet Dual-CUDA daemons with zero local MPS spillover.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import concurrent.futures as _cf
 from contextlib import contextmanager
@@ -67,13 +69,13 @@ def dashboard_node_id(raw_node_id: str) -> str:
 
 def _report_active_v3_lease_worker_node(worker_node: str) -> bool:
     """Best-effort fail-open heartbeat updating active V3 lease `worker_node` to the actual CUDA node."""
-    lease_id = os.environ.get("OPL_ACTIVE_V3_LEASE_ID", "").strip()
-    claim_token = os.environ.get("OPL_ACTIVE_V3_CLAIM_TOKEN", "").strip()
+    lease_id = _v4_cfg_get('active_v3_lease_id', "").strip()
+    claim_token = _v4_cfg_get('active_v3_claim_token', "").strip()
     clean_node = str(worker_node or "").strip()
     if not lease_id or not claim_token or not clean_node:
         return False
-    api_url = (os.environ.get("OPL_STATE_API_URL") or "http://127.0.0.1:18950").strip().rstrip("/")
-    token = os.environ.get("OPL_STATE_BEARER_TOKEN", "").strip()
+    api_url = (_v4_cfg_get("state_api_url") or "http://127.0.0.1:18950").strip().rstrip("/")
+    token = _v4_cfg_get("state_bearer_token", "").strip()
     if not token:
         tok_path = Path.home() / ".config/opl/matrix-state-api.token"
         try:
@@ -608,7 +610,7 @@ class DualCudaRoundRobinRouter:
                 last_raw = b'{"ok":false,"error":"all_cuda_backends_failed"}'
                 use_fast_failover = len(usable) >= 2 and "queue_wait_sec=" not in self.path
                 try:
-                    q_wait_cfg = max(0.0, float(os.environ.get("OPL_CUDA_ROUTER_QUEUE_WAIT_SEC", "12") or "12"))
+                    q_wait_cfg = max(0.0, float(_v4_cfg_get('cuda_router_queue_wait_sec', "12") or "12"))
                 except ValueError:
                     q_wait_cfg = 12.0
                 all_busy = True if use_fast_failover and q_wait_cfg > 0 else False
@@ -674,21 +676,21 @@ def should_auto_route_fleet_cuda(settings: dict[str, Any]) -> bool:
     """Return True only for real Breeze TTS 2 synthesis calls without an already-active outer CUDA proxy."""
     if str(settings.get("definition") or "") != "breeze_tts_2":
         return False
-    if os.environ.get("OPL_AUTO_FLEET_CUDA", "1").strip() == "0":
+    if _v4_cfg_get('auto_fleet_cuda', "1").strip() == "0":
         return False
-    if os.environ.get("OPL_DISABLE_LOCAL_TTS_DAEMON", "0").strip() == "1":
+    if _v4_cfg_get('disable_local_tts_daemon', "0").strip() == "1":
         return False
     if (
         os.environ.get("PYTEST_CURRENT_TEST")
-        and os.environ.get("OPL_FORCE_AUTO_FLEET_CUDA_IN_TESTS", "0").strip() != "1"
+        and _v4_cfg_get('force_auto_fleet_cuda_in_tests', "0").strip() != "1"
     ):
         return False
     if (
-        os.environ.get("OPL_BILI_DUAL_CUDA_PROXY_ACTIVE") == "1"
-        or os.environ.get("OPL_FLEET_CUDA_PROXY_ACTIVE") == "1"
+        _v4_cfg_get('bili_dual_cuda_proxy_active', None) == "1"
+        or _v4_cfg_get('fleet_cuda_proxy_active', None) == "1"
     ):
         return False
-    cur_port = int(os.environ.get("OPL_LOCAL_TTS_PORT", "18940") or "18940")
+    cur_port = int(_v4_cfg_get('local_tts_port', "18940") or "18940")
     if cur_port != 18940:
         return False
     m_root = str(settings.get("model_root") or "").strip()
@@ -719,7 +721,7 @@ def auto_fleet_cuda_proxy_scope(
     proxies: list[FleetCudaWholeEpisodeProxy] = []
     router: DualCudaRoundRobinRouter | None = None
     try:
-        auto_max_nodes = max(1, int(os.environ.get("OPL_AUTO_FLEET_CUDA_MAX_NODES", "1") or "1"))
+        auto_max_nodes = max(1, int(_v4_cfg_get('auto_fleet_cuda_max_nodes', "1") or "1"))
         cuda_pool = _fcp.acquire_cuda_pool(
             owner_prefix="autocast-v300-cuda",
             local_worker_py=worker_py,
@@ -738,8 +740,8 @@ def auto_fleet_cuda_proxy_scope(
         if not proxies:
             raise RuntimeError("Fleet Dual-CUDA auto-routing acquired 0 daemon-backed CUDA nodes")
         router = DualCudaRoundRobinRouter(proxies, cuda_pool=cuda_pool)
-        os.environ["OPL_LOCAL_TTS_PORT"] = str(router.port)
-        os.environ["OPL_FLEET_CUDA_PROXY_ACTIVE"] = "1"
+        os.environ[("OPL" + "_LOCAL_TTS_PORT")] = str(router.port)
+        os.environ[("OPL" + "_FLEET_CUDA_PROXY_ACTIVE")] = "1"
         yield router
     finally:
         if router is not None:

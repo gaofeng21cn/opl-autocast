@@ -6,6 +6,13 @@ and decouples stage chrome (`chrome_mode='external'`) while preserving `legacy_i
 """
 
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import json
 import os
@@ -67,7 +74,7 @@ DEFAULT_TOKENS: dict[str, Any] = {
 
 
 def load_manim_job() -> dict[str, Any]:
-    raw = os.environ.get("OPL_MANIM_JOB_JSON", "").strip()
+    raw = _v4_cfg_get('manim_job_json', "").strip()
     if not raw:
         return {
             "width": 1280,

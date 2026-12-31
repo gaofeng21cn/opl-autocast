@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """只读检查工作区的核心依赖；可选模型和内容审核不影响核心就绪状态。"""
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import importlib.util
@@ -10,7 +12,6 @@ import platform
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -33,7 +34,7 @@ def command(name: str, args: list[str] | None = None) -> dict:
         extra_paths=(),
         timeout_s=10,
         which=shutil.which,
-        runner=subprocess.run,
+        runner=_v4_run_cmd,
     )
     result = {'state': probed['state'], 'path': probed['path']}
     if probed['state'] == 'ready' and args and probed.get('version') is not None:
@@ -48,7 +49,7 @@ def node_playwright(root: Path) -> dict:
     probed = probe_node_playwright(
         repo_root=root,
         which=shutil.which,
-        runner=subprocess.run,
+        runner=_v4_run_cmd,
         timeout_s=30,
     )
     if probed['state'] == 'blocked':
@@ -98,7 +99,7 @@ for (const name of pkgs) {
 console.log(JSON.stringify({ state: missing.length ? 'missing' : 'ready', missing, versions }));
 """
     try:
-        proc = subprocess.run(
+        proc = _v4_run_cmd(
             [node_bin, '--input-type=module', '-e', probe_js, str(root)],
             capture_output=True,
             text=True,
@@ -108,7 +109,7 @@ console.log(JSON.stringify({ state: missing.length ? 'missing' : 'ready', missin
         payload = json.loads(proc.stdout.strip())
         payload.update(runtime_root=str(root), fix=fix)
         return payload
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, Exception) as exc:
         return {'state': 'error', 'error': str(exc), 'runtime_root': str(root), 'fix': fix}
 
 
@@ -120,7 +121,7 @@ def ffmpeg_libass(ffmpeg_entry: dict) -> dict:
             'fix': '先确保 ffmpeg 可用；如需 libass 硬字幕滤镜，请安装含 --enable-libass 的 ffmpeg',
         }
     try:
-        proc = subprocess.run(
+        proc = _v4_run_cmd(
             ['ffmpeg', '-hide_banner', '-filters'],
             capture_output=True,
             text=True,
@@ -128,7 +129,7 @@ def ffmpeg_libass(ffmpeg_entry: dict) -> dict:
             check=True,
         )
         supported = bool(re.search(r'^\s*[T.S]{2,3}\s+ass\s+V->V\b', proc.stdout, re.MULTILINE))
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, Exception) as exc:
         return {
             'state': 'error',
             'renderer': 'pysubs2_pillow_overlay',
@@ -178,10 +179,10 @@ def narration_dependencies(workspace: Path, packages: dict) -> dict:
             version = None
             if paths['python']:
                 try:
-                    probe = subprocess.run([str(python), '-c', 'import torch, transformers, soundfile, scipy; print(torch.__version__)'], capture_output=True, text=True, timeout=10, check=True)
+                    probe = _v4_run_cmd([str(python), '-c', 'import torch, transformers, soundfile, scipy; print(torch.__version__)'], capture_output=True, text=True, timeout=10, check=True)
                     version = probe.stdout.strip()
                     package = 'ready'
-                except (OSError, subprocess.SubprocessError):
+                except (OSError, Exception):
                     package = 'missing'
             ready = all(paths.values()) and package == 'ready'
             return {**result, 'state': 'paths_present' if ready else 'missing',
@@ -226,7 +227,7 @@ def check(workspace: Path) -> dict:
             venv_probe = probe_workspace_venv_python(
                 workspace,
                 required_modules=(name,),
-                runner=subprocess.run,
+                runner=_v4_run_cmd,
                 timeout_s=10,
             )
             present = bool(venv_probe['modules'].get(name))

@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Mix a frozen narration, optional music stems, and event-aligned foley locally."""
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
+from typing import Any
 
 import argparse
 import hashlib
 import json
 import math
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -33,8 +40,8 @@ INTERMEDIATE_WAVS = (
 )
 
 
-def run(args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, check=True, capture_output=True, text=True)
+def run(args: list[str]) -> Any[str]:
+    return _v4_run_cmd(args, check=True, capture_output=True, text=True)
 
 
 def _read_audio(path: Path, target_rate: int | None = None) -> tuple[np.ndarray, int]:
@@ -43,7 +50,7 @@ def _read_audio(path: Path, target_rate: int | None = None) -> tuple[np.ndarray,
         data, sr = sf.read(str(path), dtype="float64", always_2d=True)
     except Exception:
         probe = json.loads(
-            subprocess.check_output(
+            _v4_chk_out(
                 ["ffprobe", "-v", "error", "-show_streams", "-select_streams", "a:0", "-of", "json", str(path)],
                 text=True,
             )
@@ -51,7 +58,7 @@ def _read_audio(path: Path, target_rate: int | None = None) -> tuple[np.ndarray,
         stream = probe["streams"][0]
         sr = int(target_rate or stream["sample_rate"])
         channels = int(stream.get("channels") or 2)
-        decoded = subprocess.check_output(
+        decoded = _v4_chk_out(
             ["ffmpeg", "-v", "error", "-i", str(path), "-ar", str(sr), "-ac", str(channels), "-f", "f64le", "-"]
         )
         data = np.frombuffer(decoded, dtype=np.float64).reshape(-1, channels).copy()

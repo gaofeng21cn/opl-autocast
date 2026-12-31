@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Single-episode narration, exact segment selection, one registered voice baseline."""
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse, concurrent.futures as _cf, hashlib, json, os, re, shutil, subprocess, sys, tempfile, wave
 from _opl_file_hash import sha256_file
@@ -420,7 +422,7 @@ def split_en_natural_sentences(
 
     Kill switch: `OPL_EN_SENTENCE_SPLIT=0`. Preserves 1:1 `text`/`tts_text` parity.
     """
-    flag = os.environ.get("OPL_EN_SENTENCE_SPLIT", "1").strip().lower()
+    flag = _v4_cfg_get('en_sentence_split', "1").strip().lower()
     if flag in ("0", "false", "no", "off"):
         return None
     plain = (text or "").strip()
@@ -1157,7 +1159,7 @@ def synthesize(
             f"当前唯一支持已登记的 breeze_tts_2 (voice_engine=3.0.0) 后端，拒绝旧后端 {spec.get('definition')!r}"
         )
     norm_enabled = bool((settings.get("runtime_profile") or {}).get("normalize", False))
-    _eff_comp_prof = str(narration_doc.get("compliance_profile") or os.environ.get("OPL_COMPLIANCE_PROFILE") or "").strip() or None
+    _eff_comp_prof = str(narration_doc.get("compliance_profile") or _v4_cfg_get('compliance_profile', None) or "").strip() or None
     text_guard = validate_narration_beats(
         rows,
         normalize=norm_enabled,
@@ -1732,15 +1734,15 @@ def synthesize(
                 with _fcr.auto_fleet_cuda_proxy_scope(root, settings) as _auto_router:
                     used_local_daemon = False
                     _local_daemon_err = ""
-                    _daemon_disabled = os.environ.get("OPL_DISABLE_LOCAL_TTS_DAEMON", "0").strip() == "1"
-                    _lport = int(os.environ.get("OPL_LOCAL_TTS_PORT", "18940") or "18940")
+                    _daemon_disabled = _v4_cfg_get('disable_local_tts_daemon', "0").strip() == "1"
+                    _lport = int(_v4_cfg_get('local_tts_port', "18940") or "18940")
                     _explicit_proxy_active = (not _daemon_disabled) and (
                         (_lport != 18940)
-                        or (os.environ.get("OPL_BILI_DUAL_CUDA_PROXY_ACTIVE") == "1")
-                        or (os.environ.get("OPL_FLEET_CUDA_PROXY_ACTIVE") == "1")
+                        or (_v4_cfg_get('bili_dual_cuda_proxy_active', None) == "1")
+                        or (_v4_cfg_get('fleet_cuda_proxy_active', None) == "1")
                     )
                     _no_subprocess_fallback = (
-                        os.environ.get("OPL_TTS_NO_SUBPROCESS_FALLBACK", "0").strip().lower() in ("1", "true", "yes", "on")
+                        _v4_cfg_get('tts_no_subprocess_fallback', "0").strip().lower() in ("1", "true", "yes", "on")
                         or _explicit_proxy_active
                     )
                     if not _daemon_disabled:
@@ -1939,7 +1941,7 @@ def synthesize(
                                                         f"[brand-gate] WARN {_bjb['id']}: failed after {_total_att} attempts ({_best_eval.get('reason')})",
                                                         flush=True,
                                                     )
-                                                    if os.environ.get("OPL_BRAND_PRONUNCIATION_STRICT", "0").strip() == "1":
+                                                    if _v4_cfg_get('brand_pronunciation_strict', "0").strip() == "1":
                                                         raise RuntimeError(f"brand_pronunciation_gate_failed:{_bjb['id']}:{_best_eval.get('reason')}")
                                         else:
                                             _missing_keys = [Path(b["output"]).name for b in jobs if not Path(b["output"]).is_file()]
@@ -2004,7 +2006,7 @@ def synthesize(
                     except (wave.Error, OSError, EOFError):
                         wav_ok = False
                 if not wav_ok:
-                    subprocess.run(
+                    _v4_run_cmd(
                         ["ffmpeg", "-v", "error", "-i", b["output"], "-f", "null", "-"],
                         check=True,
                         timeout=60,

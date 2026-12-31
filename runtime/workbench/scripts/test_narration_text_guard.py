@@ -2,11 +2,12 @@
 """Unit tests for narration text/prosody guard, symmetric splice gaps, and expanded pronunciation audit."""
 
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import array
 import json
 import math
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -131,7 +132,7 @@ class NarrationTextGuardTests(unittest.TestCase):
         import os
         import brand_rules
 
-        old = os.environ.get("OPL_BRAND_RULES_JSON")
+        old = _v4_cfg_get('brand_rules_json', None)
         try:
             os.environ["OPL_BRAND_RULES_JSON"] = json.dumps({"brand_terms": ["Dr.测试Pro"]}, ensure_ascii=False)
             brand_rules._cached_rules.cache_clear()
@@ -206,7 +207,7 @@ class NarrationTextGuardTests(unittest.TestCase):
                 encoding="utf-8",
             )
             out_p = ws / "audit.json"
-            subprocess.run(
+            _v4_run_cmd(
                 [sys.executable, str(ROOT / "audit_pronunciation.py"), "--workspace", str(ws), "--series", "demo", "--output", str(out_p)],
                 check=True,
                 capture_output=True,
@@ -377,7 +378,7 @@ class NarrationTextGuardTests(unittest.TestCase):
                 encoding="utf-8",
             )
             out_p = ws / "audit.json"
-            subprocess.run(
+            _v4_run_cmd(
                 [sys.executable, str(ROOT / "audit_pronunciation.py"), "--workspace", str(ws), "--series", "demo", "--output", str(out_p)],
                 check=True,
                 capture_output=True,
@@ -618,7 +619,7 @@ class NarrationTextGuardTests(unittest.TestCase):
                 r"(?i)^(?P<prefix>[诶哎喂嗨噢哦呀嗯哈嘿，,、\s]{0,6}|(?:大家好[，,、\s]*)?(?:我是|欢迎来到|今天|但|这里是)\s*)(?:Dr\.?|Doctor)\s*星(?:\s*Pro)?"
             ],
         }
-        prev_env = os.environ.get("OPL_BRAND_RULES_JSON")
+        prev_env = _v4_cfg_get('brand_rules_json', None)
         os.environ["OPL_BRAND_RULES_JSON"] = json.dumps(sample_rules, ensure_ascii=False)
         br._cached_rules.cache_clear()
         try:

@@ -13,6 +13,8 @@ Eliminates the 7 root causes of slideshow/PPT & stage-typography degeneration:
 7. Computes an authentic, earned 50-point visual & temporal-motion QA report (`qa/visual_review_report.json`) bound to `video_sha256`.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import hashlib
@@ -22,7 +24,6 @@ import os
 import uuid
 import re
 import shutil
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -705,7 +706,7 @@ def _extract_frame_rgb(video_mp4: Path, t_sec: float, tmp_png: Path) -> "np.ndar
     import numpy as np
     from PIL import Image
 
-    subprocess.run(
+    _v4_run_cmd(
         [
             "ffmpeg",
             "-y",

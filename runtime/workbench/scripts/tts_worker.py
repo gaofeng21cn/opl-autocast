@@ -14,6 +14,8 @@ Key production design (Phase 2 dual-GPU verified):
 - Saves 48 kHz PCM_16 WAVs (polyphase-upsampled from Breeze 24 kHz output) with consonant-preserving breath trim.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import json
@@ -40,7 +42,7 @@ except Exception:
 def _rust_dsp_mod() -> Any:
     if _opl_audio_dsp_rs is None:
         return None
-    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() in ("1", "true", "yes", "on"):
+    if _v4_cfg_get('disable_rust_audio_dsp', "").strip().lower() in ("1", "true", "yes", "on"):
         return None
     return _opl_audio_dsp_rs
 
@@ -514,7 +516,7 @@ def needs_rescue_from_guard(
     episode caps so expressive clean beats are not re-synthesized 3-5x while real audio/pitch/timbre
     faults still trigger targeted Rescue (and `strict_repair` / `OPL_BREEZE_STRICT_RESCUE=1` stays strict).
     """
-    if strict_repair or os.environ.get("OPL_BREEZE_STRICT_RESCUE", "").strip() == "1":
+    if strict_repair or _v4_cfg_get('breeze_strict_rescue', "").strip() == "1":
         pen, reasons = score_f0_guard(
             stats,
             anchor_med,
@@ -797,9 +799,9 @@ def synthesize_job_with_backend(
 
     rt_global = dict(job.get("runtime_profile") or {})
     explicit_best_of_n = rt_global.get("best_of_n")
-    single_wave0_n = max(1, min(4, int((explicit_best_of_n if explicit_best_of_n is not None else os.environ.get("OPL_BREEZE_BEST_OF_N", "1")) or 1)))
-    two_turn_wave0_n = max(1, min(4, int((explicit_best_of_n if explicit_best_of_n is not None else os.environ.get("OPL_BREEZE_TWO_TURN_BEST_OF_N", "2")) or 2)))
-    rescue_n = max(2, min(4, int(os.environ.get("OPL_BREEZE_RESCUE_N", "2") or 2)))
+    single_wave0_n = max(1, min(4, int((explicit_best_of_n if explicit_best_of_n is not None else _v4_cfg_get('breeze_best_of_n', "1")) or 1)))
+    two_turn_wave0_n = max(1, min(4, int((explicit_best_of_n if explicit_best_of_n is not None else _v4_cfg_get('breeze_two_turn_best_of_n', "2")) or 2)))
+    rescue_n = max(2, min(4, int(_v4_cfg_get('breeze_rescue_n', "2") or 2)))
     seed_base = int(job.get("seed", 42))
     sr = int(getattr(backend, "sample_rate", _tts_backends.OUTPUT_SAMPLE_RATE))
 
@@ -1194,7 +1196,7 @@ def synthesize_job_with_backend(
 
 def resolve_worker_runtime_root(model_root: str | Path, *, script_dir: Path | None = None) -> Path:
     """Resolve `runtime_root` WITHOUT dereferencing symlinked `checkpoints/` into `breeze-tts-eval/`."""
-    env_rt = os.environ.get("OPL_TTS_RUNTIME_ROOT", "").strip()
+    env_rt = _v4_cfg_get('tts_runtime_root', "").strip()
     if env_rt:
         return Path(os.path.abspath(env_rt))
     mr_abs = os.path.abspath(os.path.expanduser(str(model_root)))
@@ -1289,7 +1291,7 @@ def main() -> None:
     ap.add_argument("--daemon-worker", action="store_true")
     ap.add_argument("--model-root", type=str, default=str(Path.home() / "ai/breeze-tts-prod/checkpoints/Breeze-TTS-2"))
     ap.add_argument("--device", type=str, default="cuda")
-    ap.add_argument("--max-batch-size", type=int, default=int(os.environ.get("OPL_BREEZE_MAX_BATCH_SIZE", "24") or 24))
+    ap.add_argument("--max-batch-size", type=int, default=int(_v4_cfg_get('breeze_max_batch_size', "24") or 24))
     args = ap.parse_args()
 
     if args.daemon_worker:

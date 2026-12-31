@@ -10,6 +10,8 @@ Single-episode local debugging (`1` episode max per process) remains available w
 episode is dispatched.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import errno
 import fcntl
@@ -42,14 +44,14 @@ def reset_batch_lease_gate_for_tests() -> None:
 def resolve_v3_db_path(db_path: Path | str | None = None) -> Path | None:
     if db_path is not None:
         return Path(db_path).expanduser()
-    env_db = os.environ.get("OPL_MATRIX_V3_DB", "").strip()
+    env_db = _v4_cfg_get("matrix_v3_db", "").strip()
     if env_db:
         return Path(env_db).expanduser()
-    env_state = os.environ.get("OPL_STATE_DIR", "").strip()
+    env_state = _v4_cfg_get("state_dir", "").strip()
     if env_state:
         return Path(env_state).expanduser() / "matrix_v3.sqlite"
     in_test_runner = ("unittest" in sys.modules) or ("PYTEST_CURRENT_TEST" in os.environ)
-    if in_test_runner and os.environ.get("OPL_ENFORCE_HOME_V3_LOCK_IN_TESTS", "").strip() != "1":
+    if in_test_runner and _v4_cfg_get('enforce_home_v3_lock_in_tests', "").strip() != "1":
         return None
     return Path.home() / ".opl" / "autocast-state" / "matrix_v3.sqlite"
 
@@ -172,7 +174,7 @@ def enforce_v3_lease_for_batch(
     if not lock_active or resolved_db is None:
         return
 
-    eff_lease = (lease_id or os.environ.get("OPL_ACTIVE_V3_LEASE_ID") or "").strip()
+    eff_lease = (lease_id or _v4_cfg_get('active_v3_lease_id', None) or "").strip()
     if eff_lease:
         if not _verify_active_lease_in_db(resolved_db, eff_lease):
             raise UnleasedBatchComputeError(
@@ -180,7 +182,7 @@ def enforce_v3_lease_for_batch(
             )
         return
 
-    eff_campaign = (campaign_id or os.environ.get("OPL_ACTIVE_V3_CAMPAIGN_ID") or "").strip()
+    eff_campaign = (campaign_id or _v4_cfg_get('active_v3_campaign_id', None) or "").strip()
     if allow_campaign_driver and eff_campaign:
         if not _verify_active_campaign_in_db(resolved_db, eff_campaign):
             raise UnleasedBatchComputeError(
