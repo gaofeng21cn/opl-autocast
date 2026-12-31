@@ -6,8 +6,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Mapping, Sequence
 
@@ -68,6 +70,23 @@ else:
         stderr: Any
         elapsed_ms: int = 0
 
+    def _reap_pg(proc: subprocess.Popen[Any]) -> None:
+        for sig, wait_s in ((signal.SIGTERM, 0.4), (signal.SIGKILL, 0.4)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                return
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    return
+            try:
+                proc.wait(timeout=wait_s)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+
     def run_native_cmd(
         cmd: Sequence[str | Path],
         *,
@@ -79,18 +98,69 @@ else:
         input_data: str | bytes | None = None,
     ) -> NativeCmdResult:
         argv = [str(x) for x in cmd]
+        eff_t = max(0.2, float(timeout_sec))
         t0 = time.monotonic()
-        cp = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             cwd=str(cwd) if cwd is not None else None,
             env=dict(env) if env is not None else None,
-            input=input_data,
-            capture_output=True,
+            stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=bool(text),
-            timeout=max(0.2, float(timeout_sec)),
+            encoding="utf-8" if text else None,
+            errors="replace" if text else None,
             start_new_session=True,
         )
-        res = NativeCmdResult(argv, int(cp.returncode), cp.stdout, cp.stderr, max(1, int((time.monotonic() - t0) * 1000)))
+        out_c: list[Any] = []
+        err_c: list[Any] = []
+
+        def _drain(s: Any, dst: list[Any]) -> None:
+            try:
+                dst.append(s.read())
+            except Exception:
+                pass
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+        def _feed(s: Any, data: Any) -> None:
+            try:
+                s.write(data)
+                s.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+        to = threading.Thread(target=_drain, args=(proc.stdout, out_c), daemon=True)
+        te = threading.Thread(target=_drain, args=(proc.stderr, err_c), daemon=True)
+        to.start()
+        te.start()
+        ti = threading.Thread(target=_feed, args=(proc.stdin, input_data), daemon=True) if input_data is not None else None
+        if ti is not None:
+            ti.start()
+        try:
+            rc = proc.wait(timeout=eff_t)
+        except subprocess.TimeoutExpired as exc:
+            _reap_pg(proc)
+            to.join(timeout=1.0)
+            te.join(timeout=1.0)
+            op = "".join(out_c) if text else b"".join(out_c)
+            ep = "".join(err_c) if text else b"".join(err_c)
+            raise NativeTimeoutError(argv, eff_t, output=op, stderr=ep) from exc
+        if ti is not None:
+            ti.join(timeout=1.0)
+        to.join(timeout=1.0)
+        te.join(timeout=1.0)
+        ov = "".join(out_c) if text else b"".join(out_c)
+        ev = "".join(err_c) if text else b"".join(err_c)
+        res = NativeCmdResult(argv, int(rc or 0), ov, ev, max(1, int((time.monotonic() - t0) * 1000)))
         if check and res.returncode != 0:
             raise NativeCommandError(res.returncode, argv, output=res.stdout, stderr=res.stderr)
         return res
