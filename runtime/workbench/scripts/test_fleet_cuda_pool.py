@@ -84,6 +84,19 @@ class V4ThinCudaExecutionProxyTests(unittest.TestCase):
                     required_sub_engines={"voice_engine": "3.0.0"},
                 )
 
+    def test_unreachable_remote_daemon_fails_fast_without_scp(self) -> None:
+        with (
+            mock.patch.object(fcp, "_probe_tts_daemon", return_value=(None, {})),
+            mock.patch.object(fcp, "_sync_worker_and_anchors") as m_sync,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "fleet_cuda_daemon_failed:unreachable:gpu-node-a"):
+                fcp.resolve_node_from_grant(
+                    {"node_id": "gpu-node-a"},
+                    routes={"gpu-node-a": {"ssh_alias": "gpu-a-lan"}},
+                    local_worker_py=Path(__file__),
+                )
+            m_sync.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
