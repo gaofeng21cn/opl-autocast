@@ -1173,7 +1173,7 @@ def validate_narration_beats(
             )
             cs_list = beat.get("cues_spec") if isinstance(beat.get("cues_spec"), list) and beat.get("cues_spec") else beat.get("cues")
             if not isinstance(cs_list, list) or not cs_list:
-                if __v4_cfg_get('allow_legacy_yue_no_cues_spec', "0") != "1":
+                if _v4_cfg_get('allow_legacy_yue_no_cues_spec', "0") != "1":
                     errors.append({
                         "beat": bid,
                         "code": "yue_mandarin_cues_spec_required",
