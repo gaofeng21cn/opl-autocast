@@ -16,16 +16,16 @@ const workerPath = path.join(scriptDir, 'skia_frame_worker.mjs');
 let _cachedEncoders = {};
 
 function detectBestEncoder(codec, width, height, fps) {
-  const normCodec = String(codec || process.env[('OPL' + '_' + 'VIDEO_CODEC')] || 'h264').toLowerCase() === 'hevc' ? 'hevc' : 'h264';
-  if (process.env[('OPL' + '_' + 'VIDEO_ENCODER')]) {
-    const forced = process.env[('OPL' + '_' + 'VIDEO_ENCODER')].trim();
+  const normCodec = String(codec || process.env.OPL_VIDEO_CODEC || 'h264').toLowerCase() === 'hevc' ? 'hevc' : 'h264';
+  if (process.env.OPL_VIDEO_ENCODER) {
+    const forced = process.env.OPL_VIDEO_ENCODER.trim();
     if (forced === 'h264_videotoolbox') {
       return {
         name: 'h264_videotoolbox',
         codec: 'h264',
         args: [
           '-c:v', 'h264_videotoolbox',
-          '-q:v', String(process.env[('OPL' + '_' + 'VT_QUALITY')] || '68'),
+          '-q:v', String(process.env.OPL_VT_QUALITY || '68'),
           '-profile:v', 'high',
           '-pix_fmt', 'yuv420p',
           '-color_range', 'tv',
@@ -41,7 +41,7 @@ function detectBestEncoder(codec, width, height, fps) {
         codec: 'hevc',
         args: [
           '-c:v', 'hevc_videotoolbox',
-          '-q:v', String(process.env[('OPL' + '_' + 'VT_QUALITY')] || '68'),
+          '-q:v', String(process.env.OPL_VT_QUALITY || '68'),
           '-tag:v', 'hvc1',
           '-pix_fmt', 'yuv420p',
           '-color_range', 'tv',
@@ -57,10 +57,10 @@ function detectBestEncoder(codec, width, height, fps) {
         codec: 'h264',
         args: [
           '-c:v', 'h264_nvenc',
-          '-preset', String(process.env[('OPL' + '_' + 'NVENC_PRESET')] || 'p4'),
+          '-preset', String(process.env.OPL_NVENC_PRESET || 'p4'),
           '-tune', 'hq',
           '-rc', 'vbr',
-          '-cq', String(process.env[('OPL' + '_' + 'NVENC_CQ')] || '19'),
+          '-cq', String(process.env.OPL_NVENC_CQ || '19'),
           '-b:v', '0',
           '-profile:v', 'high',
           '-pix_fmt', 'yuv420p',
@@ -77,10 +77,10 @@ function detectBestEncoder(codec, width, height, fps) {
         codec: 'hevc',
         args: [
           '-c:v', 'hevc_nvenc',
-          '-preset', String(process.env[('OPL' + '_' + 'NVENC_PRESET')] || 'p4'),
+          '-preset', String(process.env.OPL_NVENC_PRESET || 'p4'),
           '-tune', 'hq',
           '-rc', 'vbr',
-          '-cq', String(process.env[('OPL' + '_' + 'NVENC_CQ')] || '21'),
+          '-cq', String(process.env.OPL_NVENC_CQ || '21'),
           '-b:v', '0',
           '-tag:v', 'hvc1',
           '-pix_fmt', 'yuv420p',
@@ -142,7 +142,7 @@ function detectBestEncoder(codec, width, height, fps) {
         codec: 'hevc',
         args: [
           '-c:v', 'hevc_videotoolbox',
-          '-q:v', String(process.env[('OPL' + '_' + 'VT_QUALITY')] || '68'),
+          '-q:v', String(process.env.OPL_VT_QUALITY || '68'),
           '-tag:v', 'hvc1',
           '-pix_fmt', 'yuv420p',
           '-color_range', 'tv',
@@ -156,7 +156,7 @@ function detectBestEncoder(codec, width, height, fps) {
         codec: 'hevc',
         args: [
           '-c:v', 'hevc_videotoolbox',
-          '-b:v', String(process.env[('OPL' + '_' + 'VT_HEVC_BITRATE')] || '3800k'),
+          '-b:v', String(process.env.OPL_VT_HEVC_BITRATE || '3800k'),
           '-maxrate', '6000k',
           '-bufsize', '8000k',
           '-tag:v', 'hvc1',
@@ -174,10 +174,10 @@ function detectBestEncoder(codec, width, height, fps) {
         codec: 'hevc',
         args: [
           '-c:v', 'hevc_nvenc',
-          '-preset', String(process.env[('OPL' + '_' + 'NVENC_PRESET')] || 'p4'),
+          '-preset', String(process.env.OPL_NVENC_PRESET || 'p4'),
           '-tune', 'hq',
           '-rc', 'vbr',
-          '-cq', String(process.env[('OPL' + '_' + 'NVENC_CQ')] || '21'),
+          '-cq', String(process.env.OPL_NVENC_CQ || '21'),
           '-b:v', '0',
           '-tag:v', 'hvc1',
           '-pix_fmt', 'yuv420p',
@@ -195,7 +195,7 @@ function detectBestEncoder(codec, width, height, fps) {
         codec: 'h264',
         args: [
           '-c:v', 'h264_videotoolbox',
-          '-q:v', String(process.env[('OPL' + '_' + 'VT_QUALITY')] || '68'),
+          '-q:v', String(process.env.OPL_VT_QUALITY || '68'),
           '-profile:v', 'high',
           '-pix_fmt', 'yuv420p',
           '-color_range', 'tv',
@@ -209,7 +209,7 @@ function detectBestEncoder(codec, width, height, fps) {
         codec: 'h264',
         args: [
           '-c:v', 'h264_videotoolbox',
-          '-b:v', String(process.env[('OPL' + '_' + 'VT_BITRATE')] || '5000k'),
+          '-b:v', String(process.env.OPL_VT_BITRATE || '5000k'),
           '-maxrate', '8000k',
           '-bufsize', '10000k',
           '-profile:v', 'high',
@@ -227,10 +227,10 @@ function detectBestEncoder(codec, width, height, fps) {
         codec: 'h264',
         args: [
           '-c:v', 'h264_nvenc',
-          '-preset', String(process.env[('OPL' + '_' + 'NVENC_PRESET')] || 'p4'),
+          '-preset', String(process.env.OPL_NVENC_PRESET || 'p4'),
           '-tune', 'hq',
           '-rc', 'vbr',
-          '-cq', String(process.env[('OPL' + '_' + 'NVENC_CQ')] || '19'),
+          '-cq', String(process.env.OPL_NVENC_CQ || '19'),
           '-b:v', '0',
           '-profile:v', 'high',
           '-pix_fmt', 'yuv420p',
@@ -321,11 +321,11 @@ export async function renderSkiaAnimation(config) {
 
   const cpuCount = Math.max(1, os.cpus()?.length || 4);
   const requestedWorkers = Number(
-    config.skia_workers ?? config.concurrency ?? process.env[('OPL' + '_' + 'SKIA_WORKERS')] ?? Math.min(cpuCount, 8),
+    config.skia_workers ?? config.concurrency ?? process.env.OPL_SKIA_WORKERS ?? Math.min(cpuCount, 8),
   );
   const workerCount = Math.max(1, Math.min(frames, Math.min(16, Number.isFinite(requestedWorkers) ? requestedWorkers : 4)));
-  const useGpu = config.skia_gpu === true || process.env[('OPL' + '_' + 'SKIA_GPU')] === '1';
-  const requestedCodec = String(config.codec || process.env[('OPL' + '_' + 'VIDEO_CODEC')] || 'h264').toLowerCase();
+  const useGpu = config.skia_gpu === true || process.env.OPL_SKIA_GPU === '1';
+  const requestedCodec = String(config.codec || process.env.OPL_VIDEO_CODEC || 'h264').toLowerCase();
   const encoder = detectBestEncoder(requestedCodec, width, height, fps);
 
   // Bounded in-flight frame budget prevents OOM on high-core machines (SE-R5).
@@ -373,7 +373,7 @@ export async function renderSkiaAnimation(config) {
     });
   });
 
-  const timeoutMs = Math.max(120_000, Number(config.timeout_sec || process.env[('OPL' + '_' + 'RENDER_TIMEOUT_SEC')] || 300) * 1000);
+  const timeoutMs = Math.max(120_000, Number(config.timeout_sec || process.env.OPL_RENDER_TIMEOUT_SEC || 300) * 1000);
   const deadlineTimer = setTimeout(() => {
     ffmpegError = new Error(`Skia 渲染超时 (${timeoutMs}ms)`);
     killProcessGroup(ffmpeg);

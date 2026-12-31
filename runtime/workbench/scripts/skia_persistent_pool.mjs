@@ -47,7 +47,7 @@ function parseCliArgs(argv) {
   }
   const totalWorkers = Math.max(
     1,
-    Math.min(24, Number(workers || process.env[('OPL' + '_' + 'SKIA_POOL_WORKERS')] || Math.max(4, (os.cpus()?.length || 8) - 2))),
+    Math.min(24, Number(workers || process.env.OPL_SKIA_POOL_WORKERS || Math.max(4, (os.cpus()?.length || 8) - 2))),
   );
   return {
     totalWorkers,
@@ -211,7 +211,7 @@ async function handleJobSocket(sock, cfg) {
   const frames = Math.max(1, Number(cfg.frames || 1));
   const clean = Boolean(cfg.clean);
   const timeOffsetSec = Number(cfg.time_offset_sec ?? 0) || 0;
-  const useGpu = cfg.skia_gpu === true || process.env[('OPL' + '_' + 'SKIA_GPU')] === '1';
+  const useGpu = cfg.skia_gpu === true || process.env.OPL_SKIA_GPU === '1';
   const wantWorkers = Math.max(1, Math.min(frames, Math.min(totalWorkers, Number(cfg.skia_workers || totalWorkers))));
   const jobId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -228,7 +228,7 @@ async function handleJobSocket(sock, cfg) {
   if (
     clientWantsShmV2
     && posixShmAddon
-    && process.env[('OPL' + '_' + 'RENDER_DISABLE_SHM_NV12')] !== '1'
+    && process.env.OPL_RENDER_DISABLE_SHM_NV12 !== '1'
     && !cfg.alpha
   ) {
     try {
