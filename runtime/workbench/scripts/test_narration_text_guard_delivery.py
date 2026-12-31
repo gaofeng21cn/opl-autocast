@@ -67,6 +67,25 @@ class NarrationDeliveryComplianceTest(unittest.TestCase):
                 rep = ntg.audit_delivery_compliance(project_dir=pdir, compliance_profile="medical-science")
                 self.assertFalse(rep["ok"], f"expected block for {field_path}={bad_val}")
 
+    def test_external_recording_cliche_allows_medical_advice_phrases(self) -> None:
+        for lang in ("yue", "zh"):
+            for text in ("请听从眼科医生安排。", "请听医生建议。", "请听清医嘱。"):
+                rep = ntg.validate_narration_beats(
+                    [{"id": "B01", "text": text, "tts_text": text}],
+                    language=lang,
+                )
+                codes = [e.get("code") for e in rep.get("errors") or []]
+                self.assertNotIn("external_recording_framing", codes, f"{lang}:{text}:{rep}")
+
+    def test_external_recording_cliche_still_blocks_recording_prompts(self) -> None:
+        for text in ("请听原声。", "请听这段录音。", "先听听法语原声。"):
+            rep = ntg.validate_narration_beats(
+                [{"id": "B01", "text": text, "tts_text": text}],
+                language="zh",
+            )
+            codes = [e.get("code") for e in rep.get("errors") or []]
+            self.assertIn("external_recording_framing", codes, f"{text}:{rep}")
+
 
 if __name__ == "__main__":
     unittest.main()
