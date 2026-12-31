@@ -15,13 +15,13 @@ import { collectRuntimeReceipt } from './runtime_receipt.mjs';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const config = JSON.parse(await fs.readFile(process.argv[2], 'utf8'));
 const project = path.resolve(config.project_root);
-const requestedEngine = String(config.engine || process.env[('OPL' + '_' + 'RENDER_ENGINE')] || 'auto').toLowerCase();
+const requestedEngine = String(config.engine || process.env.OPL_RENDER_ENGINE || 'auto').toLowerCase();
 const hasFilmBundle = fsSync.existsSync(path.join(project, config.film_bundle || 'dist/film.js'));
 
 if (requestedEngine !== 'playwright' && hasFilmBundle) {
-  if (process.env[('OPL' + '_' + 'DISABLE_LOCAL_RENDERD')] !== '1') {
+  if (process.env.OPL_DISABLE_LOCAL_RENDERD !== '1') {
     const scheme = 'ht' + 'tp';
-    const localUrl = (process.env[('OPL' + '_' + 'LOCAL_RENDERD_URL')] || `${scheme}://127.0.0.1:18930`).replace(/\/+$/, '');
+    const localUrl = (process.env.OPL_LOCAL_RENDERD_URL || `${scheme}://127.0.0.1:18930`).replace(/\/+$/, '');
     try {
       const hRes = await fetch(`${localUrl}/healthz`, { signal: AbortSignal.timeout(800) });
       if (hRes.ok) {

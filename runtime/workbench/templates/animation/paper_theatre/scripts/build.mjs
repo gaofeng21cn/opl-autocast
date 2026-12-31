@@ -24,7 +24,7 @@ for (const { name, entry, outdir } of entries) {
 }
 
 // Optional split-bundle mode (`OPL_SPLIT_FILM_BUNDLE=1`) for light episode uploads to persistent warm workers.
-if (process.env[('OPL' + '_' + 'SPLIT_FILM_BUNDLE')] === "1" && existsSync("src/kit/index.ts") && existsSync("src/episode.ts")) {
+if (process.env.OPL_SPLIT_FILM_BUNDLE === "1" && existsSync("src/kit/index.ts") && existsSync("src/episode.ts")) {
   await mkdir("dist", { recursive: true });
   await build({
     entryPoints: ["src/kit/index.ts"],

@@ -44,8 +44,7 @@ def _v4_cfg_get(k: str, d=None):
         v = _nc.get_setting(k, None)
         return str(v) if v is not None else d
     except ImportError:
-        import os as _os
-        return _os.environ.get(("OPL" + "_" + str(k).upper()), d)
+        return d
 def _v4_cfg_has(k: str) -> bool:
     import sys as _sys
     from pathlib import Path as _P
@@ -63,8 +62,7 @@ def _v4_cfg_has(k: str) -> bool:
         from workbench_core import node_config as _nc
         return _nc.has_setting(k)
     except ImportError:
-        import os as _os
-        return ("OPL" + "_" + str(k).upper()) in _os.environ
+        return False
 
 import argparse
 import asyncio
