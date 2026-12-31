@@ -13,11 +13,18 @@ Architectural pattern inspired by `lemomo-ai/lemo-opuscar` `core/audio/INSTRUMEN
 """
 
 from __future__ import annotations
-import pathlib as _v4_pl, sys as _v4_sys
+import os as _v4_os, pathlib as _v4_pl, sys as _v4_sys
+_v4_wb_cands = []
+if _v4_os.environ.get('OPL_CODE_ROOT'):
+    _v4_wb_cands.append(_v4_pl.Path(_v4_os.environ['OPL_CODE_ROOT']) / 'autocast' / 'runtime' / 'workbench' / 'scripts')
+if _v4_os.environ.get('OPL_AUTOCAST_REPO_ROOT'):
+    _v4_wb_cands.append(_v4_pl.Path(_v4_os.environ['OPL_AUTOCAST_REPO_ROOT']) / 'runtime' / 'workbench' / 'scripts')
+_v4_wb_cands.append(_v4_pl.Path.home() / '.local' / 'share' / 'opl' / 'current' / 'autocast' / 'runtime' / 'workbench' / 'scripts')
 for _a in _v4_pl.Path(__file__).resolve().parents:
-    for _c in (_a / 'workbench' / 'scripts', _a):
-        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
-            _v4_sys.path.insert(0, str(_c))
+    _v4_wb_cands.extend((_a / 'workbench' / 'scripts', _a / 'runtime' / 'workbench' / 'scripts', _a / 'opl-autocast' / 'runtime' / 'workbench' / 'scripts', _a))
+for _c in _v4_wb_cands:
+    if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+        _v4_sys.path.insert(0, str(_c))
 from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
 from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 

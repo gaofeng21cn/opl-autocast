@@ -82,6 +82,9 @@ _SYNC_FILES = (
     "one_take_continuity.py",
     "voice_noise_guard.py",
     "conlang_proxies.json",
+    "workbench_core/__init__.py",
+    "workbench_core/node_config.py",
+    "workbench_core/native_exec.py",
 )
 
 
