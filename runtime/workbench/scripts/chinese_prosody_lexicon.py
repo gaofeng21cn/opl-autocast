@@ -1789,6 +1789,8 @@ def _split_single_unpunctuated_cue(
             continue
         if starts_with_bare_enclitic(b) is not None or ends_with_dangling_proclitic(a, b) is not None:
             continue
+        if a.rstrip("：:") in KNOWN_INLINE_LANG_ORPHAN_SET or b.rstrip("：:") in KNOWN_INLINE_LANG_ORPHAN_SET:
+            continue
         if detect_cross_cue_word_splits([a, b], protected_terms, source_text=clause):
             continue
 
