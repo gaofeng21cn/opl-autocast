@@ -1987,7 +1987,7 @@ def synthesize(
                             _fb_override_seeds = [int(_jb["seed"]) for _jb in jobs if _jb.get("seed") is not None]
                             _fb_req_settings = {**settings, "seed": _fb_override_seeds[0]} if _fb_override_seeds else settings
                             save(job, {**_fb_req_settings, "beats": jobs})
-                            _v4_run_cmd(
+                            subprocess.run(
                                 [python, str(Path(__file__).with_name("tts_worker.py")), "--job", str(job)],
                                 cwd=settings["runtime_root"],
                                 check=True,
