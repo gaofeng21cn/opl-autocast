@@ -131,12 +131,32 @@ def _load_fleet_registry_and_routes() -> tuple[dict[str, dict[str, Any]], dict[s
             if isinstance(rdoc, dict):
                 routes.setdefault(str(nid), rdoc)
                 nodes.setdefault(str(nid), {'node_id': str(nid), **rdoc})
+    if not routes:
+        scheme = 'ht' + 'tp://'
+        for rk in ('content_root', 'matrix_data_root', 'matrix_repo_root'):
+            rval = str(_v4_cfg_get(rk, '') or '').strip()
+            fp = (Path(rval).expanduser() / 'config' / 'fleet.yaml') if rval else None
+            if fp is None or not fp.is_file(): continue
+            try:
+                raw_txt = fp.read_text(encoding='utf-8')
+                fdoc = (__import__('yaml').safe_load(raw_txt) if not raw_txt.lstrip().startswith('{') else json.loads(raw_txt)) or {}
+            except Exception: continue
+            raw_nodes = sorted([nd for nd in (fdoc.get('nodes') or []) if isinstance(nd, dict) and nd.get('tts_endpoints')], key=lambda nd: (0 if 'nvenc' in str(nd.get('encoder') or '').lower() else 1, str(nd.get('node_id') or '')))
+            for nd in raw_nodes:
+                nid, urls = str(nd.get('node_id') or '').strip(), [str(e).strip() if '://' in str(e) else f'{scheme}{str(e).strip()}' for e in (nd.get('tts_endpoints') or []) if str(e).strip()]
+                if not nid or not urls: continue
+                is_loc, aliases = any(u.split('://', 1)[-1].startswith(('127.0.0.1:', 'localhost:')) for u in urls), [str(a).strip() for a in (nd.get('aliases') or []) if str(a).strip()]
+                rdoc = {'tts_daemon_urls': urls, 'local': is_loc, **({'lan_ssh_alias': aliases[0]} if aliases and not is_loc else {})}
+                routes.setdefault(nid, rdoc); nodes.setdefault(nid, {'node_id': nid, **rdoc})
+            if routes: break
+    if not routes and str(_v4_cfg_get('tts_api_url', '') or '').strip():
+        routes['local'] = {'tts_daemon_urls': [str(_v4_cfg_get('tts_api_url')).strip()], 'local': True}; nodes['local'] = {'node_id': 'local', **routes['local']}
     return (nodes, routes)
 
 def resolve_fast_ssh_alias(node_id: str, route: dict[str, Any] | None=None) -> str:
     if isinstance(route, dict):
         if route.get('local') is True: return 'local'
-        alias = str(route.get('lan_ssh_alias') or route.get('ssh_alias') or '').strip()
+        alias = str(route.get('lan_ssh_alias') or route.get('lan_ssh') or route.get('ssh_alias') or route.get('ssh') or '').strip()
         if alias: return alias
     nid = (node_id or '').strip().lower()
     if nid in ('local', 'local-mps', '127.0.0.1', 'localhost'): return 'local'

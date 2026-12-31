@@ -134,12 +134,12 @@ def _render_env() -> dict[str, str]:
 
 def _load_fleet_yaml() -> dict[str, Any]:
     cands: list[Path] = []
-    for direct_env in ("OPL_FLEET_YAML", "OPL_FLEET_CONFIG"):
-        raw_p = os.environ.get(direct_env, "").strip()
+    for cfg_k in ("fleet_yaml", "fleet_config"):
+        raw_p = str(_v4_cfg_get(cfg_k) or "").strip()
         if raw_p:
             cands.append(Path(raw_p).expanduser())
-    for env_k in ("OPL_MATRIX_DATA_ROOT", "OPL_MATRIX_REPO_ROOT"):
-        val = os.environ.get(env_k, "").strip()
+    for root_k in ("content_root", "matrix_data_root", "matrix_repo_root"):
+        val = str(_v4_cfg_get(root_k) or "").strip()
         if val:
             cands.append(Path(val).expanduser() / "config" / "fleet.yaml")
     for p in cands:
