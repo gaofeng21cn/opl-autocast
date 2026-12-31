@@ -376,6 +376,8 @@ def resolve_node_from_grant(resource_grant: dict[str, Any], *, routes: dict[str,
     ssh_alias = resolve_fast_ssh_alias(node_id, route)
     d_url, health = _probe_tts_daemon(node_id, route)
     if not d_url:
+        if ssh_alias not in ('local', '127.0.0.1'):
+            raise RuntimeError(f'fleet_cuda_daemon_failed:unreachable:{node_id}')
         fallback_urls = _default_daemon_urls(node_id, route)
         d_url = fallback_urls[0] if fallback_urls else 'http://127.0.0.1:18940'
     if required_sub_engines and health:
