@@ -524,7 +524,21 @@ def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
         },
         "files": files_meta,
     }
-    atomic_write_json(dst_dir / "bundle.json", bundle_payload)
+    _sib_cm = AGENT_ROOT.parent / "opl-content-matrix" / "src"
+    if _sib_cm.is_dir() and str(_sib_cm) not in sys.path:
+        sys.path.insert(0, str(_sib_cm))
+    try:
+        from opl_content_matrix.bundle_seal_helpers import seal_release_manifest
+    except ImportError:
+        sys.stderr.write(
+            "[opl-autocast-ctl] opl_content_matrix not installed; skipping disk bundle projection in standalone mode\n"
+        )
+    else:
+        seal_release_manifest(
+            dst_dir,
+            bundle_payload,
+            episode_key=str(bundle_payload.get("bundle_id") or ""),
+        )
     print(json.dumps({"ok": True, "vault_dir": str(dst_dir), "bundle": bundle_payload}, ensure_ascii=False, indent=2))
     return 0
 
