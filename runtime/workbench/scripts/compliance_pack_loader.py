@@ -10,6 +10,8 @@ Resolves `xiaohongshu_rule195.json` exclusively from:
   5. Embedded `2026.12.30-rev2.2` read-only fallback dictionary when running standalone CI without `opl-content-matrix`.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import hashlib
 import importlib.resources as pkg_resources
@@ -28,8 +30,8 @@ def resolve_rule195_pack_path(explicit_path: Path | str | None = None) -> Path |
             return p.resolve()
 
     env_p = (
-        os.environ.get("OPL_RULE195_PACK_PATH")
-        or os.environ.get("OPL_COMPLIANCE_PACK_PATH")
+        _v4_cfg_get("rule195_pack_path")
+        or _v4_cfg_get("compliance_pack_path")
         or ""
     ).strip()
     if env_p:
@@ -40,7 +42,7 @@ def resolve_rule195_pack_path(explicit_path: Path | str | None = None) -> Path |
     # Check RuntimeConfig / OPL_CONFIG when opl_content_matrix is installed
     try:
         from opl_content_matrix import runtime_config as _rc  # type: ignore[import-not-found]
-        if os.environ.get("OPL_CONFIG", "").strip():
+        if _v4_cfg_get("config", "").strip():
             cfg = _rc.load_runtime_config()
             if cfg.compliance_pack_path.is_file():
                 return cfg.compliance_pack_path.resolve()

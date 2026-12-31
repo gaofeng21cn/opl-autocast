@@ -16,6 +16,8 @@ Root-cause fix for `build_srt < 2.0s` (SSOT Section 5.1 & 7 `M-WP2.3`):
   completing each episode in `< 50ms` (P50 `< 1.0s`, P95 `< 2.0s`).
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import hashlib
 import json
@@ -239,7 +241,7 @@ def _get_cached_rule195_file_entry(cand: Path) -> tuple[tuple[int, ...], str, st
 
 def _discover_active_rule195_pack(domain_pack: dict[str, Any] | None = None) -> tuple[Path | None, str, str, dict[str, Any]]:
     now_m = time.monotonic()
-    env_p = (os.environ.get("OPL_RULE195_PACK_PATH") or os.environ.get("OPL_COMPLIANCE_PACK_PATH") or "").strip()
+    env_p = (_v4_cfg_get("rule195_pack_path") or _v4_cfg_get("compliance_pack_path") or "").strip()
     dp_comp = str((domain_pack or {}).get("resolved_compliance_pack_path") or (domain_pack or {}).get("compliance_pack_path") or "").strip()
     cache_key = (env_p, dp_comp)
     with _STAGE_CACHE_LOCK:
@@ -552,9 +554,9 @@ def _load_domain_pack_cached(pack_ref: str | Path | dict[str, Any] | None) -> di
     now_m = time.monotonic()
     ck = (
         str(pack_ref),
-        os.environ.get("OPL_DOMAIN_PACK", "").strip(),
-        os.environ.get("OPL_DOMAIN_PACK_PATH", "").strip(),
-        os.environ.get("OPL_PACKAGE_ROOTS_JSON", "").strip(),
+        _v4_cfg_get('domain_pack', "").strip(),
+        _v4_cfg_get('domain_pack_path', "").strip(),
+        _v4_cfg_get('package_roots_json', "").strip(),
     )
     with _STAGE_CACHE_LOCK:
         hit = _DOMAIN_PACK_CACHE.get(ck)

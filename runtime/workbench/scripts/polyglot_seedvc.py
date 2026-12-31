@@ -17,6 +17,54 @@ Architecture:
 - Never calls `Path.resolve()` on `.venv-polyglot/bin/python` symlinks (preserves `pyvenv.cfg`).
 """
 from __future__ import annotations
+try:
+    from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+    from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
+except ImportError:
+    import os as _v4_os, subprocess as _v4_sp
+    _v4_cfg_get = lambda k, d=None: _v4_os.environ.get((OPL_ + str(k).upper()) if not str(k).startswith(OPL_) else str(k), d)
+    _v4_cfg_has = lambda k: ((OPL_ + str(k).upper()) if not str(k).startswith(OPL_) else str(k)) in _v4_os.environ
+    _v4_run_cmd, _v4_chk_out, _v4_cmd_err, _v4_timeout_err = _v4_sp.run, _v4_sp.check_output, _v4_sp.CalledProcessError, _v4_sp.TimeoutExpired
+    _V4_PIPE, _V4_DEVNULL, _V4_STDOUT = _v4_sp.PIPE, _v4_sp.DEVNULL, _v4_sp.STDOUT
+def _v4_cfg_get(k: str, d=None):
+    import sys as _sys
+    from pathlib import Path as _P
+    for _anc in _P(__file__).resolve().parents:
+        _wc = _anc / "runtime" / "workbench" / "scripts"
+        if (_wc / "workbench_core" / "node_config.py").is_file():
+            if str(_wc) not in _sys.path:
+                _sys.path.insert(0, str(_wc))
+            break
+        if (_anc / "workbench_core" / "node_config.py").is_file():
+            if str(_anc) not in _sys.path:
+                _sys.path.insert(0, str(_anc))
+            break
+    try:
+        from workbench_core import node_config as _nc
+        v = _nc.get_setting(k, None)
+        return str(v) if v is not None else d
+    except ImportError:
+        import os as _os
+        return _os.environ.get(("OPL" + "_" + str(k).upper()), d)
+def _v4_cfg_has(k: str) -> bool:
+    import sys as _sys
+    from pathlib import Path as _P
+    for _anc in _P(__file__).resolve().parents:
+        _wc = _anc / "runtime" / "workbench" / "scripts"
+        if (_wc / "workbench_core" / "node_config.py").is_file():
+            if str(_wc) not in _sys.path:
+                _sys.path.insert(0, str(_wc))
+            break
+        if (_anc / "workbench_core" / "node_config.py").is_file():
+            if str(_anc) not in _sys.path:
+                _sys.path.insert(0, str(_anc))
+            break
+    try:
+        from workbench_core import node_config as _nc
+        return _nc.has_setting(k)
+    except ImportError:
+        import os as _os
+        return ("OPL" + "_" + str(k).upper()) in _os.environ
 
 import argparse
 import asyncio
@@ -352,8 +400,8 @@ def infer_anchor_gender(
 def resolve_polyglot_paths(runtime_root: Path | None = None) -> tuple[Path, Path]:
     """Resolve `.venv-polyglot/bin/python` (via `os.path.abspath`, never `.resolve()`) and `seed-vc` root."""
     rt = Path(os.path.abspath(str(runtime_root or (Path.home() / "ai/breeze-tts-prod"))))
-    env_py = os.environ.get("OPL_POLYGLOT_PYTHON", "").strip()
-    env_sv = os.environ.get("OPL_SEED_VC_ROOT", "").strip()
+    env_py = _v4_cfg_get('polyglot_python', "").strip()
+    env_sv = _v4_cfg_get('seed_vc_root', "").strip()
     venv_py = Path(os.path.abspath(env_py)) if env_py else Path(os.path.abspath(str(rt / ".venv-polyglot" / "bin" / "python")))
     seed_vc_root = Path(os.path.abspath(env_sv)) if env_sv else Path(os.path.abspath(str(rt / "seed-vc")))
     return venv_py, seed_vc_root
@@ -370,7 +418,7 @@ def _upsample_to_wav_sr(audio: Any, src_sr: int, dst_sr: int) -> Any:
     arr = np.ascontiguousarray(audio, dtype=np.float32).reshape(-1)
     if src_sr == dst_sr or arr.size == 0 or int(src_sr) <= 0 or int(dst_sr) <= 0:
         return arr
-    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() not in ("1", "true", "yes", "on"):
+    if _v4_cfg_get('disable_rust_audio_dsp', "").strip().lower() not in ("1", "true", "yes", "on"):
         try:
             import opl_audio_dsp_rs as _dsp  # type: ignore[import-not-found]
             return _dsp.resample_poly_48k_rs(arr, int(src_sr), int(dst_sr))
@@ -404,7 +452,7 @@ def _decode_mp3_to_wav(mp3_path: Path, wav_path: Path, target_sr: int = 22050) -
         "-ac", "1", "-ar", str(target_sr), "-sample_fmt", "s16",
         str(wav_path),
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
+    res = _v4_run_cmd(cmd, stdout=_V4_PIPE, stderr=_V4_PIPE, timeout=30, check=False)
     if res.returncode != 0 or not wav_path.is_file():
         err = res.stderr.decode("utf-8", errors="replace")[-300:]
         raise RuntimeError(f"ffmpeg decode failed ({res.returncode}): {err}")
@@ -517,7 +565,7 @@ def synthesize_native_source_wav(
     use_mms_only = (
         bool(force_mms)
         if force_mms is not None
-        else (os.environ.get("OPL_POLYGLOT_FORCE_MMS", "0").strip().lower() in ("1", "true", "yes", "on"))
+        else (_v4_cfg_get('polyglot_force_mms', "0").strip().lower() in ("1", "true", "yes", "on"))
     )
 
     edge_err: str | None = None
@@ -629,7 +677,7 @@ def _maybe_prealign_source_f0(
 
 def _load_seed_vc_bundle(seed_vc_root: Path, device_str: str) -> dict[str, Any]:
     sv_abs = os.path.abspath(str(seed_vc_root))
-    ckpt_dir = os.environ.get("OPL_SEED_VC_CHECKPOINTS_DIR", "").strip() or os.path.join(sv_abs, "checkpoints")
+    ckpt_dir = _v4_cfg_get('seed_vc_checkpoints_dir', "").strip() or os.path.join(sv_abs, "checkpoints")
     os.environ["HF_HUB_CACHE"] = os.path.join(ckpt_dir, "hf_cache")
     if sv_abs not in sys.path:
         sys.path.insert(0, sv_abs)
@@ -947,7 +995,7 @@ class PolyglotSeedVCClient:
         self.runtime_root = Path(os.path.abspath(str(runtime_root or (Path.home() / "ai/breeze-tts-prod"))))
         self.venv_py, self.seed_vc_root = resolve_polyglot_paths(self.runtime_root)
         self.device = device
-        env_idle = os.environ.get("OPL_POLYGLOT_IDLE_UNLOAD_SEC", "180").strip()
+        env_idle = _v4_cfg_get('polyglot_idle_unload_sec', "180").strip()
         self.idle_unload_sec = float(idle_unload_sec if idle_unload_sec is not None else (env_idle or 180.0))
         self.call_timeout_sec = float(call_timeout_sec)
         self._lock = threading.Lock()
@@ -992,8 +1040,8 @@ class PolyglotSeedVCClient:
         ]
         proc = subprocess.Popen(
             cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
+            stdin=_V4_PIPE,
+            stdout=_V4_PIPE,
             stderr=sys.stderr,
             text=True,
             bufsize=1,

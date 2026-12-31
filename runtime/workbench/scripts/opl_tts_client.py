@@ -8,6 +8,8 @@ or canonical bootstrap `OPL_TTS_TOKEN_FILE` / `~/.config/opl/tts.token`, automat
 (`TtsConflictError`), and retries transient `429`/`5xx` transport errors with jittered backoff.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import http.client
 import json
@@ -58,13 +60,13 @@ def resolve_tts_bearer_token(
             return tok
 
     env_map = os.environ if environ is None else environ
-    inline = str(env_map.get("OPL_TTS_BEARER_TOKEN") or "").strip()
+    inline = str(_v4_cfg_get("tts_bearer_token") or "").strip()
     if inline:
         return inline
 
     raw_file = (
-        str(env_map.get("OPL_TTS_TOKEN_FILE") or "").strip()
-        or str(env_map.get("OPL_TTS_BEARER_TOKEN_FILE") or "").strip()
+        str(_v4_cfg_get("tts_token_file") or "").strip()
+        or str(_v4_cfg_get("tts_bearer_token_file") or "").strip()
     )
     if not raw_file and environ is None:
         try:

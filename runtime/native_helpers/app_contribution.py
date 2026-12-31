@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Unified DomainPack-aware project/media projection and revision-bound review notes."""
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import hashlib
 import json
@@ -119,7 +126,7 @@ def resolve_workspace_root() -> Path:
         if resolved is None:
             raise ContractError('请先选择已登记制作工作区')
         return resolved
-    selected = Path(os.environ.get('OPL_PROFILE_WORKSPACE', ''))
+    selected = Path(_v4_cfg_get('profile_workspace', ''))
     if not selected.is_absolute():
         raise ContractError('请先选择已登记制作工作区')
     return selected.resolve(strict=True)
@@ -479,7 +486,7 @@ def main() -> int:
         else:
             command = command or 'status'
             value = request
-        expected_pkg = os.environ.get('OPL_EXPECTED_PACKAGE_ID', '').strip()
+        expected_pkg = _v4_cfg_get('expected_package_id', '').strip()
         if expected_pkg and request.get('package_id') not in (None, expected_pkg):
             raise ContractError(f'请求的软件包标识与 {expected_pkg} 不一致')
         if request.get('package_id') not in (None, active_pkg):

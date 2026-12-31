@@ -101,7 +101,7 @@ fn resolve_listen_addr(
 
 fn validate_cloud_proxy_config(allow_cloud_proxy: bool, auth_token: &Option<String>) -> Result<(), String> {
     if allow_cloud_proxy && auth_token.as_deref().map(str::trim).unwrap_or("").is_empty() {
-        return Err("OPL_RENDERD_ALLOW_CLOUD_PROXY=1 requires non-empty OPL_RENDERD_TOKEN".into());
+        return Err("renderd_allow_cloud_proxy=1 requires non-empty renderd_token".into());
     }
     Ok(())
 }
@@ -184,7 +184,7 @@ fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
 
 fn load_worker_sub_engines(workbench_dir: &Path) -> BTreeMap<String, String> {
     let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(env_p) = std::env::var("OPL_WORKER_SUB_ENGINES_PATH") {
+    if let Ok(env_p) = pipeline::renderd_setting("worker_sub_engines_path").ok_or(()) {
         let trimmed = env_p.trim();
         if !trimmed.is_empty() {
             cands.push(PathBuf::from(trimmed));
@@ -966,7 +966,7 @@ async fn main() {
 
     let workbench_dir = parse_arg(&args, "--workbench")
         .map(PathBuf::from)
-        .or_else(|| std::env::var("OPL_WORKBENCH_DIR").ok().map(PathBuf::from))
+        .or_else(|| pipeline::renderd_setting("workbench_dir").map(PathBuf::from))
         .unwrap_or_else(|| {
             std::env::current_exe()
                 .ok()
@@ -974,7 +974,7 @@ async fn main() {
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
         });
     let node_bin = parse_arg(&args, "--node")
-        .or_else(|| std::env::var("OPL_NODE_BIN").ok())
+        .or_else(|| pipeline::renderd_setting("node_bin"))
         .unwrap_or_else(|| {
             if Path::new("/opt/homebrew/bin/node").is_file() {
                 "/opt/homebrew/bin/node".into()
@@ -986,17 +986,17 @@ async fn main() {
     let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
     let default_jobs = default_max_jobs_for_cores(cpu_cores);
     let max_jobs: usize = parse_arg(&args, "--max-jobs")
-        .or_else(|| std::env::var("OPL_RENDERD_MAX_JOBS").ok())
+        .or_else(|| pipeline::renderd_setting("renderd_max_jobs"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(default_jobs)
         .max(1);
     let workers_per_job: usize = parse_arg(&args, "--workers-per-job")
-        .or_else(|| std::env::var("OPL_RENDERD_WORKERS_PER_JOB").ok())
+        .or_else(|| pipeline::renderd_setting("renderd_workers_per_job"))
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| compute_workers_per_job(cpu_cores, max_jobs))
         .clamp(2, 6);
     let job_timeout_secs: u64 = parse_arg(&args, "--job-timeout-secs")
-        .or_else(|| std::env::var("OPL_RENDERD_JOB_TIMEOUT_SECS").ok())
+        .or_else(|| pipeline::renderd_setting("renderd_job_timeout_secs"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(300)
         .max(1);
@@ -1038,22 +1038,22 @@ async fn main() {
 
     let listen = resolve_listen_addr(
         parse_arg(&args, "--listen"),
-        std::env::var("OPL_RENDERD_LISTEN").ok(),
+        pipeline::renderd_setting("renderd_listen"),
         std::env::var("PORT").ok(),
     );
     let cas_dir = parse_arg(&args, "--cas-dir")
         .map(PathBuf::from)
-        .or_else(|| std::env::var("OPL_RENDERD_CAS_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from))
+        .or_else(|| pipeline::renderd_setting("renderd_cas_dir").filter(|s| !s.is_empty()).map(PathBuf::from))
         .unwrap_or_else(default_cas_dir);
     let cas_max_mib: u64 = parse_arg(&args, "--cas-max-mib")
         .and_then(|s| s.parse().ok())
-        .or_else(|| std::env::var("OPL_RENDERD_CAS_MAX_MIB").ok().and_then(|s| s.parse().ok()))
+        .or_else(|| pipeline::renderd_setting("renderd_cas_max_mib").and_then(|s| s.parse().ok()))
         .unwrap_or(10240);
     let cas = Arc::new(CasStore::new(cas_dir.clone(), cas_max_mib.saturating_mul(1024 * 1024)));
-    let require_ac_power = std::env::var("OPL_REQUIRE_AC_POWER").ok().as_deref() == Some("1");
-    let auth_token = std::env::var("OPL_RENDERD_TOKEN").ok().filter(|s| !s.trim().is_empty());
+    let require_ac_power = pipeline::renderd_setting("require_ac_power").as_deref() == Some("1");
+    let auth_token = pipeline::renderd_setting("renderd_token").filter(|s| !s.trim().is_empty());
     let allow_cloud_proxy = matches!(
-        std::env::var("OPL_RENDERD_ALLOW_CLOUD_PROXY")
+        pipeline::renderd_setting("renderd_allow_cloud_proxy").ok_or(())
             .ok()
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
@@ -1065,7 +1065,7 @@ async fn main() {
         std::process::exit(2);
     }
 
-    let pool_enabled = std::env::var("OPL_RENDERD_SKIA_POOL").ok().as_deref() != Some("0")
+    let pool_enabled = pipeline::renderd_setting("renderd_skia_pool").as_deref() != Some("0")
         && !args.iter().any(|a| a == "--no-skia-pool");
     let pool_processes = max_jobs.clamp(1, 8);
     let pool_max_workers = cpu_cores.saturating_sub(2).clamp(workers_per_job, 8);

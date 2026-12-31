@@ -7,6 +7,8 @@ directories) and preserved substitutes. Apply validates the whole selection befo
 its first mutation and refuses changed inputs or active media/build writers.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 import argparse
 import gzip
 import hashlib
@@ -14,7 +16,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -746,7 +747,7 @@ def plan(workspace, policy, *, project_filter=None):
 
 def assert_idle(workspace):
     try:
-        process = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True, text=True, check=True)
+        process = _v4_run_cmd(['ps', '-axo', 'pid=,command='], capture_output=True, text=True, check=True)
     except PermissionError:
         return
     for line in process.stdout.splitlines():
@@ -1028,7 +1029,7 @@ def restore_file(requested):
     temp = source.with_name('.' + source.name + '.restore-tmp')
     try:
         if target.suffix == '.flac':
-            subprocess.run(['flac', '-s', '-d', '--keep-foreign-metadata', '-f', str(target), '-o', str(temp)], check=True)
+            _v4_run_cmd(['flac', '-s', '-d', '--keep-foreign-metadata', '-f', str(target), '-o', str(temp)], check=True)
             if sha(temp) != row['source_sha256']:
                 raise ValueError('Restored WAV hash mismatch')
         else:

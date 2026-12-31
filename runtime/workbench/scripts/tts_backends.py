@@ -15,6 +15,8 @@ Production defaults (verified in Phase 2 dual-GPU ablation on RTX 4090 & RTX 309
 - Native 24 kHz output resampled via polyphase filter (`scipy.signal.resample_poly`) to 48 kHz `float32`.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import concurrent.futures as _cf
 import importlib.util
@@ -41,7 +43,7 @@ except Exception:
 def _rust_dsp_mod() -> Any:
     if _opl_audio_dsp_rs is None:
         return None
-    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() in ("1", "true", "yes", "on"):
+    if _v4_cfg_get('disable_rust_audio_dsp', "").strip().lower() in ("1", "true", "yes", "on"):
         return None
     return _opl_audio_dsp_rs
 
@@ -102,17 +104,17 @@ def compute_dynamic_breeze_max_new_tokens(
 ) -> int:
     """Compute a per-batch `max_new_tokens` cap matched to Mimi 12.5 Hz codec frame rate."""
     cap = max(1, int(hard_cap))
-    flag = os.environ.get("OPL_BREEZE_DYNAMIC_TOKEN_CAP", "1").strip().lower()
+    flag = _v4_cfg_get('breeze_dynamic_token_cap', "1").strip().lower()
     if flag in ("0", "false", "no", "off"):
         return cap
     units = max(0.0, float(max_units))
     if str(mode or "").strip().lower() == "cross_lingual_edit":
-        slope = float(os.environ.get("OPL_BREEZE_TOKEN_CAP_EN_SLOPE", "6.0"))
-        bias = float(os.environ.get("OPL_BREEZE_TOKEN_CAP_EN_BIAS", "80"))
+        slope = float(_v4_cfg_get('breeze_token_cap_en_slope', "6.0"))
+        bias = float(_v4_cfg_get('breeze_token_cap_en_bias', "80"))
         dyn = max(140, int(round(units * slope + bias)))
     else:
-        slope = float(os.environ.get("OPL_BREEZE_TOKEN_CAP_SLOPE", "5.2"))
-        bias = float(os.environ.get("OPL_BREEZE_TOKEN_CAP_BIAS", "70"))
+        slope = float(_v4_cfg_get('breeze_token_cap_slope', "5.2"))
+        bias = float(_v4_cfg_get('breeze_token_cap_bias', "70"))
         dyn = max(120, int(round(units * slope + bias)))
     return min(cap, dyn)
 
@@ -181,7 +183,7 @@ def probe_tts_backends(python_exe: str | Path | None = None) -> dict[str, Any]:
             "print(json.dumps({m: bool(u.find_spec(m)) for m in mods}))"
         )
         try:
-            cp = subprocess.run([str(python_exe), "-c", code], capture_output=True, text=True, timeout=10, check=False)
+            cp = _v4_run_cmd([str(python_exe), "-c", code], capture_output=True, text=True, timeout=10, check=False)
             specs = json.loads(cp.stdout.strip()) if cp.returncode == 0 and cp.stdout.strip() else {}
         except Exception:
             specs = {}
@@ -297,7 +299,7 @@ class BreezeTTS2Backend:
         self._audio_token_cache: dict[tuple[str, int, int], Any] = {}
 
         if breeze_repo_root is None:
-            env_repo = os.environ.get("OPL_BREEZE_TTS_REPO", "").strip()
+            env_repo = _v4_cfg_get('breeze_tts_repo', "").strip()
             if env_repo and Path(env_repo).expanduser().is_dir():
                 breeze_repo_root = Path(env_repo).expanduser()
             else:
@@ -443,7 +445,7 @@ class BreezeTTS2Backend:
             (orig_idx, req, estimate_breeze_spoken_units(req.get("tts_text")))
             for orig_idx, req in enumerate(requests)
         ]
-        bucket_flag = os.environ.get("OPL_BREEZE_LENGTH_BUCKET", "1").strip().lower()
+        bucket_flag = _v4_cfg_get('breeze_length_bucket', "1").strip().lower()
         if bucket_flag not in ("0", "false", "no", "off") and len(indexed) > 1:
             ordered = sorted(indexed, key=lambda item: (item[2], item[0]))
         else:

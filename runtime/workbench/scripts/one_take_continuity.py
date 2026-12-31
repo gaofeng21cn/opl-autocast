@@ -17,13 +17,14 @@ multi-speaker animated productions:
    room-tone bed.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import concurrent.futures as _cf
 import math
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import threading
 from pathlib import Path
@@ -83,7 +84,7 @@ def _read_wav_f64(path: Path | str) -> tuple[np.ndarray, int]:
             pcm = pcm.reshape(-1, nch)
         return pcm, int(sr)
     except wave.Error:
-        probe = subprocess.run(
+        probe = _v4_run_cmd(
             ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate", "-of", "default=nw=1:nk=1", str(path)],
             capture_output=True,
             text=True,
@@ -91,7 +92,7 @@ def _read_wav_f64(path: Path | str) -> tuple[np.ndarray, int]:
             check=True,
         )
         sr = int(probe.stdout.strip().splitlines()[0])
-        dec = subprocess.run(
+        dec = _v4_run_cmd(
             ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-f", "f64le", "-acodec", "pcm_f64le", "pipe:1"],
             capture_output=True,
             timeout=30,
@@ -254,7 +255,7 @@ def _stretch_island_wsola_ffmpeg(island_with_pad: np.ndarray, sr: int, tempo_rat
     if abs(tempo_ratio - 1.0) < 1e-4 or island_with_pad.size < max(256, int(0.06 * sr)):
         return island_with_pad.copy()
     pcm_in = np.clip(np.rint(island_with_pad * 32767.0), -32768.0, 32767.0).astype(np.int16).tobytes()
-    out_bytes = subprocess.check_output(
+    out_bytes = _v4_chk_out(
         [
             "ffmpeg",
             "-hide_banner",
@@ -279,7 +280,7 @@ def _stretch_island_wsola_ffmpeg(island_with_pad: np.ndarray, sr: int, tempo_rat
             "pipe:1",
         ],
         input=pcm_in,
-        stderr=subprocess.PIPE,
+        stderr=_V4_PIPE,
     )
     arr_out = np.frombuffer(out_bytes, dtype=np.int16).astype(np.float64) / 32768.0
     return arr_out if arr_out.size > 0 else island_with_pad.copy()

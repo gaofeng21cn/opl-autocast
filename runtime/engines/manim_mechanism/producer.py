@@ -13,6 +13,13 @@ Features:
 """
 
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import ast
 import json
@@ -70,21 +77,21 @@ def _run_manim_isolated(cmd: list[str], env: dict[str, str], timeout_sec: int) -
     proc = subprocess.Popen(
         cmd,
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=_V4_DEVNULL,
         stdout=sys.stderr,
         stderr=sys.stderr,
         start_new_session=True,
     )
     try:
         rc = proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired as exc:
+    except _v4_timeout_err as exc:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
             pass
         try:
             proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
+        except _v4_timeout_err:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
@@ -92,7 +99,7 @@ def _run_manim_isolated(cmd: list[str], env: dict[str, str], timeout_sec: int) -
             proc.wait(timeout=2.0)
         raise RuntimeError(f"manim_mechanism timed out after {timeout_sec}s") from exc
     if rc != 0:
-        raise subprocess.CalledProcessError(rc, cmd)
+        raise _v4_cmd_err(rc, cmd)
 
 
 def main() -> None:
@@ -172,7 +179,7 @@ def main() -> None:
 
     out_ext = "mov" if transparent else "mp4"
     out_name = f"manim_out.{out_ext}"
-    timeout_sec = max(60, int(os.environ.get("OPL_MANIM_TIMEOUT_SEC", "240")))
+    timeout_sec = max(60, int(_v4_cfg_get('manim_timeout_sec', "240")))
 
     work = Path(tempfile.mkdtemp(prefix="opl_manim_v3_"))
     try:

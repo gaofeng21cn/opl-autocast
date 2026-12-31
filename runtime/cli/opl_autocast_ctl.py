@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """OPL AutoCast CLI — standalone flexible-duration 2.5D papercut animation workbench & bundle packager."""
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import datetime as dt
@@ -9,7 +16,6 @@ import json
 import os
 import uuid
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -101,7 +107,7 @@ def safe_smb_copy2(src: Path, dst: Path, retries: int = 4) -> None:
 
 
 def resolve_companion_assets_root() -> Path | None:
-    env_p = os.environ.get("OPL_AUTOCAST_ASSETS_ROOT", "").strip()
+    env_p = _v4_cfg_get('autocast_assets_root', "").strip()
     if env_p and (Path(env_p).expanduser() / "catalog.json").is_file():
         return Path(env_p).expanduser().resolve()
     sib = AGENT_ROOT.parent / "opl-autocast-assets"
@@ -130,7 +136,7 @@ def resolve_shared_playwright_root(studio_root: Path | None = None) -> str | Non
 
 
 def default_vault_root() -> Path:
-    env_root = os.environ.get("OPL_CONTENT_VAULT_ROOT", "").strip()
+    env_root = _v4_cfg_get("content_vault_root", "").strip()
     if env_root:
         return Path(env_root).expanduser()
     return Path("deliveries/vault")
@@ -195,7 +201,7 @@ def cmd_scaffold_episode(args: argparse.Namespace) -> int:
         assets_root = resolve_companion_assets_root()
         if not assets_root:
             raise FileNotFoundError("opl-autocast-assets not found; set OPL_AUTOCAST_ASSETS_ROOT")
-        cp = subprocess.run(
+        cp = _v4_run_cmd(
             [
                 sys.executable,
                 str(assets_root / "tools/query_assets.py"),
@@ -275,7 +281,7 @@ def cmd_audit_narration(args: argparse.Namespace) -> int:
         cmd.extend(["--language", args.language])
     if args.strict_warnings:
         cmd.append("--strict-warnings")
-    cp = subprocess.run(cmd, text=True)
+    cp = _v4_run_cmd(cmd, text=True)
     return cp.returncode
 
 
@@ -294,7 +300,7 @@ def cmd_polish_narration(args: argparse.Namespace) -> int:
         cmd.append("--no-auto-polyphones")
     if getattr(args, "preserve_spoken_text", False):
         cmd.append("--preserve-spoken-text")
-    cp = subprocess.run(cmd, text=True)
+    cp = _v4_run_cmd(cmd, text=True)
     return cp.returncode
 
 
@@ -305,7 +311,7 @@ def cmd_audit_zero_split(args: argparse.Namespace) -> int:
         cmd.extend(["--terms", str(args.terms.resolve())])
     for t in args.term:
         cmd.extend(["--term", t])
-    cp = subprocess.run(cmd, text=True)
+    cp = _v4_run_cmd(cmd, text=True)
     return cp.returncode
 
 
@@ -316,7 +322,7 @@ def cmd_audit_compliance(args: argparse.Namespace) -> int:
         cmd.extend(["--publish-dir", str(args.publish_dir.resolve())])
     if args.project:
         cmd.extend(["--project-dir", str(args.project.resolve())])
-    cp = subprocess.run(cmd, text=True)
+    cp = _v4_run_cmd(cmd, text=True)
     return cp.returncode
 
 
@@ -328,7 +334,7 @@ def cmd_mix_looped_bgm(args: argparse.Namespace) -> int:
         if not assets_root:
             raise FileNotFoundError("Provide --bgm or install opl-autocast-assets")
         bgm_p = assets_root / "assets/audio/bgm/classical_myth_papercut_v1.wav"
-    cp = subprocess.run(
+    cp = _v4_run_cmd(
         [
             sys.executable,
             str(mixer),

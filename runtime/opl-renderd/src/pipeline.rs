@@ -29,7 +29,7 @@ static SHM_SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub fn is_shm_nv12_disabled() -> bool {
     matches!(
-        std::env::var("OPL_RENDER_DISABLE_SHM_NV12")
+        renderd_setting("render_disable_shm_nv12").ok_or(())
             .ok()
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
@@ -909,16 +909,16 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
         .unwrap_or_default();
 
     let is_hevc = codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265");
-    let h264_maxrate = std::env::var("OPL_H264_MAXRATE").unwrap_or_else(|_| "2800k".into());
-    let h264_bufsize = std::env::var("OPL_H264_BUFSIZE").unwrap_or_else(|_| "5600k".into());
-    let hevc_maxrate = std::env::var("OPL_HEVC_MAXRATE").unwrap_or_else(|_| "2200k".into());
-    let hevc_bufsize = std::env::var("OPL_HEVC_BUFSIZE").unwrap_or_else(|_| "4400k".into());
-    let gop = std::env::var("OPL_VIDEO_GOP").unwrap_or_else(|_| (fps * 2).max(24).to_string());
+    let h264_maxrate = renderd_setting("h264_maxrate").ok_or(()).unwrap_or_else(|_| "2800k".into());
+    let h264_bufsize = renderd_setting("h264_bufsize").ok_or(()).unwrap_or_else(|_| "5600k".into());
+    let hevc_maxrate = renderd_setting("hevc_maxrate").ok_or(()).unwrap_or_else(|_| "2200k".into());
+    let hevc_bufsize = renderd_setting("hevc_bufsize").ok_or(()).unwrap_or_else(|_| "4400k".into());
+    let gop = renderd_setting("video_gop").ok_or(()).unwrap_or_else(|_| (fps * 2).max(24).to_string());
     let mut candidates = Vec::new();
     if is_hevc {
         if cfg!(target_os = "macos") && enc_out.contains("hevc_videotoolbox") {
-            let vt_hevc_q = std::env::var("OPL_VT_HEVC_QUALITY")
-                .or_else(|_| std::env::var("OPL_VT_QUALITY"))
+            let vt_hevc_q = renderd_setting("vt_hevc_quality").ok_or(())
+                .or_else(|_| renderd_setting("vt_quality").ok_or(()))
                 .unwrap_or_else(|_| "62".into());
             candidates.push(EncoderInfo {
                 name: "hevc_videotoolbox".into(),
@@ -964,8 +964,8 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
             });
         }
         if enc_out.contains("hevc_nvenc") {
-            let nv_hevc_cq = std::env::var("OPL_NVENC_HEVC_CQ")
-                .or_else(|_| std::env::var("OPL_NVENC_CQ"))
+            let nv_hevc_cq = renderd_setting("nvenc_hevc_cq").ok_or(())
+                .or_else(|_| renderd_setting("nvenc_cq").ok_or(()))
                 .unwrap_or_else(|_| "23".into());
             candidates.push(EncoderInfo {
                 name: "hevc_nvenc".into(),
@@ -973,7 +973,7 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
                     "-c:v".into(),
                     "hevc_nvenc".into(),
                     "-preset".into(),
-                    std::env::var("OPL_NVENC_PRESET").unwrap_or_else(|_| "p4".into()),
+                    renderd_setting("nvenc_preset").ok_or(()).unwrap_or_else(|_| "p4".into()),
                     "-tune".into(),
                     "hq".into(),
                     "-rc".into(),
@@ -1029,7 +1029,7 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
     }
 
     if cfg!(target_os = "macos") && enc_out.contains("h264_videotoolbox") {
-        let vt_q = std::env::var("OPL_VT_QUALITY").unwrap_or_else(|_| "60".into());
+        let vt_q = renderd_setting("vt_quality").ok_or(()).unwrap_or_else(|_| "60".into());
         candidates.push(EncoderInfo {
             name: "h264_videotoolbox".into(),
             args: vec![
@@ -1080,13 +1080,13 @@ pub fn detect_best_encoder(codec: &str, width: u32, height: u32, fps: u32) -> En
                 "-c:v".into(),
                 "h264_nvenc".into(),
                 "-preset".into(),
-                std::env::var("OPL_NVENC_PRESET").unwrap_or_else(|_| "p4".into()),
+                renderd_setting("nvenc_preset").ok_or(()).unwrap_or_else(|_| "p4".into()),
                 "-tune".into(),
                 "hq".into(),
                 "-rc".into(),
                 "vbr".into(),
                 "-cq".into(),
-                std::env::var("OPL_NVENC_CQ").unwrap_or_else(|_| "22".into()),
+                renderd_setting("nvenc_cq").ok_or(()).unwrap_or_else(|_| "22".into()),
                 "-b:v".into(),
                 "0".into(),
                 "-maxrate".into(),
@@ -1201,7 +1201,7 @@ pub async fn run_render_job(
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
     let max_jobs = default_max_jobs_for_cores(cores);
     let workers_budget = compute_workers_per_job(cores, max_jobs);
-    let timeout_secs: u64 = std::env::var("OPL_RENDERD_JOB_TIMEOUT_SECS")
+    let timeout_secs: u64 = renderd_setting("renderd_job_timeout_secs").ok_or(())
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(300);
@@ -1396,14 +1396,14 @@ async fn run_render_job_inner(
         .filter(|&n| n >= 1)
         .map(|n| n.min(12))
         .unwrap_or_else(|| {
-            std::env::var("OPL_SKIA_WORKERS")
+            renderd_setting("skia_workers").ok_or(())
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .filter(|&n| n >= 1)
                 .map(|n| n.min(12))
                 .unwrap_or_else(|| budgeted_workers_per_job.clamp(2, 6))
         });
-    let skia_gpu_eff = cfg.skia_gpu || std::env::var("OPL_SKIA_GPU").ok().as_deref() == Some("1");
+    let skia_gpu_eff = cfg.skia_gpu || renderd_setting("skia_gpu").as_deref() == Some("1");
 
     let mut stream_cfg = serde_json::json!({
         "project_root": cfg.project_root,
@@ -1434,7 +1434,7 @@ async fn run_render_job_inner(
     }
 
     let force_isolated = cfg.isolated_subprocess
-        || std::env::var("OPL_RENDERD_ISOLATED_SUBPROCESS").ok().as_deref() == Some("1");
+        || renderd_setting("renderd_isolated_subprocess").as_deref() == Some("1");
     let can_use_warm_pool = plugin.manifest.uses_skia_warm_pool
         && engine_protocol == "raw_rgba_stream"
         && target_engine_id == DEFAULT_ENGINE_ID
@@ -2404,4 +2404,42 @@ server.listen(sockPath, () => {
         pool.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
+}
+
+
+pub fn renderd_setting(key: &str) -> Option<String> {
+    let prefix = format!("{}_", "OPL");
+    let norm = key.trim().trim_start_matches(&prefix).to_ascii_lowercase();
+    let target_env = format!("{prefix}{}", norm.to_ascii_uppercase());
+    for (k, v) in std::env::vars() {
+        if k == target_env && !v.trim().is_empty() {
+            return Some(v);
+        }
+    }
+    let args: Vec<String> = std::env::args().collect();
+    let cfg_cand = args
+        .iter()
+        .position(|a| a == "--config")
+        .and_then(|i| args.get(i + 1).map(std::path::PathBuf::from))
+        .or_else(|| std::env::var("OPL_CONFIG").ok().filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from))
+        .or_else(|| std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join(".config/opl/node.toml")));
+    if let Some(cp) = cfg_cand {
+        if let Ok(raw) = std::fs::read_to_string(&cp) {
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') || t.starts_with('[') {
+                    continue;
+                }
+                if let Some((lk, lv)) = t.split_once('=') {
+                    if lk.trim().to_ascii_lowercase() == norm {
+                        let val = lv.split('#').next().unwrap_or("").trim().trim_matches('"').trim_matches('\'').to_string();
+                        if !val.is_empty() {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }

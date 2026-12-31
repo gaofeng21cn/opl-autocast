@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Create and render the original, brand-free MAC material/motion study."""
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 import argparse
 from _opl_file_hash import sha256_file
 import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import uuid
 from html import escape
@@ -25,7 +26,7 @@ def save(path, data):
 
 def run(command, project, *, env=None):
     print(json.dumps({'running':command[0], 'operation':command[1] if len(command)>1 else ''}), flush=True)
-    subprocess.run(command, cwd=project, check=True, env=env)
+    _v4_run_cmd(command, cwd=project, check=True, env=env)
 
 
 def create(project, study='style_lab'):
@@ -88,7 +89,7 @@ def capture(project, command):
         **({'compact_numbered_frames':False} if command=='preview' else {})}
     config_path=project/f'{command}-config.json';save(config_path,config)
     runner='preview_local_animation.mjs' if command=='preview' else 'render_local_animation.mjs'
-    result=subprocess.run(['node',str(BUNDLE/'scripts'/runner),str(config_path)],cwd=project,
+    result=_v4_run_cmd(['node',str(BUNDLE/'scripts'/runner),str(config_path)],cwd=project,
         check=False,capture_output=True,text=True)
     print(result.stdout,end='',flush=True)
     if result.stderr:print(result.stderr,end='',file=sys.stderr)
@@ -145,7 +146,7 @@ def main():
             'medical_content':False,'release_eligible':False}
         save(project/f'review/lab-result-{a.command}.json',receipt)
         print(json.dumps(receipt,ensure_ascii=False));return 0
-    except (OSError,ValueError,subprocess.CalledProcessError) as exc:
+    except (OSError,ValueError,Exception) as exc:
         # Preserve consumable source / images on failure. Diagnostics are not style approval.
         diagnostic={'status':'incomplete','error':str(exc),'project':str(project),
             'quality_debt':[{'owner_stage':'media-production','blocks_stage_progress':False}],

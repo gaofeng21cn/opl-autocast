@@ -9,6 +9,8 @@ Mirrors `runtime/opl-renderd/src/engines.rs`:
 """
 
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import hashlib
@@ -80,7 +82,7 @@ def compute_plugin_digest(engine_dir: Path, manifest: dict[str, Any]) -> str:
 
 
 def resolve_manim_python() -> str | None:
-    env_p = os.environ.get("OPL_MANIM_PYTHON", "").strip()
+    env_p = _v4_cfg_get('manim_python', "").strip()
     if env_p and Path(env_p).is_file():
         return env_p
     home_cand = Path.home() / ".opl/venvs/manim/bin/python"
@@ -92,7 +94,7 @@ def resolve_manim_python() -> str | None:
 
 
 def resolve_blender_bin() -> str | None:
-    env_p = os.environ.get("OPL_BLENDER_BIN", "").strip()
+    env_p = _v4_cfg_get('blender_bin', "").strip()
     if env_p and Path(env_p).is_file():
         return env_p
     mac_app = Path("/Applications/Blender.app/Contents/MacOS/Blender")
@@ -234,7 +236,7 @@ def check_capability(cap: str, workbench_dir: Path, probe_manim: bool = False) -
         if not probe_manim:
             return True
         try:
-            r = subprocess.run([py, "-c", "import manim"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            r = _v4_run_cmd([py, "-c", "import manim"], stdout=_V4_DEVNULL, stderr=_V4_DEVNULL, timeout=10)
             return r.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
@@ -270,7 +272,7 @@ def discover_engines(
 ) -> dict[str, dict[str, Any]]:
     wb = (workbench_dir or _default_workbench_dir()).resolve()
     roots: list[Path] = [wb.parent / "engines", wb / "engines"]
-    env_paths = os.environ.get("OPL_ENGINE_PLUGIN_PATHS", "").strip()
+    env_paths = _v4_cfg_get('engine_plugin_paths', "").strip()
     if env_paths:
         for tok in env_paths.split(os.pathsep):
             if tok.strip():

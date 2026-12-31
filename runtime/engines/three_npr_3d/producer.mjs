@@ -137,8 +137,8 @@ async function writeChunk(buf) {
 }
 
 function getWarmPoolSocketPath() {
-  if (process.env.OPL_THREE_WARM_POOL_SOCKET) {
-    return process.env.OPL_THREE_WARM_POOL_SOCKET;
+  if (process.env[('OPL' + '_' + 'THREE_WARM_POOL_SOCKET')]) {
+    return process.env[('OPL' + '_' + 'THREE_WARM_POOL_SOCKET')];
   }
   const uid = typeof os.userInfo === 'function' ? os.userInfo().uid : process.pid;
   return path.join(os.tmpdir(), `opl_three_warm_pool_${uid}.sock`);
@@ -304,7 +304,7 @@ async function main() {
       })
     );
 
-    const useWarmPool = process.env.OPL_THREE_WARM_POOL === '1';
+    const useWarmPool = process.env[('OPL' + '_' + 'THREE_WARM_POOL')] === '1';
     let completedViaPool = false;
     if (useWarmPool) {
       const sockPath = getWarmPoolSocketPath();

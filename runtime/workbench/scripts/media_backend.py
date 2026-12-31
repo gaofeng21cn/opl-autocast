@@ -2,6 +2,8 @@
 """Inspect and select local/remote media backends without mutating credentials."""
 
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import json
@@ -10,7 +12,6 @@ import platform
 import re
 import shlex
 import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -106,7 +107,7 @@ def python_probe(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {"state": "missing", "path": str(path)}
     try:
-        completed = subprocess.run(
+        completed = _v4_run_cmd(
             [
                 str(path),
                 "-c",
@@ -144,7 +145,7 @@ def ssh_path_status(host: str, path: str) -> dict[str, Any]:
         "then printf path_ready; else printf path_missing; fi"
     )
     try:
-        completed = subprocess.run(
+        completed = _v4_run_cmd(
             [
                 "ssh",
                 "-o",

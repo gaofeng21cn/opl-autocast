@@ -10,6 +10,8 @@ Replaces legacy `voxcpm_daemon.py`. Preserves all backend-agnostic production co
 - Automatic LAN/Tailscale source-IP allowlist guard (`OPL_TTS_LAN_ONLY=1`).
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import asyncio
@@ -46,7 +48,7 @@ import tts_backends as _tts_backends  # noqa: E402
 import tts_engine_plugins as _plugins  # noqa: E402
 
 def _resolve_audio_dsp_kernel_tag() -> str:
-    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() in ("1", "true", "yes", "on"):
+    if _v4_cfg_get('disable_rust_audio_dsp', "").strip().lower() in ("1", "true", "yes", "on"):
         return "python_fallback"
     try:
         import opl_audio_dsp_rs as _dsp  # type: ignore[import-not-found]
@@ -57,8 +59,8 @@ def _resolve_audio_dsp_kernel_tag() -> str:
 
 APP = FastAPI(title="OPL Unified Multi-Plugin TTS Daemon", version="3.1.0")
 _MANIFEST_CACHE: dict[str, Any] = {"sig": None, "files": {}, "anchors": {}, "digest": ""}
-CONTAINERIZED: bool = os.environ.get("OPL_TTS_CONTAINERIZED", "0").strip().lower() in ("1", "true", "yes", "on")
-IMMUTABLE_CODE: bool = CONTAINERIZED or os.environ.get("OPL_TTS_IMMUTABLE_CODE", "0").strip().lower() in ("1", "true", "yes", "on")
+CONTAINERIZED: bool = _v4_cfg_get('tts_containerized', "0").strip().lower() in ("1", "true", "yes", "on")
+IMMUTABLE_CODE: bool = CONTAINERIZED or _v4_cfg_get('tts_immutable_code', "0").strip().lower() in ("1", "true", "yes", "on")
 _SYNC_FILES = (
     "tts_worker.py",
     "tts_engine_plugins.py",
@@ -690,7 +692,7 @@ class BreezeWorkerPool:
             breeze_venv_py=self.venv_py,
             polyglot_ready=poly_ready,
         )
-        host_rt = os.environ.get("OPL_TTS_HOST_RUNTIME_DIR", "").strip() or str(self.runtime_root)
+        host_rt = _v4_cfg_get('tts_host_runtime_dir', "").strip() or str(self.runtime_root)
         return {
             "ok": True,
             "status": "ok",
@@ -735,7 +737,7 @@ class BreezeWorkerPool:
 
 
 POOL: BreezeWorkerPool | None = None
-LAN_ONLY: bool = os.environ.get("OPL_TTS_LAN_ONLY", "1").strip() != "0"
+LAN_ONLY: bool = _v4_cfg_get('tts_lan_only', "1").strip() != "0"
 
 
 @APP.post("/unload")
@@ -877,10 +879,10 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
 
 
 def _configured_tts_bearer_token() -> str:
-    tok = os.environ.get("OPL_TTS_BEARER_TOKEN", "").strip()
+    tok = _v4_cfg_get("tts_bearer_token", "").strip()
     if tok:
         return tok
-    raw_file = os.environ.get("OPL_TTS_BEARER_TOKEN_FILE", "").strip()
+    raw_file = _v4_cfg_get('tts_bearer_token_file', "").strip()
     cands = [pathlib.Path(raw_file).expanduser()] if raw_file else []
     if not CONTAINERIZED:
         cands.append(pathlib.Path.home() / ".config" / "opl" / "tts.token")
@@ -946,10 +948,10 @@ def main() -> None:
     ap.add_argument("--model-root", type=pathlib.Path, default=None)
     ap.add_argument("--worker-py", type=pathlib.Path, default=None)
     ap.add_argument("--venv-py", type=pathlib.Path, default=None)
-    ap.add_argument("--workers", type=int, default=int(os.environ.get("OPL_TTS_WORKERS", "1")))
-    ap.add_argument("--device", choices=("auto", "cuda", "mps"), default=os.environ.get("OPL_TTS_DEVICE", "auto"))
-    ap.add_argument("--max-batch-size", type=int, default=int(os.environ.get("OPL_BREEZE_MAX_BATCH_SIZE", "24")))
-    ap.add_argument("--idle-unload-sec", type=float, default=float(os.environ.get("OPL_TTS_IDLE_UNLOAD_SEC", "180")))
+    ap.add_argument("--workers", type=int, default=int(_v4_cfg_get('tts_workers', "1")))
+    ap.add_argument("--device", choices=("auto", "cuda", "mps"), default=_v4_cfg_get('tts_device', "auto"))
+    ap.add_argument("--max-batch-size", type=int, default=int(_v4_cfg_get('breeze_max_batch_size', "24")))
+    ap.add_argument("--idle-unload-sec", type=float, default=float(_v4_cfg_get('tts_idle_unload_sec', "180")))
     ap.add_argument("--max-temp-c", type=int, default=82)
     ap.add_argument("--soft-throttle-temp-c", type=int, default=79)
     ap.add_argument("--soft-resume-temp-c", type=int, default=74)
@@ -970,7 +972,7 @@ def main() -> None:
         w_py = rt / "tts_worker.py"
         if not w_py.is_file():
             w_py = SCRIPT_DIR / "tts_worker.py"
-    env_breeze_py = os.environ.get("OPL_BREEZE_PYTHON", "").strip()
+    env_breeze_py = _v4_cfg_get('breeze_python', "").strip()
     v_py = (
         args.venv_py
         if args.venv_py

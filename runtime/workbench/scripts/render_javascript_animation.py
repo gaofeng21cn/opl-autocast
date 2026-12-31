@@ -2,12 +2,13 @@
 """Run a declared JavaScript animation project locally and verify its output."""
 
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -19,7 +20,7 @@ def run(command: list[str], cwd: Path, *, capture_output: bool = False):
     runtime_root = Path(__file__).resolve().parents[1]
     env['MED_AUTOCAST_PLAYWRIGHT_MODULE'] = (runtime_root / 'scripts/playwright_runtime.mjs').as_uri()
     try:
-        return subprocess.run(
+        return _v4_run_cmd(
             command,
             cwd=cwd,
             check=True,
@@ -27,7 +28,7 @@ def run(command: list[str], cwd: Path, *, capture_output: bool = False):
             capture_output=capture_output,
             text=capture_output,
         )
-    except subprocess.CalledProcessError as exc:
+    except Exception as exc:
         if capture_output:
             if exc.stdout:
                 print(exc.stdout, end='')
@@ -111,8 +112,8 @@ def run_motion_audit(project: Path, output: Path) -> dict:
         str(output),
     ]
     try:
-        subprocess.run(command, check=True, capture_output=True, text=True)
-    except (OSError, subprocess.CalledProcessError) as exc:
+        _v4_run_cmd(command, check=True, capture_output=True, text=True)
+    except (OSError, Exception) as exc:
         report = {
             "schema": "medical_motion_audit/v1",
             "status": "diagnostic",
@@ -315,7 +316,7 @@ def main() -> None:
                 config_path = Path(temporary) / "preview.json"
                 config_path.write_text(json.dumps(config))
                 run(["node", str(Path(__file__).with_name("preview_local_animation.mjs")), str(config_path)], project)
-        except (SystemExit, OSError, subprocess.CalledProcessError) as exc:
+        except (SystemExit, OSError, Exception) as exc:
             report_path = output_dir / "preview.json"
             if report_path.is_file():
                 report = json.loads(report_path.read_text())
@@ -394,9 +395,9 @@ def main() -> None:
     motion_audit = run_motion_audit(project, output.with_suffix(".motion-audit.json"))
     try:
         if args.audio:
-            eff_conc = args.concurrency if args.concurrency is not None else int(os.environ.get("OPL_RENDER_CONCURRENCY", "4") or "4")
+            eff_conc = args.concurrency if args.concurrency is not None else int(_v4_cfg_get('render_concurrency', "4") or "4")
             eff_conc = max(1, min(16, eff_conc))
-            eff_engine = args.engine or os.environ.get("OPL_RENDER_ENGINE", "auto")
+            eff_engine = args.engine or _v4_cfg_get('render_engine', "auto")
             config = {"project_root": str(project), "entry": args.html_entry,
                       "audio": str(args.audio.resolve()), "output": str(output),
                       "fps": args.fps, "width": args.width, "height": args.height,
@@ -422,14 +423,14 @@ def main() -> None:
             run(["node", str(mux_entry)], project)
         if not output.is_file():
             raise SystemExit(f"JavaScript renderer did not create output: {output}")
-        probe = subprocess.run(
+        probe = _v4_run_cmd(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type", "-of", "json", str(output)],
             check=True,
             capture_output=True,
             text=True,
         )
         metadata = json.loads(probe.stdout)
-    except (SystemExit, subprocess.CalledProcessError, OSError, json.JSONDecodeError) as exc:
+    except (SystemExit, Exception, OSError, json.JSONDecodeError) as exc:
         diagnostic = write_attempt_diagnostic(
             project=project,
             output=output,

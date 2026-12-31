@@ -6,6 +6,8 @@ Eliminates duplicate Lease v3 (`opl-fleet lease`), cooperative `/tmp/*.lock` slo
 ComfyUI VRAM cooperative yield, and multi-card turn-yield state machines.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 import concurrent.futures as cf
 from dataclasses import dataclass, field
 import getpass
@@ -23,8 +25,8 @@ import time
 from typing import Any, Callable
 import urllib.parse
 import opl_tts_client
-_DEFAULT_REMOTE_USER = (os.environ.get('OPL_REMOTE_SSH_USER') or getpass.getuser()).strip() or 'opl'
-REMOTE_TTS_ROOT = os.environ.get('OPL_REMOTE_TTS_ROOT', '').strip() or f'/home/{_DEFAULT_REMOTE_USER}/ai/breeze-tts-prod'
+_DEFAULT_REMOTE_USER = (_v4_cfg_get('remote_ssh_user', None) or getpass.getuser()).strip() or 'opl'
+REMOTE_TTS_ROOT = _v4_cfg_get('remote_tts_root', '').strip() or f'/home/{_DEFAULT_REMOTE_USER}/ai/breeze-tts-prod'
 REMOTE_MODEL_ROOT = f'{REMOTE_TTS_ROOT}/checkpoints/Breeze-TTS-2'
 DEFAULT_LEASE_TTL_SECONDS = 240
 MAX_GPU_TEMP_CELSIUS = 82
@@ -41,7 +43,7 @@ RUNTIME_SYNC_MODULES: tuple[str, ...] = (
 
 def select_daemon_wire_format(daemon_url: str, daemon_formats: tuple[str, ...] | None) -> str:
     fmts = {str(x).lower() for x in daemon_formats or ()}
-    allow_lan_raw = os.environ.get('OPL_TTS_LAN_RAW_TAR', '1').strip() != '0'
+    allow_lan_raw = _v4_cfg_get('tts_lan_raw_tar', '1').strip() != '0'
     try:
         host = (urllib.parse.urlparse(str(daemon_url or '')).hostname or '').strip().lower()
     except Exception:
@@ -112,7 +114,7 @@ def _run_fleet_json(args: list[str], timeout: float=15.0) -> tuple[int, dict[str
 def _load_fleet_registry_and_routes() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     routes: dict[str, dict[str, Any]] = {}
     nodes: dict[str, dict[str, Any]] = {}
-    raw_map = os.environ.get('OPL_TTS_DAEMON_MAP', '').strip()
+    raw_map = _v4_cfg_get('tts_daemon_map', '').strip()
     if raw_map:
         try:
             doc = json.loads(raw_map)
@@ -148,7 +150,7 @@ def _tts_auth_headers(extra: dict[str, str] | None=None) -> dict[str, str]:
 
 def _default_daemon_urls(node_id: str, route: dict[str, Any] | None=None) -> list[str]:
     urls: list[str] = []
-    override = os.environ.get('OPL_TTS_DAEMON_MAP', '').strip()
+    override = _v4_cfg_get('tts_daemon_map', '').strip()
     if override:
         try:
             doc = json.loads(override)
@@ -262,7 +264,7 @@ def _sync_worker_and_anchors(ssh_alias: str, local_worker_py: Path, local_anchor
             return
     if ssh_alias in ('local', '127.0.0.1'):
         rt_from_health = str(daemon_health.get('runtime_root') or '').strip() if isinstance(daemon_health, dict) else ''
-        rt_from_env = os.environ.get('OPL_LOCAL_TTS_ROOT', '').strip()
+        rt_from_env = _v4_cfg_get('local_tts_root', '').strip()
         local_rt = Path(rt_from_health).expanduser() if rt_from_health else Path(rt_from_env).expanduser() if rt_from_env else Path.home() / 'ai/breeze-tts-prod'
         local_rt.mkdir(parents=True, exist_ok=True)
         py_updated = False
@@ -380,7 +382,7 @@ def resolve_node_from_grant(resource_grant: dict[str, Any], *, routes: dict[str,
 def acquire_cuda_pool(*, owner_prefix: str='tts-proxy', local_worker_py: Path | None=None, local_anchor_wavs: dict[str, Path] | None=None, required_sub_engines: dict[str, Any] | None=None, resource_grant: dict[str, Any] | None=None, max_nodes: int=1, ttl_seconds: int=DEFAULT_LEASE_TTL_SECONDS, **_: Any) -> FleetCudaLeasePool:
     grant_doc = dict(resource_grant) if isinstance(resource_grant, dict) else None
     if grant_doc is None:
-        raw_env_grant = os.environ.get('OPL_RESOURCE_GRANT_JSON', '').strip()
+        raw_env_grant = _v4_cfg_get('resource_grant_json', '').strip()
         if raw_env_grant:
             try:
                 parsed = json.loads(raw_env_grant)
@@ -388,8 +390,8 @@ def acquire_cuda_pool(*, owner_prefix: str='tts-proxy', local_worker_py: Path | 
                     grant_doc = parsed
             except ValueError:
                 grant_doc = None
-        elif os.environ.get('OPL_GRANT_NODE_ID', '').strip():
-            grant_doc = {'node_id': os.environ['OPL_GRANT_NODE_ID'].strip()}
+        elif _v4_cfg_get('grant_node_id', '').strip():
+            grant_doc = {'node_id': (_v4_cfg_get('grant_node_id', '') or '').strip()}
     _, routes = _load_fleet_registry_and_routes()
     if grant_doc is not None:
         node = resolve_node_from_grant(grant_doc, routes=routes, local_worker_py=local_worker_py, local_anchor_wavs=local_anchor_wavs, required_sub_engines=required_sub_engines)

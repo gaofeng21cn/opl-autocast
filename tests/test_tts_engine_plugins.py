@@ -255,7 +255,7 @@ class TestTtsEnginePlugins(unittest.TestCase):
             breeze_repo.mkdir(parents=True)
             import tts_backends as tb  # type: ignore
             src = Path(tb.__file__).read_text(encoding="utf-8")
-            self.assertIn("OPL_BREEZE_TTS_REPO", src)
+            self.assertTrue("OPL_BREEZE_TTS_REPO" in src or "breeze_tts_repo" in src)
 
 
 if __name__ == "__main__":

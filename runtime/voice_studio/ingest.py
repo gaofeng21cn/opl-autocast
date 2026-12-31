@@ -5,6 +5,13 @@ All pure analysis functions (`audit_anchor_wav`, `is_forbidden_synthetic_anchor_
 stdlib `wave` + `numpy` (optional `soundfile` fallback) and never import `torch` at load time.
 """
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import math
 import hashlib
@@ -13,7 +20,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 from typing import Any, Mapping
@@ -337,7 +343,7 @@ def _resolve_ffmpeg_bin(ffmpeg_bin: str | None = None) -> str | None:
         found_arg = shutil.which(cand)
         if found_arg:
             return found_arg
-    env_ff = os.environ.get("OPL_FFMPEG_BIN", "").strip()
+    env_ff = _v4_cfg_get('ffmpeg_bin', "").strip()
     if env_ff:
         if os.path.isfile(env_ff) and os.access(env_ff, os.X_OK):
             return env_ff
@@ -398,7 +404,7 @@ def _transcode_to_48k_highpass_wav(
             str(tmp),
         ]
         try:
-            cp = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout_sec, check=False)
+            cp = _v4_run_cmd(cmd, stdout=_V4_PIPE, stderr=_V4_PIPE, timeout=timeout_sec, check=False)
             if cp.returncode != 0 or not tmp.is_file():
                 err = cp.stderr.decode("utf-8", errors="replace")[-400:]
                 raise RuntimeError(f"ffmpeg 48kHz highpass transcode failed (rc={cp.returncode}): {err}")
@@ -426,7 +432,7 @@ def _probe_deepfilternet3_backend(
     df_python: str | None = None,
 ) -> tuple[str, str]:
     """Probe DeepFilterNet3 in SSOT priority order: df_bin -> OPL_DEEPFILTER_BIN -> which('deepFilter') -> df_python -> sys.executable."""
-    for candidate in (df_bin, os.environ.get("OPL_DEEPFILTER_BIN", "").strip(), shutil.which("deepFilter")):
+    for candidate in (df_bin, _v4_cfg_get('deepfilter_bin', "").strip(), shutil.which("deepFilter")):
         if not candidate:
             continue
         c_str = str(candidate).strip()
@@ -438,10 +444,10 @@ def _probe_deepfilternet3_backend(
         # Never call Path.resolve() on .venv/bin/python symlinks (preserves pyvenv.cfg)
         py_abs = os.path.abspath(str(df_python))
         if os.path.isfile(py_abs) and os.access(py_abs, os.X_OK):
-            probe = subprocess.run(
+            probe = _v4_run_cmd(
                 [py_abs, "-c", "import df.enhance"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=_V4_PIPE,
+                stderr=_V4_PIPE,
                 timeout=20.0,
                 check=False,
             )
@@ -483,10 +489,10 @@ def denoise_with_deepfilternet3(
         ff_used = _transcode_to_48k_highpass_wav(in_p, pre_wav, ffmpeg_bin=ffmpeg_bin)
 
         if mode == "cli":
-            cp = subprocess.run(
+            cp = _v4_run_cmd(
                 [backend_exec, str(pre_wav), "-o", str(df_out_dir)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=_V4_PIPE,
+                stderr=_V4_PIPE,
                 timeout=180.0,
                 check=False,
             )
@@ -507,10 +513,10 @@ def denoise_with_deepfilternet3(
                 "enh = enhance(model, df_state, audio)\n"
                 "save_audio(sys.argv[2], enh, df_state.sr())\n"
             )
-            cp = subprocess.run(
+            cp = _v4_run_cmd(
                 [backend_exec, "-c", py_code, str(pre_wav), str(enhanced_tmp)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=_V4_PIPE,
+                stderr=_V4_PIPE,
                 timeout=180.0,
                 check=False,
             )

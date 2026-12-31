@@ -7,6 +7,8 @@ canonical assets and final deliverables, with transparent SHA-256-verified
 re-hydration whenever a sealed episode is edited, built, rendered, or revised.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import collections
@@ -18,7 +20,6 @@ import os
 import re
 import shutil
 import struct
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -178,11 +179,11 @@ def hydrate_project(project: Path, workspace: Path) -> dict:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 tmp = target.with_name(f".{target.name}.{os.getpid()}.restore-tmp")
                 try:
-                    subprocess.run(
+                    _v4_run_cmd(
                         ["flac", "-s", "-d", "--keep-foreign-metadata", "-f", str(flac_path), "-o", str(tmp)],
                         check=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
+                        stdout=_V4_DEVNULL,
+                        stderr=_V4_DEVNULL,
                     )
                     if sha256_file(tmp) != expected_sha:
                         raise RuntimeError(f"Restored WAV hash mismatch: {rel_path}")
@@ -955,18 +956,18 @@ def verify_delivery_rollback(
                     flac_file = restore_root / "record" / tgt_name
                     wav_file = restore_root / "record" / src_name
                     try:
-                        subprocess.run(
+                        _v4_run_cmd(
                             [flac_bin, "-s", "-d", "--keep-foreign-metadata", "-f", str(flac_file), "-o", str(wav_file)],
                             check=True,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
+                            stdout=_V4_DEVNULL,
+                            stderr=_V4_DEVNULL,
                         )
                         got_wav_sha = sha256_file(wav_file)
                         if want_sha and got_wav_sha != want_sha:
                             errors.append(f"restored WAV SHA mismatch for {src_name}: {got_wav_sha} != {want_sha}")
                         else:
                             restored_audio_verified += 1
-                    except (OSError, subprocess.CalledProcessError) as exc:
+                    except (OSError, _v4_cmd_err) as exc:
                         errors.append(f"flac decode failed for {tgt_name}: {exc}")
 
     return {

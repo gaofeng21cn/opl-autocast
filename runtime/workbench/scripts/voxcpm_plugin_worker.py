@@ -6,6 +6,8 @@ Supports both one-shot CLI mode (`--job job.json`) and persistent single-process
 """
 
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 from collections import OrderedDict
@@ -15,7 +17,6 @@ import json
 import math
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -178,7 +179,7 @@ def resolve_should_optimize(device: str, runtime_profile: dict[str, Any], num_be
     if not _has_c_compiler():
         print("[voxcpm_worker] WARN: no C compiler (gcc/cc/clang) found; falling back to eager mode", file=sys.stderr, flush=True)
         return False
-    env_override = os.environ.get("OPL_VOXCPM_OPTIMIZE", "").strip().lower()
+    env_override = _v4_cfg_get('voxcpm_optimize', "").strip().lower()
     if env_override in ("1", "true", "yes", "on"):
         return True
     if env_override in ("0", "false", "no", "off"):
@@ -972,7 +973,7 @@ def _resolve_plugin_anchor_path(raw_path: str | None, runtime_root: Path | None)
     cands: list[Path] = []
     if runtime_root is not None:
         cands.extend([runtime_root / "anchors" / p.name, runtime_root / p.name])
-    vox_env = os.environ.get("OPL_VOXCPM_ROOT", "").strip()
+    vox_env = _v4_cfg_get('voxcpm_root', "").strip()
     if vox_env:
         vr = Path(vox_env).expanduser()
         cands.extend([vr / p.name, vr / "anchors" / p.name])
@@ -1045,7 +1046,7 @@ def _lru_get_prompt_bundle(
                 break
 
     try:
-        auto_sanitize = os.environ.get("OPL_VOXCPM_DISABLE_ANCHOR_SANITIZE", "0").strip() != "1"
+        auto_sanitize = _v4_cfg_get('voxcpm_disable_anchor_sanitize', "0").strip() != "1"
         ref_audio, ref_sr = sf_mod.read(reference, dtype="float32")
         eff_ref = reference
         eff_prompt_wav = prompt_wav
@@ -1275,12 +1276,12 @@ def synthesize_job_with_model(
     outputs_written: list[str] = []
 
     cb_backend = backend.backend_id in ("nano_vllm", "vllm_omni")
-    wave0_env_raw = os.environ.get("OPL_NANOVLLM_WAVE0_WIDTH", "").strip()
+    wave0_env_raw = _v4_cfg_get('nanovllm_wave0_width', "").strip()
     # Default off: 2-stream 25-step audit showed wave0_width=1 degrades max_adj_jump_st (2.40 -> 4.03); opt in explicitly only.
-    adaptive_wave0 = os.environ.get("OPL_NANOVLLM_ADAPTIVE_WAVE0", "0").strip().lower() in ("1", "true", "yes", "on")
+    adaptive_wave0 = _v4_cfg_get('nanovllm_adaptive_wave0', "0").strip().lower() in ("1", "true", "yes", "on")
     wave0_width_cfg = max(1, int(wave0_env_raw or "2")) if cb_backend else 1
     microbatch_cap = (
-        max(1, int(os.environ.get("OPL_NANOVLLM_BEAT_MICROBATCH", "4") or 4))
+        max(1, int(_v4_cfg_get('nanovllm_beat_microbatch', "4") or 4))
         if (cb_backend and hasattr(backend, "generate_multi_beat_candidates_batch"))
         else 1
     )
@@ -1644,7 +1645,7 @@ def synthesize_job_with_model(
                 sf.write(raw_out, best_audio, sample_rate, format="WAV")
                 tempo = 1.0 / beat_pitch_shift
                 filt = f"asetrate={sample_rate}*{beat_pitch_shift:.8f},aresample={sample_rate},atempo={tempo:.8f}"
-                subprocess.run(
+                _v4_run_cmd(
                     ["ffmpeg", "-y", "-v", "error", "-i", str(raw_out), "-af", filt, "-c:a", "pcm_s16le", str(tmp_out)],
                     check=True,
                 )
@@ -1799,7 +1800,7 @@ def _run_daemon_worker_loop(
     if optimize_flag and device.startswith("cuda") and not use_opt_hint:
         print("[voxcpm_worker] WARN: no C compiler (gcc/cc/clang) found; daemon worker running eager", file=sys.stderr, flush=True)
 
-    req_streams = int(max_streams or int(os.environ.get("OPL_VOXCPM_STREAMS_PER_WORKER", "0") or 0))
+    req_streams = int(max_streams or int(_v4_cfg_get('voxcpm_streams_per_worker', "0") or 0))
     target_streams_hint = req_streams if req_streams > 0 else (2 if device.startswith("cuda") else 1)
     backend, use_opt, load_s, fallback_reason = _load_backend_for_job(
         model_root,
@@ -1931,10 +1932,10 @@ def main() -> None:
     parser.add_argument("--daemon-worker", action="store_true")
     parser.add_argument("--model-root", type=str)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--backend", choices=_tts_backends.VALID_TTS_BACKENDS, default=os.environ.get("OPL_TTS_BACKEND", "auto"))
+    parser.add_argument("--backend", choices=_tts_backends.VALID_TTS_BACKENDS, default=_v4_cfg_get('tts_backend', "auto"))
     parser.add_argument("--optimize", type=int, default=1)
-    parser.add_argument("--max-streams", type=int, default=int(os.environ.get("OPL_VOXCPM_STREAMS_PER_WORKER", "0") or 0))
-    parser.add_argument("--inference-timesteps", type=int, default=int(os.environ.get("OPL_VOXCPM_INFERENCE_TIMESTEPS", "25") or 25))
+    parser.add_argument("--max-streams", type=int, default=int(_v4_cfg_get('voxcpm_streams_per_worker', "0") or 0))
+    parser.add_argument("--inference-timesteps", type=int, default=int(_v4_cfg_get('voxcpm_inference_timesteps', "25") or 25))
     args = parser.parse_args()
 
     if args.daemon_worker:

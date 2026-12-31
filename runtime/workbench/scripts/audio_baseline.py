@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Measure narration loudness; acoustic checks never approve emotional tone."""
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import array
@@ -59,7 +61,7 @@ except Exception:
 def _rust_dsp_mod() -> Any:
     if _opl_audio_dsp_rs is None:
         return None
-    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() in ("1", "true", "yes", "on"):
+    if _v4_cfg_get('disable_rust_audio_dsp', "").strip().lower() in ("1", "true", "yes", "on"):
         return None
     return _opl_audio_dsp_rs
 
@@ -78,7 +80,7 @@ def is_audio_container(path: Path) -> bool:
 
 def _measure_in_process_ebur128(path: Path, start: float | None = None, end: float | None = None) -> dict | None:
     """Fast zero-subprocess ITU-R BS.1770-4 measurement via `opl_audio_dsp_rs` (or `soundfile` + `pyloudnorm`)."""
-    if os.environ.get("OPL_AUDIO_FORCE_FFMPEG") == "1":
+    if _v4_cfg_get('audio_force_ffmpeg', None) == "1":
         return None
     dsp = _rust_dsp_mod()
     if dsp is not None and HAS_SOUNDFILE and _np is not None and _sf is not None:
@@ -151,7 +153,7 @@ def measure(path: Path, start=None, end=None) -> dict:
     if start is not None:
         command += ["-ss", str(start), "-t", str(end - start)]
     command += ["-i", str(path), "-vn", "-af", "loudnorm=I=-16:TP=-1:LRA=7:print_format=json", "-f", "null", "-"]
-    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    result = _v4_run_cmd(command, capture_output=True, text=True, check=True)
     data, _ = json.JSONDecoder().raw_decode(result.stderr[result.stderr.rfind("{"):])
     return {key: float(data[key]) for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")}
 
@@ -177,9 +179,9 @@ def _measure_active_speech_rms_and_peak(path: Path) -> dict[str, float] | None:
         raw_bytes, rate, ch, _ = pcm
     else:
         try:
-            raw_bytes = subprocess.check_output(
+            raw_bytes = _v4_chk_out(
                 ["ffmpeg", "-v", "error", "-i", str(path), "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", "-"],
-                stderr=subprocess.PIPE,
+                stderr=_V4_PIPE,
             )
             rate = 24000
             ch = 1
@@ -386,7 +388,7 @@ def level_beat(
             "gain_db": 0.0,
         }
     if not (_apply_pedalboard_gain_and_limit(source, output, gain_db, max_tp) or _apply_linear_gain_pcm16_fast(source, output, gain_db)):
-        subprocess.run(
+        _v4_run_cmd(
             [
                 "ffmpeg",
                 "-y",
@@ -423,13 +425,13 @@ def normalize(source: Path, output: Path, *, rate: int | None = None) -> dict:
                    f"measured_I={values['input_i']}:measured_TP={values['input_tp']}:"
                    f"measured_LRA={values['input_lra']}:measured_thresh={values['input_thresh']}:"
                    f"offset={values['target_offset']}")
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(source), "-af", filter_text,
+    _v4_run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(source), "-af", filter_text,
                     "-ar", str(eff_rate), "-ac", "1", str(output)], check=True)
     return measure(output)
 
 
 def inspect_audio(source: Path, beats: list[dict] | None = None) -> dict:
-    metadata = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+    metadata = json.loads(_v4_chk_out(["ffprobe", "-v", "error", "-show_entries",
         "format=duration", "-of", "json", str(source)], text=True))
     duration = float(metadata["format"]["duration"])
     rows = []
@@ -495,7 +497,7 @@ def probe_media_duration_sec(media_path: Path) -> float:
                 return float(tag.duration)
         except Exception:
             pass
-    out = subprocess.check_output(
+    out = _v4_chk_out(
         [
             "ffprobe",
             "-v",
@@ -507,7 +509,7 @@ def probe_media_duration_sec(media_path: Path) -> float:
             str(media_path),
         ],
         text=True,
-        stderr=subprocess.PIPE,
+        stderr=_V4_PIPE,
         timeout=30,
     ).strip()
     return float(out)
@@ -542,7 +544,7 @@ def read_pcm_rms_curve_db(
         "s16le",
         "-",
     ]
-    raw_bytes = subprocess.check_output(cmd, stderr=subprocess.PIPE, timeout=45)
+    raw_bytes = _v4_chk_out(cmd, stderr=_V4_PIPE, timeout=45)
     # Truncate any odd trailing byte safely
     if len(raw_bytes) % 2:
         raw_bytes = raw_bytes[:-1]
@@ -751,7 +753,7 @@ def verify_trim_tail_no_speech_bleed(
 
 def measure_integrated_lufs(media_path: Path, ss: float = 0.0, dur: float = 12.0) -> float:
     """Measure integrated EBU R128 loudness `I (LUFS)` over `[ss, ss + dur]` via `opl_audio_dsp_rs` or ffmpeg."""
-    if os.environ.get("OPL_AUDIO_FORCE_FFMPEG") != "1":
+    if _v4_cfg_get('audio_force_ffmpeg', None) != "1":
         dsp = _rust_dsp_mod()
         if dsp is not None and HAS_SOUNDFILE and _np is not None and _sf is not None and media_path.suffix.lower() in (".wav", ".flac", ".ogg"):
             try:
@@ -774,7 +776,7 @@ def measure_integrated_lufs(media_path: Path, ss: float = 0.0, dur: float = 12.0
     if dur > 0.2:
         cmd += ["-t", f"{dur:.3f}"]
     cmd += ["-i", str(media_path), "-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=True)
+    proc = _v4_run_cmd(cmd, capture_output=True, text=True, timeout=45, check=True)
     matches = re.findall(r"\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS", proc.stderr or "")
     if not matches:
         raise ValueError(f"Unable to parse EBU R128 integrated LUFS from {media_path} @ {ss:.2f}s+{dur:.2f}s")

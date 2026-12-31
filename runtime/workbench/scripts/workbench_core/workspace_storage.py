@@ -1,6 +1,13 @@
 """Generic workspace storage metrics, APFS clone/dedup, atomic JSON, and lossless media compaction primitives."""
 
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import collections
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +18,6 @@ import os
 from pathlib import Path
 import shutil
 import struct
-import subprocess
 import sys
 import tempfile
 import time
@@ -387,7 +393,7 @@ def convert_png_to_lossless_webp(
     row: dict[str, Any],
     *,
     cwebp_bin: str = "cwebp",
-    runner: Callable[..., Any] = subprocess.run,
+    runner: Callable[..., Any] = _v4_run_cmd,
     receipt_filename: str = "storage-compaction.json",
 ) -> dict[str, Any]:
     """Losslessly convert PNG to exact lossless WebP while verifying RGBA pixel SHA-256."""
@@ -430,7 +436,7 @@ def exact_wav_sha_from_flac(
     directory: Path,
     *,
     flac_bin: str = "flac",
-    runner: Callable[..., Any] = subprocess.run,
+    runner: Callable[..., Any] = _v4_run_cmd,
 ) -> str:
     """Decode FLAC with foreign metadata preserved to a temp WAV and return exact byte SHA-256."""
     with tempfile.NamedTemporaryFile(suffix=".wav", dir=directory, delete=False) as handle:
@@ -449,7 +455,7 @@ def convert_wav_to_lossless_flac(
     row: dict[str, Any],
     *,
     flac_bin: str = "flac",
-    runner: Callable[..., Any] = subprocess.run,
+    runner: Callable[..., Any] = _v4_run_cmd,
     receipt_filename: str = "storage-compaction.json",
 ) -> dict[str, Any]:
     """Losslessly convert RIFF WAV to FLAC with foreign metadata and exact WAV byte verification."""

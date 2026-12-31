@@ -3,7 +3,7 @@
 //! Discovers engine plugins from:
 //! 1. `<workbench_dir>/../engines/*/engine.manifest.json`
 //! 2. `<workbench_dir>/engines/*/engine.manifest.json`
-//! 3. `OPL_ENGINE_PLUGIN_PATHS` (OS path-list separated directories containing plugins or manifests)
+//! 3. `renderd.engine_plugin_paths` (OS path-list separated directories containing plugins or manifests)
 //!
 //! Unknown manifest fields are intentionally ignored for forward compatibility.
 
@@ -153,7 +153,7 @@ fn compute_plugin_digest(engine_dir: &Path, manifest: &EngineManifest) -> String
 }
 
 pub fn resolve_manim_python() -> Option<String> {
-    if let Ok(p) = std::env::var("OPL_MANIM_PYTHON") {
+    if let Ok(p) = crate::pipeline::renderd_setting("manim_python").ok_or(()) {
         let t = p.trim();
         if !t.is_empty() && Path::new(t).is_file() {
             return Some(t.to_string());
@@ -169,7 +169,7 @@ pub fn resolve_manim_python() -> Option<String> {
 }
 
 pub fn resolve_blender_bin() -> Option<String> {
-    if let Ok(p) = std::env::var("OPL_BLENDER_BIN") {
+    if let Ok(p) = crate::pipeline::renderd_setting("blender_bin").ok_or(()) {
         let t = p.trim();
         if !t.is_empty() && Path::new(t).is_file() {
             return Some(t.to_string());
@@ -183,7 +183,7 @@ pub fn resolve_blender_bin() -> Option<String> {
 }
 
 pub fn resolve_python_bin() -> String {
-    if let Ok(p) = std::env::var("OPL_PYTHON_BIN") {
+    if let Ok(p) = crate::pipeline::renderd_setting("python_bin").ok_or(()) {
         let t = p.trim();
         if !t.is_empty() {
             return t.to_string();
@@ -396,7 +396,7 @@ fn has_playwright_chromium_binary_with_env(
 }
 
 pub fn has_playwright_chromium_binary(workbench_dir: &Path) -> bool {
-    let chrome_override = std::env::var("OPL_THREE_CHROME_BIN").ok();
+    let chrome_override = crate::pipeline::renderd_setting("three_chrome_bin");
     let chrome_path = std::env::var("CHROME_PATH").ok();
     let pw_browsers_path = std::env::var("PLAYWRIGHT_BROWSERS_PATH").ok();
     let home = std::env::var("HOME").ok();
@@ -497,7 +497,7 @@ impl EngineRegistry {
             roots.push(parent.join("engines"));
         }
         roots.push(workbench_dir.join("engines"));
-        if let Ok(env_paths) = std::env::var("OPL_ENGINE_PLUGIN_PATHS") {
+        if let Ok(env_paths) = crate::pipeline::renderd_setting("engine_plugin_paths").ok_or(()) {
             for p in std::env::split_paths(&env_paths) {
                 if !p.as_os_str().is_empty() {
                     roots.push(p);

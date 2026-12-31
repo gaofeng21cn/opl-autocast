@@ -2,16 +2,17 @@
 """Create a narration-plus-foley audit mix without changing the release mix receipt."""
 
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import json
-import subprocess
 from pathlib import Path
 from _opl_file_hash import sha256_file as sha256
 
 
 def run(command: list[str]) -> None:
-    subprocess.run(command, check=True)
+    _v4_run_cmd(command, check=True)
 
 
 def main() -> None:

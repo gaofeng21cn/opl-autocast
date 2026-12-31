@@ -14,6 +14,8 @@ implemented in pure vectorized NumPy (4x-overlap exact-COLA Hann window, exact s
 length conservation, bounded chunked memory `SE-R5`) with optional SciPy acceleration.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import hashlib
 import math
@@ -48,7 +50,7 @@ except Exception:
 def _rust_dsp_mod() -> Any:
     if _opl_audio_dsp_rs is None:
         return None
-    if os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP", "").strip().lower() in ("1", "true", "yes", "on"):
+    if _v4_cfg_get('disable_rust_audio_dsp', "").strip().lower() in ("1", "true", "yes", "on"):
         return None
     return _opl_audio_dsp_rs
 
@@ -521,7 +523,7 @@ def sanitize_anchor_wav_file(
         return res[0], res[1], dict(res[2])
 
     eff_dir = cache_dir or Path(
-        os.environ.get("OPL_TTS_SANITIZED_ANCHOR_DIR")
+        _v4_cfg_get('tts_sanitized_anchor_dir', None)
         or (Path(tempfile.gettempdir()) / "opl_tts_sanitized_anchors")
     )
     eff_dir.mkdir(parents=True, exist_ok=True)

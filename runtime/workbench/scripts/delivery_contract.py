@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Shared delivery gates for animation sources and release eligibility."""
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import json
-import subprocess
 from pathlib import Path
 
 
@@ -29,7 +30,7 @@ def resolve_visual_source(episode_dir: Path, source: str) -> Path:
 
 
 def sampled_frame_hashes(video: Path) -> list[str]:
-    result = subprocess.run(
+    result = _v4_run_cmd(
         [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(video),
             "-map", "0:v:0", "-vf", "fps=1", "-f", "framemd5", "-",

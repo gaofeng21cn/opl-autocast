@@ -1,13 +1,19 @@
 """Read-only declarative CLI, Python, Playwright, and native-helper dependency probes."""
 
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 from typing import Any, Callable, Sequence
 
 DEFAULT_EXTRA_BIN_PATHS: tuple[str, ...] = ("/opt/homebrew/bin", "/usr/local/bin")
@@ -42,7 +48,7 @@ def probe_cli_command(
     extra_paths: Sequence[str] = DEFAULT_EXTRA_BIN_PATHS,
     timeout_s: float = 5.0,
     which: Callable[[str], str | None] = shutil.which,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    runner: Callable[..., Any[str]] = _v4_run_cmd,
     required: bool = True,
     purpose: str = "",
     install_hint: str | None = None,
@@ -97,7 +103,7 @@ def probe_cli_command(
             "purpose": purpose,
             "install_hint": install_hint,
         }
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, Exception) as exc:
         return {
             "name": name,
             "kind": "cli",
@@ -145,7 +151,7 @@ def probe_workspace_venv_python(
     workspace_root: Path,
     *,
     required_modules: Sequence[str] = (),
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    runner: Callable[..., Any[str]] = _v4_run_cmd,
     timeout_s: float = 5.0,
 ) -> dict[str, Any]:
     """Read-only probe of `<workspace>/.venv/bin/python` and requested module importability."""
@@ -196,7 +202,7 @@ def probe_workspace_venv_python(
             "modules": normalized,
             "detail": "all_modules_found" if all_ok else "some_modules_missing",
         }
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+    except (OSError, Exception, ValueError) as exc:
         return {
             "ok": False,
             "state": "error",
@@ -212,7 +218,7 @@ def probe_node_playwright(
     repo_root: Path | None = None,
     extra_env: dict[str, str] | None = None,
     which: Callable[[str], str | None] = shutil.which,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    runner: Callable[..., Any[str]] = _v4_run_cmd,
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
     """Read-only Node Playwright + headless Chromium Canvas 2D capability probe."""
@@ -279,7 +285,7 @@ def probe_node_playwright(
             "canvas_ok": canvas_ok,
             "detail": detail,
         }
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+    except (OSError, Exception, ValueError) as exc:
         return {
             "ok": False,
             "state": "error",

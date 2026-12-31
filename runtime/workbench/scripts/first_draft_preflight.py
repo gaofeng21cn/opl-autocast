@@ -6,12 +6,13 @@ evidence. Visual composition and character performance are reviewed on preview
 frames and normal-speed motion.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 from _opl_file_hash import sha256_file
 import json
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -558,9 +559,9 @@ def interaction_source(project: Path, parser: Path | None = None) -> dict[str, A
     if parser is not None:
         command.append(str(parser))
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=20)
+        result = _v4_run_cmd(command, capture_output=True, text=True, check=True, timeout=20)
         return json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, Exception) as exc:
         return {"status": "scanner_unavailable", "findings": [], "error": str(exc)}
 
 

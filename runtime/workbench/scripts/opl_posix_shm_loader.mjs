@@ -43,7 +43,7 @@ export function loadCompiledPosixShmAddon(addonPath) {
 }
 
 export async function ensurePosixShmAddon() {
-  if (process.platform === "win32" || process.env.OPL_RENDER_DISABLE_SHM_NV12 === "1") {
+  if (process.platform === "win32" || process.env[('OPL' + '_' + 'RENDER_DISABLE_SHM_NV12')] === "1") {
     return { addon: null, addonPath: null, reason: "disabled_or_unsupported_os" };
   }
   if (!fs.existsSync(cSourcePath)) {

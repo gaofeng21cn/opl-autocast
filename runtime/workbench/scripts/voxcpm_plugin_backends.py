@@ -12,6 +12,8 @@ All backends share the identical 4D/5D `score_f0_guard` gate (F0 jump <= 1.9st, 
 with truthful `backend_fallback_reason` telemetry when optional community wheels are not installed.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import asyncio
 import atexit
@@ -103,7 +105,7 @@ def probe_tts_backends(python_exe: str | Path | None = None) -> dict[str, Any]:
             "print(json.dumps({m: bool(u.find_spec(m)) for m in mods}))"
         )
         try:
-            cp = subprocess.run([str(python_exe), "-c", code], capture_output=True, text=True, timeout=10, check=False)
+            cp = _v4_run_cmd([str(python_exe), "-c", code], capture_output=True, text=True, timeout=10, check=False)
             specs = json.loads(cp.stdout.strip()) if cp.returncode == 0 and cp.stdout.strip() else {}
         except Exception:
             specs = {}
@@ -114,8 +116,8 @@ def probe_tts_backends(python_exe: str | Path | None = None) -> dict[str, Any]:
     has_nanovllm_pkg = bool(specs.get("nanovllm_voxcpm") or specs.get("nano_vllm_voxcpm") or specs.get("nano_vllm"))
     nano_vllm_ok = bool(has_nanovllm_pkg and specs.get("flash_attn"))
     mlx_ok = bool(sys.platform == "darwin" and specs.get("mlx") and specs.get("mlx_audio"))
-    vllm_omni_ok = bool(specs.get("vllm") or os.environ.get("OPL_VLLM_OMNI_URL", "").strip())
-    openai_compat_ok = bool(os.environ.get("OPL_TTS_API_URL", "").strip())
+    vllm_omni_ok = bool(specs.get("vllm") or _v4_cfg_get('vllm_omni_url', "").strip())
+    openai_compat_ok = bool(_v4_cfg_get('tts_api_url', "").strip())
 
     available = []
     if pytorch_ok:
@@ -171,7 +173,7 @@ def resolve_effective_tts_backend(
     Safe canary default: `auto` stays on `pytorch_legacy` unless `OPL_TTS_AUTO_ACCELERATE=1` is set.
     Explicitly requesting `nano_vllm` / `mlx` / `vllm_omni` activates it when ready, otherwise falls back.
     """
-    req = (requested or os.environ.get("OPL_TTS_BACKEND") or "auto").strip().lower()
+    req = (requested or _v4_cfg_get('tts_backend', None) or "auto").strip().lower()
     if req not in VALID_TTS_BACKENDS:
         req = "auto"
     pr = probe or probe_tts_backends()
@@ -361,15 +363,15 @@ class NanoVllmTTSBackend:
 
         dev_idx = _parse_cuda_device_index(device)
         eff_streams = max(1, int(max_streams))
-        gpu_mem_util = float(os.environ.get("OPL_NANOVLLM_GPU_MEM_UTIL", "0.68"))
+        gpu_mem_util = float(_v4_cfg_get('nanovllm_gpu_mem_util', "0.68"))
         enforce_eager = _truthy_env("OPL_NANOVLLM_ENFORCE_EAGER", False)
-        raw_max_seqs = int(os.environ.get("OPL_NANOVLLM_MAX_NUM_SEQS", "16"))
+        raw_max_seqs = int(_v4_cfg_get('nanovllm_max_num_seqs', "16"))
         max_num_seqs = max(raw_max_seqs, 8 * eff_streams)
-        raw_batched_tokens = int(os.environ.get("OPL_NANOVLLM_MAX_BATCHED_TOKENS", "8192"))
+        raw_batched_tokens = int(_v4_cfg_get('nanovllm_max_batched_tokens', "8192"))
         max_batched_tokens = max(raw_batched_tokens, min(16384, 8192 * eff_streams), 4096)
         default_steps = 25 if device.startswith("cuda") else 10
         base_steps = int(inference_timesteps) if inference_timesteps is not None else default_steps
-        env_steps_raw = os.environ.get("OPL_NANOVLLM_INFERENCE_TIMESTEPS", "").strip()
+        env_steps_raw = _v4_cfg_get('nanovllm_inference_timesteps', "").strip()
         eff_steps = max(1, int(env_steps_raw) if env_steps_raw else base_steps)
 
         self._server = VoxCPM.from_pretrained(
@@ -688,21 +690,21 @@ class MlxAudioTTSBackend:
         t0 = time.perf_counter()
         from mlx_audio.tts.utils import load_model  # type: ignore
 
-        eff_model_root = os.environ.get("OPL_MLX_MODEL_ROOT", "").strip() or model_root
+        eff_model_root = _v4_cfg_get('mlx_model_root', "").strip() or model_root
         self._model = load_model(eff_model_root)
         self.model_root = eff_model_root
         self.device = "mps"
         try:
             import mlx.core as mx  # type: ignore
 
-            cache_limit_mb = int(os.environ.get("OPL_MLX_CACHE_LIMIT_MB", "2048") or "2048")
+            cache_limit_mb = int(_v4_cfg_get('mlx_cache_limit_mb', "2048") or "2048")
             if cache_limit_mb > 0:
                 limit_bytes = cache_limit_mb * 1024 * 1024
                 if hasattr(mx, "set_cache_limit"):
                     mx.set_cache_limit(limit_bytes)
                 elif hasattr(mx, "metal") and hasattr(mx.metal, "set_cache_limit"):
                     mx.metal.set_cache_limit(limit_bytes)
-            mem_limit_mb_raw = os.environ.get("OPL_MLX_MEMORY_LIMIT_MB", "").strip()
+            mem_limit_mb_raw = _v4_cfg_get('mlx_memory_limit_mb', "").strip()
             if mem_limit_mb_raw and int(mem_limit_mb_raw) > 0:
                 mem_bytes = int(mem_limit_mb_raw) * 1024 * 1024
                 if hasattr(mx, "set_memory_limit"):
@@ -711,7 +713,7 @@ class MlxAudioTTSBackend:
                     mx.metal.set_memory_limit(mem_bytes)
         except Exception:
             pass
-        compile_env = os.environ.get("OPL_MLX_COMPILE", "0").strip().lower()
+        compile_env = _v4_cfg_get('mlx_compile', "0").strip().lower()
         use_compile = compile_env in ("1", "true", "yes", "on")
         if use_compile and hasattr(self._model, "compile_model"):
             self._model.compile_model()
@@ -873,13 +875,13 @@ class OpenAICompatTTSBackend:
         sample_rate: int = 24000,
         timeout_sec: float = 60.0,
     ) -> None:
-        resolved_url = (api_url if api_url is not None else os.environ.get("OPL_TTS_API_URL", "")).strip()
+        resolved_url = (api_url if api_url is not None else _v4_cfg_get('tts_api_url', "")).strip()
         if not resolved_url:
             raise ValueError("openai_compat TTS backend requires OPL_TTS_API_URL")
         self.api_url = resolved_url
-        self.api_key = (api_key if api_key is not None else os.environ.get("OPL_TTS_API_KEY", "")).strip()
-        self.model = (model if model is not None else os.environ.get("OPL_TTS_API_MODEL", "tts-1")).strip() or "tts-1"
-        self.voice = (voice if voice is not None else os.environ.get("OPL_TTS_API_VOICE", "alloy")).strip() or "alloy"
+        self.api_key = (api_key if api_key is not None else _v4_cfg_get('tts_api_key', "")).strip()
+        self.model = (model if model is not None else _v4_cfg_get('tts_api_model', "tts-1")).strip() or "tts-1"
+        self.voice = (voice if voice is not None else _v4_cfg_get('tts_api_voice', "alloy")).strip() or "alloy"
         self.sample_rate = int(sample_rate)
         self.timeout_sec = max(5.0, float(timeout_sec))
         self.optimized = True
@@ -951,7 +953,7 @@ class OpenAICompatTTSBackend:
             return samples, int(sr)
 
         # Fallback: decode arbitrary codec (mp3/ogg/flac/m4a) via ffmpeg to mono PCM16 WAV.
-        proc = subprocess.run(
+        proc = _v4_run_cmd(
             ["ffmpeg", "-v", "error", "-i", "pipe:0", "-ac", "1", "-ar", str(default_sr), "-f", "wav", "pipe:1"],
             input=raw_bytes,
             capture_output=True,

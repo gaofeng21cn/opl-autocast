@@ -6,12 +6,13 @@ preserves every decoded source sample. An explicitly requested silence trim only
 removes near-digital silence, and retains a guard at each edge.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import array
 import json
 import math
-import subprocess
 import wave
 from pathlib import Path
 
@@ -19,9 +20,9 @@ from pathlib import Path
 def read_pcm(path: Path, rate: int):
     # Decode each source at its declared sample rate before resampling.
     # Writing their raw samples under a 24000 Hz header changes pitch and timing.
-    payload = subprocess.check_output([
+    payload = _v4_chk_out([
         "ffmpeg", "-v", "error", "-i", str(path), "-ar", str(rate),
-        "-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", "-"], stderr=subprocess.PIPE)
+        "-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", "-"], stderr=_V4_PIPE)
     samples = array.array("h")
     samples.frombytes(payload)
     return samples
@@ -173,7 +174,7 @@ def speech_report(path: Path, rate: int = 24000, samples=None):
 
 
 def _source_rate(path):
-    result = json.loads(subprocess.check_output([
+    result = json.loads(_v4_chk_out([
         "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
         "stream=sample_rate", "-of", "json", str(path)], text=True))
     return int(result["streams"][0]["sample_rate"])

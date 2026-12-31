@@ -1,12 +1,18 @@
 """Transactional latest-only delivery layout primitives with rollback, archive pruning, and lossless WAV archival."""
 
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 from typing import Any, Callable, Sequence
 
@@ -159,7 +165,7 @@ def compact_archived_wav_files(
     compaction_filename: str = "storage-compaction.json",
     compaction_schema: str = "opl_storage_compaction_group/v1",
     flac_bin: str = "flac",
-    runner: Callable[..., Any] = subprocess.run,
+    runner: Callable[..., Any] = _v4_run_cmd,
     which: Callable[[str], str | None] = shutil.which,
 ) -> dict[str, Any] | None:
     """Losslessly archive RIFF WAV files in `version_dir` as exact-restore FLAC + JSON receipt."""
@@ -193,14 +199,14 @@ def compact_archived_wav_files(
                 runner(
                     [flac_bin, "-s", "--verify", "--keep-foreign-metadata", "-8", "-f", str(wav_path), "-o", str(tmp_flac)],
                     check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stdout=_V4_DEVNULL,
+                    stderr=_V4_DEVNULL,
                 )
                 runner(
                     [flac_bin, "-s", "-d", "--keep-foreign-metadata", "-f", str(tmp_flac), "-o", str(tmp_wav)],
                     check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stdout=_V4_DEVNULL,
+                    stderr=_V4_DEVNULL,
                 )
                 if sha256_file(tmp_wav) != source_sha:
                     continue
@@ -225,7 +231,7 @@ def compact_archived_wav_files(
             finally:
                 tmp_flac.unlink(missing_ok=True)
                 tmp_wav.unlink(missing_ok=True)
-        except (OSError, subprocess.CalledProcessError):
+        except (OSError, _v4_cmd_err):
             continue
     if not new_records and not prior_records:
         return None
@@ -263,7 +269,7 @@ def restore_compacted_wav_file(
     *,
     expected_sha256: str | None = None,
     flac_bin: str = "flac",
-    runner: Callable[..., Any] = subprocess.run,
+    runner: Callable[..., Any] = _v4_run_cmd,
 ) -> dict[str, Any]:
     """Decode an archived lossless FLAC file back to exact WAV bytes atomically."""
     resolved_target = target_wav or flac_path.with_suffix(".wav")
@@ -283,8 +289,8 @@ def restore_compacted_wav_file(
         runner(
             [flac_bin, "-s", "-d", "--keep-foreign-metadata", "-f", str(flac_path), "-o", str(tmp)],
             check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=_V4_DEVNULL,
+            stderr=_V4_DEVNULL,
         )
         restored_sha = sha256_file(tmp)
         if expected_sha256 and restored_sha != expected_sha256:

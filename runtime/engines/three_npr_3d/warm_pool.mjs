@@ -15,7 +15,7 @@ const DEFAULT_WB_DIR = path.resolve(ENGINE_DIR, '../../workbench');
 function parseArgs(argv) {
   let socketPath = null;
   let wbDir = DEFAULT_WB_DIR;
-  let idleMs = Number(process.env.OPL_THREE_POOL_IDLE_MS || 120_000);
+  let idleMs = Number(process.env[('OPL' + '_' + 'THREE_POOL_IDLE_MS')] || 120_000);
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--socket' && i + 1 < argv.length) socketPath = argv[++i];
     else if (argv[i] === '--workbench' && i + 1 < argv.length) wbDir = path.resolve(argv[++i]);

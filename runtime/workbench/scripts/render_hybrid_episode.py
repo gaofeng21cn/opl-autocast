@@ -11,6 +11,8 @@ Implements the 4-step `autocast_storyboard/v3` layered composition pipeline via 
 """
 
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -124,16 +126,16 @@ def _terminate_pgid(proc: subprocess.Popen[Any] | None) -> None:
 def _run_checked_pgid(cmd: list[str], *, timeout_sec: float = 480.0, env: dict[str, str] | None = None) -> None:
     proc = subprocess.Popen(
         cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdin=_V4_DEVNULL,
+        stdout=_V4_PIPE,
+        stderr=_V4_PIPE,
         text=True,
         env=env,
         start_new_session=(os.name == "posix"),
     )
     try:
         _out, err = proc.communicate(timeout=timeout_sec)
-    except subprocess.TimeoutExpired as exc:
+    except _v4_timeout_err as exc:
         _terminate_pgid(proc)
         raise RuntimeError(f"Subprocess timed out after {timeout_sec}s: {cmd[0]}") from exc
     except BaseException:
@@ -144,7 +146,7 @@ def _run_checked_pgid(cmd: list[str], *, timeout_sec: float = 480.0, env: dict[s
 
 
 def probe_audio_duration(audio_path: Path) -> float:
-    out = subprocess.check_output(
+    out = _v4_chk_out(
         [
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path),
@@ -159,7 +161,7 @@ def probe_audio_duration(audio_path: Path) -> float:
 
 
 def probe_video_frame_count_and_duration(video_path: Path, fps: int) -> tuple[int, float]:
-    out = subprocess.check_output(
+    out = _v4_chk_out(
         [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
             "-count_frames", "-show_entries", "stream=nb_read_frames,duration:format=duration",
@@ -271,7 +273,7 @@ def plan_timeline_transitions(spans: list[dict[str, Any]], fps: int) -> list[dic
 def post_render_local(renderd_url: str, payload: dict[str, Any], timeout_s: int = 480) -> dict[str, Any]:
     url = renderd_url.rstrip("/") + "/render-local"
     headers = {"Content-Type": "application/json"}
-    tok = os.environ.get("OPL_RENDERD_TOKEN", "").strip()
+    tok = _v4_cfg_get('renderd_token', "").strip()
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(
@@ -313,7 +315,7 @@ def make_silent_wav(path: Path, duration: float) -> None:
 
 
 def _find_node_bin() -> str:
-    env_node = os.environ.get("OPL_NODE_BIN", "").strip()
+    env_node = _v4_cfg_get('node_bin', "").strip()
     if env_node and Path(env_node).is_file():
         return env_node
     hb = Path("/opt/homebrew/bin/node")
@@ -579,9 +581,9 @@ def _mux_with_streaming_stage_chrome(
             node_bin = _find_node_bin()
             chrome_proc = subprocess.Popen(
                 [node_bin, str(STAGE_CHROME_MJS), str(chrome_cfg_path), "--raw-rgba"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdin=_V4_DEVNULL,
+                stdout=_V4_PIPE,
+                stderr=_V4_PIPE,
                 start_new_session=(os.name == "posix"),
             )
             ff_cmd.extend([
@@ -615,9 +617,9 @@ def _mux_with_streaming_stage_chrome(
 
         ff_proc = subprocess.Popen(
             ff_cmd,
-            stdin=(chrome_proc.stdout if chrome_proc is not None else subprocess.DEVNULL),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stdin=(chrome_proc.stdout if chrome_proc is not None else _V4_DEVNULL),
+            stdout=_V4_DEVNULL,
+            stderr=_V4_PIPE,
             start_new_session=(os.name == "posix"),
         )
         if chrome_proc is not None and chrome_proc.stdout is not None:
@@ -702,7 +704,7 @@ def _run_post_composite_qa50(
         shutil.copy2(audio_path, qa_proj / "audio.wav")
 
     target_rep = qa_report_out or (work_dir / "visual_review_report.json")
-    qa_py = os.environ.get("OPL_QA_PYTHON_BIN", "").strip()
+    qa_py = _v4_cfg_get('qa_python_bin', "").strip()
     if not qa_py:
         try:
             import numpy as _np  # noqa: F401
@@ -728,7 +730,7 @@ def _run_post_composite_qa50(
     ]
     if qa_grid_out is not None:
         cmd.extend(["--grid-out", str(qa_grid_out)])
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+    proc = _v4_run_cmd(cmd, capture_output=True, text=True, timeout=180, check=False)
     if not target_rep.is_file():
         raise RuntimeError(
             f"anti_ppt_gate 50pt evaluation failed ({proc.returncode}): stderr={proc.stderr.strip()[:1000]}"
@@ -769,7 +771,7 @@ def render_hybrid_episode(
         int(
             max_parallel
             if max_parallel is not None
-            else (os.environ.get("OPL_HYBRID_MAX_PARALLEL_SHOTS") or "3")
+            else (_v4_cfg_get('hybrid_max_parallel_shots', None) or "3")
         ),
     )
 

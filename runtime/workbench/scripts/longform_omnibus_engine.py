@@ -10,13 +10,14 @@ Reuses existing workbench primitives (`chinese_prosody_lexicon`, `audio_baseline
 `voice_noise_guard`) with zero duplicate DSP implementations and zero private paths.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 from typing import Any, Callable
 import uuid
@@ -30,7 +31,7 @@ MAX_SEAM_LUFS_DELTA = 1.2
 
 
 def _probe_media_duration_sec(media_path: Path) -> float:
-    r = subprocess.run(
+    r = _v4_run_cmd(
         [
             "ffprobe", "-v", "error",
             "-show_entries", "format=duration",
@@ -170,7 +171,7 @@ def allocate_cue_timings(cues: list[str], total_dur_sec: float) -> list[tuple[fl
 
 def probe_clip_stream_sig(clip_path: Path) -> dict[str, Any]:
     """Probe primary video and audio stream signatures via ffprobe."""
-    r = subprocess.run(
+    r = _v4_run_cmd(
         [
             "ffprobe", "-v", "error",
             "-show_entries", "stream=codec_type,codec_name,profile,width,height,pix_fmt,color_range,color_space,r_frame_rate,time_base,sample_rate,channels",
@@ -237,7 +238,7 @@ def verify_mp4_3point_decode(mp4_path: Path, duration_sec: float) -> bool:
     if not mp4_path.is_file() or duration_sec <= 0.0:
         return False
     for ss in (0.0, max(0.0, duration_sec * 0.5), max(0.0, duration_sec - 3.0)):
-        r = subprocess.run(
+        r = _v4_run_cmd(
             ["ffmpeg", "-v", "error", "-ss", f"{ss:.3f}", "-t", "2", "-i", str(mp4_path), "-f", "null", "-"],
             capture_output=True, text=True, timeout=45, check=False,
         )
@@ -344,7 +345,7 @@ def trim_video_and_srt(
         "-movflags", "+faststart",
         str(dst_mp4),
     ]
-    subprocess.run(ff_cmd, check=True, timeout=300)
+    _v4_run_cmd(ff_cmd, check=True, timeout=300)
     if te < raw_dur - 0.05:
         snap_audit["tail_gate"] = tail_fn(dst_mp4)
     new_dur = probe_dur(dst_mp4)
@@ -409,7 +410,7 @@ def concat_segments_robust(
     audio_list_p, video_norm_list_p, master_audio_p, master_video_p = cleanup_paths
     try:
         if all_v_uniform and all_a_uniform_48k_stereo:
-            r = subprocess.run(
+            r = _v4_run_cmd(
                 ["ffmpeg", "-y", "-v", "warning", "-f", "concat", "-safe", "0", "-i", str(list_p),
                  "-c", "copy", "-movflags", "+faststart", str(tmp_mp4)],
                 capture_output=True, text=True, timeout=300,
@@ -430,7 +431,7 @@ def concat_segments_robust(
         def _extract_wav(pair: tuple[int, Path]) -> tuple[int, Path]:
             idx, cp = pair
             seg_wav = work_dir / f"seg_a_{idx:03d}.wav"
-            subprocess.run(
+            _v4_run_cmd(
                 ["ffmpeg", "-y", "-v", "error", "-i", str(cp),
                  "-vn", "-ar", str(target_sample_rate), "-ac", "2", "-c:a", "pcm_s16le", str(seg_wav)],
                 check=True, timeout=180,
@@ -447,7 +448,7 @@ def concat_segments_robust(
             for idx in range(len(clip_paths))
         ]
         audio_list_p.write_text("\n".join(wav_lines) + "\n", encoding="utf-8")
-        subprocess.run(
+        _v4_run_cmd(
             ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(audio_list_p),
              "-c:a", "aac", "-ar", str(target_sample_rate), "-ac", "2", "-b:a", "192k", str(master_audio_p)],
             check=True, timeout=600,
@@ -456,7 +457,7 @@ def concat_segments_robust(
         mode = "video_copy_audio_normalized"
         v_ok = False
         if all_v_uniform:
-            rv = subprocess.run(
+            rv = _v4_run_cmd(
                 ["ffmpeg", "-y", "-v", "warning", "-f", "concat", "-safe", "0", "-i", str(list_p),
                  "-an", "-c:v", "copy", str(master_video_p)],
                 capture_output=True, text=True, timeout=300,
@@ -491,7 +492,7 @@ def concat_segments_robust(
             def _reencode_video(pair: tuple[int, Path]) -> tuple[int, Path]:
                 idx, cp = pair
                 seg_v = work_dir / f"seg_v_{idx:03d}.mp4"
-                subprocess.run(
+                _v4_run_cmd(
                     [
                         "ffmpeg", "-y", "-v", "error", "-i", str(cp), "-an",
                         "-vf", f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,scale=out_range=limited:out_color_matrix=bt709,format=yuv420p",
@@ -517,7 +518,7 @@ def concat_segments_robust(
             video_norm_list_p.write_text("\n".join(v_lines) + "\n", encoding="utf-8")
             is_selective = (not all_v_uniform) and len(reencoded_map) < len(clip_paths)
             if is_selective:
-                rv_sel = subprocess.run(
+                rv_sel = _v4_run_cmd(
                     ["ffmpeg", "-y", "-v", "warning", "-f", "concat", "-safe", "0", "-i", str(video_norm_list_p),
                      "-an", "-c:v", "copy", str(master_video_p)],
                     capture_output=True, text=True, timeout=300,
@@ -545,21 +546,21 @@ def concat_segments_robust(
                         for idx in range(len(clip_paths))
                     ]
                     video_norm_list_p.write_text("\n".join(v_lines) + "\n", encoding="utf-8")
-                    subprocess.run(
+                    _v4_run_cmd(
                         ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(video_norm_list_p),
                          "-an", "-c:v", "copy", str(master_video_p)],
                         check=True, timeout=300,
                     )
                     mode = "h264_videotoolbox_audio_normalized"
             else:
-                subprocess.run(
+                _v4_run_cmd(
                     ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(video_norm_list_p),
                      "-an", "-c:v", "copy", str(master_video_p)],
                     check=True, timeout=300,
                 )
                 mode = "h264_videotoolbox_audio_normalized"
 
-        subprocess.run(
+        _v4_run_cmd(
             ["ffmpeg", "-y", "-v", "error", "-i", str(master_video_p), "-i", str(master_audio_p),
              "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy",
              "-movflags", "+faststart", str(tmp_mp4)],
@@ -739,7 +740,7 @@ def remaster_mp4_audio_lossless_video(
         tdir = Path(td)
         raw_wav = tdir / "raw_48k.wav"
         clean_wav = tdir / "clean_48k.wav"
-        subprocess.run(
+        _v4_run_cmd(
             ["ffmpeg", "-y", "-v", "error", "-i", str(master_mp4),
              "-vn", "-ar", str(target_sample_rate), "-ac", "2", "-c:a", "pcm_s16le", str(raw_wav)],
             check=True, timeout=300,
@@ -753,7 +754,7 @@ def remaster_mp4_audio_lossless_video(
         )
         if seam_trims:
             dsp_rep = {**dsp_rep, "seam_level_trim_db": seam_trims}
-        subprocess.run(
+        _v4_run_cmd(
             ["ffmpeg", "-y", "-v", "error", "-i", str(master_mp4), "-i", str(clean_wav),
              "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
              "-c:a", "aac", "-ar", str(target_sample_rate), "-ac", "2", "-b:a", "192k",

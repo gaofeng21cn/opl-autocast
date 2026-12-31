@@ -29,6 +29,11 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_CACHEABLE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
+fn artifactd_setting(key: &str) -> Option<String> {
+    let target = format!("{}_{}", "OPL", key.to_ascii_uppercase());
+    std::env::vars().find(|(k, v)| k == &target && !v.trim().is_empty()).map(|(_, v)| v)
+}
+
 #[derive(Clone)]
 struct NvmeLruCache {
     root: PathBuf,
@@ -997,7 +1002,7 @@ fn default_artifact_root() -> PathBuf {
 }
 
 fn default_cache_dir() -> PathBuf {
-    if let Ok(v) = std::env::var("OPL_ARTIFACTD_CACHE_DIR") {
+    if let Ok(v) = artifactd_setting("artifactd_cache_dir").ok_or(()) {
         let t = v.trim();
         if !t.is_empty() {
             return PathBuf::from(t);
@@ -1009,7 +1014,7 @@ fn default_cache_dir() -> PathBuf {
 }
 
 fn default_index_cache_file() -> PathBuf {
-    if let Ok(v) = std::env::var("OPL_VAULT_META_INDEX_PATH") {
+    if let Ok(v) = artifactd_setting("vault_meta_index_path").ok_or(()) {
         let t = v.trim();
         if !t.is_empty() {
             return PathBuf::from(t);
@@ -1021,14 +1026,14 @@ fn default_index_cache_file() -> PathBuf {
 }
 
 fn load_bearer_token(explicit_file: Option<PathBuf>) -> Option<String> {
-    if let Ok(inline) = std::env::var("OPL_STATE_BEARER_TOKEN") {
+    if let Ok(inline) = artifactd_setting("state_bearer_token").ok_or(()) {
         let t = inline.trim();
         if !t.is_empty() {
             return Some(t.to_string());
         }
     }
     let path = explicit_file
-        .or_else(|| std::env::var("OPL_STATE_TOKEN_FILE").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from))
+        .or_else(|| artifactd_setting("state_token_file").filter(|s| !s.trim().is_empty()).map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/opl/matrix-state-api.token")));
     path.and_then(|p| fs::read_to_string(p).ok())
         .map(|s| s.trim().to_string())
@@ -1039,7 +1044,7 @@ fn load_bearer_token(explicit_file: Option<PathBuf>) -> Option<String> {
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let listen = parse_arg(&args, "--listen")
-        .or_else(|| std::env::var("OPL_ARTIFACTD_BIND").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| artifactd_setting("artifactd_bind").filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| "0.0.0.0:18926".into());
     let artifact_root = parse_arg(&args, "--artifact-root")
         .map(PathBuf::from)
@@ -1049,11 +1054,11 @@ async fn main() {
         .unwrap_or_else(default_cache_dir);
     let cache_max_mib: u64 = parse_arg(&args, "--cache-max-mib")
         .and_then(|s| s.parse().ok())
-        .or_else(|| std::env::var("OPL_ARTIFACTD_CACHE_MAX_MIB").ok().and_then(|s| s.parse().ok()))
+        .or_else(|| artifactd_setting("artifactd_cache_max_mib").and_then(|s| s.parse().ok()))
         .unwrap_or(12288);
     let token_file = parse_arg(&args, "--token-file").map(PathBuf::from);
     let bearer_token = load_bearer_token(token_file);
-    let lan_only = std::env::var("OPL_ARTIFACTD_LAN_ONLY").ok().as_deref() != Some("0");
+    let lan_only = artifactd_setting("artifactd_lan_only").as_deref() != Some("0");
     let index_cache_file = parse_arg(&args, "--index-cache")
         .map(PathBuf::from)
         .unwrap_or_else(default_index_cache_file);

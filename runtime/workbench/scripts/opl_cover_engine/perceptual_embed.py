@@ -12,6 +12,13 @@ All caches are strictly bounded (SE-R5), all subprocess calls carry explicit dea
 and all file writes use sibling temp + flush + fsync + os.replace.
 """
 from __future__ import annotations
+import pathlib as _v4_pl, sys as _v4_sys
+for _a in _v4_pl.Path(__file__).resolve().parents:
+    for _c in (_a / 'workbench' / 'scripts', _a):
+        if (_c / 'workbench_core' / 'native_exec.py').is_file() and str(_c) not in _v4_sys.path:
+            _v4_sys.path.insert(0, str(_c))
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 from collections import OrderedDict
 import hashlib
@@ -19,7 +26,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 from typing import Any
 import uuid
@@ -197,7 +203,7 @@ def _ensure_vision_cli() -> Path | None:
         tmp_bin = CACHE_DIR / f".{VISION_CLI_BIN.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
         swift_p.write_text(_VISION_SWIFT_SRC, encoding="utf-8")
         try:
-            proc = subprocess.run(
+            proc = _v4_run_cmd(
                 ["swiftc", "-O", str(swift_p), "-o", str(tmp_bin)],
                 capture_output=True,
                 text=True,
@@ -293,7 +299,7 @@ def _embed_batch_vision(paths: list[str], timeout_sec: float = 45.0) -> dict[str
     for i in range(0, len(paths), chunk_size):
         chunk = paths[i : i + chunk_size]
         try:
-            proc = subprocess.run(
+            proc = _v4_run_cmd(
                 [str(cli), *chunk],
                 capture_output=True,
                 text=True,
@@ -426,7 +432,7 @@ def _probe_video_duration_sec(video_mp4: Path, timeout_sec: float = 10.0) -> flo
     if not ffprobe:
         return 0.0
     try:
-        proc = subprocess.run(
+        proc = _v4_run_cmd(
             [
                 ffprobe,
                 "-v",
@@ -549,7 +555,7 @@ def extract_best_video_highlight_frame(
         for i, ts in enumerate(timestamps):
             tmp_png = Path(td) / f"f_{i}.png"
             try:
-                proc = subprocess.run(
+                proc = _v4_run_cmd(
                     [
                         ffmpeg,
                         "-y",

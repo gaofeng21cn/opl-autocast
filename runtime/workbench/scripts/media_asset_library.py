@@ -9,6 +9,8 @@ Domain specialization (companion package ID, repository source, private author r
 is loaded dynamically from `DomainPack` (`domain_pack.py`), keeping `opl-autocast` as the single core engine.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import argparse
 import json
@@ -16,7 +18,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -56,7 +57,7 @@ def _active_asset_cfg(workspace: Path | None = None, domain_pack: Any = None) ->
     pack = _dp.load_domain_pack(domain_pack, workspace=workspace)
     alib = dict(pack.get('asset_library') or {})
     pkg_id = str(alib.get('package_id') or 'opl-autocast-assets')
-    repo_ref = str(alib.get('repository') or os.environ.get('OPL_ASSET_REPOSITORY') or '')
+    repo_ref = str(alib.get('repository') or _v4_cfg_get('asset_repository', None) or '')
     return {
         'pack': pack,
         'package_id': pkg_id,
@@ -78,10 +79,10 @@ def _effective_query_style(style: str | None, *, kind: str | None = None, catego
 
 
 def _resolve_opl_bin() -> str | None:
-    env_bin = os.environ.get('OPL_BIN', '').strip()
+    env_bin = _v4_cfg_get('bin', '').strip()
     if env_bin:
         return env_bin
-    fw_root = os.environ.get('OPL_FRAMEWORK_ROOT', '').strip()
+    fw_root = _v4_cfg_get('framework_root', '').strip()
     if fw_root:
         candidate = Path(fw_root) / 'bin' / 'opl'
         if candidate.is_file() and os.access(candidate, os.X_OK):
@@ -95,13 +96,13 @@ def locate_installed_companion(package_id: str = 'opl-autocast-assets') -> list[
     if not opl:
         return []
     try:
-        completed = subprocess.run(
+        completed = _v4_run_cmd(
             [opl, 'pack', 'inspect', package_id, '--json'],
             capture_output=True,
             text=True,
             timeout=30,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, TimeoutError):
         return []
     if completed.returncode != 0:
         return []
@@ -178,7 +179,7 @@ def locate(workspace: Path, explicit: Path | None = None, *, domain_pack: Any = 
             return preferred, 'workspace_config'
 
     codex = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
-    sources = Path(os.environ.get('OPL_COMPANION_SOURCES_ROOT') or codex / 'opl-companion-sources')
+    sources = Path(_v4_cfg_get('companion_sources_root', None) or codex / 'opl-companion-sources')
     candidates: list[Path] = []
 
     if default_pkg in ('mac-media-assets', 'med-autocast-assets'):
@@ -192,8 +193,8 @@ def locate(workspace: Path, explicit: Path | None = None, *, domain_pack: Any = 
         if skill.is_dir():
             candidates.append(skill.resolve().parents[1])
     else:
-        if os.environ.get('OPL_AUTOCAST_ASSETS_ROOT'):
-            candidates.append(Path(os.environ['OPL_AUTOCAST_ASSETS_ROOT']).expanduser())
+        if _v4_cfg_get('autocast_assets_root', None):
+            candidates.append(Path((_v4_cfg_get('autocast_assets_root', '') or '')).expanduser())
         candidates.extend(locate_installed_companion(default_pkg))
         candidates.append(workspace.parent / 'opl-autocast-assets')
         candidates.append(Path(__file__).resolve().parents[4] / 'opl-autocast-assets')
@@ -313,14 +314,14 @@ def ensure(
     root = Path(result['repo'])
     if root.exists():
         return {**result, 'installation': 'preserved_existing', 'diagnostic': '配置目录已有内容，未覆盖；请检查资产库路径'}
-    if offline or os.environ.get('OPL_COMPANION_DISABLE_REMOTE_INSTALL') == '1':
+    if offline or _v4_cfg_get('companion_disable_remote_install', None) == '1':
         return {**result, 'installation': 'not_downloaded', 'diagnostic': '离线模式；继续本地素材或新创'}
 
     opl = _resolve_opl_bin()
     if repository is None and opl:
         try:
-            completed = subprocess.run([opl, 'pack', 'ensure', pkg_id, '--json'], capture_output=True, timeout=600)
-        except (OSError, subprocess.TimeoutExpired):
+            completed = _v4_run_cmd([opl, 'pack', 'ensure', pkg_id, '--json'], capture_output=True, timeout=600)
+        except (OSError, TimeoutError):
             return {
                 **result,
                 'installation': 'framework_install_unresolved',
@@ -350,14 +351,14 @@ def ensure(
     try:
         with tempfile.TemporaryDirectory(prefix='.opl-media-assets-', dir=root.parent) as temporary:
             staged = Path(temporary) / 'repo'
-            completed = subprocess.run(
+            completed = _v4_run_cmd(
                 ['git', 'clone', '--filter=blob:none', '--no-checkout', '--depth', '1', '--single-branch', '--branch', 'main', '--', target_repo, str(staged)],
                 capture_output=True,
                 timeout=240,
                 env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
             )
             if not completed.returncode:
-                completed = subprocess.run(
+                completed = _v4_run_cmd(
                     ['git', '-C', str(staged), 'sparse-checkout', 'set', '--no-cone', '--stdin'],
                     input='/*\n!/payloads/\n!/records/**/files/\n',
                     text=True,
@@ -365,7 +366,7 @@ def ensure(
                     timeout=120,
                 )
             if not completed.returncode:
-                completed = subprocess.run(['git', '-C', str(staged), 'checkout', 'main'], capture_output=True, timeout=120)
+                completed = _v4_run_cmd(['git', '-C', str(staged), 'checkout', 'main'], capture_output=True, timeout=120)
             if completed.returncode or not valid(staged):
                 return {**result, 'installation': 'not_downloaded', 'diagnostic': '获取失败，请检查网络和仓库访问权限'}
             if (staged / 'tools/verify_catalog.py').is_file():
@@ -374,18 +375,18 @@ def ensure(
                     verify_command.append('--metadata-only')
                     bundled = json.loads((staged / 'catalog/media-storage.json').read_text(encoding='utf-8')).get('bundled_source_ids', [])
                     if bundled:
-                        subprocess.run(
+                        _v4_run_cmd(
                             ['git', '-C', str(staged), 'sparse-checkout', 'add', *['/payloads/paper-theatre/' + ident + '/' for ident in bundled]],
                             capture_output=True,
                             timeout=120,
                             check=True,
                         )
-                verification = subprocess.run(verify_command, capture_output=True, timeout=120)
+                verification = _v4_run_cmd(verify_command, capture_output=True, timeout=120)
                 if verification.returncode:
                     return {**result, 'installation': 'not_installed', 'diagnostic': '资产库文件校验失败，保留原工作区并继续新创'}
             staged.rename(root)
         return {**report(workspace, root, domain_pack=domain_pack), 'read_only': False, 'installation': 'installed_and_verified'}
-    except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
+    except (OSError, TimeoutError, Exception):
         return {**result, 'installation': 'not_downloaded', 'diagnostic': '获取或校验超时/失败；继续本地素材或新创'}
 
 
@@ -657,7 +658,7 @@ def query(
             cmd.extend(['--query', str(text)])
         if category:
             cmd.extend(['--category', str(category)])
-        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        cp = _v4_run_cmd(cmd, capture_output=True, text=True, timeout=60, check=False)
         if cp.returncode == 0 and cp.stdout.strip():
             parsed = json.loads(cp.stdout)
             rows = parsed.get('assets', parsed) if isinstance(parsed, dict) else parsed
@@ -699,7 +700,7 @@ def query(
         cache_path = spec.get('cache_root')
         if cache_path:
             environment['MAC_MEDIA_CACHE'] = str(Path(cache_path).expanduser())
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=30, env=environment)
+        completed = _v4_run_cmd(command, capture_output=True, text=True, timeout=30, env=environment)
         if completed.returncode:
             raise ValueError('query_failed')
         rows = json.loads(completed.stdout)
@@ -742,7 +743,7 @@ def query(
                 resolved_paths.append({'role': item.get('role'), 'path': str(candidate), 'exists': candidate.is_file()})
             row['resolved_payloads'] = resolved_paths
         result.update(assets=rows, count=len(rows))
-    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, KeyError, TimeoutError) as error:
         result.update(status='diagnostic', diagnostic=type(error).__name__)
     return result
 
@@ -870,11 +871,11 @@ def character_coverage(workspace: Path, explicit=None, *, domain_pack=None):
         return result
     root = Path(status['repo'])
     try:
-        completed = subprocess.run([sys.executable, '-B', str(root / 'tools/audit_character_coverage.py')], capture_output=True, text=True, timeout=30)
+        completed = _v4_run_cmd([sys.executable, '-B', str(root / 'tools/audit_character_coverage.py')], capture_output=True, text=True, timeout=30)
         if completed.returncode:
             raise ValueError('coverage_audit_failed')
         result.update(json.loads(completed.stdout))
-    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, KeyError, TimeoutError) as error:
         result.update(status='diagnostic', diagnostic=type(error).__name__)
     return result
 
@@ -1050,8 +1051,8 @@ def use(workspace: Path, project: str | Path, identifier: str, explicit=None, as
         if spec.get('cache_limit_bytes') is not None:
             command.extend(['--max-bytes', str(spec['cache_limit_bytes'])])
         try:
-            completed = subprocess.run(command, capture_output=True, text=True, timeout=240)
-        except (OSError, subprocess.TimeoutExpired) as error:
+            completed = _v4_run_cmd(command, capture_output=True, text=True, timeout=240)
+        except (OSError, TimeoutError) as error:
             return {**result, 'quality_debt': ['所选媒体获取未完成：' + type(error).__name__], 'media_fetch': {'status': 'diagnostic'}}
         if completed.returncode:
             return {
@@ -1076,9 +1077,9 @@ def use(workspace: Path, project: str | Path, identifier: str, explicit=None, as
         if spec.get('cache_limit_bytes') is not None:
             command.extend(['--max-bytes', str(spec['cache_limit_bytes'])])
         try:
-            prepared_run = subprocess.run(command, capture_output=True, text=True, timeout=240)
+            prepared_run = _v4_run_cmd(command, capture_output=True, text=True, timeout=240)
             prepared = json.loads(prepared_run.stdout)
-        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        except (OSError, ValueError, TimeoutError) as error:
             return {**result, 'quality_debt': ['无损使用版准备未完成：' + type(error).__name__]}
         if prepared_run.returncode:
             return {**result, 'quality_debt': ['无损使用版准备未完成：' + prepared.get('reason', '请检查素材库处理工具')]}
@@ -1397,12 +1398,12 @@ def precipitate(
     with tempfile.TemporaryDirectory(prefix='opl-papercut-') as directory:
         spec_path = Path(directory) / 'spec.json'
         spec_path.write_text(json.dumps({'assets': items}, ensure_ascii=False))
-        packed = subprocess.run([python, '-B', str(packer), 'pack', '--root', str(root), '--spec', str(spec_path)], capture_output=True, text=True, timeout=600)
+        packed = _v4_run_cmd([python, '-B', str(packer), 'pack', '--root', str(root), '--spec', str(spec_path)], capture_output=True, text=True, timeout=600)
     if packed.returncode:
         diagnostic = packed.stderr.strip().splitlines()
         raise ValueError('剪纸打包失败：' + (diagnostic[-1] if diagnostic else '无诊断'))
     assets = json.loads(packed.stdout)['packed']
-    checked = subprocess.run([python, '-B', str(verifier), '--root', str(root), '--metadata-only'], capture_output=True, text=True, timeout=240)
+    checked = _v4_run_cmd([python, '-B', str(verifier), '--root', str(root), '--metadata-only'], capture_output=True, text=True, timeout=240)
     verification = json.loads(checked.stdout) if checked.stdout.strip() else {}
     errors = verification.get('errors')
     if checked.returncode or errors != []:
@@ -1463,7 +1464,7 @@ def main() -> int:
             cmd = [sys.executable, str(qtool), '--stage-to-project', str((workspace / args.project).resolve())]
             for aid in args.asset_id:
                 cmd.extend(['--asset-id', aid])
-            cp = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True)
+            cp = _v4_run_cmd(cmd, capture_output=True, text=True, timeout=120, check=True)
             print(cp.stdout.strip())
             return 0
 
@@ -1551,7 +1552,7 @@ def main() -> int:
             )
         else:
             result = report(workspace, args.root, domain_pack=dpack)
-    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, yaml.YAMLError) as error:
+    except (OSError, ValueError, KeyError, TimeoutError, yaml.YAMLError) as error:
         result = {
             'status': 'diagnostic',
             'diagnostic': str(error),

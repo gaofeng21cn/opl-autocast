@@ -8,6 +8,8 @@ Zero hardcoded private IPs, hostnames, or account names. Reads optional node top
 `OPL_FLEET_YAML`, `OPL_FLEET_CONFIG`, or `${OPL_MATRIX_DATA_ROOT}/config/fleet.yaml`.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import datetime as dt
 import fcntl
@@ -33,7 +35,7 @@ except ImportError:  # pragma: no cover
     yaml = None
 
 OPL_WB = Path(__file__).resolve().parents[1]
-LAN_HOST_SLOT_DIR = Path(os.environ.get("OPL_LAN_HOST_SLOT_DIR") or "/tmp/opl_lan_host_slots")
+LAN_HOST_SLOT_DIR = Path(_v4_cfg_get('lan_host_slot_dir', None) or "/tmp/opl_lan_host_slots")
 
 _ASSET_SHA_LOCK = threading.Lock()
 _ASSET_SHA_CACHE: dict[tuple[int, int, int, int], str] = {}
@@ -57,9 +59,9 @@ _LAST_GPU_WOL_TS = 0.0
 _CORETEXT_LANE_ACTIVE = threading.Event()
 _LOCAL_PLAYWRIGHT_SEM = threading.Semaphore(1)
 
-RENDERD_HTTP_TIMEOUT_SEC = max(120, int(os.environ.get("OPL_RENDERD_HTTP_TIMEOUT_SEC", "540")))
-TTS_LOAD_CACHE_TTL_SEC = max(0.25, float(os.environ.get("OPL_RENDER_TTS_PROBE_TTL_SEC", "2.5") or 2.5))
-TTS_HTTP_PROBE_TIMEOUT_SEC = max(0.15, min(2.0, float(os.environ.get("OPL_RENDER_TTS_PROBE_TIMEOUT_SEC", "0.65") or 0.65)))
+RENDERD_HTTP_TIMEOUT_SEC = max(120, int(_v4_cfg_get('renderd_http_timeout_sec', "540")))
+TTS_LOAD_CACHE_TTL_SEC = max(0.25, float(_v4_cfg_get('render_tts_probe_ttl_sec', "2.5") or 2.5))
+TTS_HTTP_PROBE_TIMEOUT_SEC = max(0.15, min(2.0, float(_v4_cfg_get('render_tts_probe_timeout_sec', "0.65") or 0.65)))
 _TTS_CACHE_MAX_ENTRIES = 256
 _TCP_CACHE_MAX_ENTRIES = 512
 
@@ -175,14 +177,14 @@ def _derive_tts_endpoints(render_endpoints: list[str], explicit_tts_endpoints: l
 
 def _load_cluster_nodes() -> list[dict[str, Any]]:
     fallback_eps: dict[str, str] = {}
-    raw_fb = os.environ.get("OPL_RENDER_FALLBACK_ENDPOINTS_JSON") or os.environ.get("OPL_TAILSCALE_RENDER_ENDPOINTS_JSON") or "{}"
+    raw_fb = _v4_cfg_get('render_fallback_endpoints_json', None) or _v4_cfg_get('tailscale_render_endpoints_json', None) or "{}"
     try:
         parsed = json.loads(raw_fb)
         if isinstance(parsed, dict):
             fallback_eps = {str(k): str(v) for k, v in parsed.items()}
     except Exception:
         pass
-    default_tts_port = max(1, int(os.environ.get("OPL_TTS_PORT", "18940") or 18940))
+    default_tts_port = max(1, int(_v4_cfg_get('tts_port', "18940") or 18940))
     cfg = _load_fleet_yaml()
     nodes_out: list[dict[str, Any]] = []
     for nd in cfg.get("nodes") or []:
@@ -347,7 +349,7 @@ def _empty_tts_load_snapshot() -> dict[str, Any]:
 
 
 def _dynamic_tts_affinity_enabled() -> bool:
-    raw = os.environ.get("OPL_RENDER_DYNAMIC_TTS_AFFINITY", "1").strip().lower()
+    raw = _v4_cfg_get('render_dynamic_tts_affinity', "1").strip().lower()
     return raw not in ("0", "false", "off", "no")
 
 
@@ -360,7 +362,7 @@ def _probe_node_tts_load(node: dict[str, Any]) -> dict[str, Any]:
     if not has_tts:
         return _empty_tts_load_snapshot()
     if not raw_tts_eps:
-        tts_port = max(1, int(os.environ.get("OPL_TTS_PORT", "18940") or 18940))
+        tts_port = max(1, int(_v4_cfg_get('tts_port', "18940") or 18940))
         raw_tts_eps = _derive_tts_endpoints(list(node.get("endpoints") or []), [], tts_port)
     if not raw_tts_eps:
         return _empty_tts_load_snapshot()
@@ -433,7 +435,7 @@ def _probe_node_tts_load(node: dict[str, Any]) -> dict[str, Any]:
                     try:
                         min_free_vram_mib = max(
                             0,
-                            int(os.environ.get("OPL_RENDER_NVENC_MIN_FREE_VRAM_MIB", "8192") or 8192),
+                            int(_v4_cfg_get('render_nvenc_min_free_vram_mib', "8192") or 8192),
                         )
                     except ValueError:
                         min_free_vram_mib = 8192
@@ -537,7 +539,7 @@ def _compute_effective_render_slots(
     cfg_slots = max(1, int(node.get("max_slots") or 1))
     raw_daemon_max = (rd_caps or {}).get("_max_jobs") if isinstance(rd_caps, dict) else None
     if is_long_episode and not for_shot and (tier == "videotoolbox" or node_is_apple_coretext(node, rd_caps)):
-        raw_vt_long = os.environ.get("OPL_RENDER_VT_LONG_SLOTS", "1").strip()
+        raw_vt_long = _v4_cfg_get('render_vt_long_slots', "1").strip()
         vt_long_cap = max(1, min(3, int(raw_vt_long))) if raw_vt_long.isdigit() else 1
         daemon_cap = min(int(raw_daemon_max), 4) if raw_daemon_max is not None else 3
         return max(1, min(vt_long_cap, cfg_slots, daemon_cap))
@@ -725,7 +727,7 @@ def read_fleet_workload_alignment_snapshot(max_age_sec: float = 180.0) -> dict[s
     with _FLEET_ALIGN_LOCK:
         if (now_mono - _FLEET_ALIGN_CACHE[0]) < 5.0:
             return dict(_FLEET_ALIGN_CACHE[1])
-    state_root_raw = os.environ.get("OPL_FLEET_STATE_ROOT", "").strip()
+    state_root_raw = _v4_cfg_get('fleet_state_root', "").strip()
     if state_root_raw:
         cands = [Path(state_root_raw).expanduser() / "controller/workload_alignment_snapshot.json"]
     else:
@@ -760,7 +762,7 @@ def read_fleet_workload_alignment_snapshot(max_age_sec: float = 180.0) -> dict[s
 
 
 def _maybe_trigger_fleet_node_sync(fleet_node_id: str) -> None:
-    if os.environ.get("OPL_FLEET_AUTO_SYNC_ON_DRIFT", "1").strip() == "0":
+    if _v4_cfg_get('fleet_auto_sync_on_drift', "1").strip() == "0":
         return
     opl_fleet = shutil.which("opl-fleet")
     if not opl_fleet:
@@ -871,7 +873,7 @@ def _query_renderd_cas_missing(base_url: str, hashes: list[str]) -> tuple[list[s
         method="POST",
         headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
     )
-    tok = os.environ.get("OPL_RENDERD_TOKEN", "").strip()
+    tok = _v4_cfg_get('renderd_token', "").strip()
     if tok:
         req.add_header("Authorization", f"Bearer {tok}")
     try:
@@ -1068,7 +1070,7 @@ def _post_renderd_job(
             "Content-Length": str(len(body)),
         },
     )
-    tok = os.environ.get("OPL_RENDERD_TOKEN", "").strip()
+    tok = _v4_cfg_get('renderd_token', "").strip()
     if tok:
         req.add_header("Authorization", f"Bearer {tok}")
     t0 = time.perf_counter()
@@ -1441,7 +1443,7 @@ def render_episode_on_cluster(
 
         cas_links, hash_to_src, cas_bundle_rels, all_hashes = _collect_project_cas_hashes(pdir)
 
-        long_ep_threshold = float(os.environ.get("OPL_RENDER_LONG_EPISODE_SEC", "180") or 180.0)
+        long_ep_threshold = float(_v4_cfg_get('render_long_episode_sec', "180") or 180.0)
         ep_dur_sec = _probe_episode_duration_sec(pdir, audio_wav)
         is_long_episode = ep_dur_sec >= long_ep_threshold and not require_coretext
 

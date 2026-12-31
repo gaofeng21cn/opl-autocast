@@ -10,6 +10,8 @@ Resolves `domain_pack.json` from:
 6. Fallback to `contracts/default_domain_pack.json` inside `opl-autocast`.
 """
 from __future__ import annotations
+from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
+from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 import copy
 import json
@@ -139,7 +141,7 @@ def _resolve_candidate_path(ref: str | Path, workspace: Path | None = None) -> P
     if s in ("medical", "med", "clinical"):
         alias_dirs.append("med-autocast")
 
-    roots_raw = os.environ.get("OPL_PACKAGE_ROOTS_JSON", "").strip()
+    roots_raw = _v4_cfg_get('package_roots_json', "").strip()
     if roots_raw:
         try:
             roots_map = json.loads(roots_raw)
