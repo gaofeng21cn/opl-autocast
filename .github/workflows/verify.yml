@@ -5,11 +5,9 @@ on:
     branches: [main]
     paths-ignore:
       - 'docs/**'
-      - 'README*.md'
   pull_request:
     paths-ignore:
       - 'docs/**'
-      - 'README*.md'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
