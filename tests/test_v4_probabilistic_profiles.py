@@ -65,5 +65,101 @@ class TestV4ProbabilisticProfiles(unittest.TestCase):
         self.assertEqual(cp.returncode, 0, cp.stderr)
 
 
+    def test_flattened_standalone_tts_layout_resolves_profiles_and_fallback(self) -> None:
+        import shutil
+        with tempfile.TemporaryDirectory() as td:
+            flat_dir = Path(td) / "standalone_tts_runtime"
+            flat_wb = flat_dir / "workbench_core"
+            flat_wb.mkdir(parents=True)
+            for fname in ("__init__.py", "node_config.py", "probabilistic_profiles.py"):
+                shutil.copy2(WB_SCRIPTS / "workbench_core" / fname, flat_wb / fname)
+            shutil.copy2(WB_SCRIPTS / "voice_noise_guard.py", flat_dir / "voice_noise_guard.py")
+            shutil.copy2(WB_SCRIPTS / "native_exec.py" if (WB_SCRIPTS / "native_exec.py").is_file() else WB_SCRIPTS / "workbench_core" / "native_exec.py", flat_wb / "native_exec.py")
+
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "OPL_VOICE_PROFILES_TOML", "OPL_NODE_CONFIG")}
+            env["OPL_NODE_CONFIG"] = str(Path(td) / "nonexistent_node.toml")
+            cp_fb = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); import voice_noise_guard as vng; assert vng.ANCHOR_MAX_PAUSE_P12_DBFS == -58.0",
+                    str(flat_dir),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp_fb.returncode, 0, cp_fb.stderr)
+
+            cfg_dir = flat_dir / "config"
+            cfg_dir.mkdir()
+            (cfg_dir / "voice_profiles.toml").write_text(
+                'schema = "opl.autocast.voice_profiles.v4"\nversion = "4.0.0"\n[defaults]\nanchor_max_pause_p12_dbfs = -61.5\n',
+                encoding="utf-8",
+            )
+            cp_cfg = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); import voice_noise_guard as vng; assert vng.ANCHOR_MAX_PAUSE_P12_DBFS == -61.5",
+                    str(flat_dir),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp_cfg.returncode, 0, cp_cfg.stderr)
+
+
+    def test_flattened_standalone_tts_layout_resolves_profiles_and_fallback(self) -> None:
+        import shutil
+        with tempfile.TemporaryDirectory() as td:
+            flat_dir = Path(td) / "standalone_tts_runtime"
+            flat_wb = flat_dir / "workbench_core"
+            flat_wb.mkdir(parents=True)
+            for fname in ("__init__.py", "node_config.py", "probabilistic_profiles.py"):
+                shutil.copy2(WB_SCRIPTS / "workbench_core" / fname, flat_wb / fname)
+            shutil.copy2(WB_SCRIPTS / "voice_noise_guard.py", flat_dir / "voice_noise_guard.py")
+            shutil.copy2(WB_SCRIPTS / "native_exec.py" if (WB_SCRIPTS / "native_exec.py").is_file() else WB_SCRIPTS / "workbench_core" / "native_exec.py", flat_wb / "native_exec.py")
+
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "OPL_VOICE_PROFILES_TOML", "OPL_NODE_CONFIG")}
+            env["OPL_NODE_CONFIG"] = str(Path(td) / "nonexistent_node.toml")
+            cp_fb = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); import voice_noise_guard as vng; assert vng.ANCHOR_MAX_PAUSE_P12_DBFS == -58.0",
+                    str(flat_dir),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp_fb.returncode, 0, cp_fb.stderr)
+
+            cfg_dir = flat_dir / "config"
+            cfg_dir.mkdir()
+            (cfg_dir / "voice_profiles.toml").write_text(
+                'schema = "opl.autocast.voice_profiles.v4"\nversion = "4.0.0"\n[defaults]\nanchor_max_pause_p12_dbfs = -61.5\n',
+                encoding="utf-8",
+            )
+            cp_cfg = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); import voice_noise_guard as vng; assert vng.ANCHOR_MAX_PAUSE_P12_DBFS == -61.5",
+                    str(flat_dir),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp_cfg.returncode, 0, cp_cfg.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
