@@ -517,8 +517,6 @@ def audit_delivery_compliance(
         for jn in (
             "score.json",
             "captions.json",
-            "narration.json",
-            "preproduction/narration.json",
             "preproduction/storyboard.json",
             "asset_manifest.json",
             "subtitles.srt",
@@ -541,8 +539,40 @@ def audit_delivery_compliance(
             None,
         )
         if nar_p is not None:
+            nar_rel = f"project/{nar_p.relative_to(project_dir).as_posix()}"
+            surfaces_checked.append(nar_rel)
             try:
                 nar_doc = json.loads(nar_p.read_text(encoding="utf-8"))
+            except Exception as exc:
+                # Fail-closed fallback: raw-scan malformed narration JSON
+                violations.extend(
+                    audit_platform_compliance_text(
+                        nar_p.read_text(encoding="utf-8", errors="ignore"),
+                        surface=nar_rel,
+                        compliance_profile=eff_profile,
+                    )
+                )
+                violations.append({
+                    "surface": "verbatim_narration_alignment",
+                    "code": "verbatim_audit_error",
+                    "snippet": str(nar_p),
+                    "matched": "verbatim_audit_error",
+                    "message": f"逐字字幕对齐审计读取异常: {exc}",
+                })
+                nar_doc = None
+            if isinstance(nar_doc, dict):
+                # Audit only audience-facing narration/title/subtitle fields; skip internal
+                # director/voice-style metadata such as `direction`, `voice_direction`, `notes`.
+                for top_k in ("title", "subtitle", "xhs_title", "bili_title", "summary", "description", "hook"):
+                    top_v = str(nar_doc.get(top_k) or "")
+                    if top_v:
+                        violations.extend(
+                            audit_platform_compliance_text(
+                                top_v,
+                                surface=f"{nar_rel}:{top_k}",
+                                compliance_profile=eff_profile,
+                            )
+                        )
                 for b_idx, b in enumerate(nar_doc.get("beats") or []):
                     if not isinstance(b, dict):
                         continue
@@ -557,35 +587,37 @@ def audit_delivery_compliance(
                                     compliance_profile=eff_profile,
                                 )
                             )
-                    tv = str(b.get("text") or "")
-                    if tv:
-                        violations.extend(
-                            audit_platform_compliance_text(
-                                tv,
-                                surface=f"subtitle/{bid}.text",
-                                compliance_profile=eff_profile,
+                    for tk in ("text", "tts_text", "subtitle_text", "display_text", "subtext", "caption", "on_screen_text"):
+                        tv = str(b.get(tk) or "")
+                        if tv:
+                            violations.extend(
+                                audit_platform_compliance_text(
+                                    tv,
+                                    surface=f"subtitle/{bid}.{tk}",
+                                    compliance_profile=eff_profile,
+                                )
                             )
-                        )
-                sc_cues = None
-                if (project_dir / "score.json").is_file():
-                    sc_cues = json.loads((project_dir / "score.json").read_text(encoding="utf-8")).get("cues")
-                srt_cand = None
-                for sp in (
-                    [publish_dir / "subtitles.srt", publish_dir / "字幕.srt"] if (publish_dir and publish_dir.is_dir()) else []
-                ) + [project_dir / "subtitles.srt", project_dir / "audio/subtitles.srt"]:
-                    if sp.is_file():
-                        srt_cand = sp.read_text(encoding="utf-8", errors="ignore")
-                        break
-                surfaces_checked.append("verbatim_narration_alignment")
-                violations.extend(audit_timed_cues_and_srt_verbatim(nar_doc, cues=sc_cues, srt_text=srt_cand))
-            except Exception as exc:
-                violations.append({
-                    "surface": "verbatim_narration_alignment",
-                    "code": "verbatim_audit_error",
-                    "snippet": str(nar_p),
-                    "matched": "verbatim_audit_error",
-                    "message": f"逐字字幕对齐审计读取异常: {exc}",
-                })
+                try:
+                    sc_cues = None
+                    if (project_dir / "score.json").is_file():
+                        sc_cues = json.loads((project_dir / "score.json").read_text(encoding="utf-8")).get("cues")
+                    srt_cand = None
+                    for sp in (
+                        [publish_dir / "subtitles.srt", publish_dir / "字幕.srt"] if (publish_dir and publish_dir.is_dir()) else []
+                    ) + [project_dir / "subtitles.srt", project_dir / "audio/subtitles.srt"]:
+                        if sp.is_file():
+                            srt_cand = sp.read_text(encoding="utf-8", errors="ignore")
+                            break
+                    surfaces_checked.append("verbatim_narration_alignment")
+                    violations.extend(audit_timed_cues_and_srt_verbatim(nar_doc, cues=sc_cues, srt_text=srt_cand))
+                except Exception as exc:
+                    violations.append({
+                        "surface": "verbatim_narration_alignment",
+                        "code": "verbatim_audit_error",
+                        "snippet": str(nar_p),
+                        "matched": "verbatim_audit_error",
+                        "message": f"逐字字幕对齐审计读取异常: {exc}",
+                    })
 
     return {
         "schema": "platform_compliance_audit/v1",
