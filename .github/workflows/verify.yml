@@ -4,69 +4,55 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
 jobs:
   verify:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
+          cache: 'npm'
           cache-dependency-path: |
             media-review/package-lock.json
             runtime/workbench/templates/animation/paper_theatre/package-lock.json
-
-      - uses: gaofeng21cn/opl-release/.github/actions/setup-python-uv@943fecae21a5fcce7ca5a0720b8f6ec28b8389d9
+      - uses: astral-sh/setup-uv@v6
         with:
-          python-version: '3.11'
-
+          python-version: '3.12'
+          enable-cache: true
       - uses: dtolnay/rust-toolchain@stable
-
-      - uses: gaofeng21cn/opl-release/.github/actions/setup-rust-cached@943fecae21a5fcce7ca5a0720b8f6ec28b8389d9
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             crates/opl-audio-dsp -> target
             runtime/opl-renderd -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install System Audio Libs & Python Dependencies
+      - name: Install System Audio Libs & Cached Python Dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libsndfile1 ffmpeg
-          uv pip install --system maturin PyYAML numpy scipy soundfile pyloudnorm pedalboard pysubs2 jieba pypinyin pyahocorasick tinytag nvidia-ml-py Pillow httpx tenacity jsonschema packaging fastapi uvicorn
-
-      - name: Install and verify media-review MCP App
+          uv venv .venv
+          uv pip install --python .venv/bin/python maturin pytest pytest-xdist PyYAML numpy scipy soundfile pyloudnorm pedalboard pysubs2 jieba pypinyin pyahocorasick tinytag nvidia-ml-py Pillow httpx tenacity jsonschema packaging fastapi uvicorn
+      - name: Install and verify media-review MCP App & paper_theatre TypeScript stage kit
         run: |
           npm --prefix media-review ci --ignore-scripts --no-audit --no-fund
           npm --prefix media-review test
-
-      - name: Install and verify paper_theatre TypeScript stage kit
-        run: |
           npm --prefix runtime/workbench/templates/animation/paper_theatre ci --ignore-scripts --no-audit --no-fund
           npm --prefix runtime/workbench/templates/animation/paper_theatre test
-
-      - name: Build and unit-test Rust PyO3 Audio DSP kernel (opl_audio_dsp_rs)
+      - name: Build and unit-test Rust PyO3 Audio DSP kernel & opl-renderd
         run: |
           cargo test --release --manifest-path crates/opl-audio-dsp/Cargo.toml
-          maturin build --release --manifest-path crates/opl-audio-dsp/Cargo.toml --out /tmp/opl-audio-dsp-wheels
-          uv pip install --system --force-reinstall /tmp/opl-audio-dsp-wheels/opl_audio_dsp_rs-*.whl
-
-      - name: Build and unit-test opl-renderd 0.9.0 (POSIX SHM + SIMD NV12)
-        run: |
+          .venv/bin/maturin build --release --manifest-path crates/opl-audio-dsp/Cargo.toml --out /tmp/opl-audio-dsp-wheels
+          uv pip install --python .venv/bin/python --reinstall /tmp/opl-audio-dsp-wheels/opl_audio_dsp_rs-*.whl
           cargo test --release --manifest-path runtime/opl-renderd/Cargo.toml
-
-      - name: Verify OPL v2 contracts and all unit tests (top-level + workbench)
-        run: bash scripts/verify.sh fast
+      - name: Verify OPL v2 contracts and parallel unit test suites
+        run: |
+          PYTHON_BIN=".venv/bin/python" bash scripts/verify.sh
+          uv cache prune --ci

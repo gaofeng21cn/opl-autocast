@@ -44,15 +44,21 @@ def reset_batch_lease_gate_for_tests() -> None:
 def resolve_v3_db_path(db_path: Path | str | None = None) -> Path | None:
     if db_path is not None:
         return Path(db_path).expanduser()
+    in_test_runner = ("unittest" in sys.modules) or ("pytest" in sys.modules) or ("PYTEST_CURRENT_TEST" in os.environ)
+    if in_test_runner and os.environ.get("OPL_ENFORCE_HOME_V3_LOCK_IN_TESTS", "").strip() != "1":
+        explicit_env_db = os.environ.get("OPL_MATRIX_V3_DB", "").strip()
+        if explicit_env_db:
+            return Path(explicit_env_db).expanduser()
+        explicit_env_state = os.environ.get("OPL_AUTOCAST_STATE_DIR", "").strip()
+        if explicit_env_state:
+            return Path(explicit_env_state).expanduser() / "matrix_v3.sqlite"
+        return None
     env_db = _v4_cfg_get("matrix_v3_db", "").strip()
     if env_db:
         return Path(env_db).expanduser()
     env_state = _v4_cfg_get("state_dir", "").strip()
     if env_state:
         return Path(env_state).expanduser() / "matrix_v3.sqlite"
-    in_test_runner = ("unittest" in sys.modules) or ("PYTEST_CURRENT_TEST" in os.environ)
-    if in_test_runner and _v4_cfg_get('enforce_home_v3_lock_in_tests', "").strip() != "1":
-        return None
     return Path.home() / ".opl" / "autocast-state" / "matrix_v3.sqlite"
 
 

@@ -30,3 +30,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "runtime/workbench/tests"]
+norecursedirs = [".*", "build", "dist", "target", "node_modules", ".local", ".worktrees"]
