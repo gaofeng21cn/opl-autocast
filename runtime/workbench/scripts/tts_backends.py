@@ -362,14 +362,25 @@ class BreezeTTS2Backend:
         try:
             import breeze_fast_depth as _bfd
 
+            depth_bucket_cap = max(64 if self.max_batch_size > 32 else 32, self.max_batch_size)
             self._fast_depth = _bfd.install_fast_depth_decoder(
                 self.model,
-                max_bucket_batch_size=max(32, self.max_batch_size),
+                max_bucket_batch_size=depth_bucket_cap,
             )
             if self._fast_depth is not None:
                 self.fast_depth_mode = self._fast_depth.active_mode
         except Exception as _fd_exc:
             print(f"[breeze_tts_2] fast depth decoder disabled: {_fd_exc!r}", flush=True)
+        self._fast_backbone = None
+        self.fast_backbone_mode = "off"
+        try:
+            import breeze_fast_backbone as _bfb
+
+            self._fast_backbone = _bfb.install_fast_backbone(self.model, torch_mod=self._torch)
+            if self._fast_backbone is not None:
+                self.fast_backbone_mode = self._fast_backbone.active_mode
+        except Exception as _fb_exc:
+            print(f"[breeze_tts_2] fast backbone disabled: {_fb_exc!r}", flush=True)
         self.load_seconds = round(time.perf_counter() - t0, 3)
 
     def clear_cache(self) -> None:
@@ -421,6 +432,26 @@ class BreezeTTS2Backend:
             guidance_scale_ins=None,
         )
 
+    def _resample_w24_list_to_48k(self, w24_list: list[Any]) -> list[Any]:
+        dsp = _rust_dsp_mod()
+        if dsp is not None and hasattr(dsp, "resample_poly_batch_48k_rs") and w24_list:
+            return list(
+                dsp.resample_poly_batch_48k_rs(
+                    [np.ascontiguousarray(w, dtype=np.float32).reshape(-1) for w in w24_list],
+                    MODEL_SAMPLE_RATE,
+                    OUTPUT_SAMPLE_RATE,
+                )
+            )
+        if len(w24_list) >= 4:
+            with _cf.ThreadPoolExecutor(max_workers=min(8, len(w24_list))) as pool:
+                return list(
+                    pool.map(
+                        lambda w: upsample_24k_to_48k(w, MODEL_SAMPLE_RATE, OUTPUT_SAMPLE_RATE),
+                        w24_list,
+                    )
+                )
+        return [upsample_24k_to_48k(w, MODEL_SAMPLE_RATE, OUTPUT_SAMPLE_RATE) for w in w24_list]
+
     def generate_batch_requests(
         self,
         requests: list[dict[str, Any]],
@@ -453,59 +484,62 @@ class BreezeTTS2Backend:
 
         out_by_idx: dict[int, Any] = {}
         step = self.max_batch_size
+        use_async_resample = len(ordered) > step
+        pending_resamples: list[tuple[list[tuple[int, dict[str, Any], float]], _cf.Future[list[Any]]]] = []
         with self._lock:
-            for start in range(0, len(ordered), step):
-                chunk_items = ordered[start : start + step]
-                chunk_reqs = [it[1] for it in chunk_items]
-                chunk_max_units = max(it[2] for it in chunk_items)
-                chunk_cap = compute_dynamic_breeze_max_new_tokens(
-                    chunk_max_units,
-                    hard_cap=hard_cap,
-                    mode=mode,
-                )
-                gen_cfg_chunk = dict(gen_cfg)
-                gen_cfg_chunk["max_new_tokens"] = chunk_cap
-                self._update_gen_cfg(self.model, gen_cfg_chunk)
-                inp = self._prepare_batch_inputs(chunk_reqs, mode)
-                self._set_all_seeds(int(seed) + start * 31)
-                with self._torch.inference_mode():
-                    audios = self.model.generate(
-                        **inp,
-                        output_audio=True,
-                        audio_tokenizer=self.audio_tokenizer,
-                        logits_processor=self._logits_proc,
-                        max_new_tokens=chunk_cap,
+            resample_pool = _cf.ThreadPoolExecutor(max_workers=1) if use_async_resample else None
+            try:
+                for start in range(0, len(ordered), step):
+                    chunk_items = ordered[start : start + step]
+                    chunk_reqs = [it[1] for it in chunk_items]
+                    chunk_max_units = max(it[2] for it in chunk_items)
+                    chunk_cap = compute_dynamic_breeze_max_new_tokens(
+                        chunk_max_units,
+                        hard_cap=hard_cap,
+                        mode=mode,
                     )
-                if self._torch.cuda.is_available():
-                    self._torch.cuda.synchronize()
-                elif str(self.device).startswith("mps") and hasattr(self._torch, "mps"):
-                    self._torch.mps.synchronize()
-                w24_list = [seg.detach().float().cpu().numpy().reshape(-1) for seg in audios]
-                dsp = _rust_dsp_mod()
-                if dsp is not None and hasattr(dsp, "resample_poly_batch_48k_rs") and w24_list:
-                    w48_list = list(
-                        dsp.resample_poly_batch_48k_rs(
-                            [np.ascontiguousarray(w, dtype=np.float32).reshape(-1) for w in w24_list],
-                            MODEL_SAMPLE_RATE,
-                            OUTPUT_SAMPLE_RATE,
+                    gen_cfg_chunk = dict(gen_cfg)
+                    gen_cfg_chunk["max_new_tokens"] = chunk_cap
+                    self._update_gen_cfg(self.model, gen_cfg_chunk)
+                    inp = self._prepare_batch_inputs(chunk_reqs, mode)
+                    self._set_all_seeds(int(seed) + start * 31)
+                    with self._torch.inference_mode():
+                        audios = self.model.generate(
+                            **inp,
+                            output_audio=True,
+                            audio_tokenizer=self.audio_tokenizer,
+                            logits_processor=self._logits_proc,
+                            max_new_tokens=chunk_cap,
                         )
-                    )
-                elif len(w24_list) >= 4:
-                    with _cf.ThreadPoolExecutor(max_workers=min(8, len(w24_list))) as pool:
-                        w48_list = list(
-                            pool.map(
-                                lambda w: upsample_24k_to_48k(w, MODEL_SAMPLE_RATE, OUTPUT_SAMPLE_RATE),
-                                w24_list,
-                            )
-                        )
-                else:
-                    w48_list = [upsample_24k_to_48k(w, MODEL_SAMPLE_RATE, OUTPUT_SAMPLE_RATE) for w in w24_list]
-                for (orig_idx, _req, _units), w48 in zip(chunk_items, w48_list):
-                    out_by_idx[orig_idx] = w48
+                    if self._torch.cuda.is_available():
+                        self._torch.cuda.synchronize()
+                    elif str(self.device).startswith("mps") and hasattr(self._torch, "mps"):
+                        self._torch.mps.synchronize()
+                    w24_list = [seg.detach().float().cpu().numpy().reshape(-1) for seg in audios]
+                    if resample_pool is not None:
+                        fut = resample_pool.submit(self._resample_w24_list_to_48k, w24_list)
+                        pending_resamples.append((chunk_items, fut))
+                    else:
+                        w48_list = self._resample_w24_list_to_48k(w24_list)
+                        for (orig_idx, _req, _units), w48 in zip(chunk_items, w48_list):
+                            out_by_idx[orig_idx] = w48
+                for chunk_items, fut in pending_resamples:
+                    w48_list = fut.result()
+                    for (orig_idx, _req, _units), w48 in zip(chunk_items, w48_list):
+                        out_by_idx[orig_idx] = w48
+            finally:
+                if resample_pool is not None:
+                    resample_pool.shutdown(wait=True)
         return [out_by_idx[i] for i in range(len(requests))]
 
     def close(self) -> None:
         with self._lock:
+            if getattr(self, "_fast_backbone", None) is not None:
+                try:
+                    self._fast_backbone.uninstall()
+                except Exception:
+                    pass
+                self._fast_backbone = None
             if getattr(self, "_fast_depth", None) is not None:
                 try:
                     self._fast_depth.uninstall()

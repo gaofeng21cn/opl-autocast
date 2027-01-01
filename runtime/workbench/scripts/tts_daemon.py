@@ -70,6 +70,7 @@ _SYNC_FILES = (
     "tts_daemon.py",
     "tts_backends.py",
     "breeze_fast_depth.py",
+    "breeze_fast_backbone.py",
     "polyglot_seedvc.py",
     "breeze_homophone_compiler.py",
     "brand_rules.py",
