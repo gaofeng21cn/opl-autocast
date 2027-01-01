@@ -4631,7 +4631,12 @@ def compile_project_film_bundle(project_dir: Path) -> Path:
     return out_js
 
 
-def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dict[str, Any]:
+def rebuild_episode_v2(
+    project_dir: Path,
+    *,
+    compile_bundle: bool = True,
+    target_platform: str | None = None,
+) -> dict[str, Any]:
     """Upgrade an episode directory in-place to AutoCast v2 theatrical storyboard + TypeScript Canvas2D."""
     pdir = project_dir.resolve()
     score_p = pdir / "score.json"
@@ -4645,12 +4650,23 @@ def rebuild_episode_v2(project_dir: Path, *, compile_bundle: bool = True) -> dic
     _prev_comp_prof = _ACTIVE_COMPLIANCE_PROFILE
     _ACTIVE_COMPLIANCE_PROFILE = "medical-science" if is_medical else "general"
     try:
-        return _rebuild_episode_v2_inner(pdir, compile_bundle=compile_bundle, is_medical=is_medical)
+        return _rebuild_episode_v2_inner(
+            pdir,
+            compile_bundle=compile_bundle,
+            is_medical=is_medical,
+            target_platform=target_platform,
+        )
     finally:
         _ACTIVE_COMPLIANCE_PROFILE = _prev_comp_prof
 
 
-def _rebuild_episode_v2_inner(pdir: Path, *, compile_bundle: bool = True, is_medical: bool = False) -> dict[str, Any]:
+def _rebuild_episode_v2_inner(
+    pdir: Path,
+    *,
+    compile_bundle: bool = True,
+    is_medical: bool = False,
+    target_platform: str | None = None,
+) -> dict[str, Any]:
     score_p = pdir / "score.json"
     score_doc = json.loads(score_p.read_text(encoding="utf-8"))
     nar_p = next((pdir / r for r in ("preproduction/narration.json", "narration.json") if (pdir / r).is_file()), pdir / "preproduction/narration.json")
@@ -5388,6 +5404,7 @@ export const shots: Shot[] = [
         publish_dir=None,
         project_dir=pdir,
         compliance_profile=("medical-science" if is_medical else "general"),
+        target_platform=target_platform,
     )
     if not comp_rep["ok"]:
         raise RuntimeError(f"v2 rebuild failed OCR compliance gate on {pdir}: {json.dumps(comp_rep['violations'][:5], ensure_ascii=False)}")

@@ -837,6 +837,67 @@ class NarrationTextGuardTests(unittest.TestCase):
         self.assertEqual(healed, "全身扫描与甲胎蛋白")
         self.assertEqual(n, 2)
 
+    def test_de_noun_and_complete_clause_not_flagged_as_broken_split(self):
+        ok_endings = [
+            "于是葡萄牙独自在欧洲留住了一枚陆路读音的海上飞地。",
+            "高度任意的符号系统则替成年人打开了无限抽象推理的天地。",
+            "当地牧羊人是在大脑左半球语言中枢里把口哨当作真句子解码的。",
+            "古希腊语的古老熊名，正是英语“北极”一词的来源——大熊星座正下方的土地。",
+            "文献学家早已证实这封假信其实是西方教士照着亚历山大传奇东拼西凑出来的。",
+            "诸神的脚步不仅一路向东，也沿着草原与内河反向奔向北欧极地。",
+        ]
+        for s in ok_endings:
+            res = validate_narration_beats(
+                [
+                    {"id": "B01", "text": s},
+                    {"id": "B02", "text": "同样锋利的方言指纹，也把东亚与东南亚切得清清楚楚。"},
+                ],
+                normalize=False,
+            )
+            codes = {e["code"] for e in res["errors"]}
+            self.assertNotIn("broken_mid_sentence_split", codes, f"false positive on: {s} -> {res['errors']}")
+
+        for bad_s in ("慢慢地。", "最容易被忽视的。"):
+            res_bad = validate_narration_beats(
+                [
+                    {"id": "B01", "text": bad_s},
+                    {"id": "B02", "text": "还要继续观察后续变化。"},
+                ],
+                normalize=False,
+            )
+            codes = {e["code"] for e in res_bad["errors"]}
+            self.assertIn("broken_mid_sentence_split", codes, f"missed genuine fragment: {bad_s} -> {res_bad['errors']}")
+
+    def test_audit_delivery_compliance_respects_target_platform(self):
+        from narration_text_guard import audit_delivery_compliance
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "med-science-video/ep01"
+            pdir.mkdir(parents=True)
+            (pdir / "score.json").write_text(
+                json.dumps({"cues": [{"text": "撞上阿司匹林或不明偏方"}]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            xhs_rep = audit_delivery_compliance(
+                publish_dir=None,
+                project_dir=pdir,
+                compliance_profile="medical-science",
+                target_platform="xiaohongshu",
+            )
+            xhs_codes = {v["code"] for v in xhs_rep["violations"]}
+            self.assertIn("rule30_specific_rx_or_device_name", xhs_codes)
+            self.assertIn("medical_efficacy_or_drug_absolute", xhs_codes)
+
+            bili_rep = audit_delivery_compliance(
+                publish_dir=None,
+                project_dir=pdir,
+                compliance_profile="medical-science",
+                target_platform="bilibili",
+            )
+            bili_codes = {v["code"] for v in bili_rep["violations"]}
+            self.assertNotIn("rule30_specific_rx_or_device_name", bili_codes)
+            self.assertIn("medical_efficacy_or_drug_absolute", bili_codes)
+
 
 if __name__ == "__main__":
     unittest.main()
