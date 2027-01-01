@@ -3202,6 +3202,131 @@ def _split_clauses_preserving_quotes(text: str, seps: str = "。！？；：，�
 _ACTIVE_COMPLIANCE_PROFILE: str | None = None
 
 
+def _scrub_legacy_gore_terms(s: str, *, visual_surface: bool = False) -> str:
+    out = (
+        s.replace("笑气", "氧化亚氮")
+        .replace("杂耍派对", "早期化学演示")
+        .replace("清醒锯腿", "无麻醉截肢术")
+    )
+    out = narration_text_guard.XHS_VIOLENT_MANIPULATION_RE.sub(
+        lambda m: "sudden neck rotation" if re.fullmatch(r"[A-Za-z0-9\s\-]+", m.group(0)) else "非正规颈部按压",
+        out,
+    )
+    out = narration_text_guard.XHS_STREET_IV_INFUSION_RE.sub(
+        lambda m: "seasonal preventive infusions" if re.fullmatch(r"[A-Za-z0-9\s\-]+", m.group(0)) else "换季盲目点滴",
+        out,
+    )
+    if visual_surface:
+        out = (
+            out.replace("输液袋", "补液通路")
+            .replace("吊瓶", "点滴")
+            .replace("注射器", "给药通道")
+            .replace("针管", "导管")
+        )
+    return out
+
+
+def _sanitize_scratch_narration_stage_metadata(
+    nar_doc: dict[str, Any],
+    *,
+    compliance_profile: str,
+    fallback_title: str = "",
+    beat_heading_map: dict[str, str] | None = None,
+) -> bool:
+    """Clean non-spoken title/goal metadata in scratch narration JSON without touching spoken text."""
+    changed = False
+    clean_fallback = str(fallback_title or "").strip()
+    if clean_fallback and narration_text_guard.audit_platform_compliance_text(
+        clean_fallback,
+        surface="project/narration.json:title",
+        compliance_profile=compliance_profile,
+    ):
+        clean_fallback = _moderation_scrub(
+            _scrub_legacy_gore_terms(clean_fallback, visual_surface=True),
+            compliance_profile=compliance_profile,
+        )
+        if clean_fallback and narration_text_guard.audit_platform_compliance_text(
+            clean_fallback,
+            surface="project/narration.json:title",
+            compliance_profile=compliance_profile,
+        ):
+            clean_fallback = ""
+
+    for top_k in ("title", "subtitle", "xhs_title", "bili_title", "summary", "description", "hook"):
+        raw_v = nar_doc.get(top_k)
+        if not isinstance(raw_v, str) or not raw_v:
+            continue
+        surf = f"project/narration.json:{top_k}"
+        if not narration_text_guard.audit_platform_compliance_text(
+            raw_v,
+            surface=surf,
+            compliance_profile=compliance_profile,
+        ):
+            continue
+        cleaned = _moderation_scrub(
+            _scrub_legacy_gore_terms(raw_v, visual_surface=True),
+            compliance_profile=compliance_profile,
+        )
+        if not cleaned or narration_text_guard.audit_platform_compliance_text(
+            cleaned,
+            surface=surf,
+            compliance_profile=compliance_profile,
+        ):
+            if top_k == "title":
+                cleaned = clean_fallback or "科普要点"
+            else:
+                cleaned = ""
+        if cleaned != raw_v:
+            nar_doc[top_k] = cleaned
+            changed = True
+
+    heading_map = beat_heading_map or {}
+    for b_idx, beat in enumerate(nar_doc.get("beats") or []):
+        if not isinstance(beat, dict):
+            continue
+        bid = str(beat.get("id") or f"B{b_idx + 1}")
+        for fk in ("title", "goal"):
+            raw_fv = beat.get(fk)
+            if not isinstance(raw_fv, str) or not raw_fv:
+                continue
+            surf = f"stage_title/{bid}.{fk}"
+            if not narration_text_guard.audit_platform_compliance_text(
+                raw_fv,
+                surface=surf,
+                compliance_profile=compliance_profile,
+            ):
+                continue
+            cleaned = _moderation_scrub(
+                _scrub_legacy_gore_terms(raw_fv, visual_surface=True),
+                compliance_profile=compliance_profile,
+            )
+            if not cleaned or narration_text_guard.audit_platform_compliance_text(
+                cleaned,
+                surface=surf,
+                compliance_profile=compliance_profile,
+            ):
+                cand_h = str(heading_map.get(bid) or "").strip()
+                if cand_h and not narration_text_guard.audit_platform_compliance_text(
+                    cand_h,
+                    surface=surf,
+                    compliance_profile=compliance_profile,
+                ):
+                    cleaned = cand_h
+                elif fk == "title" and clean_fallback and not narration_text_guard.audit_platform_compliance_text(
+                    clean_fallback,
+                    surface=surf,
+                    compliance_profile=compliance_profile,
+                ):
+                    cleaned = clean_fallback
+                else:
+                    cleaned = ""
+            if cleaned != raw_fv:
+                beat[fk] = cleaned
+                changed = True
+
+    return changed
+
+
 def _has_stage_moderation_violation(text: str, *, compliance_profile: str | None = None) -> bool:
     if not text:
         return False
@@ -5038,29 +5163,6 @@ def _rebuild_episode_v2_inner(pdir: Path, *, compile_bundle: bool = True, is_med
       }}"""
             )
 
-    def _scrub_legacy_gore_terms(s: str, *, visual_surface: bool = False) -> str:
-        out = (
-            s.replace("笑气", "氧化亚氮")
-            .replace("杂耍派对", "早期化学演示")
-            .replace("清醒锯腿", "无麻醉截肢术")
-        )
-        out = narration_text_guard.XHS_VIOLENT_MANIPULATION_RE.sub(
-            lambda m: "sudden neck rotation" if re.fullmatch(r"[A-Za-z0-9\s\-]+", m.group(0)) else "非正规颈部按压",
-            out,
-        )
-        out = narration_text_guard.XHS_STREET_IV_INFUSION_RE.sub(
-            lambda m: "seasonal preventive infusions" if re.fullmatch(r"[A-Za-z0-9\s\-]+", m.group(0)) else "换季盲目点滴",
-            out,
-        )
-        if visual_surface:
-            out = (
-                out.replace("输液袋", "补液通路")
-                .replace("吊瓶", "点滴")
-                .replace("注射器", "给药通道")
-                .replace("针管", "导管")
-            )
-        return out
-
     _eff_comp_prof = "medical-science" if is_medical else "general"
     raw_sc_title = str(score_doc.get("title") or "")
     if raw_sc_title and narration_text_guard.audit_platform_compliance_text(raw_sc_title, surface="project/preproduction/storyboard.json", compliance_profile=_eff_comp_prof):
@@ -5081,6 +5183,40 @@ def _rebuild_episode_v2_inner(pdir: Path, *, compile_bundle: bool = True, is_med
                 if cval and narration_text_guard.audit_platform_compliance_text(cval, surface="project/score.json", compliance_profile=_eff_comp_prof):
                     cue_obj[cfld] = _scrub_legacy_gore_terms(cval, visual_surface=False)
                     score_changed = True
+    beat_heading_map: dict[str, str] = {}
+    for sb_sh in storyboard_shots:
+        sb_heading = str(sb_sh.get("heading") or "").strip()
+        if not sb_heading:
+            continue
+        if narration_text_guard.audit_platform_compliance_text(
+            sb_heading,
+            surface="stage_title/heading",
+            compliance_profile=_eff_comp_prof,
+        ):
+            continue
+        for key_cand in (
+            str(sb_sh.get("beat_id") or "").strip(),
+            str(sb_sh.get("shot_id") or "").strip(),
+            str(sb_sh.get("shot_id") or "").strip().split("_", 1)[0],
+        ):
+            if key_cand and key_cand not in beat_heading_map:
+                beat_heading_map[key_cand] = sb_heading
+    for nar_rel in ("narration.json", "preproduction/narration.json"):
+        nar_fp = pdir / nar_rel
+        if not nar_fp.is_file():
+            continue
+        try:
+            nar_copy = json.loads(nar_fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(nar_copy, dict) and _sanitize_scratch_narration_stage_metadata(
+            nar_copy,
+            compliance_profile=_eff_comp_prof,
+            fallback_title=ep_title,
+            beat_heading_map=beat_heading_map,
+        ):
+            atomic_write_json(nar_fp, nar_copy)
+
     for meta_rel, is_vis in (
         ("project.json", True),
         ("asset_manifest.json", True),
