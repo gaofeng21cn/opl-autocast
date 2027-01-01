@@ -10,6 +10,8 @@ use rustfft::{num_complex::Complex, FftPlanner};
 use std::borrow::Cow;
 use std::f64::consts::{PI, SQRT_2};
 
+mod continuity;
+
 const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[inline]
@@ -3267,6 +3269,8 @@ fn opl_audio_dsp_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(denoise_voice_waveform_rs, m)?)?;
     m.add_function(wrap_pyfunction!(denoise_mixed_program_rs, m)?)?;
     m.add_function(wrap_pyfunction!(mix_sidechain_bgm_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(continuity::equalize_episode_takes_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(continuity::apply_shared_stage_acoustics_rs, m)?)?;
     Ok(())
 }
 

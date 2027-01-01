@@ -251,6 +251,153 @@ class TestBreezeP0P2ThroughputOpt(unittest.TestCase):
             triggered, rsn = tw.needs_rescue_from_guard(bad_stats, anchor_med, limits, prev_stats=prev_stats, anchor_stats=anc_s)
             self.assertTrue(triggered, f"Expected hard rescue for {label}, got False (reasons={rsn})")
 
+    def test_wave2_dynamic_batch_coalescer_merges_and_isolates_receipts(self) -> None:
+        import concurrent.futures
+
+        coal = td.DynamicBatchCoalescer(window_ms=150.0)
+        calls: list[list[str]] = []
+
+        def _fake_exec(merged_job: dict) -> dict:
+            keys = [b["key"] for b in merged_job["beats"]]
+            calls.append(keys)
+            return {
+                "ok": True,
+                "outputs": [b["output"] for b in merged_job["beats"]],
+                "beats": [
+                    {
+                        "key": b["key"],
+                        "_subjob_id": b["_subjob_id"],
+                        "duration_seconds": 1.5,
+                        "rescued": b["_orig_key"] == "b1",
+                        "output": b["output"],
+                    }
+                    for b in merged_job["beats"]
+                ],
+                "total_audio_seconds": 1.5 * len(keys),
+                "rescued_beats": sum(1 for b in merged_job["beats"] if b["_orig_key"] == "b1"),
+            }
+
+        compat = ("breeze_tts_2", "zh", "mid", 1100, False, 1, 2, 2, 42)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(
+                coal.submit_and_wait,
+                compat_key=compat,
+                subjob_id="subA",
+                beats=[{"key": "b0", "output": "/tmp/a0.wav"}, {"key": "b1", "output": "/tmp/a1.wav"}],
+                base_job={"seed": 42},
+                max_batch_size=8,
+                execute_fn=_fake_exec,
+            )
+            f2 = pool.submit(
+                coal.submit_and_wait,
+                compat_key=compat,
+                subjob_id="subB",
+                beats=[{"key": "b0", "output": "/tmp/b0.wav"}],
+                base_job={"seed": 42},
+                max_batch_size=8,
+                execute_fn=_fake_exec,
+            )
+            r1 = f1.result(timeout=5.0)
+            r2 = f2.result(timeout=5.0)
+
+        self.assertEqual(len(calls), 1, f"Expected single merged batch call, got {calls}")
+        self.assertEqual(r1["coalesced_subjobs"], 2)
+        self.assertEqual(r2["coalesced_subjobs"], 2)
+        self.assertEqual([b["key"] for b in r1["beats"]], ["b0", "b1"])
+        self.assertEqual([b["key"] for b in r2["beats"]], ["b0"])
+        self.assertEqual(r1["outputs"], ["/tmp/a0.wav", "/tmp/a1.wav"])
+        self.assertEqual(r2["outputs"], ["/tmp/b0.wav"])
+        self.assertEqual(r1["rescued_beats"], 1)
+        self.assertEqual(r2["rescued_beats"], 0)
+        self.assertAlmostEqual(r1["total_audio_seconds"], 3.0, places=3)
+        self.assertAlmostEqual(r2["total_audio_seconds"], 1.5, places=3)
+        self.assertTrue(all("_subjob_id" not in b for b in r1["beats"] + r2["beats"]))
+
+        # Failure propagation test
+        def _boom_exec(_job: dict) -> dict:
+            raise RuntimeError("gpu_oom_simulated")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fe1 = pool.submit(
+                coal.submit_and_wait,
+                compat_key=compat,
+                subjob_id="errA",
+                beats=[{"key": "b0", "output": "/tmp/ea.wav"}],
+                base_job={"seed": 42},
+                max_batch_size=8,
+                execute_fn=_boom_exec,
+            )
+            fe2 = pool.submit(
+                coal.submit_and_wait,
+                compat_key=compat,
+                subjob_id="errB",
+                beats=[{"key": "b0", "output": "/tmp/eb.wav"}],
+                base_job={"seed": 42},
+                max_batch_size=8,
+                execute_fn=_boom_exec,
+            )
+            with self.assertRaisesRegex(RuntimeError, "gpu_oom_simulated"):
+                fe1.result(timeout=5.0)
+            with self.assertRaisesRegex(RuntimeError, "gpu_oom_simulated"):
+                fe2.result(timeout=5.0)
+
+    def test_wave2_worker_subjob_continuity_isolation_and_free_slack_n2(self) -> None:
+        sr = 48000
+        t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+        low_wav = (0.15 * np.sin(2 * np.pi * 145.0 * t)).astype(np.float32)
+        high_wav = (0.15 * np.sin(2 * np.pi * 240.0 * t)).astype(np.float32)
+        seen_wave0_ids: list[str] = []
+
+        class _SlackBackend:
+            sample_rate = sr
+            max_batch_size = 8
+
+            def generate_batch_requests(self, reqs, *, preset="mid", seed=42, max_new_tokens=1100):
+                del preset, seed, max_new_tokens
+                seen_wave0_ids.extend(str(r["id"]) for r in reqs)
+                out = []
+                for r in reqs:
+                    # epA beat 0 is low (145Hz), epB beat 0 is high (240Hz): if isolated, epB beat 0
+                    # MUST NOT incur adj_jump against epA beat 0!
+                    if str(r["id"]).startswith("b0_"):
+                        out.append(low_wav)
+                    elif str(r["id"]).startswith("b1_"):
+                        out.append(high_wav)
+                    else:
+                        out.append(low_wav)
+                return out
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td_p = Path(td_s)
+            ref_wav = td_p / "ref.wav"
+            import soundfile as sf
+            sf.write(str(ref_wav), low_wav, sr, subtype="PCM_16")
+            long_txt = "一二三四五六七八九十" * 3  # 30 CJK units >= 28
+            job = {
+                "seed": 42,
+                "runtime_root": td_s,
+                "prompt_wav_path": str(ref_wav),
+                "prompt_text": "参考文本",
+                "runtime_profile": {"f0_guard": True, "f0_max_adj_jump_semitones": 3.0},
+                "beats": [
+                    {"id": "A0", "key": "epA__b0", "_subjob_id": "epA", "speaker": "host", "text": "你好世界测试", "output": str(td_p / "a0.wav")},
+                    {"id": "B0", "key": "epB__b0", "_subjob_id": "epB", "speaker": "host", "text": "你好世界测试", "output": str(td_p / "b0.wav")},
+                    {"id": "B1", "key": "epB__b1", "_subjob_id": "epB", "speaker": "host", "text": long_txt, "output": str(td_p / "b1.wav")},
+                ],
+            }
+            with mock.patch.dict(os.environ, {"OPL_BREEZE_BEST_OF_N": "1", "OPL_BREEZE_FREE_SLACK_N2": "1"}):
+                rep = tw.synthesize_job_with_backend(_SlackBackend(), job, runtime_root=td_p)
+            self.assertTrue(rep["ok"])
+            epb_b0 = rep["beats"][1]
+            self.assertFalse(any("adj_jump" in str(r) for r in epb_b0["guard_reasons"]), f"Cross-subjob continuity leak: {epb_b0}")
+            # Long beat (idx 2, 30 units >= 28) got 2nd candidate packed in free batch slack!
+            self.assertIn("b2_c1", seen_wave0_ids)
+
+            seen_wave0_ids.clear()
+            with mock.patch.dict(os.environ, {"OPL_BREEZE_BEST_OF_N": "1", "OPL_BREEZE_FREE_SLACK_N2": "0"}):
+                tw.synthesize_job_with_backend(_SlackBackend(), job, runtime_root=td_p)
+            self.assertNotIn("b2_c1", seen_wave0_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
