@@ -488,16 +488,52 @@ def _infer_delivery_compliance_profile(
     return "general"
 
 
+def _infer_delivery_target_platform(
+    publish_dir: Path | None,
+    project_dir: Path | None,
+    explicit: str | None = None,
+) -> str:
+    if explicit is not None and str(explicit).strip():
+        return str(explicit).strip().lower()
+    for base in (publish_dir, project_dir):
+        if not base or not base.is_dir():
+            continue
+        for rel in ("bundle.json", "project.json", "preproduction/narration.json", "narration.json"):
+            fp = base / rel
+            if not fp.is_file():
+                continue
+            try:
+                doc = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            tp = str(doc.get("target_platform") or "").strip().lower()
+            if tp:
+                return tp
+            ch = str(doc.get("channel_id") or "").strip().lower()
+            if ch in ("bilibili-remaster", "bilibili-longform", "bilibili-native"):
+                return "bilibili"
+            sid = str(doc.get("series_id") or "").strip().lower()
+            if sid.startswith("bili_remaster_"):
+                return "bilibili"
+    return "xiaohongshu"
+
+
 def audit_delivery_compliance(
     publish_dir: Path | None = None,
     project_dir: Path | None = None,
     *,
     compliance_profile: str | None = None,
+    target_platform: str | None = None,
 ) -> dict[str, Any]:
     """Audit all delivery copy, SRT subtitles, verbatim narration alignment, storyboard, manifest, and stage OCR source files before vault emission."""
     violations: list[dict[str, Any]] = []
     surfaces_checked: list[str] = []
     eff_profile = _infer_delivery_compliance_profile(publish_dir, project_dir, explicit=compliance_profile)
+    eff_tp = _infer_delivery_target_platform(publish_dir, project_dir, explicit=target_platform)
+    is_xhs_delivery = eff_tp in ("", "xiaohongshu", "wechat-channels", "wechat_channels")
+    proj_is_sub_only = not is_xhs_delivery
 
     if publish_dir and publish_dir.is_dir():
         for fn in ("小红书文案.txt", "微信视频号文案.txt", "subtitles.srt", "字幕.srt", "发布交付包.md"):
@@ -511,6 +547,7 @@ def audit_delivery_compliance(
                         fp.read_text(encoding="utf-8", errors="ignore"),
                         surface=surf,
                         compliance_profile=eff_profile,
+                        is_subtitle_or_spoken=is_sub,
                     )
                 )
 
@@ -526,6 +563,7 @@ def audit_delivery_compliance(
                             ts_p.read_text(encoding="utf-8", errors="ignore"),
                             surface=rel,
                             compliance_profile=eff_profile,
+                            is_subtitle_or_spoken=proj_is_sub_only,
                         )
                     )
         for jn in (
@@ -545,6 +583,7 @@ def audit_delivery_compliance(
                         jp.read_text(encoding="utf-8", errors="ignore"),
                         surface=rel,
                         compliance_profile=eff_profile,
+                        is_subtitle_or_spoken=(True if is_sub else proj_is_sub_only),
                     )
                 )
 
@@ -564,6 +603,7 @@ def audit_delivery_compliance(
                         nar_p.read_text(encoding="utf-8", errors="ignore"),
                         surface=nar_rel,
                         compliance_profile=eff_profile,
+                        is_subtitle_or_spoken=proj_is_sub_only,
                     )
                 )
                 violations.append({
@@ -585,6 +625,7 @@ def audit_delivery_compliance(
                                 top_v,
                                 surface=f"{nar_rel}:{top_k}",
                                 compliance_profile=eff_profile,
+                                is_subtitle_or_spoken=proj_is_sub_only,
                             )
                         )
                 for b_idx, b in enumerate(nar_doc.get("beats") or []):
@@ -599,6 +640,7 @@ def audit_delivery_compliance(
                                     fv,
                                     surface=f"stage_title/{bid}.{fk}",
                                     compliance_profile=eff_profile,
+                                    is_subtitle_or_spoken=proj_is_sub_only,
                                 )
                             )
                     for tk in ("text", "tts_text", "subtitle_text", "display_text", "subtext", "caption", "on_screen_text"):
@@ -810,6 +852,48 @@ def _extract_unannotated_plain_streams(tts: str) -> tuple[str, str]:
         for i, ch in enumerate(plain)
     )
     return digit_stream, ascii_stream
+
+
+_DI_NOUN_SUFFIX_RE = re.compile(
+    r"(?:飞地|土地|天地|极地|高地|低地|洼地|盆地|腹地|阵地|基地|圣地|原地|湿地|产地|境地|余地|实地|平地|草地|林地|绿地|谷地|营地|墓地|宝地|要地|故地|绝地|禁地|战地|耕地|沙地|盐碱地|殖民地|发源地|栖息地|目的地|根据地|聚集地|集散地|自留地|之地|领地|属地|租地|荒地|寒地|冻地|雪地|冰地|田地|园地|工地|驻地|福地|胜地|险地|危地|死地|异地|外地|内地|本地|当地|各地|多地|遍地|满地|落地|入地|就地|随地|在地|倒地|扫地|着地|占地)[。]$"
+)
+_DI_ADVERB_PREFIX_RE = re.compile(
+    r"(?:慢慢|轻轻|悄悄|默默|稳稳|缓缓|紧紧|深深|狠狠|渐渐|用力|使劲|拼命|认真|仔细|安静|小心)地[。]$"
+)
+_DE_COMPLETE_CLAUSE_RE = re.compile(
+    r"(?:是|由|从|在|靠|用|所|用来|拿来|为了|属于|造成|引起|导致|决定|带来|产生|形成|有关|无关|常见|正常|必要|安全|可以|能够|应该)[^。！？]{0,60}的[。]$"
+)
+_DE_RESULTATIVE_END_RE = re.compile(
+    r"(?:出来|下来|上去|下去|过来|过去|起来|进来|进去|回来|回去|而成|而来|而生|做好|做到|写成|写下|留下|带走|带来|造成|引起|解码|拼凑|打造|建造|发现|发明|形成|产生|决定|证明)的[。]$"
+)
+
+
+def _is_isolated_de_fragment(raw_text: str) -> bool:
+    stripped = (raw_text or "").strip()
+    if not stripped.endswith(("的。", "地。")):
+        return False
+    parts = [s.strip() for s in re.split(r"(?<=[。！？；\n])", stripped) if s.strip()]
+    last_sent = parts[-1] if parts else stripped
+    if last_sent.endswith("地。"):
+        if _DI_ADVERB_PREFIX_RE.search(last_sent):
+            return True
+        if _DI_NOUN_SUFFIX_RE.search(last_sent):
+            return False
+        if zh_len(last_sent) > 18:
+            return False
+        body = last_sent[:-1]
+        try:
+            import jieba  # type: ignore
+            toks = [t for t in jieba.cut(body, HMM=False) if t.strip() and zh_len(t) > 0]
+            if toks and len(toks[-1]) >= 2 and toks[-1].endswith("地"):
+                return False
+        except Exception:
+            pass
+        return True
+    # Ends with `的。`
+    if _DE_COMPLETE_CLAUSE_RE.search(last_sent) or _DE_RESULTATIVE_END_RE.search(last_sent):
+        return False
+    return zh_len(last_sent) <= 18
 
 
 def _validate_foreign_unit(
@@ -1414,13 +1498,7 @@ def validate_narration_beats(
                 and (next_hard_cont or next_soft_cont or "，" not in raw_text or next_zlen <= 18)
             )
             isolated_de_head = bool(
-                (
-                    re.search(r"(的|地)[。]$", raw_text)
-                    and not re.search(
-                        r"(是|属于|造成|引起|导致|决定|带来|产生|形成|有关|无关|常见|正常|必要|安全|可以|能够|应该)[^，。！？]{0,12}的[。]$",
-                        raw_text,
-                    )
-                )
+                _is_isolated_de_fragment(raw_text)
                 or (re.search(r"^(只有|除了|包括)[^，。！？]{2,14}[。]$", raw_text) and next_zlen <= 32)
             )
             if next_hard_cont or cond_dangling or isolated_de_head:
