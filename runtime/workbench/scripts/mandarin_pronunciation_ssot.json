@@ -1890,6 +1890,55 @@
       "auto_annotate": false,
       "breeze_native_ok": true,
       "note": "沤麻读 òu má"
+    },
+    "觉得": {
+      "pinyin": "JUE2 DE5",
+      "target_char": "得",
+      "auto_annotate": false,
+      "breeze_native_ok": true,
+      "note": "觉得读 jué de，原词保留避免德字僵硬"
+    },
+    "低分子肝素": {
+      "pinyin": "DI1 FEN1 ZI3 GAN1 SU4",
+      "target_char": "分",
+      "auto_annotate": false,
+      "breeze_native_ok": true,
+      "note": "低分子肝素医学固定术语，原词保留"
+    },
+    "马尾": {
+      "pinyin": "MA3 WEI3",
+      "target_char": "尾",
+      "auto_annotate": false,
+      "breeze_native_ok": true,
+      "note": "马尾神经固定术语，原词保留"
+    },
+    "多普勒": {
+      "pinyin": "DUO1 PU3 LE4",
+      "target_char": "勒",
+      "auto_annotate": false,
+      "breeze_native_ok": true,
+      "note": "多普勒固定译名，原词保留"
+    },
+    "妊娠剧吐": {
+      "pinyin": "REN4 SHEN1 JU4 TU4",
+      "target_char": "吐",
+      "auto_annotate": false,
+      "breeze_native_ok": true,
+      "note": "妊娠剧吐医学术语，原词保留"
+    },
+    "背锅": {
+      "pinyin": "BEI1 GUO1",
+      "target_char": "背",
+      "auto_annotate": false,
+      "breeze_native_ok": true,
+      "note": "口语背锅原词保留，避免错替为杯锅"
+    },
+    "流鼻血": {
+      "pinyin": "LIU2 BI2 XIE3",
+      "target_char": "血",
+      "auto_annotate": false,
+      "breeze_native_ok": true,
+      "note": "流鼻血口语原词保留，避免错替为流鼻写"
     }
   },
   "context_rules": [
