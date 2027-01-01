@@ -13,3 +13,5 @@ runtime/opl-renderd/target/
 target/
 crates/*/target/
 *.whl
+
+*.egg-info/
