@@ -1754,9 +1754,9 @@ def synthesize(
                         import io as _io
                         import tarfile as _tarfile
                         import urllib.parse as _uparse
-                        import opl_tts_client as _otc
-                        _gw_url = _otc.resolve_fleet_gateway_url()
-                        if _gw_url and _otc.probe_gateway_reachable(_gw_url):
+                        import opl_tts_client as _gw_tts_cli
+                        _gw_url = _gw_tts_cli.resolve_fleet_gateway_url()
+                        if _gw_url and _gw_tts_cli.probe_gateway_reachable(_gw_url):
                             _gwp = _uparse.urlparse(_gw_url)
                             _gw_cls = _hclient.HTTPSConnection if _gwp.scheme == "https" else _hclient.HTTPConnection
                             _gw_conn = None
@@ -1764,7 +1764,7 @@ def synthesize(
                                 _override_seeds = [int(_jb["seed"]) for _jb in jobs if _jb.get("seed") is not None]
                                 _req_settings = {**settings, "seed": _override_seeds[0]} if _override_seeds else settings
                                 _body = json.dumps({**_req_settings, "beats": jobs}, ensure_ascii=False).encode("utf-8")
-                                _gw_hdrs = _otc.build_gateway_tts_headers(
+                                _gw_hdrs = _gw_tts_cli.build_gateway_tts_headers(
                                     _req_settings,
                                     extra={"Content-Type": "application/json", "Content-Length": str(len(_body)), "Accept": "application/x-tar"},
                                 )
