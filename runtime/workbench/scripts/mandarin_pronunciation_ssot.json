@@ -204,7 +204,7 @@
       "pinyin": "ZUO1 FANG5",
       "target_char": "作",
       "auto_annotate": true,
-      "note": "Step 1/3 WS-4090 实测 Breeze 原文已准确读出阴平作坊，保留原词",
+      "note": "Step 1/3 实测 Breeze 原文已准确读出阴平作坊，保留原词",
       "breeze_native_ok": true
     },
     "当铺": {
@@ -1735,7 +1735,7 @@
       "target_char": "颤",
       "auto_annotate": true,
       "breeze_homophone": "寒站",
-      "note": "现代汉语词典规范读 hán zhàn；WS-4090 实测原文误读寒蝉(chán)，改寒站修正"
+      "note": "现代汉语词典规范读 hán zhàn；实测原文误读寒蝉(chán)，改寒站修正"
     },
     "房颤": {
       "pinyin": "FANG2 CHAN4",
@@ -1763,7 +1763,7 @@
       "target_char": "散",
       "auto_annotate": true,
       "breeze_homophone": "蒙脱石伞",
-      "note": "Step 1 WS-4090 实测 Breeze 原文尾字偏闪/sàn，改‘伞’锁定 sǎn"
+      "note": "Step 1 实测 Breeze 原文尾字偏闪/sàn，改‘伞’锁定 sǎn"
     },
     "薄层": {
       "pinyin": "BAO2 CENG2",
@@ -1972,7 +1972,7 @@
       "pinyin": "DIAO4",
       "annotate_word": "调",
       "auto_annotate": true,
-      "note": "Step 1 WS-4090 实测‘调旧片’原文误读 tiáo，调取影像/旧片义读 diào"
+      "note": "Step 1 实测‘调旧片’原文误读 tiáo，调取影像/旧片义读 diào"
     }
   ],
   "pinyin_to_homophone_char": {
