@@ -882,6 +882,9 @@ def synthesize_job_with_backend(
         wave0_reqs_n = 0
         free_slack_raw = os.environ.get("OPL_BREEZE_FREE_SLACK_N2")
         free_slack_n2 = str(free_slack_raw if free_slack_raw is not None else _v4_cfg_get("breeze_free_slack_n2", "1")).strip().lower() not in ("0", "false", "no", "off")
+        # `OPL_BREEZE_PRE_RESCUE` defaults to "1" (opt-out "0" for maximum batch throughput)
+        pre_rescue_raw = os.environ.get("OPL_BREEZE_PRE_RESCUE")
+        pre_rescue_enabled = str(pre_rescue_raw if pre_rescue_raw is not None else _v4_cfg_get("breeze_pre_rescue", "1")).strip().lower() not in ("0", "false", "no", "off")
         backend_max_bs_attr = getattr(backend, "max_batch_size", None)
         candidates_by_idx: dict[int, list[np.ndarray]] = {i: [] for i in range(len(resolved))}
         for gkey, idxs in groups.items():
@@ -892,7 +895,9 @@ def synthesize_job_with_backend(
                 max_bs = max(1, int(backend_max_bs_attr or 24))
                 rem_in_tail = len(idxs) % max_bs
                 slack = (max_bs - rem_in_tail) if rem_in_tail > 0 else 0
-                if slack > 0:
+                if slack > 0 and len(idxs) < max_bs:
+                    units_map = {idx_c: estimate_spoken_units(resolved[idx_c]["tts_text"]) for idx_c in idxs}
+                    max_chunk_units = max(units_map.values()) if units_map else 0.0
                     seen_subjobs: set[str] = set()
                     priority_idxs: list[int] = []
                     for idx_c in idxs:
@@ -900,8 +905,8 @@ def synthesize_job_with_backend(
                         is_first = sub_id not in seen_subjobs
                         if is_first:
                             seen_subjobs.add(sub_id)
-                        units_c = estimate_spoken_units(resolved[idx_c]["tts_text"])
-                        if units_c >= 28.0 or (is_first and len(idxs) >= 4 and backend_max_bs_attr is not None):
+                        units_c = units_map[idx_c]
+                        if units_c <= max_chunk_units and (units_c >= 28.0 or (is_first and len(idxs) >= 4 and backend_max_bs_attr is not None)):
                             priority_idxs.append(idx_c)
                     if priority_idxs:
                         per_idx_counts = {}
@@ -974,6 +979,7 @@ def synthesize_job_with_backend(
         chosen: dict[int, tuple[float, np.ndarray, dict[str, Any], list[str]]] = {}
         rescue_idxs: list[int] = []
         rescue_set: set[int] = set()
+        rescue_reasons_counts: dict[str, int] = {}
         rescue_s = 0.0
         pre_rescue_s = 0.0
         pre_rescue_beats_n = 0
@@ -1033,7 +1039,7 @@ def synthesize_job_with_backend(
             assert best_tuple is not None
             chosen[idx] = best_tuple
             last_idx_by_spk[spk] = idx
-            do_rescue, _hard_reasons = needs_rescue_from_guard(
+            do_rescue, hard_reasons = needs_rescue_from_guard(
                 best_tuple[2],
                 anc_f0,
                 limits,
@@ -1044,6 +1050,9 @@ def synthesize_job_with_backend(
             if do_rescue:
                 rescue_idxs.append(idx)
                 rescue_set.add(idx)
+                for _hr in hard_reasons:
+                    _rk = str(_hr).split("=", 1)[0].strip() or "other"
+                    rescue_reasons_counts[_rk] = rescue_reasons_counts.get(_rk, 0) + 1
 
         # Single targeted Rescue micro-batch (N=2 orthogonal seed) ONLY for failed beats
         if rescue_idxs:
@@ -1125,7 +1134,7 @@ def synthesize_job_with_backend(
                     for rs in hard_reasons
                 ):
                     pre_rescue_idxs.append(o_idx)
-            if 1 <= len(pre_rescue_idxs) <= 6:
+            if pre_rescue_enabled and 1 <= len(pre_rescue_idxs) <= 6:
                 pre_rescue_beats_n = len(pre_rescue_idxs)
                 t_pre = time.perf_counter()
                 t_groups: dict[tuple[Any, ...], list[int]] = {}
@@ -1219,6 +1228,7 @@ def synthesize_job_with_backend(
                 "groups_n": len(groups),
                 "wave0_reqs_n": wave0_reqs_n,
                 "rescue_beats_n": len(rescue_idxs),
+                "rescue_reasons_counts": dict(sorted(rescue_reasons_counts.items(), key=lambda kv: -kv[1])[:8]),
                 "pre_rescue_beats_n": pre_rescue_beats_n,
                 "fast_depth_mode": fd_mode,
             },

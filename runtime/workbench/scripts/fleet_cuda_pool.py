@@ -33,6 +33,7 @@ MAX_GPU_TEMP_CELSIUS = 82
 MAX_PREEXISTING_VRAM_MIB = 3072
 _ANCHOR_SYNC_LOCK = threading.Lock()
 _ANCHOR_SYNC_CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
+_ROUTES_CACHE: dict[tuple[str, int], tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = {}
 RUNTIME_SYNC_MODULES: tuple[str, ...] = (
     'tts_worker.py', 'tts_engine_plugins.py', 'voxcpm_plugin_worker.py', 'voxcpm_plugin_backends.py',
     'chatterbox_plugin_worker.py', 'tts_daemon.py', 'tts_backends.py', 'breeze_fast_depth.py', 'breeze_fast_backbone.py',
@@ -68,16 +69,7 @@ def parse_semver_tuple(raw: Any) -> tuple[int, int, int]:
 
 def sub_engines_satisfy(have: dict[str, Any] | None, required: dict[str, Any] | None) -> bool:
     if not isinstance(required, dict) or not required: return True
-    if not isinstance(have, dict) or not have: return False
-    for raw_k, raw_req in required.items():
-        eng = str(raw_k or '').strip()
-        req_v = str(raw_req or '').strip()
-        if not eng or not req_v: continue
-        hv = have.get(eng)
-        if hv is None and ':' in eng:
-            hv = have.get(eng.split(':', 1)[0])
-        if not hv or parse_semver_tuple(hv) < parse_semver_tuple(req_v): return False
-    return True
+    return False if not isinstance(have, dict) or not have else all(not ((eng := str(k or '').strip()) and (rv := str(v or '').strip())) or ((hv := have.get(eng, have.get(eng.split(':', 1)[0]) if ':' in eng else None)) and parse_semver_tuple(hv) >= parse_semver_tuple(rv)) for k, v in required.items())
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -126,30 +118,33 @@ def _load_fleet_registry_and_routes() -> tuple[dict[str, dict[str, Any]], dict[s
                     nodes[str(nid)] = {'node_id': str(nid)}
         except ValueError:
             pass
-    rc, payload, _ = _run_fleet_json(['routes'], timeout=4.0)
-    if rc == 0 and isinstance(payload.get('routes'), dict):
-        for nid, rdoc in payload['routes'].items():
-            if isinstance(rdoc, dict):
-                routes.setdefault(str(nid), rdoc)
-                nodes.setdefault(str(nid), {'node_id': str(nid), **rdoc})
+    for rk in ('content_root', 'matrix_data_root', 'matrix_repo_root'):
+        rval = str(_v4_cfg_get(rk, '') or '').strip()
+        fp = (Path(rval).expanduser() / 'config' / 'fleet.yaml') if rval else None
+        if fp is None or not fp.is_file(): continue
+        try:
+            ck = (str(fp), int(fp.stat().st_mtime_ns))
+            if ck in _ROUTES_CACHE:
+                cn, cr = _ROUTES_CACHE[ck]
+                for nid, rdoc in cr.items(): routes.setdefault(nid, dict(rdoc)); nodes.setdefault(nid, dict(cn[nid]))
+                break
+            raw_txt = fp.read_text(encoding='utf-8')
+            fdoc = (__import__('yaml').safe_load(raw_txt) if not raw_txt.lstrip().startswith('{') else json.loads(raw_txt)) or {}
+        except Exception: continue
+        raw_nodes = sorted([nd for nd in (fdoc.get('nodes') or []) if isinstance(nd, dict) and nd.get('tts_endpoints')], key=lambda nd: (0 if 'nvenc' in str(nd.get('encoder') or '').lower() else 1, str(nd.get('node_id') or '')))
+        pn, pr = {}, {}
+        for nd in raw_nodes:
+            nid, urls = str(nd.get('node_id') or '').strip(), [str(e).strip() if '://' in str(e) else f'http://{str(e).strip()}' for e in (nd.get('tts_endpoints') or []) if str(e).strip()]
+            if not nid or not urls: continue
+            is_loc, aliases = any(u.split('://', 1)[-1].startswith(('127.0.0.1:', 'localhost:')) for u in urls), [str(a).strip() for a in (nd.get('aliases') or []) if str(a).strip()]
+            rdoc: dict[str, Any] = {'tts_daemon_urls': urls, 'local': is_loc, **({'lan_ssh_alias': aliases[0]} if aliases and not is_loc else {}), **({'workload_role': str(nd['workload_role']).strip()} if nd.get('workload_role') else {}), **({'pinned_backends': [str(x).strip().lower() for x in nd['pinned_backends'] if str(x).strip()]} if isinstance(nd.get('pinned_backends'), list) else {})}
+            pr[nid] = rdoc; pn[nid] = {'node_id': nid, **rdoc}; routes.setdefault(nid, dict(rdoc)); nodes.setdefault(nid, dict(pn[nid]))
+        if pr: _ROUTES_CACHE.clear(); _ROUTES_CACHE[ck] = (pn, pr); break
     if not routes:
-        scheme = 'ht' + 'tp://'
-        for rk in ('content_root', 'matrix_data_root', 'matrix_repo_root'):
-            rval = str(_v4_cfg_get(rk, '') or '').strip()
-            fp = (Path(rval).expanduser() / 'config' / 'fleet.yaml') if rval else None
-            if fp is None or not fp.is_file(): continue
-            try:
-                raw_txt = fp.read_text(encoding='utf-8')
-                fdoc = (__import__('yaml').safe_load(raw_txt) if not raw_txt.lstrip().startswith('{') else json.loads(raw_txt)) or {}
-            except Exception: continue
-            raw_nodes = sorted([nd for nd in (fdoc.get('nodes') or []) if isinstance(nd, dict) and nd.get('tts_endpoints')], key=lambda nd: (0 if 'nvenc' in str(nd.get('encoder') or '').lower() else 1, str(nd.get('node_id') or '')))
-            for nd in raw_nodes:
-                nid, urls = str(nd.get('node_id') or '').strip(), [str(e).strip() if '://' in str(e) else f'{scheme}{str(e).strip()}' for e in (nd.get('tts_endpoints') or []) if str(e).strip()]
-                if not nid or not urls: continue
-                is_loc, aliases = any(u.split('://', 1)[-1].startswith(('127.0.0.1:', 'localhost:')) for u in urls), [str(a).strip() for a in (nd.get('aliases') or []) if str(a).strip()]
-                rdoc = {'tts_daemon_urls': urls, 'local': is_loc, **({'lan_ssh_alias': aliases[0]} if aliases and not is_loc else {})}
-                routes.setdefault(nid, rdoc); nodes.setdefault(nid, {'node_id': nid, **rdoc})
-            if routes: break
+        rc, payload, _ = _run_fleet_json(['routes'], timeout=4.0)
+        if rc == 0 and isinstance(payload.get('routes'), dict):
+            for nid, rdoc in payload['routes'].items():
+                if isinstance(rdoc, dict): routes.setdefault(str(nid), rdoc); nodes.setdefault(str(nid), {'node_id': str(nid), **rdoc})
     if not routes and str(_v4_cfg_get('tts_api_url', '') or '').strip():
         routes['local'] = {'tts_daemon_urls': [str(_v4_cfg_get('tts_api_url')).strip()], 'local': True}; nodes['local'] = {'node_id': 'local', **routes['local']}
     return (nodes, routes)
@@ -404,15 +399,26 @@ def acquire_cuda_pool(*, owner_prefix: str='tts-proxy', local_worker_py: Path | 
                 grant_doc = None
         elif _v4_cfg_get('grant_node_id', '').strip():
             grant_doc = {'node_id': (_v4_cfg_get('grant_node_id', '') or '').strip()}
+    def _pick_alt_backend(g_nid: str, pref: str) -> str | None:
+        g_rt = routes.get(g_nid) or {}
+        _, g_h = _probe_tts_daemon(g_nid, g_rt)
+        g_be = str((g_h or {}).get('active_backend') or (g_h or {}).get('tts_backend') or '').strip().lower()
+        g_pin = g_rt.get('pinned_backends') or []
+        if not ((g_be and g_be != pref) or (g_pin and pref not in g_pin)): return None
+        alts = [(0 if str(h.get('active_backend') or h.get('tts_backend') or '').strip().lower() == pref else 1, 1 if str(rt.get('workload_role') or '') == 'batch_primary' else 0, nid) for nid, rt in routes.items() if nid != g_nid and (not rt.get('pinned_backends') or pref in rt['pinned_backends']) for u, h in [_probe_tts_daemon(nid, rt)] if u]
+        return sorted(alts)[0][2] if alts else None
     _, routes = _load_fleet_registry_and_routes()
+    pref_clean = str(preferred_backend or '').strip().lower()
+    if grant_doc is not None and pref_clean:
+        alt_nid = _pick_alt_backend(str(grant_doc.get('node_id') or '').strip(), pref_clean)
+        if alt_nid: grant_doc = {**grant_doc, 'node_id': alt_nid}
     if grant_doc is not None:
         node = resolve_node_from_grant(grant_doc, routes=routes, local_worker_py=local_worker_py, local_anchor_wavs=local_anchor_wavs, required_sub_engines=required_sub_engines)
         node.ttl_seconds = int(ttl_seconds or DEFAULT_LEASE_TTL_SECONDS)
         return FleetCudaLeasePool([node], desired_max_nodes=1)
     selected: list[LeasedCudaNode] = []
-    pref_clean = str(preferred_backend or '').strip().lower()
-    cands = [(0 if (pref_clean and str((h or {}).get('active_backend') or (h or {}).get('tts_backend') or '').strip().lower() == pref_clean) else 1, -i if (pref_clean and pref_clean != 'breeze_tts_2') else i, nid) for i, (nid, route) in enumerate(routes.items()) for d_url, h in [_probe_tts_daemon(nid, route)] if d_url and not (required_sub_engines and isinstance(h.get('sub_engines'), dict) and not sub_engines_satisfy(h['sub_engines'], required_sub_engines))]
-    for _, _, nid in sorted(cands):
+    cands = [(1 if (pref_clean and rt.get('pinned_backends') and pref_clean not in rt['pinned_backends']) else 0, 0 if (pref_clean and str((h or {}).get('active_backend') or (h or {}).get('tts_backend') or '').strip().lower() == pref_clean) else 1, -i if (pref_clean and pref_clean != 'breeze_tts_2') else i, nid) for i, (nid, rt) in enumerate(routes.items()) for d_url, h in [_probe_tts_daemon(nid, rt)] if d_url and not (required_sub_engines and isinstance(h.get('sub_engines'), dict) and not sub_engines_satisfy(h['sub_engines'], required_sub_engines))]
+    for _, _, _, nid in sorted(cands):
         if len(selected) >= max(1, int(max_nodes)): break
         node = resolve_node_from_grant({'node_id': nid, 'episode_key': owner_prefix}, routes=routes, local_worker_py=local_worker_py, local_anchor_wavs=local_anchor_wavs, required_sub_engines=required_sub_engines)
         node.ttl_seconds = int(ttl_seconds or DEFAULT_LEASE_TTL_SECONDS)
