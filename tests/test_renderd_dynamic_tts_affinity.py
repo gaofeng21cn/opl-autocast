@@ -636,6 +636,34 @@ class TestRenderdDynamicTtsAffinity(unittest.TestCase):
             self.assertEqual(payload2, {})
             self.assertIn("OSError", err2)
 
+    def test_wave1_unrelated_optional_engine_drift_and_24c_cohost_slots(self) -> None:
+        snap = {
+            "pub-03": {
+                "fleet_node_id": "pub-03",
+                "alignment_status": "drifting",
+                "dispatch_eligible": False,
+                "drift_reasons": ["missing_npm_capability:three_npr_3d:playwright_webgl"],
+            }
+        }
+        with mock.patch.object(rcc, "read_fleet_workload_alignment_snapshot", return_value=snap):
+            self.assertEqual(
+                rcc.is_node_fleet_aligned("pub-03", requested_engine_id="papercut_theatre"),
+                (True, "aligned_for_engine"),
+            )
+            self.assertEqual(
+                rcc.is_node_fleet_aligned("pub-03", requested_engine_id="three_npr_3d"),
+                (False, "fleet_drifting"),
+            )
+            # Legacy callers without requested_engine_id remain strict
+            self.assertEqual(rcc.is_node_fleet_aligned("pub-03"), (False, "fleet_drifting"))
+
+        cuda_24c = {"node_id": "gpu-24c", "max_slots": 4, "encoder_hint": "h264_nvenc"}
+        caps_24c = {"_encoder": "h264_nvenc", "_max_jobs": 3, "_cpu_cores": 24}
+        caps_16c = {"_encoder": "h264_nvenc", "_max_jobs": 2, "_cpu_cores": 16}
+        tts_cohost = {"nvenc_cohost_single_slot": True}
+        self.assertEqual(rcc._compute_effective_render_slots(cuda_24c, caps_24c, tts_load=tts_cohost), 2)
+        self.assertEqual(rcc._compute_effective_render_slots(cuda_24c, caps_16c, tts_load=tts_cohost), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

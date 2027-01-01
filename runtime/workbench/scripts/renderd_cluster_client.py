@@ -311,6 +311,12 @@ def _probe_node_renderd(node: dict[str, Any]) -> tuple[bool, str, dict[str, Any]
                                 caps["_busy_jobs"] = max(0, int(raw_busy_jobs))
                             except (TypeError, ValueError):
                                 pass
+                        raw_cpu_cores = doc.get("cpu_cores") if doc.get("cpu_cores") is not None else doc.get("cpuCores")
+                        if raw_cpu_cores is not None:
+                            try:
+                                caps["_cpu_cores"] = max(1, int(raw_cpu_cores))
+                            except (TypeError, ValueError):
+                                pass
                         engines_map = doc.get("engines") if isinstance(doc.get("engines"), dict) else {}
                         norm_engines = {
                             str(k): dict(v)
@@ -549,8 +555,15 @@ def _compute_effective_render_slots(
     if tier == "software_fallback":
         daemon_cap = min(int(raw_daemon_max), 2) if raw_daemon_max is not None else (3 if for_shot else 2)
         return max(1, min(cfg_slots, daemon_cap))
-    # CUDA NVENC tier: cap to 1 safe NVENC job while co-hosting 1w Breeze TTS 2
+    # CUDA NVENC tier: allow configurable co-hosted NVENC slots on high-core (>=20) nodes
+    # alongside single-worker Breeze TTS 2 while keeping smaller nodes capped at 1 slot.
     if bool((tts_load or {}).get("nvenc_cohost_single_slot")):
+        cpu_cores = int((rd_caps or {}).get("_cpu_cores") or node.get("cpu_cores") or 0)
+        if cpu_cores >= 20:
+            raw_cohost_max = str(_v4_cfg_get("render_nvenc_cohost_max_slots", "2") or "2").strip()
+            cohost_cap = max(1, min(3, int(raw_cohost_max))) if raw_cohost_max.isdigit() else 2
+            daemon_cap = min(int(raw_daemon_max), 3) if raw_daemon_max is not None else cohost_cap
+            return max(1, min(cohost_cap, cfg_slots, daemon_cap))
         return 1
     default_cuda_cap = 3 if for_shot else 2
     daemon_cap = min(int(raw_daemon_max), 3) if raw_daemon_max is not None else default_cuda_cap
@@ -787,10 +800,26 @@ def _maybe_trigger_fleet_node_sync(fleet_node_id: str) -> None:
     threading.Thread(target=_run_sync, daemon=True, name=f"fleet-sync-{fleet_node_id[:16]}").start()
 
 
+def _drift_is_unrelated_optional_engine(drift_reasons: Any, requested_engine_id: str | None) -> bool:
+    """Return True iff every drift reason is `missing_npm_capability:<other_engine>:*` for a different engine."""
+    req_eng = str(requested_engine_id or "").strip().lower()
+    if not req_eng or not isinstance(drift_reasons, list) or not drift_reasons:
+        return False
+    for raw_r in drift_reasons:
+        r = str(raw_r or "").strip().lower()
+        if not r.startswith("missing_npm_capability:"):
+            return False
+        parts = r.split(":")
+        if len(parts) < 2 or not parts[1] or parts[1] == req_eng:
+            return False
+    return True
+
+
 def is_node_fleet_aligned(
     node_id: str,
     rd_caps: dict[str, Any] | None = None,
     *,
+    requested_engine_id: str | None = None,
     trigger_sync: bool = True,
 ) -> tuple[bool, str]:
     """Return `(eligible, reason)` from OPL Fleet's alignment snapshot; Fail-Open when absent/stale."""
@@ -801,6 +830,8 @@ def is_node_fleet_aligned(
         return True, "aligned_untracked"
     status = str(entry.get("alignment_status") or "").strip().lower()
     if entry.get("dispatch_eligible") is False or status in ("drifting", "syncing"):
+        if status == "drifting" and _drift_is_unrelated_optional_engine(entry.get("drift_reasons"), requested_engine_id):
+            return True, "aligned_for_engine"
         if status == "drifting" and trigger_sync:
             fid = str(entry.get("fleet_node_id") or node_id).strip()
             if fid:
@@ -819,11 +850,13 @@ def node_supports_engine_request(
     enforce_fleet_alignment: bool = True,
 ) -> bool:
     """Verify whether an online `opl-renderd` node satisfies Fleet alignment, engine, alpha, and time-slicing capabilities."""
+    eff_engine = str(engine_id or "papercut_theatre").strip() or "papercut_theatre"
     if enforce_fleet_alignment:
-        aligned_ok, _reason = is_node_fleet_aligned(node_id, rd_caps, trigger_sync=True)
+        aligned_ok, _reason = is_node_fleet_aligned(
+            node_id, rd_caps, requested_engine_id=eff_engine, trigger_sync=True
+        )
         if not aligned_ok:
             return False
-    eff_engine = str(engine_id or "papercut_theatre").strip() or "papercut_theatre"
     engines_map = get_cached_node_engines(node_id, rd_caps)
 
     if alpha and rd_caps.get("alpha_mov_output") is not True:
@@ -1466,7 +1499,9 @@ def render_episode_on_cluster(
                 is_long_episode=is_long_episode,
                 coretext_lane_active=_CORETEXT_LANE_ACTIVE.is_set(),
                 exclude_node_ids=(timed_out_nodes | fenced_nodes),
-                capability_filter=lambda nid, caps: is_node_fleet_aligned(nid, caps, trigger_sync=True)[0],
+                capability_filter=lambda nid, caps: is_node_fleet_aligned(
+                    nid, caps, requested_engine_id="papercut_theatre", trigger_sync=True
+                )[0],
             )
             probed_map: dict[str, tuple[str, dict[str, Any]]] = plan["probed_map"]
             tts_load_by_node: dict[str, dict[str, Any]] = plan.get("tts_load_by_node") or {}
@@ -1493,7 +1528,9 @@ def render_episode_on_cluster(
                         continue
                     if require_coretext and not node_is_apple_coretext(node, rd_caps):
                         continue
-                    aligned_ok, _align_reason = is_node_fleet_aligned(nid, rd_caps, trigger_sync=True)
+                    aligned_ok, _align_reason = is_node_fleet_aligned(
+                        nid, rd_caps, requested_engine_id="papercut_theatre", trigger_sync=True
+                    )
                     if not aligned_ok:
                         continue
 
