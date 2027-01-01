@@ -594,6 +594,55 @@ def select_ordered_render_candidates(
       4. `Bucket 3` — Software `libx264` / dedicated publisher spillover nodes (strictly last resort).
     """
     excl = exclude_node_ids or set()
+    # L2 Inference & Media Gateway fast path: ask OPL Fleet Gateway (`POST /v1/route`) instead of
+    # reading fleet.yaml or probing remote TTS load directly in the client.
+    try:
+        import opl_tts_client as _otc
+        _gw_url = _otc.resolve_fleet_gateway_url()
+        if _gw_url and _otc.probe_gateway_reachable(_gw_url):
+            import urllib.request as _ureq
+            _cap = "render.coretext" if require_coretext else "render.video"
+            _rbody = json.dumps({"capability": _cap, "require_coretext": bool(require_coretext), "seed": str(seed_label or "")}).encode("utf-8")
+            _rreq = _ureq.Request(f"{_gw_url}/v1/route", data=_rbody, headers={"Content-Type": "application/json"}, method="POST")
+            with _ureq.urlopen(_rreq, timeout=2.0) as _rresp:
+                _rdoc = json.loads(_rresp.read().decode("utf-8"))
+            _gw_eps = _rdoc.get("endpoints") if isinstance(_rdoc, dict) else None
+            if isinstance(_gw_eps, list) and _gw_eps:
+                _by_nid = {str(n["node_id"]): n for n in nodes if n.get("node_id")}
+                _by_lid = {str(n.get("logical_node_id") or n["node_id"]): n for n in nodes if n.get("node_id")}
+                _ordered_gw: list[dict[str, Any]] = []
+                _probed_gw: dict[str, tuple[str, dict[str, Any]]] = {}
+                _skipped_gw: set[str] = set()
+                for _item in _gw_eps:
+                    _g_nid = str(_item.get("logical_node_id") or _item.get("node_id") or "").strip()
+                    if not _g_nid or _g_nid in excl:
+                        continue
+                    _cand_n = _by_lid.get(_g_nid) or _by_nid.get(str(_item.get("node_id") or ""))
+                    if _cand_n is None:
+                        continue
+                    _ep = str(_item.get("endpoint") or "").rstrip("/")
+                    _rd_caps = {"ok": True, "encoder": _item.get("encoder"), "max_jobs": _item.get("slots_total"), "active_jobs": _item.get("slots_busy"), "coretext": bool(_item.get("coretext"))}
+                    if capability_filter is not None and not capability_filter(str(_cand_n["node_id"]), _rd_caps):
+                        _skipped_gw.add(str(_cand_n["node_id"]))
+                        continue
+                    _probed_gw[str(_cand_n["node_id"])] = (_ep, _rd_caps)
+                    _ordered_gw.append(_cand_n)
+                if _ordered_gw:
+                    return {
+                        "primary_ordered": list(_ordered_gw),
+                        "backfill_ordered": list(_ordered_gw),
+                        "full_ordered": list(_ordered_gw),
+                        "bucket_idle_cuda": [n for n in _ordered_gw if "nvenc" in str(_probed_gw[n["node_id"]][1].get("encoder") or "")],
+                        "bucket_videotoolbox": [n for n in _ordered_gw if "videotoolbox" in str(_probed_gw[n["node_id"]][1].get("encoder") or "")],
+                        "bucket_saturated_cuda": [],
+                        "bucket_software": [],
+                        "offline_nodes": [],
+                        "probed_map": _probed_gw,
+                        "tts_load_by_node": {},
+                        "capability_skipped_nodes": _skipped_gw,
+                    }
+    except Exception:
+        pass
     cuda_zero_busy: list[dict[str, Any]] = []
     cuda_partial_busy: list[dict[str, Any]] = []
     videotoolbox_nodes: list[dict[str, Any]] = []

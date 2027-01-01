@@ -327,6 +327,79 @@ class ZeroLossPerfTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_fleet_gateway_headers_router_bypass_and_render_route(self) -> None:
+        import fleet_cuda_router as fcr
+        import opl_tts_client as otc
+        import renderd_cluster_client as rcc
+
+        seen_route_bodies: list[dict] = []
+
+        class _GwStub(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                raw = b'{"ok":true}' if self.path == "/healthz" else b'{}'
+                self.send_response(200 if self.path == "/healthz" else 404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or "0")
+                doc = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                if self.path == "/v1/route":
+                    seen_route_bodies.append(doc)
+                    raw = json.dumps({
+                        "ok": True,
+                        "endpoints": [
+                            {"node_id": "node-b", "logical_node_id": "gpu-b", "endpoint": "http://127.0.0.1:28931", "encoder": "h264_nvenc", "slots_total": 4, "slots_busy": 0, "coretext": False},
+                            {"node_id": "node-a", "logical_node_id": "gpu-a", "endpoint": "http://127.0.0.1:28930", "encoder": "h264_videotoolbox", "slots_total": 3, "slots_busy": 1, "coretext": True},
+                        ],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GwStub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        gw_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            otc._GW_REACH_CACHE.clear()
+            with mock.patch.dict(os.environ, {"OPL_FLEET_GATEWAY_URL": gw_url, "OPL_TTS_TRACK": "realtime", "OPL_TTS_COHORT": "coh-alpha"}, clear=False):
+                self.assertFalse(fcr.should_auto_route_fleet_cuda({"definition": "breeze_tts_2"}))
+                h_zh = otc.build_gateway_tts_headers({"language": "zh", "definition": "breeze_tts_2"})
+                self.assertEqual(h_zh["X-Opl-Capability"], "tts.zh")
+                self.assertEqual(h_zh["X-Opl-Backend"], "breeze_tts_2")
+                self.assertEqual(h_zh["X-Opl-Track"], "realtime")
+                self.assertEqual(h_zh["X-Opl-Cohort"], "coh-alpha")
+                h_en = otc.build_gateway_tts_headers({"language": "en", "definition": "breeze_tts_2"})
+                self.assertEqual(h_en["X-Opl-Capability"], "tts.en")
+                self.assertEqual(h_en["X-Opl-Backend"], "breeze_tts_2")
+            with mock.patch.dict(os.environ, {"OPL_FLEET_GATEWAY_URL": gw_url, "OPL_TTS_PREFERRED_BACKEND": "voxcpm2"}, clear=False):
+                h_yue = otc.build_gateway_tts_headers({"language": "yue"})
+                self.assertEqual(h_yue["X-Opl-Capability"], "tts.yue")
+                self.assertEqual(h_yue["X-Opl-Backend"], "voxcpm_2")
+            with mock.patch.dict(os.environ, {"OPL_FLEET_GATEWAY_URL": gw_url}, clear=False):
+                nodes = [
+                    {"node_id": "node-a", "logical_node_id": "gpu-a", "endpoint": "http://127.0.0.1:28930"},
+                    {"node_id": "node-b", "logical_node_id": "gpu-b", "endpoint": "http://127.0.0.1:28931"},
+                ]
+                res = rcc.select_ordered_render_candidates(nodes, require_coretext=False, seed_label="ep01")
+                self.assertEqual([n["node_id"] for n in res["primary_ordered"]], ["node-b", "node-a"])
+                self.assertEqual(seen_route_bodies[-1]["capability"], "render.video")
+                self.assertEqual([n["node_id"] for n in res["bucket_idle_cuda"]], ["node-b"])
+        finally:
+            otc._GW_REACH_CACHE.clear()
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -246,3 +246,90 @@ class OplTtsClient:
 
     def unload(self, *, timeout_sec: float = 6.0) -> tuple[int, dict[str, Any]]:
         return self.request_json("POST", "/unload", auth=True, timeout_sec=timeout_sec, max_attempts=1)
+
+
+_GW_REACH_CACHE: dict[str, tuple[float, bool]] = {}
+
+
+def resolve_fleet_gateway_url(explicit_url: str | None = None) -> str:
+    """Return configured L2 OPL Fleet Inference & Media Gateway URL (empty string if unset)."""
+    raw = str(explicit_url or os.environ.get("OPL_FLEET_GATEWAY_URL") or _v4_cfg_get("fleet_gateway_url", "") or "").strip()
+    return raw.rstrip("/")
+
+
+def probe_gateway_reachable(gateway_url: str | None = None, *, timeout_sec: float = 0.6, ttl_sec: float = 5.0) -> bool:
+    """Cached loopback health probe for the L2 OPL Fleet Gateway (`:18945/healthz`)."""
+    url = resolve_fleet_gateway_url(gateway_url)
+    if not url:
+        return False
+    now = time.monotonic()
+    cached = _GW_REACH_CACHE.get(url)
+    if cached is not None and (now - cached[0]) < ttl_sec:
+        return cached[1]
+    ok = False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 18945)
+        cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        conn = cls(host, port, timeout=timeout_sec)
+        try:
+            conn.request("GET", "/healthz")
+            resp = conn.getresponse()
+            if resp.status == 200:
+                doc = json.loads(resp.read().decode("utf-8"))
+                ok = bool(isinstance(doc, dict) and doc.get("ok"))
+        finally:
+            conn.close()
+    except Exception:
+        ok = False
+    _GW_REACH_CACHE[url] = (now, ok)
+    return ok
+
+
+def build_gateway_tts_headers(
+    settings: Mapping[str, Any] | None = None,
+    *,
+    extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build declarative L3->L2 routing headers without exposing hardware topology."""
+    st = settings or {}
+    lang = str(st.get("language") or "zh").strip().lower()
+    raw_be = str(
+        st.get("backend")
+        or os.environ.get("OPL_TTS_PREFERRED_BACKEND")
+        or st.get("definition")
+        or ""
+    ).strip().lower()
+    if raw_be == "voxcpm2":
+        raw_be = "voxcpm_2"
+    if not raw_be:
+        if lang.startswith("yue") or "cantonese" in lang:
+            raw_be = "voxcpm_2"
+        elif lang.startswith("zh") or lang.startswith("en") or lang == "cmn":
+            raw_be = "breeze_tts_2"
+        else:
+            raw_be = "polyglot_seedvc"
+    if raw_be == "voxcpm_2":
+        cap = "tts.yue"
+    elif raw_be == "polyglot_seedvc":
+        cap = "tts.polyglot"
+    elif lang.startswith("en"):
+        cap = "tts.en"
+    else:
+        cap = "tts.zh"
+    track = str(os.environ.get("OPL_TTS_TRACK") or st.get("track") or "batch").strip().lower()
+    if track not in ("batch", "realtime"):
+        track = "batch"
+    hdrs: dict[str, str] = {
+        "X-Opl-Capability": cap,
+        "X-Opl-Backend": raw_be,
+        "X-Opl-Track": track,
+        "X-Opl-Allow-Mps-Fallback": "1" if os.environ.get("OPL_TTS_ENABLE_MPS_SPILLOVER", "0") == "1" else "0",
+    }
+    cohort = str(os.environ.get("OPL_TTS_COHORT") or st.get("cohort") or "").strip()
+    if cohort:
+        hdrs["X-Opl-Cohort"] = cohort
+    if extra:
+        hdrs.update({str(k): str(v) for k, v in extra.items()})
+    return hdrs
