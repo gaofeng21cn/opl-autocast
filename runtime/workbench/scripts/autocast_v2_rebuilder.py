@@ -1604,10 +1604,16 @@ def extract_narrative_stage_copy(
     """Return `(clean_heading, metric_value, metric_label)` stripping conversational filler tags."""
     h_raw = _strip_annotations_and_meta(shot_title or shot_text)
     h_raw = re.sub(r"^(?:也|却|但|可|又|而|并)(?!(?:且|许|惜|能|见|然|而))(?=.{4,})", "", h_raw).strip()
-    h_clean = _validate_complete_zh_phrase(h_raw, 4, 22, strip_lead_conj=True, for_tag=False)
+    h_clean = (
+        _validate_complete_zh_phrase(h_raw, 4, 22, strip_lead_conj=True, for_tag=False)
+        if not _has_stage_moderation_violation(h_raw)
+        else ""
+    )
     if not h_clean or _NARRATIVE_FILLER_TAG_RE.search(h_clean):
         for seg in _split_clauses_preserving_quotes(shot_text, "。！？；：，"):
             seg_c = re.sub(r"^(?:也|却|但|可|又|而|并)(?!(?:且|许|惜|能|见|然|而))(?=.{4,})", "", seg.strip()).strip()
+            if _has_stage_moderation_violation(seg_c):
+                continue
             cand = _validate_complete_zh_phrase(seg_c, 4, 18, strip_lead_conj=True, for_tag=False)
             if cand and not _NARRATIVE_FILLER_TAG_RE.search(cand):
                 h_clean = cand
@@ -1616,16 +1622,16 @@ def extract_narrative_stage_copy(
         h_clean = _extract_clean_short_phrase(shot_text, 16, "", min_chars=4)
     if h_clean and not _has_balanced_quotes(h_clean):
         h_clean = ""
-    fb_h = fallback_title.strip()
+    fb_h = _ensure_stage_text_clean(fallback_title.strip(), "")
     if fb_h and not _has_balanced_quotes(fb_h):
         fb_h = ""
-    heading = h_clean or fb_h or "核心看点"
+    heading = _ensure_stage_text_clean(h_clean or fb_h, "核心看点")
 
     metric_val = ""
     metric_lbl = ""
     m_hit = _NARRATIVE_METRIC_RE.search(shot_text)
     if m_hit:
-        cand_m = m_hit.group(0).strip()
+        cand_m = _ensure_stage_text_clean(m_hit.group(0).strip(), "")
         if cand_m and cand_m not in used_tags and len(cand_m) <= 12:
             metric_val = cand_m
             metric_lbl = "关键数据" if ("%" in cand_m or "百分之" in cand_m or "倍" in cand_m) else "时间锚点"
@@ -1908,7 +1914,7 @@ def _extract_clean_short_phrase(
             continue
         for seg in _split_clauses_preserving_quotes(item, "，。！？；：、…"):
             sc = _clean_text(seg)
-            if not sc:
+            if not sc or _has_stage_moderation_violation(sc):
                 continue
             clauses.append(sc)
             if min_chars <= len(sc) <= max_chars and not _NARRATIVE_FILLER_TAG_RE.search(sc):
@@ -1928,10 +1934,10 @@ def _extract_clean_short_phrase(
             if _NARRATIVE_FILLER_TAG_RE.search(sc):
                 continue
             fitted = _fit_word_boundary(sc)
-            if fitted:
+            if fitted and not _has_stage_moderation_violation(fitted):
                 return fitted
 
-    return fallback
+    return _ensure_stage_text_clean(fallback, "")
 
 
 def _pick_complete_scroll_subtitle(shot_txt: str, fallback: str, *, exclude_text: str = "") -> str:
@@ -1949,6 +1955,7 @@ def _pick_complete_scroll_subtitle(shot_txt: str, fallback: str, *, exclude_text
             6 <= len(cand) <= 18
             and _has_balanced_quotes(cand)
             and not _NARRATIVE_FILLER_TAG_RE.search(cand)
+            and not _has_stage_moderation_violation(cand)
             and not _is_dup(cand)
         ):
             return cand
@@ -2049,7 +2056,7 @@ def _build_narrative_episode_shots(
     ep_short_title = _extract_clean_short_phrase(
         ep_title,
         14,
-        re.sub(r"[：:？?！!，,。]", "", ep_title)[:14],
+        _ensure_stage_text_clean(re.sub(r"[：:？?！!，,。]", "", ep_title)[:14], "核心看点"),
     )
     storyboard_shots: list[dict[str, Any]] = []
     ts_shot_entries: list[str] = []
@@ -2126,17 +2133,26 @@ def _build_narrative_episode_shots(
             d_theme = str(d_shot.get("backdrop_theme") or act_theme)
             backdrop_ts, _bg_hex, accent_hex = _narrative_backdrop_palette(d_theme)
             if d_shot.get("heading"):
-                heading = str(d_shot["heading"])
+                heading = _ensure_stage_text_clean(str(d_shot["heading"]), heading)
                 sh["title"] = heading
                 sh["recipe"] = heading
                 score_changed = True
-            stage_heading = str(d_shot.get("stage_heading") or heading)
+            stage_heading = _ensure_stage_text_clean(str(d_shot.get("stage_heading") or heading), heading)
             d_actors = d_shot.get("actors") or []
-            d_stamp = str(d_shot.get("stamp_text") or "").strip()
-            d_metric = str(d_shot.get("evidence_metric") or metric_val).strip()
-            d_mlabel = str(d_shot.get("metric_label") or metric_lbl).strip()
+            d_stamp = _ensure_stage_text_clean(str(d_shot.get("stamp_text") or "").strip(), "")
+            d_metric = _ensure_stage_text_clean(str(d_shot.get("evidence_metric") or metric_val).strip(), "")
+            d_mlabel = _ensure_stage_text_clean(str(d_shot.get("metric_label") or metric_lbl).strip(), "")
             d_atm = str(d_shot.get("atmosphere") or "dust")
-            d_callouts = d_shot.get("callouts") or []
+            d_callouts = [
+                {
+                    **co,
+                    **({"label": _ensure_stage_text_clean(str(co["label"]), "")} if isinstance(co, dict) and co.get("label") else {}),
+                    **({"text": _ensure_stage_text_clean(str(co["text"]), "")} if isinstance(co, dict) and co.get("text") else {}),
+                }
+                if isinstance(co, dict)
+                else co
+                for co in (d_shot.get("callouts") or [])
+            ]
 
             if d_role == "closing_dossier" and norm_refs:
                 role = "closing_dossier"
@@ -2165,7 +2181,7 @@ def _build_narrative_episode_shots(
                     cam_expr = 'cameraImpactShake({ x: 640, y: 302 }, { impactAt: 0.32, zoom: 1.06, amplitudePx: 10, duration: 0.28 })'
                     silent_read = "说书人近景拍下醒木触发金色声波圈，宣纸章回卷轴展开并落下朱红篆印。"
                     _append_director_foley([("gavel_strike", "gavel", 0.32, 1.0)])
-                    sub_txt = str(d_shot.get("subtitle") or _pick_complete_scroll_subtitle(shot_txt, act["title"], exclude_text=heading))
+                    sub_txt = _ensure_stage_text_clean(str(d_shot.get("subtitle") or _pick_complete_scroll_subtitle(shot_txt, act["title"], exclude_text=heading)), "")
                     body_ts = (
                         f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(d_shot.get('chapter_label') or act['chapter_label'])}, "
                         f"title: {_ts_str(_insert_balanced_zh_break(heading))}, subtitle: {_ts_str(sub_txt)}, sealText: {_ts_str(d_stamp or '开讲')}, gavelAt: 0.32, accent: {_ts_str(accent_hex)}, dark: true }});\n"
@@ -2192,7 +2208,7 @@ def _build_narrative_episode_shots(
                 cam_expr = 'cameraImpactShake({ x: 640, y: 302 }, { impactAt: 0.25, zoom: 1.05, amplitudePx: 8, duration: 0.26 })'
                 silent_read = "章回篆印卷轴随翻页声展开，说书人摇扇引出下一幕。"
                 _append_director_foley([("chapter_flip", "paper", 0.25, 0.9), ("fan_snap", "fan_snap", 0.52, 0.85)])
-                sub_txt = str(d_shot.get("subtitle") or _pick_complete_scroll_subtitle(shot_txt, act["title"], exclude_text=heading))
+                sub_txt = _ensure_stage_text_clean(str(d_shot.get("subtitle") or _pick_complete_scroll_subtitle(shot_txt, act["title"], exclude_text=heading)), "")
                 body_ts = (
                     f"const scroll = drawChapterScrollInterlude(c, {{ chapterLabel: {_ts_str(d_shot.get('chapter_label') or act['chapter_label'])}, "
                     f"title: {_ts_str(_insert_balanced_zh_break(heading))}, subtitle: {_ts_str(sub_txt)}, sealText: {_ts_str(d_stamp or '续讲')}, gavelAt: 0.25, accent: {_ts_str(accent_hex)}, dark: true }});\n"
@@ -2310,7 +2326,7 @@ def _build_narrative_episode_shots(
                     cam_mode = "tabletop_drift"
                     cam_expr = 'cameraTabletopDrift(640, 304, 1.08, 28)'
                 map_opts: dict[str, Any] = {
-                    "title": str(d_shot.get("map_title") or heading),
+                    "title": _ensure_stage_text_clean(str(d_shot.get("map_title") or heading), heading),
                     "nodes": nodes,
                     "travelerKind": str(d_shot.get("traveler_kind") or "ship"),
                     "dark": True,
@@ -2319,7 +2335,7 @@ def _build_narrative_episode_shots(
                 if map_aid and map_aid in staged_set:
                     map_opts["mapAssetId"] = map_aid
                 if d_shot.get("subtitle"):
-                    map_opts["subtitle"] = str(d_shot["subtitle"])
+                    map_opts["subtitle"] = _ensure_stage_text_clean(str(d_shot["subtitle"]), "")
                 body_ts = f"drawStoryMapRoute(c, {json.dumps(map_opts, ensure_ascii=False)});"
                 _append_director_foley([("chapter_flip", "paper", 0.2, 0.85)])
             elif d_role == "split_contrast":
@@ -2335,10 +2351,13 @@ def _build_narrative_episode_shots(
                 for hh in (left_h, right_h):
                     if hh.get("assetId") and hh["assetId"] not in staged_set:
                         hh.pop("assetId", None)
+                    for tk in ("header", "caption"):
+                        if isinstance(hh.get(tk), str):
+                            hh[tk] = _ensure_stage_text_clean(hh[tk], "")
                 split_opts: dict[str, Any] = {
                     "left": left_h,
                     "right": right_h,
-                    "vsBadge": str(d_shot.get("vs_badge") or "VS"),
+                    "vsBadge": _ensure_stage_text_clean(str(d_shot.get("vs_badge") or "VS"), "VS"),
                     "revealRightAt": rev_at,
                     "dark": True,
                 }
@@ -2351,16 +2370,26 @@ def _build_narrative_episode_shots(
                 cam_mode = "push_in"
                 cam_expr = 'cameraPushIn({ x: 640, y: 304 }, 1.05, { startAt: 0.16 })'
                 silent_read = "历史账本/悬赏令/小票物证板逐条弹簧显现记录并在落点盖下朱红印章。"
+                clean_rows = [
+                    {
+                        **rw,
+                        **({"label": _ensure_stage_text_clean(str(rw["label"]), "")} if rw.get("label") is not None else {}),
+                        **({"value": _ensure_stage_text_clean(str(rw["value"]), "")} if rw.get("value") is not None else {}),
+                    }
+                    if isinstance(rw, dict)
+                    else rw
+                    for rw in (d_shot.get("rows") or [{"label": heading[:12], "value": d_metric or "核心记录", "highlight": True}])
+                ]
                 led_opts: dict[str, Any] = {
                     "variant": str(d_shot.get("variant") or "ledger"),
-                    "title": str(d_shot.get("board_title") or heading),
-                    "rows": d_shot.get("rows") or [{"label": heading[:12], "value": d_metric or "核心记录", "highlight": True}],
+                    "title": _ensure_stage_text_clean(str(d_shot.get("board_title") or heading), heading),
+                    "rows": clean_rows,
                     "dark": True,
                 }
                 if d_shot.get("subtitle"):
-                    led_opts["subtitle"] = str(d_shot["subtitle"])
+                    led_opts["subtitle"] = _ensure_stage_text_clean(str(d_shot["subtitle"]), "")
                 if d_shot.get("footer_note"):
-                    led_opts["footerNote"] = str(d_shot["footer_note"])
+                    led_opts["footerNote"] = _ensure_stage_text_clean(str(d_shot["footer_note"]), "")
                 if d_stamp:
                     led_opts["stampText"] = d_stamp
                 if d_shot.get("side_actor"):
@@ -2382,6 +2411,8 @@ def _build_narrative_episode_shots(
                 clean_panels: list[dict[str, Any]] = []
                 for pi, pp in enumerate(panels_in[:3]):
                     pc = dict(pp)
+                    if isinstance(pc.get("title"), str):
+                        pc["title"] = _ensure_stage_text_clean(pc["title"], f"第{pi + 1}幕")
                     if pc.get("assetId") and pc["assetId"] not in staged_set:
                         pc.pop("assetId", None)
                         if not pc.get("actor"):
@@ -2397,22 +2428,23 @@ def _build_narrative_episode_shots(
                 default_blk = "storyteller_desk_closeup" if is_storyteller else "standup_mic_closeup"
                 blocking = str(d_shot.get("host_blocking") or default_blk)
                 mech = "drawNarrativePointCard"
-                stage_heading = str(d_shot.get("stage_heading") or f"{act['chapter_label']} · {act['title']}")
+                stage_heading = _ensure_stage_text_clean(str(d_shot.get("stage_heading") or f"{act['chapter_label']} · {act['title']}"), heading)
                 punch_t = round(min(1.9, span * 0.40), 2)
                 cam_mode = "punch_in"
                 cam_expr = f'cameraPunchIn({{ x: 590, y: 296 }}, {{ punchAt: {punch_t}, fromZoom: 1.0, toZoom: 1.06, shakePx: 2.5 }})'
                 silent_read = "主持近景拍案/扶麦吐槽，右侧线索卡同步盖下朱红点评章。"
-                st_txt = d_stamp or (d_metric[:6] if d_metric else ("蹊跷" if is_storyteller else "真相"))
+                st_txt = _ensure_stage_text_clean(d_stamp or (d_metric[:6] if d_metric else ("蹊跷" if is_storyteller else "真相")), "蹊跷" if is_storyteller else "真相")
+                d_subnote = _ensure_stage_text_clean(str(d_shot.get("subnote") or (act["chapter_label"] + " · " + act["title"])), act["chapter_label"])
                 if is_storyteller:
                     _append_director_foley([("gavel_strike", "gavel", punch_t, 0.92)])
                     body_ts = (
-                        f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, stampText: {_ts_str(st_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(str(d_shot.get('subnote') or (act['chapter_label'] + ' · ' + act['title'])))}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                        f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, stampText: {_ts_str(st_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(d_subnote)}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
                         f"actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, dramaStyle: 'storyteller', punchAt: {punch_t}, gavelAt: {punch_t}, moodOpen: 'focus', moodPeak: 'warm', moodPunch: {_ts_str(str(d_shot.get('mood_punch') or 'shock'))}, gesturePunch: {_ts_str(str(d_shot.get('gesture_punch') or 'gavel_strike'))}, fxBadge: {_ts_str(str(d_shot.get('fx_badge') or 'shock_bolts'))}, focusTarget: card.centerPt, seed: {31 + idx * 7} }});"
                     )
                 else:
                     _append_director_foley([("punch_hit", "rimshot", punch_t, 0.92)])
                     body_ts = (
-                        f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, stampText: {_ts_str(st_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(str(d_shot.get('subnote') or (act['chapter_label'] + ' · ' + act['title'])))}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
+                        f"const card = drawNarrativePointCard(c, {{ cx: 816, cy: 296, w: 468, h: 256, stampText: {_ts_str(st_txt)}, headline: {_ts_str(heading)}, subnote: {_ts_str(d_subnote)}, accent: {_ts_str(accent_hex)}, at: 0.14 }});\n      "
                         f"actStagePuppet(c, {{ blocking: {_ts_str(blocking)}, rig: HOST_RIG, dramaStyle: 'standup', punchAt: {punch_t}, moodOpen: 'neutral', moodPeak: 'focus', moodPunch: {_ts_str(str(d_shot.get('mood_punch') or 'deadpan'))}, gesturePunch: {_ts_str(str(d_shot.get('gesture_punch') or 'shrug'))}, fxBadge: {_ts_str(str(d_shot.get('fx_badge') or 'sweat_drop'))}, focusTarget: card.centerPt, seed: {31 + idx * 7} }});"
                     )
             else:
@@ -2665,6 +2697,7 @@ def _build_narrative_episode_shots(
                     if (
                         3 <= len(seg_clean) <= 10
                         and not _INCOMPLETE_COMIC_TAIL_RE.search(seg_clean)
+                        and not _has_stage_moderation_violation(seg_clean)
                         and seg_clean not in clause_cands
                     ):
                         clause_cands.append(seg_clean)
@@ -2688,9 +2721,9 @@ def _build_narrative_episode_shots(
             p_titles: list[str] = []
             for pi in range(3):
                 if pi < len(clause_cands) and clause_cands[pi] not in p_titles:
-                    p_titles.append(clause_cands[pi])
+                    p_titles.append(_ensure_stage_text_clean(clause_cands[pi], fallback_p_titles[pi]))
                 else:
-                    fb = fallback_p_titles[pi]
+                    fb = _ensure_stage_text_clean(fallback_p_titles[pi], f"关键幕{pi + 1}")
                     p_titles.append(fb if fb not in p_titles else f"{fb}{pi + 1}")
             panels_js = json.dumps(
                 [
@@ -2787,6 +2820,13 @@ def _build_narrative_episode_shots(
         heading = _strip_unbalanced_delimiters(heading)
         stage_heading = _strip_unbalanced_delimiters(stage_heading)
         metric_val = _strip_unbalanced_delimiters(metric_val)
+        heading = _ensure_stage_text_clean(heading, "核心看点")
+        stage_heading = _ensure_stage_text_clean(stage_heading, heading)
+        metric_val = _ensure_stage_text_clean(metric_val, "")
+        if sh.get("title") != heading or sh.get("recipe") != heading:
+            sh["title"] = heading
+            sh["recipe"] = heading
+            score_changed = True
 
         cur_sub_idx = int((d_shot or {}).get("subshot_index") or 0)
         cam_mode, cam_expr = _resolve_director_camera_expr(d_shot, cam_expr, cam_mode)
@@ -3160,6 +3200,30 @@ def _split_clauses_preserving_quotes(text: str, seps: str = "。！？；：，�
 
 
 _ACTIVE_COMPLIANCE_PROFILE: str | None = None
+
+
+def _has_stage_moderation_violation(text: str, *, compliance_profile: str | None = None) -> bool:
+    if not text:
+        return False
+    eff_profile = compliance_profile or _ACTIVE_COMPLIANCE_PROFILE or _v4_cfg_get('compliance_profile', None) or "general"
+    return bool(
+        narration_text_guard.audit_platform_compliance_text(
+            text,
+            surface="stage_tag",
+            compliance_profile=eff_profile,
+        )
+    )
+
+
+def _ensure_stage_text_clean(text: str, fallback: str = "") -> str:
+    if not text:
+        return fallback
+    if not _has_stage_moderation_violation(text):
+        return text
+    scrubbed = _moderation_scrub(text)
+    if scrubbed:
+        return scrubbed
+    return fallback if (fallback and not _has_stage_moderation_violation(fallback)) else ""
 
 
 def _moderation_scrub(text: str, *, compliance_profile: str | None = None) -> str:
@@ -3658,10 +3722,16 @@ def _extract_heading_from_sources(
                     return got
             for seg in _split_clauses_preserving_quotes(cleaned, "：；。！？，、—"):
                 wb = _word_boundary_zh_prefix(seg, 22)
-                if wb and len(wb) >= 6:
+                if wb and len(wb) >= 6 and not _has_stage_moderation_violation(wb):
                     got = _accept(wb)
                     if got:
                         return got
+                elif wb and len(wb) >= 6:
+                    wb_scrub = _moderation_scrub(wb)
+                    if wb_scrub and len(wb_scrub) >= 6:
+                        got = _accept(wb_scrub)
+                        if got:
+                            return got
 
     if is_pure_en and en_cands:
         en_cands.sort(key=lambda x: x[0], reverse=True)
