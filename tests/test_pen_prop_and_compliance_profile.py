@@ -64,6 +64,52 @@ class TestPenPropAndComplianceProfile(unittest.TestCase):
             self.assertIn("rule30_high_risk_injectable_rx_all_surface", codes)
             self.assertIn("xhs_stage_iv_or_injection_visual", codes)
 
+    def test_sanitize_scratch_narration_stage_metadata_cleans_rx_title_preserves_spoken_text(self) -> None:
+        nar_doc = {
+            "title": "风湿免疫规范管理",
+            "beats": [
+                {
+                    "id": "B01",
+                    "title": "微商祖传纯中药黑丸与布洛芬误区",
+                    "goal": "识别祖传纯中药黑丸与布洛芬风险",
+                    "text": "正规慢作用抗风湿药需要按周期复评，不要轻信三无风湿丸。",
+                    "tts_text": "正规慢作用抗风湿药需要按周期复评，不要轻信三无风湿丸。",
+                },
+                {
+                    "id": "B02",
+                    "title": "每周甲氨蝶呤与羟氯喹基石管理",
+                    "goal": "说明甲氨蝶呤与羟氯喹规范随访",
+                    "text": "处方药甲氨蝶呤与羟氯喹必须在风湿免疫科医师指导下规律使用。",
+                    "tts_text": "处方药甲氨蝶呤与羟氯喹必须在风湿免疫科医师指导下规律使用。",
+                },
+            ],
+        }
+        orig_texts = [(b["text"], b["tts_text"]) for b in nar_doc["beats"]]
+        changed = avr._sanitize_scratch_narration_stage_metadata(
+            nar_doc,
+            compliance_profile="medical-science",
+            fallback_title="风湿免疫规范管理",
+            beat_heading_map={
+                "B01": "识别三无风湿黑丸风险",
+                "B02": "规范慢作用方案护关节",
+            },
+        )
+        self.assertTrue(changed)
+        self.assertEqual([(b["text"], b["tts_text"]) for b in nar_doc["beats"]], orig_texts)
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "ep"
+            (proj / "preproduction").mkdir(parents=True)
+            (proj / "preproduction/narration.json").write_text(
+                json.dumps(nar_doc, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rep = ntg.audit_delivery_compliance(
+                publish_dir=None,
+                project_dir=proj,
+                compliance_profile="medical-science",
+            )
+            self.assertTrue(rep["ok"], msg=str(rep["violations"]))
+
 
 if __name__ == "__main__":
     unittest.main()
