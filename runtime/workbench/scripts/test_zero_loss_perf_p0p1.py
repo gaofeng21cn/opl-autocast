@@ -174,6 +174,69 @@ class ZeroLossPerfTests(unittest.TestCase):
         self.assertEqual(td_mod._resolve_daemon_device("cuda"), "cuda")
         self.assertEqual(td_mod._resolve_daemon_device("mps"), "mps")
 
+    def test_dynamic_batch_coalescer_window_override_and_seed_propagation(self) -> None:
+        if importlib.util.find_spec("fastapi") is None:
+            self.skipTest("fastapi not installed")
+        import time as _time
+        import tts_daemon as td_mod
+
+        coalescer = td_mod.DynamicBatchCoalescer(window_ms=5000.0, max_coalesce_wait_sec=10.0)
+        seen_calls: list[dict] = []
+        results: dict[str, dict] = {}
+        errors: list[BaseException] = []
+
+        def _fake_exec(merged_job: dict) -> dict:
+            seen_calls.append(merged_job)
+            beats = merged_job["beats"]
+            return {
+                "ok": True,
+                "beats": [
+                    {
+                        "key": b["key"],
+                        "_subjob_id": b["_subjob_id"],
+                        "_orig_key": b["_orig_key"],
+                        "seed": b.get("seed"),
+                    }
+                    for b in beats
+                ],
+                "outputs": [f"/tmp/{b['key']}.wav" for b in beats],
+            }
+
+        def _submit(sid: str, seed: int) -> None:
+            try:
+                results[sid] = coalescer.submit_and_wait(
+                    compat_key=("breeze_tts_2", "zh", "mid", 1100, False, 1, 2, 2, "/ref.wav"),
+                    subjob_id=sid,
+                    beats=[{"key": "b0", "text": "hello"}],
+                    base_job={"seed": seed},
+                    max_batch_size=8,
+                    execute_fn=_fake_exec,
+                    is_worker_busy_fn=lambda: False,
+                    window_sec_override=0.04,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        t0 = _time.monotonic()
+        th1 = threading.Thread(target=_submit, args=("sj1", 101))
+        th2 = threading.Thread(target=_submit, args=("sj2", 202))
+        th1.start()
+        _time.sleep(0.01)
+        th2.start()
+        th1.join(timeout=3.0)
+        th2.join(timeout=3.0)
+        elapsed = _time.monotonic() - t0
+
+        self.assertEqual(errors, [])
+        self.assertLess(elapsed, 0.8)
+        self.assertEqual(len(seen_calls), 1)
+        merged_seeds = sorted(int(b["seed"]) for b in seen_calls[0]["beats"])
+        self.assertEqual(merged_seeds, [101, 202])
+        self.assertEqual(results["sj1"]["coalesced_subjobs"], 2)
+        self.assertEqual(results["sj2"]["coalesced_subjobs"], 2)
+        self.assertEqual(results["sj1"]["beats"][0]["seed"], 101)
+        self.assertEqual(results["sj2"]["beats"][0]["seed"], 202)
+
     def test_router_proxy_forwards_tts_bearer_auth_and_fast_fails_401(self) -> None:
         import io
         import tarfile

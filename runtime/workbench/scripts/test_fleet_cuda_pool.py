@@ -97,6 +97,67 @@ class V4ThinCudaExecutionProxyTests(unittest.TestCase):
                 )
             m_sync.assert_not_called()
 
+    def test_load_routes_prefers_local_fleet_yaml_without_calling_cli(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td) / "config"
+            cfg_dir.mkdir()
+            (cfg_dir / "fleet.yaml").write_text(
+                json.dumps({
+                    "nodes": [
+                        {
+                            "node_id": "gpu-primary",
+                            "encoder": "h264_nvenc",
+                            "workload_role": "batch_primary",
+                            "pinned_backends": ["breeze_tts_2"],
+                            "tts_endpoints": ["10.0.0.10:18940"],
+                        },
+                        {
+                            "node_id": "gpu-flex",
+                            "encoder": "h264_nvenc",
+                            "workload_role": "batch_overflow_flex",
+                            "tts_endpoints": ["10.0.0.11:18940"],
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            fcp._ROUTES_CACHE.clear()
+            with (
+                mock.patch.object(fcp, "_v4_cfg_get", side_effect=lambda k, d="": td if k == "content_root" else d),
+                mock.patch.object(fcp, "_run_fleet_json") as m_cli,
+            ):
+                _nodes, routes = fcp._load_fleet_registry_and_routes()
+            m_cli.assert_not_called()
+            self.assertEqual(routes["gpu-primary"]["workload_role"], "batch_primary")
+            self.assertEqual(routes["gpu-primary"]["pinned_backends"], ["breeze_tts_2"])
+
+    def test_acquire_cuda_pool_overrides_pinned_grant_for_explicit_preferred_backend(self) -> None:
+        routes = {
+            "gpu-primary": {
+                "tts_daemon_urls": ["http://10.0.0.10:18940"],
+                "workload_role": "batch_primary",
+                "pinned_backends": ["breeze_tts_2"],
+            },
+            "gpu-flex": {
+                "tts_daemon_urls": ["http://10.0.0.11:18940"],
+                "workload_role": "batch_overflow_flex",
+            },
+        }
+        healths = {
+            "gpu-primary": ("http://10.0.0.10:18940", {"ok": True, "active_backend": "breeze_tts_2"}),
+            "gpu-flex": ("http://10.0.0.11:18940", {"ok": True, "active_backend": "breeze_tts_2"}),
+        }
+        with (
+            mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=({}, routes)),
+            mock.patch.object(fcp, "_probe_tts_daemon", side_effect=lambda nid, _rt=None, timeout=1.8: healths[nid]),
+        ):
+            with fcp.acquire_cuda_pool(
+                resource_grant={"node_id": "gpu-primary", "resource_class": "cuda_tts"},
+                preferred_backend="voxcpm_2",
+            ) as pool:
+                self.assertEqual([n.node_id for n in pool.nodes], ["gpu-flex"])
+
 
 if __name__ == "__main__":
     unittest.main()

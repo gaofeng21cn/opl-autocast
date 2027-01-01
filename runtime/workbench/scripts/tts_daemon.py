@@ -382,10 +382,12 @@ class DynamicBatchCoalescer:
         max_batch_size: int,
         execute_fn: Any,
         is_worker_busy_fn: Any | None = None,
+        window_sec_override: float | None = None,
     ) -> dict[str, Any]:
         n_beats = len(beats)
         is_leader = False
         batch: _PendingCoalescedBatch | None = None
+        eff_win_sec = self.window_sec if window_sec_override is None else max(0.0, float(window_sec_override))
         with self._cond:
             q = self._pending.setdefault(compat_key, collections.deque())
             for existing in q:
@@ -393,6 +395,9 @@ class DynamicBatchCoalescer:
                     batch = existing
                     batch.subjobs.append({"subjob_id": subjob_id, "beats": beats, "base_job": base_job})
                     batch.total_beats += n_beats
+                    if window_sec_override is not None:
+                        batch.deadline = min(batch.deadline, time.monotonic() + eff_win_sec)
+                        self._cond.notify_all()
                     if batch.total_beats >= max_batch_size:
                         self._cond.notify_all()
                     break
@@ -400,7 +405,7 @@ class DynamicBatchCoalescer:
                 batch = _PendingCoalescedBatch(
                     compat_key,
                     max_batch_size,
-                    self.window_sec,
+                    eff_win_sec,
                     max_wait_sec=self.max_coalesce_wait_sec,
                 )
                 batch.subjobs.append({"subjob_id": subjob_id, "beats": beats, "base_job": base_job})
@@ -437,11 +442,14 @@ class DynamicBatchCoalescer:
                 merged_beats: list[dict[str, Any]] = []
                 for sj in batch.subjobs:
                     sid = sj["subjob_id"]
+                    sj_seed = sj["base_job"].get("seed")
                     for b in sj["beats"]:
                         bc = dict(b)
                         bc["_subjob_id"] = sid
                         bc["_orig_key"] = str(b.get("key") or b.get("id") or "")
                         bc["key"] = f"{sid}__{bc['_orig_key']}"
+                        if sj_seed is not None:
+                            bc.setdefault("seed", sj_seed)
                         merged_beats.append(bc)
                 merged_job = {**batch.subjobs[0]["base_job"], "beats": merged_beats}
                 full_receipt = execute_fn(merged_job)
@@ -524,6 +532,7 @@ class BreezeWorkerPool:
         worker_env_overrides: dict[str, str] | None = None,
         polyglot_slot_id: int = 0,
         pipeline_slots: int | None = None,
+        coalesce_window_ms: float | None = None,
     ) -> None:
         self.runtime_root = runtime_root
         self.model_root = model_root
@@ -555,10 +564,13 @@ class BreezeWorkerPool:
         if dyn_raw is None:
             dyn_raw = _v4_cfg_get("tts_dynamic_coalesce", "1" if self.device == "cuda" else "0")
         self.dynamic_coalesce_enabled: bool = str(dyn_raw).strip().lower() not in ("0", "false", "no", "off")
-        win_raw = os.environ.get("OPL_TTS_COALESCE_WINDOW_MS")
-        if win_raw is None:
-            win_raw = _v4_cfg_get("tts_coalesce_window_ms", "80")
-        self.coalesce_window_ms: float = max(0.0, float(win_raw or 80.0))
+        if coalesce_window_ms is not None:
+            self.coalesce_window_ms = max(0.0, float(coalesce_window_ms))
+        else:
+            win_raw = os.environ.get("OPL_TTS_COALESCE_WINDOW_MS")
+            if win_raw is None:
+                win_raw = _v4_cfg_get("tts_coalesce_window_ms", "200" if self.device == "cuda" else "80")
+            self.coalesce_window_ms = max(0.0, float(win_raw or 80.0))
         if pipeline_slots is not None and int(pipeline_slots) > 0:
             raw_ps = int(pipeline_slots)
         else:
@@ -569,7 +581,7 @@ class BreezeWorkerPool:
                 raw_ps = 4 if self.max_batch_size >= 32 else 2
             else:
                 raw_ps = 1
-        self.pipeline_slots: int = max(1, min(6, raw_ps))
+        self.pipeline_slots: int = max(1, min(12, raw_ps))
         self.coalescer = DynamicBatchCoalescer(window_ms=self.coalesce_window_ms)
         self._wd = threading.Thread(target=self._watchdog_loop, daemon=True, name="breeze-watchdog")
         self._wd.start()
@@ -967,12 +979,13 @@ async def synthesize_shard(
     request: Request,
     format: str = Query(default="tar"),
     queue_wait_sec: float = Query(default=0.0),
+    coalesce_window_ms: float | None = Query(default=None),
 ) -> Response:
     assert POOL is not None
     job = await request.json()
     if not isinstance(job, dict) or not job.get("beats"):
         raise HTTPException(status_code=400, detail="missing beats")
-    return await asyncio.to_thread(_synthesize_shard_sync, job, format, queue_wait_sec)
+    return await asyncio.to_thread(_synthesize_shard_sync, job, format, queue_wait_sec, coalesce_window_ms)
 
 
 def _remap_container_anchor_path(raw: str | None, runtime_root: pathlib.Path) -> str | None:
@@ -1004,7 +1017,12 @@ def _remap_obj_anchor_fields(obj: dict[str, Any], runtime_root: pathlib.Path) ->
     return out
 
 
-def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: float) -> Response:
+def _synthesize_shard_sync(
+    job: dict[str, Any],
+    format: str,
+    queue_wait_sec: float,
+    coalesce_window_ms: float | None = None,
+) -> Response:
     assert POOL is not None
     req_sub = job.get("required_sub_engines")
     if isinstance(req_sub, dict) and req_sub:
@@ -1075,21 +1093,23 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
             rt_p = dict(job.get("runtime_profile") or {})
             primary_ref = str(
                 (patched_beats[0].get("ref_audio_path") if patched_beats else "")
+                or (patched_beats[0].get("reference") if patched_beats else "")
+                or job.get("reference")
                 or job.get("reference_audio")
                 or ""
             )
             compat_key = (
                 req_backend,
                 str(job.get("language") or "zh"),
-                str(rt_p.get("preset") or ""),
+                str(rt_p.get("sampling_preset") or rt_p.get("preset") or ""),
                 int(rt_p.get("max_new_tokens") or 1100),
                 bool(rt_p.get("strict_repair", False)),
                 rt_p.get("best_of_n"),
                 rt_p.get("two_turn_best_of_n"),
                 rt_p.get("rescue_n"),
-                int(job.get("seed", 42)),
                 primary_ref,
             )
+            win_ov_sec = (max(0.0, float(coalesce_window_ms)) / 1000.0) if coalesce_window_ms is not None else None
             receipt = POOL.coalescer.submit_and_wait(
                 compat_key=compat_key,
                 subjob_id=run_tag,
@@ -1098,10 +1118,21 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
                 max_batch_size=POOL.max_batch_size,
                 execute_fn=_run_on_pool,
                 is_worker_busy_fn=lambda: POOL.is_backend_busy(req_backend),
+                window_sec_override=win_ov_sec,
             )
         else:
             receipt = _run_on_pool(job)
             receipt.setdefault("coalesced_subjobs", 1)
+
+        wt = receipt.get("wave_timings") if isinstance(receipt.get("wave_timings"), dict) else {}
+        sys.stderr.write(
+            f"[tts-batch] backend={req_backend} subjobs={receipt.get('coalesced_subjobs', 1)} "
+            f"beats={len(patched_beats)} wave0={wt.get('wave0_s', '-')}s "
+            f"rescue={wt.get('rescue_s', '-')}s({wt.get('rescue_beats_n', 0)}) "
+            f"pre={wt.get('pre_rescue_s', '-')}s wall={receipt.get('wall_seconds', '-')}s "
+            f"rtf={receipt.get('rtf', '-')}\n"
+        )
+        sys.stderr.flush()
 
         fmt_low = format.lower().strip()
         if fmt_low in ("tar", "tar-flac"):
@@ -1234,11 +1265,20 @@ def main() -> None:
     )
     v_py = pathlib.Path(os.path.abspath(str(v_py)))
 
+    for cache_env in ("TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR"):
+        c_dir = os.environ.get(cache_env, "").strip()
+        if c_dir:
+            try:
+                pathlib.Path(c_dir).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+
     tuning = _load_daemon_tuning_override(rt)
     eff_workers = max(1, int(tuning.get("max_workers") or args.workers))
     eff_max_bs = max(1, int(tuning.get("max_batch_size") or args.max_batch_size))
     eff_poly_slot = int(tuning.get("polyglot_slot_id") or 0)
     eff_pipeline_slots = int(tuning["pipeline_slots"]) if tuning.get("pipeline_slots") is not None else None
+    eff_coalesce_win = float(tuning["coalesce_window_ms"]) if tuning.get("coalesce_window_ms") is not None else None
     worker_env_ov: dict[str, str] = {}
     for cfg_key, env_key in (
         ("best_of_n", "OPL_BREEZE_BEST_OF_N"),
@@ -1246,6 +1286,7 @@ def main() -> None:
         ("rescue_n", "OPL_BREEZE_RESCUE_N"),
         ("dynamic_token_cap", "OPL_BREEZE_DYNAMIC_TOKEN_CAP"),
         ("length_bucket", "OPL_BREEZE_LENGTH_BUCKET"),
+        ("pre_rescue", "OPL_BREEZE_PRE_RESCUE"),
     ):
         if cfg_key in tuning and tuning[cfg_key] is not None:
             worker_env_ov[env_key] = str(tuning[cfg_key])
@@ -1267,6 +1308,7 @@ def main() -> None:
         worker_env_overrides=worker_env_ov,
         polyglot_slot_id=eff_poly_slot,
         pipeline_slots=eff_pipeline_slots,
+        coalesce_window_ms=eff_coalesce_win,
     )
 
     def _on_term(_signum: int, _frame: Any) -> None:

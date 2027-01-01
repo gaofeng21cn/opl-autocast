@@ -22,7 +22,7 @@ services:
       OPL_TTS_HOST: ${OPL_TTS_HOST:-0.0.0.0}
       OPL_TTS_PORT: ${OPL_TTS_PORT:-18940}
       OPL_TTS_WORKERS: ${OPL_TTS_WORKERS:-1}
-      OPL_BREEZE_MAX_BATCH_SIZE: ${OPL_BREEZE_MAX_BATCH_SIZE:-24}
+      OPL_BREEZE_MAX_BATCH_SIZE: ${OPL_BREEZE_MAX_BATCH_SIZE:-48}
       OPL_TTS_IDLE_UNLOAD_SEC: ${OPL_TTS_IDLE_UNLOAD_SEC:-180}
       OPL_TTS_LAN_ONLY: ${OPL_TTS_LAN_ONLY:-1}
       OPL_TTS_BEARER_TOKEN: ${OPL_TTS_BEARER_TOKEN:-}
@@ -35,9 +35,9 @@ services:
       HF_HOME: /data/hf_cache
       HOME: /tmp
       XDG_CACHE_HOME: /tmp/.cache
-      TRITON_CACHE_DIR: /tmp/triton_cache
+      TRITON_CACHE_DIR: ${OPL_TRITON_CACHE_DIR:-/data/runtime/cache/triton}
       NUMBA_CACHE_DIR: /tmp/numba_cache
-      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_cache
+      TORCHINDUCTOR_CACHE_DIR: ${OPL_TORCHINDUCTOR_CACHE_DIR:-/data/runtime/cache/torchinductor}
       MPLCONFIGDIR: /tmp/matplotlib
     volumes:
       - ${OPL_TTS_RUNTIME_DIR}:/data/runtime:rw
