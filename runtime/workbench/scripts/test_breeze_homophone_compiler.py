@@ -136,6 +136,18 @@ class TestBreezeHomophoneCompiler(unittest.TestCase):
         res = bhc.compile_for_breeze("Welcome back — it’s Dr. Mie’s lab.", lang="en")
         self.assertEqual(res["tts_text"], "Welcome back, it's Dr. Mie's lab.")
 
+    def test_bidirectional_neutral_tone_and_explicit_overrides(self) -> None:
+        cases = [
+            ("很多人<觉得|JUE2 DE2>没事", "很多人觉得没事"),
+            ("确诊<子宫腺肌症|ZI3 GONG1 XIAN4 JI1 ZHENG4>后", "确诊子宫腺肌症后"),
+            ("细软汗毛<长不长|ZHANG3 BU4 CHANG2>", "细软汗毛掌不长"),
+            ("注射<低分子肝素|DI1 FEN1 ZI3 GAN1 SU4>抗凝", "注射低分子肝素抗凝"),
+        ]
+        for src, expected in cases:
+            res = bhc.compile_for_breeze(src, lang="zh")
+            self.assertEqual(res["tts_text"], expected, f"{src} -> {res['tts_text']}")
+            self.assertEqual(res["uncompiled_annotations"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

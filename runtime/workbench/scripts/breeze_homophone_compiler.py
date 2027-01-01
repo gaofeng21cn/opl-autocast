@@ -229,8 +229,20 @@ def normalize_legacy_annotations(
             out = cleaned_b
 
     if ANNOTATION_RE.search(out):
+        _EXPLICIT_ANN_OVERRIDES: dict[tuple[str, str], str] = {
+            ("长不长", "zhang3 bu4 chang2"): "掌不长",
+            ("长不长", "zhang3 bu4 zhang3"): "掌不掌",
+            ("长没长", "zhang3 mei2 zhang3"): "掌没掌",
+        }
+
         def _resolve_ann(m: re.Match[str]) -> str:
             word, raw_phones = m.group(1), m.group(2)
+            toks = [_norm_py(t) for t in raw_phones.split() if t.strip()]
+            if is_zh:
+                ov = _EXPLICIT_ANN_OVERRIDES.get((word, " ".join(toks)))
+                if ov:
+                    applied.append({"rule": f"annotation_override:{word}({raw_phones})->{ov}"})
+                    return ov
             if is_zh and word in HOMOPHONE_LEXICON:
                 rep_w, _ = HOMOPHONE_LEXICON[word]
                 applied.append({"rule": f"annotation_lexicon:{word}->{rep_w}"})
@@ -238,7 +250,6 @@ def normalize_legacy_annotations(
             if is_zh and word in _BREEZE_NATIVE_OK_WORDS:
                 applied.append({"rule": f"annotation_native_ok:{word}"})
                 return word
-            toks = [_norm_py(t) for t in raw_phones.split() if t.strip()]
             if is_zh and _pypinyin is not None and _PinyinStyle is not None and len(toks) == len(word):
                 chars_out: list[str] = []
                 changed = False
@@ -249,8 +260,8 @@ def normalize_legacy_annotations(
                 ]
                 for ch, def_p, tok in zip(word, word_def_pys, toks):
                     if "\u3400" <= ch <= "\u9fff" and def_p != tok:
-                        # Neutral-tone annotation (`de2->de5`, `xi1->xi5`) on the same syllable needs no homophone swap
-                        if tok.endswith("5") and def_p[:-1] == tok[:-1]:
+                        # Neutral-tone annotation difference (`de2<->de5`, `zi3<->zi5`) on the same syllable needs no homophone swap
+                        if (tok.endswith("5") or def_p.endswith("5")) and def_p[:-1] == tok[:-1]:
                             chars_out.append(ch)
                             continue
                         rep_ch = _PINYIN_TO_HOMOPHONE_CHAR.get(tok)
