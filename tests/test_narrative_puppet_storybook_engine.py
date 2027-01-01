@@ -1448,6 +1448,78 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
         # Large enclosed window cutout (>1.5%) stays transparent
         self.assertLess(float(mid_alpha[int(h * 0.48), int(w * 0.71)]), 0.05)
 
+    def test_narrative_stage_copy_skips_visual_moderation_terms(self) -> None:
+        prev = autocast_v2_rebuilder._ACTIVE_COMPLIANCE_PROFILE
+        autocast_v2_rebuilder._ACTIVE_COMPLIANCE_PROFILE = "medical-science"
+        try:
+            picked = autocast_v2_rebuilder._extract_clean_short_phrase(
+                "别盲目打吊瓶消炎，科学分诊看指标",
+                10,
+                "核心看点",
+                min_chars=3,
+                allow_prefix_slice=False,
+            )
+            self.assertEqual(picked, "科学分诊看指标")
+            self.assertNotIn("吊瓶", picked)
+            self.assertNotIn("打消炎", picked)
+
+            sub = autocast_v2_rebuilder._pick_complete_scroll_subtitle(
+                "像四根长注射器针头，一口直接穿透深部。",
+                "默认回退标题",
+            )
+            self.assertEqual(sub, "一口直接穿透深部")
+            self.assertNotIn("注射器", sub)
+
+            heading, _, _ = autocast_v2_rebuilder.extract_narrative_stage_copy(
+                "猫犬齿又细又尖像四根长注射器针头",
+                "猫犬齿又细又尖，像四根长注射器针头，把细菌种进深部。",
+                set(),
+                fallback_title="默认标题",
+            )
+            self.assertNotIn("注射器", heading)
+            self.assertEqual(heading, "猫犬齿又细又尖")
+        finally:
+            autocast_v2_rebuilder._ACTIVE_COMPLIANCE_PROFILE = prev
+
+    def test_rebuild_storyteller_scrubs_visual_ocr_terms_while_keeping_verbatim_subs(self) -> None:
+        import narration_text_guard
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "med-science-video"
+            base.mkdir(parents=True, exist_ok=True)
+            lines = [
+                "被猫咬一口发生严重化脓，感染概率高达五成到八十。",
+                "而猫犬齿又细又尖，像四根长注射器针头，一口直接穿透深部，表面针眼一秒合上！",
+                "别盲目打吊瓶消炎，科学分诊看指标。",
+                "及时冲洗并到急诊规范评估伤口引流。",
+            ]
+            ep_dir = _seed_narrative_episode(
+                base,
+                format_mode="solo_storyteller",
+                series_id="demo_bite_triage_s01",
+                title="深咬伤口科学分诊与引流原则",
+                lines=lines,
+            )
+            with patch.object(autocast_v2_rebuilder, "get_med_curated_catalog", return_value=([], {}, [], {})):
+                with patch.object(autocast_v2_rebuilder, "get_med_assets_index", return_value={}):
+                    res = autocast_v2_rebuilder.rebuild_episode_v2(ep_dir, compile_bundle=False)
+            self.assertTrue(res["ok"])
+            comp = narration_text_guard.audit_delivery_compliance(
+                publish_dir=None,
+                project_dir=ep_dir,
+                compliance_profile="medical-science",
+            )
+            self.assertTrue(comp["ok"], comp["violations"])
+            ts_src = (ep_dir / "src/episodeshots.ts").read_text(encoding="utf-8")
+            sb_src = (ep_dir / "preproduction/storyboard.json").read_text(encoding="utf-8")
+            for forbidden in ("注射器", "吊瓶"):
+                self.assertNotIn(forbidden, ts_src)
+                self.assertNotIn(forbidden, sb_src)
+            score_doc = json.loads((ep_dir / "score.json").read_text(encoding="utf-8"))
+            joined_cues = "".join(str(q.get("text") or "") for q in (score_doc.get("cues") or []))
+            self.assertIn("注射器", joined_cues)
+            self.assertIn("吊瓶", joined_cues)
+
 
 if __name__ == "__main__":
     unittest.main()
