@@ -315,7 +315,7 @@ ENCLITIC_GUO_OK_RE = re.compile(
 ENCLITIC_DEI_OK_RE = re.compile(
     r"^得(?:到|以|知|失|罪|体|当|力|意|救|病|分|主|天|不|益|宠|逞|胜|手|志|道|名|利)"
 )
-DEGREE_PROCLITIC_END_RE = re.compile(r"(?:(?<!之)最|(?<![变修改])更|(?<![北南两终太无登达至])极)$")
+DEGREE_PROCLITIC_END_RE = re.compile(r"(?:(?<!之)最|(?<![变修改])更|(?<![北南两终太无登达至电阳阴正负磁栅源])极)$")
 BOUND_LOC_VERB_END_RE = re.compile(
     r"(?:嵌|沉|藏|落|站|坐|躺|挂|贴|刻|写|修|建|设|定|留|困|埋|悬|架|排|聚|挤|缩|趴|跪|躲|泡|浸|住|睡)$"
 )
@@ -323,7 +323,7 @@ PREPOSITION_OR_COVERB_END_RE = re.compile(
     r"(?:(?<![一两二三四五六七八九十百千万半几每这那火门握车扫拖刀手茶壶枪伞])把"
     r"|(?<![棉夹羽绒丝绸毛毯铺盖衣石植])被"
     r"|(?<![名大老猛主少中上准神宿败残勇悍女小])将"
-    r"|(?<![方风志意倾导动去双单反内外交横纵逆顺偏航靶])向"
+    r"|(?<![方风志意倾导动去双单反内外交横纵逆顺偏航靶变转改换])向"
     r"|(?<![来过以向神独交常日昔])往"
     r"|(?<![随侍仆跟顺服盲依主])从"
     r"|(?:自己|亲手|随手|顺手|徒手|直接|专门|干脆)(?:拿|用))$",
@@ -649,6 +649,12 @@ _LEGIT_DUPLICATE_WORDS: frozenset[str] = frozenset({
     "是不是", "要不要", "通不通", "行不行", "好不好", "对不对", "能不能", "会不会", "长不长", "干不干",
     "重不重", "切不切", "看一看", "笑一笑", "试一试", "想一想", "说一说", "走一走", "动一动", "查一查",
     "问一问", "听一听", "测一测", "量一量", "数一数", "晃一晃", "捏一捏", "按一按", "揉一揉", "摸一摸",
+    "呼哧", "吭哧", "咕咚", "咕嘟", "滴答", "扑棱", "吧唧", "嘎吱", "咯吱",
+    "成批", "成堆", "成串", "成片", "成排", "成群",
+    "整箱", "整车", "整排", "整片", "整套",
+    "大把", "大口", "大片", "大块",
+    "死沉", "惨白", "雪白", "漆黑", "冰凉", "火热", "滚烫", "透亮", "碧绿", "金黄",
+    "走动", "琢磨", "歇息",
 })
 _LEGIT_DUPLICATE_ALLOW_FULL: tuple[str, ...] = (
     "是不是不", "要不要不", "通不通不", "看一看一", "笑一笑一", "二十二十", "卡拉卡拉",
@@ -672,6 +678,9 @@ def _is_legit_duplicate_stutter(dup_match: str, unit: str) -> bool:
     if dup_match in _LEGIT_DUPLICATE_ALLOW_FULL or any(dup_match.startswith(p) for p in _LEGIT_DUPLICATE_ALLOW_FULL):
         return True
     if unit.startswith(("是", "要", "通", "看", "笑", "试", "想", "说", "走", "动", "查", "问")) and len(unit) == 2 and unit[0] == unit[1]:
+        return True
+    # Natural spoken 4-char repeating Chinese years (e.g. `二零二零`, `一九一九`, `一八一八`)
+    if len(unit) == 2 and re.fullmatch(r"[零〇一二三四五六七八九]{2}", unit):
         return True
     # Natural `X到X半` / `X到X多` numeral-unit ranges (e.g. `到两升到两升半`)
     if re.fullmatch(r"到[零一二三四五六七八九十百千万亿两半\d]+[\u4e00-\u9fff]{1,2}", unit):
@@ -952,8 +961,14 @@ def ends_with_dangling_proclitic(left_str: str, right_str: str, *, is_comma_boun
     if re.search(r"(?<![一不再])再$", l):
         return "再" + r[:1]
     if is_comma_boundary:
-        if re.search(r"(?:与|和|及|以及)$", l):
-            return l[-2:] if l.endswith("以及") else l[-1:]
+        if l.endswith("以及"):
+            return "以及"
+        if re.search(r"(?<![普涉触波危提顾企追累推惠遍殃谈论不所])及$", l):
+            return "及"
+        if re.search(r"(?<![温暖平缓柔中饱共总亲附应掺搀搅讲求议太祥调融协随])和$", l):
+            return "和"
+        if re.search(r"(?<![参给赋赠授施寄相赐])与$", l):
+            return "与"
         if l.endswith("也") and re.match(r"^(?:被|把|将)", r):
             return "也" + r[:1]
         if CJK_CHAR_RE.match(l[-1]) and re.match(
@@ -1568,7 +1583,7 @@ _MID_PHRASE_TITLE_NAME_RIGHT_RE = re.compile(
 
 
 _MID_PHRASE_QUAN_EXCLUDE_RE = re.compile(
-    r"(?:安全|完全|不全|健全|保全|周全|齐全|成全|两全|十全|大全|瓦全|顾全|万全|双全|拍全|看全|看得全|收全|集全|找全|记全|补全|长全)$"
+    r"(?:安全|完全|不全|健全|保全|周全|齐全|成全|两全|十全|大全|瓦全|顾全|万全|双全|求全|拍全|看全|看得全|收全|集全|找全|记全|补全|长全)$"
 )
 _MID_PHRASE_QUAN_RIGHT_RE = re.compile(
     r"^(?:靠|凭|由|用|是|都|把|被|在|不|没|归|给|看|听|吃|喝|干|做|包|卖|买|押|压|砸|投|花|烧|写|记|画|造|修|建|打|切|掏|阴|阳|绿|红)"
@@ -1693,11 +1708,12 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
         return f"{l[-2:]}，{r[:2]}"
     vm = _MID_PHRASE_VERB_END_RE.search(l)
     if vm:
-        qm = _MID_PHRASE_QUANT_RIGHT_RE.match(r)
+        is_adverbial_zhi = bool(re.match(r"^只(?:要|有|是|能|会|剩|需|看|在|靠|管|不过)", r))
+        qm = None if is_adverbial_zhi else _MID_PHRASE_QUANT_RIGHT_RE.match(r)
         if qm:
             return f"{vm.group(0)}，{qm.group(0)}"
         if len(vm.group(0)) >= 2 or vm.group(0) in ("点", "洗", "喝", "吃", "泡", "煮", "贴", "戴", "查", "测"):
-            dm = _MID_PHRASE_DIRECT_OBJ_RE.match(r)
+            dm = None if is_adverbial_zhi else _MID_PHRASE_DIRECT_OBJ_RE.match(r)
             if dm and not (vm.group(0) == "看" and r.startswith("水")):
                 return f"{vm.group(0)}，{dm.group(0)}"
     return None
