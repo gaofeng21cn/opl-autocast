@@ -1707,6 +1707,13 @@ async fn run_render_job_inner(
                 .env("RAYON_NUM_THREADS", "1")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if should_enable_three_warm_pool(
+                &target_engine_id,
+                renderd_setting("three_warm_pool").as_deref(),
+            ) && std::env::var("OPL_THREE_WARM_POOL").as_deref() != Ok("0")
+            {
+                prod_cmd.env("OPL_THREE_WARM_POOL", "1");
+            }
             configure_isolated_process_group(&mut prod_cmd);
             let mut producer = prod_cmd
                 .spawn()
@@ -2428,6 +2435,14 @@ server.listen(sockPath, () => {
 }
 
 
+pub fn should_enable_three_warm_pool(engine_id: &str, setting: Option<&str>) -> bool {
+    engine_id == "three_npr_3d"
+        && matches!(
+            setting.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        )
+}
+
 pub fn renderd_setting(key: &str) -> Option<String> {
     let prefix = format!("{}_", "OPL");
     let norm = key.trim().trim_start_matches(&prefix).to_ascii_lowercase();
@@ -2505,5 +2520,14 @@ mod pipeline_invariant_tests {
         drop(slot_lock);
         assert_eq!(pool.idle_indices.lock().unwrap().len(), 1);
         assert_eq!(pool.slot_sem.available_permits(), 1);
+    }
+
+    #[test]
+    fn three_warm_pool_only_enables_for_three_npr_3d_when_declared() {
+        assert!(should_enable_three_warm_pool("three_npr_3d", Some("1")));
+        assert!(should_enable_three_warm_pool("three_npr_3d", Some(" true ")));
+        assert!(!should_enable_three_warm_pool("three_npr_3d", Some("0")));
+        assert!(!should_enable_three_warm_pool("three_npr_3d", None));
+        assert!(!should_enable_three_warm_pool("motion_editorial", Some("1")));
     }
 }

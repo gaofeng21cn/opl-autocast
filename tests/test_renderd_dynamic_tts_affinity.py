@@ -711,6 +711,50 @@ class TestRenderdDynamicTtsAffinity(unittest.TestCase):
             finally:
                 pool.shutdown()
 
+    def test_cold_fallback_routing_prefers_batch_primary_for_breeze_and_secondary_for_voxcpm(self) -> None:
+        import fleet_cuda_pool as fcp
+
+        with tempfile.TemporaryDirectory(prefix="opl_fcp_prio_") as tmp:
+            fy = Path(tmp) / "config" / "fleet.yaml"
+            fy.parent.mkdir(parents=True, exist_ok=True)
+            fy.write_text(
+                json.dumps({
+                    "nodes": [
+                        {
+                            "node_id": "ws-3090",
+                            "encoder": "h264_nvenc",
+                            "workload_role": "batch_overflow_flex",
+                            "tts_endpoints": ["198.51.100.65:18940"],
+                        },
+                        {
+                            "node_id": "ws-4090",
+                            "encoder": "h264_nvenc",
+                            "workload_role": "batch_primary",
+                            "pinned_backends": ["breeze_tts_2"],
+                            "tts_endpoints": ["198.51.100.191:18940"],
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            cold_h = {"ok": True, "workers_loaded": 0, "loaded_backend": None, "active_backend": "breeze_tts_2"}
+            fcp._ROUTES_CACHE.clear()
+            try:
+                with (
+                    mock.patch.dict("os.environ", {"OPL_CONTENT_ROOT": tmp}, clear=False),
+                    mock.patch.object(fcp, "_probe_tts_daemon", side_effect=lambda nid, rt: (rt["tts_daemon_urls"][0], cold_h)),
+                    mock.patch.object(fcp, "resolve_node_from_grant", side_effect=lambda g, **kw: fcp.LeasedCudaNode(
+                        node_id=g["node_id"], ssh_alias=g["node_id"], gpu_name="gpu", lease_id="l", generation=1,
+                        owner_task="t", daemon_url="http://x", daemon_formats=("tar",),
+                    )),
+                ):
+                    p_b = fcp.acquire_cuda_pool(owner_prefix="t", preferred_backend="breeze_tts_2", max_nodes=1)
+                    p_v = fcp.acquire_cuda_pool(owner_prefix="t", preferred_backend="voxcpm_2", max_nodes=1)
+                    self.assertEqual([n.node_id for n in p_b.nodes], ["ws-4090"])
+                    self.assertEqual([n.node_id for n in p_v.nodes], ["ws-3090"])
+            finally:
+                fcp._ROUTES_CACHE.clear()
+
 
 if __name__ == "__main__":
     unittest.main()
