@@ -55,18 +55,19 @@ class TestV3BatchLeaseGate(unittest.TestCase):
                 lease_id TEXT PRIMARY KEY,
                 episode_key TEXT NOT NULL,
                 action_kind TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
                 status TEXT NOT NULL
             );
             INSERT INTO campaigns(campaign_id, state) VALUES ('std27-demo-camp', 'active');
             INSERT INTO campaigns(campaign_id, state) VALUES ('paused-camp', 'paused');
             INSERT INTO asset_stages(episode_key, stage, campaign_id, state)
                 VALUES ('demo:s01:ep01', 'audio', 'std27-demo-camp', 'running');
-            INSERT INTO work_leases(lease_id, episode_key, action_kind, status)
-                VALUES ('lease_active_1', 'demo:s01:ep01', 'build_video', 'active');
-            INSERT INTO work_leases(lease_id, episode_key, action_kind, status)
-                VALUES ('lease_active_2', 'demo:s01:ep02', 'build_video', 'active');
-            INSERT INTO work_leases(lease_id, episode_key, action_kind, status)
-                VALUES ('lease_committed_old', 'demo:s01:ep01', 'build_audio', 'committed');
+            INSERT INTO work_leases(lease_id, episode_key, action_kind, expires_at, status)
+                VALUES ('lease_active_1', 'demo:s01:ep01', 'build_video', '2099-01-01T00:00:00Z', 'active');
+            INSERT INTO work_leases(lease_id, episode_key, action_kind, expires_at, status)
+                VALUES ('lease_active_2', 'demo:s01:ep02', 'build_video', '2099-01-01T00:00:00Z', 'active');
+            INSERT INTO work_leases(lease_id, episode_key, action_kind, expires_at, status)
+                VALUES ('lease_committed_old', 'demo:s01:ep01', 'build_audio', '2099-01-01T00:00:00Z', 'committed');
             """
         )
         conn.commit()
