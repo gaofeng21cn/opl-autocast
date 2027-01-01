@@ -386,21 +386,9 @@ def resolve_node_from_grant(resource_grant: dict[str, Any], *, routes: dict[str,
     rc = str(resource_grant.get('resource_class') or 'cuda_tts')
     return LeasedCudaNode(node_id=node_id, ssh_alias=ssh_alias, gpu_name=str(health.get('device_name') or rc), lease_id=str(resource_grant.get('lease_id') or resource_grant.get('grant_id') or ''), generation=int(resource_grant.get('fencing_epoch') or 1), owner_task=str(resource_grant.get('episode_key') or 'state-hub-grant'), daemon_url=d_url, daemon_formats=fmts, local_coexec_only=rc == 'mps_tts' or ssh_alias == 'local', slot_index=int(resource_grant.get('slot_index') or 0), resource_class=rc, fencing_epoch=int(resource_grant.get('fencing_epoch') or 1))
 
-def _effective_hot_backend(health: dict[str, Any] | None) -> str:
-    if not isinstance(health, dict):
-        return ''
-    w_loaded = health.get('workers_loaded')
-    if w_loaded is not None:
-        try:
-            if int(w_loaded) <= 0:
-                return ''
-        except (TypeError, ValueError):
-            pass
-    for key in ('loaded_backend', 'active_backend', 'tts_backend'):
-        val = str(health.get(key) or '').strip().lower()
-        if val:
-            return val
-    return ''
+def _effective_hot_backend(h: dict[str, Any] | None) -> str:
+    if not isinstance(h, dict) or (str(h.get('workers_loaded')).strip().lstrip('-').isdigit() and int(h['workers_loaded']) <= 0): return ''
+    return next((v for k in ('loaded_backend', 'active_backend', 'tts_backend') if (v := str(h.get(k) or '').strip().lower())), '')
 
 def acquire_cuda_pool(*, owner_prefix: str='tts-proxy', local_worker_py: Path | None=None, local_anchor_wavs: dict[str, Path] | None=None, required_sub_engines: dict[str, Any] | None=None, resource_grant: dict[str, Any] | None=None, max_nodes: int=1, ttl_seconds: int=DEFAULT_LEASE_TTL_SECONDS, preferred_backend: str | None=None, **_: Any) -> FleetCudaLeasePool:
     grant_doc = dict(resource_grant) if isinstance(resource_grant, dict) else None
