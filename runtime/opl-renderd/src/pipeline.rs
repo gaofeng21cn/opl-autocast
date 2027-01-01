@@ -329,15 +329,22 @@ fn configure_isolated_process_group(cmd: &mut Command) {
     }
 }
 
-/// SSOT Rev 1.2 CPU core budget formula:
-/// `workers_per_job = min(6, max(2, floor((cores - 2) / max_jobs)))`
+/// SSOT Rev 1.2 CPU core budget formula (clamped so small hosts never oversubscribe):
+/// `workers_per_job = min(6, max(min(2, max(1, floor(cores / max_jobs))), floor((cores - 2) / max_jobs)))`
 pub fn compute_workers_per_job(cpu_cores: usize, max_jobs: usize) -> usize {
     let eff_jobs = max_jobs.max(1);
-    (cpu_cores.saturating_sub(2) / eff_jobs).clamp(2, 6)
+    let min_workers = (cpu_cores / eff_jobs).clamp(1, 2);
+    (cpu_cores.saturating_sub(2) / eff_jobs).clamp(min_workers, 6)
 }
 
 pub fn default_max_jobs_for_cores(cpu_cores: usize) -> usize {
-    if cpu_cores >= 12 { 3 } else { 2 }
+    if cpu_cores >= 12 {
+        3
+    } else if cpu_cores >= 4 {
+        2
+    } else {
+        1
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -725,24 +732,38 @@ impl SkiaPersistentPoolSet {
                 .map_err(|_| "skia_pool_lock_poisoned".to_string())?;
             idle.pop().ok_or_else(|| "skia_pool_no_slot".to_string())?
         };
-        match self.ensure_slot_warm(slot_idx, expected_manifest_sha).await {
-            Ok((endpoint, pid, active_shm_name, shm_supported)) => Ok(PoolSlotLease {
-                pool: self,
-                slot_idx,
-                endpoint,
-                pid,
-                shm_supported,
-                active_shm_name,
-                tainted: AtomicBool::new(true),
-                _permit: permit,
-            }),
-            Err(e) => {
-                if let Ok(mut idle) = self.idle_indices.lock() {
-                    idle.push(slot_idx);
+        struct SlotIndexGuard<'a> {
+            pool: &'a SkiaPersistentPoolSet,
+            slot_idx: usize,
+            disarmed: bool,
+        }
+        impl Drop for SlotIndexGuard<'_> {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    if let Ok(mut idle) = self.pool.idle_indices.lock() {
+                        idle.push(self.slot_idx);
+                    }
                 }
-                Err(e)
             }
         }
+        let mut slot_guard = SlotIndexGuard {
+            pool: self,
+            slot_idx,
+            disarmed: false,
+        };
+        let (endpoint, pid, active_shm_name, shm_supported) =
+            self.ensure_slot_warm(slot_idx, expected_manifest_sha).await?;
+        slot_guard.disarmed = true;
+        Ok(PoolSlotLease {
+            pool: self,
+            slot_idx,
+            endpoint,
+            pid,
+            shm_supported,
+            active_shm_name,
+            tainted: AtomicBool::new(true),
+            _permit: permit,
+        })
     }
 
     pub async fn shutdown_all(&self) {
@@ -2018,7 +2039,7 @@ mod tests {
         assert_eq!(compute_workers_per_job(14, 3), 4);
         assert_eq!(compute_workers_per_job(14, 2), 6);
         assert_eq!(compute_workers_per_job(24, 2), 6);
-        assert_eq!(compute_workers_per_job(4, 3), 2);
+        assert_eq!(compute_workers_per_job(4, 3), 1); // INV-S05-09: avoid 3x2=6 > 4 oversubscription
     }
 
     #[tokio::test]
@@ -2442,4 +2463,47 @@ pub fn renderd_setting(key: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod pipeline_invariant_tests {
+    use super::*;
+
+    #[test]
+    fn default_worker_budget_never_oversubscribes_small_or_large_hosts() {
+        for cores in 1..=128 {
+            let max_jobs = default_max_jobs_for_cores(cores);
+            let workers = compute_workers_per_job(cores, max_jobs);
+            assert!(max_jobs >= 1);
+            assert!(workers >= 1);
+            assert!(
+                max_jobs * workers <= cores,
+                "oversubscribed on cores={cores}: max_jobs={max_jobs}, workers={workers}"
+            );
+        }
+        assert_eq!(default_max_jobs_for_cores(2), 1);
+        assert_eq!(compute_workers_per_job(2, 2), 1);
+    }
+
+    #[tokio::test]
+    async fn skia_pool_acquire_slot_cancellation_restores_idle_index() {
+        let pool = SkiaPersistentPoolSet {
+            workbench_dir: PathBuf::from("/nonexistent_opl_test"),
+            node_bin: "node".into(),
+            process_count: 1,
+            workers_per_process: 1,
+            enabled: true,
+            hot_reloads: AtomicU64::new(0),
+            slots: vec![Arc::new(Mutex::new(None))],
+            idle_indices: std::sync::Mutex::new(vec![0]),
+            slot_sem: Arc::new(Semaphore::new(1)),
+        };
+        let slot_lock = pool.slots[0].clone().lock_owned().await;
+        let fut = pool.acquire_slot("deadbeef");
+        let timed = tokio::time::timeout(Duration::from_millis(30), fut).await;
+        assert!(timed.is_err(), "expected acquire_slot to block waiting for slot mutex");
+        drop(slot_lock);
+        assert_eq!(pool.idle_indices.lock().unwrap().len(), 1);
+        assert_eq!(pool.slot_sem.available_permits(), 1);
+    }
 }

@@ -13,6 +13,7 @@ from __future__ import annotations
 from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
 from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
+import datetime as dt
 import errno
 import fcntl
 import json
@@ -29,9 +30,25 @@ class UnleasedBatchComputeError(RuntimeError):
 
 
 _GATE_LOCK = threading.Lock()
-_VERIFIED_LEASE_CACHE: dict[tuple[str, str], float] = {}
+_LEASE_CACHE_TTL_SEC = 5.0
+_VERIFIED_LEASE_CACHE: dict[tuple[str, str, str, str], tuple[float, dt.datetime]] = {}
 _VERIFIED_CAMPAIGN_CACHE: dict[tuple[str, str], float] = {}
 _UNLEASED_EPISODE_TAGS_BY_SCOPE: dict[str, set[str]] = {}
+
+
+def _parse_iso_utc(raw: str | None) -> dt.datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
 
 
 def reset_batch_lease_gate_for_tests() -> None:
@@ -110,27 +127,66 @@ def _open_ro_sqlite(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _verify_active_lease_in_db(db_path: Path, lease_id: str) -> bool:
+def _verify_active_lease_in_db(
+    db_path: Path,
+    lease_id: str,
+    *,
+    claim_token: str | None = None,
+    episode_key: str | None = None,
+) -> bool:
     if not db_path.is_file():
         return False
-    cache_key = (str(db_path), lease_id)
+    eff_tok = (claim_token if claim_token is not None else os.environ.get("OPL_ACTIVE_V3_CLAIM_TOKEN", "")).strip()
+    eff_ep = (episode_key if episode_key is not None else os.environ.get("OPL_ACTIVE_V3_EPISODE_KEY", "")).strip()
+    cache_key = (str(db_path), lease_id, eff_tok, eff_ep)
     now_m = time.monotonic()
+    now_utc = dt.datetime.now(dt.timezone.utc)
     with _GATE_LOCK:
-        ts = _VERIFIED_LEASE_CACHE.get(cache_key)
-    if ts is not None and (now_m - ts) < 15.0:
-        return True
+        cached = _VERIFIED_LEASE_CACHE.get(cache_key)
+    if cached is not None:
+        mono_deadline, exp_utc = cached
+        if now_m < mono_deadline and now_utc < exp_utc:
+            return True
+        with _GATE_LOCK:
+            _VERIFIED_LEASE_CACHE.pop(cache_key, None)
     conn = _open_ro_sqlite(db_path)
     try:
-        row = conn.execute("SELECT status FROM work_leases WHERE lease_id = ?", (lease_id,)).fetchone()
+        cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(work_leases)").fetchall()}
+        sel = ["status"]
+        if "expires_at" in cols:
+            sel.append("expires_at")
+        if "claim_token" in cols:
+            sel.append("claim_token")
+        if "episode_key" in cols:
+            sel.append("episode_key")
+        row = conn.execute(
+            f"SELECT {', '.join(sel)} FROM work_leases WHERE lease_id = ?",
+            (lease_id,),
+        ).fetchone()
     finally:
         conn.close()
-    ok = bool(row is not None and str(row["status"]) == "active")
-    if ok:
+    if row is None or str(row["status"]) != "active":
+        return False
+    row_keys = set(row.keys())
+    if "expires_at" not in row_keys:
+        return False
+    exp_utc = _parse_iso_utc(row["expires_at"])
+    if exp_utc is None or exp_utc <= now_utc:
+        return False
+    if eff_tok:
+        if "claim_token" not in row_keys or str(row["claim_token"] or "").strip() != eff_tok:
+            return False
+    if eff_ep:
+        if "episode_key" not in row_keys or str(row["episode_key"] or "").strip() != eff_ep:
+            return False
+    rem_sec = (exp_utc - now_utc).total_seconds()
+    ttl = min(_LEASE_CACHE_TTL_SEC, rem_sec)
+    if ttl > 0.0:
         with _GATE_LOCK:
             if len(_VERIFIED_LEASE_CACHE) > 2048:
                 _VERIFIED_LEASE_CACHE.clear()
-            _VERIFIED_LEASE_CACHE[cache_key] = now_m
-    return ok
+            _VERIFIED_LEASE_CACHE[cache_key] = (now_m + ttl, exp_utc)
+    return True
 
 
 def _verify_active_campaign_in_db(db_path: Path, campaign_id: str) -> bool:
@@ -171,6 +227,8 @@ def enforce_v3_lease_for_batch(
     episode_count: int = 1,
     episode_tag: str = "",
     lease_id: str | None = None,
+    claim_token: str | None = None,
+    episode_key: str | None = None,
     campaign_id: str | None = None,
     allow_campaign_driver: bool = False,
     db_path: Path | str | None = None,
@@ -182,7 +240,12 @@ def enforce_v3_lease_for_batch(
 
     eff_lease = (lease_id or _v4_cfg_get('active_v3_lease_id', None) or "").strip()
     if eff_lease:
-        if not _verify_active_lease_in_db(resolved_db, eff_lease):
+        if not _verify_active_lease_in_db(
+            resolved_db,
+            eff_lease,
+            claim_token=claim_token,
+            episode_key=episode_key,
+        ):
             raise UnleasedBatchComputeError(
                 f"unleased_batch_{scope}_blocked:inactive_or_unknown_v3_lease:{eff_lease}"
             )
