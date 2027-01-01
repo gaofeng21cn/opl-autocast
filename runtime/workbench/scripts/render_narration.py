@@ -1749,7 +1749,72 @@ def synthesize(
                         _v4_cfg_get('tts_no_subprocess_fallback', "0").strip().lower() in ("1", "true", "yes", "on")
                         or _explicit_proxy_active
                     )
-                    if not _daemon_disabled:
+                    if not _daemon_disabled and not _explicit_proxy_active:
+                        import http.client as _hclient
+                        import io as _io
+                        import tarfile as _tarfile
+                        import urllib.parse as _uparse
+                        import opl_tts_client as _otc
+                        _gw_url = _otc.resolve_fleet_gateway_url()
+                        if _gw_url and _otc.probe_gateway_reachable(_gw_url):
+                            _gwp = _uparse.urlparse(_gw_url)
+                            _gw_cls = _hclient.HTTPSConnection if _gwp.scheme == "https" else _hclient.HTTPConnection
+                            _gw_conn = None
+                            try:
+                                _override_seeds = [int(_jb["seed"]) for _jb in jobs if _jb.get("seed") is not None]
+                                _req_settings = {**settings, "seed": _override_seeds[0]} if _override_seeds else settings
+                                _body = json.dumps({**_req_settings, "beats": jobs}, ensure_ascii=False).encode("utf-8")
+                                _gw_hdrs = _otc.build_gateway_tts_headers(
+                                    _req_settings,
+                                    extra={"Content-Type": "application/json", "Content-Length": str(len(_body)), "Accept": "application/x-tar"},
+                                )
+                                _gw_conn = _gw_cls(_gwp.hostname or "127.0.0.1", _gwp.port or 18945, timeout=3600.0)
+                                _gw_conn.request("POST", "/v1/tts/synthesize-shard?format=tar", body=_body, headers=_gw_hdrs)
+                                _gresp = _gw_conn.getresponse()
+                                _graw = _gresp.read()
+                                if _gresp.status == 200 and "tar" in str(_gresp.getheader("Content-Type") or "").lower():
+                                    _routed_nid = str(_gresp.getheader("X-Opl-Routed-Node") or "fleet-gateway").strip()
+                                    _rcpt_raw = str(_gresp.getheader("X-Opl-Tts-Receipt") or "").strip()
+                                    _rcpt_doc: dict[str, Any] = {}
+                                    if _rcpt_raw:
+                                        try:
+                                            _rcpt_doc = json.loads(_uparse.unquote(_rcpt_raw))
+                                        except ValueError:
+                                            _rcpt_doc = {}
+                                    _stage_dir = Path(staging.name)
+                                    _stage_names = {Path(_jb["output"]).name for _jb in jobs}
+                                    with _tarfile.open(fileobj=_io.BytesIO(_graw), mode="r:*") as _tf:
+                                        for _m in _tf.getmembers():
+                                            if not _m.isfile():
+                                                continue
+                                            _bn = Path(_m.name).name
+                                            if not _bn or _bn in (".", "..") or _bn not in _stage_names:
+                                                continue
+                                            _fh = _tf.extractfile(_m)
+                                            if _fh is None:
+                                                continue
+                                            _dst_p = _stage_dir / _bn
+                                            _tmp_p = _dst_p.with_suffix(".wav.tmp")
+                                            _tmp_p.write_bytes(_fh.read())
+                                            _tmp_p.replace(_dst_p)
+                                    if all(Path(b["output"]).is_file() for b in jobs):
+                                        used_local_daemon = True
+                                        cuda_routing_receipt = {
+                                            **(_rcpt_doc if isinstance(_rcpt_doc, dict) else {}),
+                                            "node_id": _routed_nid,
+                                            "via": "opl-fleet-gateway",
+                                        }
+                                else:
+                                    _local_daemon_err = f"fleet_gateway_http_{_gresp.status}:{_graw[:240]!r}"
+                            except Exception as _gw_exc:
+                                _local_daemon_err = f"fleet_gateway_err:{_gw_exc}"
+                            finally:
+                                if _gw_conn is not None:
+                                    try:
+                                        _gw_conn.close()
+                                    except Exception:
+                                        pass
+                    if not _daemon_disabled and not used_local_daemon:
                         import http.client as _hclient
                         import shutil as _shutil
                         _lconn = None

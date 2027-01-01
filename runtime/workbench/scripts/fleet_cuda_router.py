@@ -673,9 +673,16 @@ class DualCudaRoundRobinRouter:
 
 
 def should_auto_route_fleet_cuda(settings: dict[str, Any]) -> bool:
-    """Return True only for real Breeze TTS 2 synthesis calls without an already-active outer CUDA proxy."""
+    """Return True only for legacy direct Breeze TTS 2 synthesis calls when no L2 Fleet Gateway is active."""
     if str(settings.get("definition") or "") != "breeze_tts_2":
         return False
+    try:
+        import opl_tts_client as _otc
+        _gw_url = _otc.resolve_fleet_gateway_url()
+        if _gw_url and _otc.probe_gateway_reachable(_gw_url):
+            return False
+    except Exception:
+        pass
     if _v4_cfg_get('auto_fleet_cuda', "1").strip() == "0":
         return False
     if _v4_cfg_get('disable_local_tts_daemon', "0").strip() == "1":
