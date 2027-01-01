@@ -330,6 +330,8 @@ class BreezeTTS2Backend:
 
         eff_dev = normalize_breeze_device(device, torch)
         self.device = eff_dev
+        if torch.cuda.is_available() and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
         self.tokenizer, self.model, self.audio_tokenizer = load_runtime(
             self.model_root,
             device=eff_dev,

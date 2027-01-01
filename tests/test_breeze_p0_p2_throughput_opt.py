@@ -398,6 +398,137 @@ class TestBreezeP0P2ThroughputOpt(unittest.TestCase):
                 tw.synthesize_job_with_backend(_SlackBackend(), job, runtime_root=td_p)
             self.assertNotIn("b2_c1", seen_wave0_ids)
 
+    def test_wave5_gpu_busy_coalescer_deque_and_pipeline_slots(self) -> None:
+        import concurrent.futures
+        import threading
+        import time
+
+        coal = td.DynamicBatchCoalescer(window_ms=50.0, max_coalesce_wait_sec=5.0)
+        busy_flag = threading.Event()
+        busy_flag.set()
+        calls: list[list[str]] = []
+
+        def _exec(merged_job: dict) -> dict:
+            keys = [b["key"] for b in merged_job["beats"]]
+            calls.append(keys)
+            return {
+                "ok": True,
+                "outputs": [b["output"] for b in merged_job["beats"]],
+                "beats": [
+                    {
+                        "key": b["key"],
+                        "_subjob_id": b["_subjob_id"],
+                        "duration_seconds": 1.0,
+                        "output": b["output"],
+                    }
+                    for b in merged_job["beats"]
+                ],
+                "total_audio_seconds": float(len(keys)),
+                "rescued_beats": 0,
+            }
+
+        compat = ("breeze_tts_2", "zh", "mid", 1100, False, 1, 2, 2, 42, "/ref.wav")
+        # 1) GPU busy: 3 subjobs arriving 120ms apart (> 50ms idle window) all fuse into 1 batch
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f1 = pool.submit(
+                coal.submit_and_wait,
+                compat_key=compat, subjob_id="s1",
+                beats=[{"key": f"b{i}", "output": f"/tmp/s1_{i}.wav"} for i in range(10)],
+                base_job={"seed": 42}, max_batch_size=40, execute_fn=_exec,
+                is_worker_busy_fn=busy_flag.is_set,
+            )
+            time.sleep(0.12)
+            f2 = pool.submit(
+                coal.submit_and_wait,
+                compat_key=compat, subjob_id="s2",
+                beats=[{"key": f"b{i}", "output": f"/tmp/s2_{i}.wav"} for i in range(10)],
+                base_job={"seed": 42}, max_batch_size=40, execute_fn=_exec,
+                is_worker_busy_fn=busy_flag.is_set,
+            )
+            time.sleep(0.12)
+            f3 = pool.submit(
+                coal.submit_and_wait,
+                compat_key=compat, subjob_id="s3",
+                beats=[{"key": f"b{i}", "output": f"/tmp/s3_{i}.wav"} for i in range(10)],
+                base_job={"seed": 42}, max_batch_size=40, execute_fn=_exec,
+                is_worker_busy_fn=busy_flag.is_set,
+            )
+            time.sleep(0.05)
+            busy_flag.clear()
+            coal.notify_worker_idle()
+            r1, r2, r3 = f1.result(timeout=5.0), f2.result(timeout=5.0), f3.result(timeout=5.0)
+        self.assertEqual(len(calls), 1, f"Expected 1 busy-coalesced call, got {len(calls)}")
+        self.assertEqual(r1["coalesced_subjobs"], 3)
+        self.assertEqual(r2["coalesced_subjobs"], 3)
+        self.assertEqual(r3["coalesced_subjobs"], 3)
+
+        # 2) GPU idle: fast dispatch within ~150ms
+        calls.clear()
+        t0 = time.monotonic()
+        r_idle = coal.submit_and_wait(
+            compat_key=compat, subjob_id="idle1",
+            beats=[{"key": "b0", "output": "/tmp/i0.wav"}],
+            base_job={"seed": 42}, max_batch_size=40, execute_fn=_exec,
+            is_worker_busy_fn=lambda: False,
+        )
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(r_idle["coalesced_subjobs"], 1)
+
+        # 3) Overflow deque safety: 25 + 25 > 40 produces 2 clean batches without overwrite
+        calls.clear()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fa = pool.submit(
+                coal.submit_and_wait,
+                compat_key=compat, subjob_id="ovA",
+                beats=[{"key": f"b{i}", "output": f"/tmp/oa_{i}.wav"} for i in range(25)],
+                base_job={"seed": 42}, max_batch_size=40, execute_fn=_exec,
+                is_worker_busy_fn=lambda: False,
+            )
+            time.sleep(0.01)
+            fb = pool.submit(
+                coal.submit_and_wait,
+                compat_key=compat, subjob_id="ovB",
+                beats=[{"key": f"b{i}", "output": f"/tmp/ob_{i}.wav"} for i in range(25)],
+                base_job={"seed": 42}, max_batch_size=40, execute_fn=_exec,
+                is_worker_busy_fn=lambda: False,
+            )
+            ra, rb = fa.result(timeout=5.0), fb.result(timeout=5.0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(ra["beats"]), 25)
+        self.assertEqual(len(rb["beats"]), 25)
+
+        # 4) pipeline_slots defaults & acquire_cuda_pool preferred_backend ranking
+        import fleet_cuda_pool as fcp
+        with tempfile.TemporaryDirectory() as td_p:
+            p40 = td.BreezeWorkerPool(
+                runtime_root=Path(td_p), model_root=Path(td_p), worker_py=Path(td_p), venv_py=Path(td_p),
+                max_workers=1, max_batch_size=40, idle_unload_sec=60, max_temp_c=82,
+                soft_throttle_temp_c=79, soft_resume_temp_c=74, runs_ttl_hours=1, runs_max_gib=1, device="cuda",
+            )
+            p24 = td.BreezeWorkerPool(
+                runtime_root=Path(td_p), model_root=Path(td_p), worker_py=Path(td_p), venv_py=Path(td_p),
+                max_workers=1, max_batch_size=24, idle_unload_sec=60, max_temp_c=82,
+                soft_throttle_temp_c=79, soft_resume_temp_c=74, runs_ttl_hours=1, runs_max_gib=1, device="cuda",
+            )
+            try:
+                self.assertEqual(p40.pipeline_slots, 4)
+                self.assertEqual(p24.pipeline_slots, 2)
+            finally:
+                p40.shutdown()
+                p24.shutdown()
+
+        fake_routes = {"gpu-a": {"tts_daemon_urls": ["http://127.0.0.1:1"]}, "gpu-b": {"tts_daemon_urls": ["http://127.0.0.1:2"]}}
+        with mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=({}, fake_routes)), \
+             mock.patch.object(fcp, "_probe_tts_daemon", side_effect=lambda nid, _r: (fake_routes[nid]["tts_daemon_urls"][0], {"active_backend": "breeze_tts_2"})), \
+             mock.patch.object(fcp, "resolve_node_from_grant", side_effect=lambda g, **kw: mock.Mock(node_id=g["node_id"], ttl_seconds=60)):
+            chosen = fcp.acquire_cuda_pool(max_nodes=1, preferred_backend="voxcpm_2")
+            self.assertEqual([n.node_id for n in chosen.nodes], ["gpu-b"])
+        with mock.patch.object(fcp, "_load_fleet_registry_and_routes", return_value=({}, fake_routes)), \
+             mock.patch.object(fcp, "_probe_tts_daemon", side_effect=lambda nid, _r: (fake_routes[nid]["tts_daemon_urls"][0], {"active_backend": ("voxcpm_2" if nid == "gpu-a" else "breeze_tts_2")})), \
+             mock.patch.object(fcp, "resolve_node_from_grant", side_effect=lambda g, **kw: mock.Mock(node_id=g["node_id"], ttl_seconds=60)):
+            chosen_hot = fcp.acquire_cuda_pool(max_nodes=1, preferred_backend="voxcpm_2")
+            self.assertEqual([n.node_id for n in chosen_hot.nodes], ["gpu-a"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_c
 
 import argparse
 import asyncio
+import collections
 import concurrent.futures as _cf
 import hashlib
 import hmac
@@ -337,10 +338,18 @@ class WorkerSlot:
 
 
 class _PendingCoalescedBatch:
-    def __init__(self, compat_key: tuple[Any, ...], max_batch_size: int, window_sec: float) -> None:
+    def __init__(
+        self,
+        compat_key: tuple[Any, ...],
+        max_batch_size: int,
+        window_sec: float,
+        max_wait_sec: float = 120.0,
+    ) -> None:
         self.compat_key = compat_key
         self.max_batch_size = max_batch_size
-        self.deadline = time.monotonic() + window_sec
+        now = time.monotonic()
+        self.deadline = now + window_sec
+        self.hard_deadline = now + max(window_sec, float(max_wait_sec))
         self.subjobs: list[dict[str, Any]] = []
         self.total_beats = 0
         self.dispatched = False
@@ -350,13 +359,18 @@ class _PendingCoalescedBatch:
 
 
 class DynamicBatchCoalescer:
-    """Coalesce compatible `breeze_tts_2` subjobs arriving within `coalesce_window_ms` up to `max_batch_size`."""
+    """Coalesce compatible `breeze_tts_2` subjobs arriving while idle (within `window_ms`) or while the GPU worker is busy."""
 
-    def __init__(self, *, window_ms: float = 80.0) -> None:
+    def __init__(self, *, window_ms: float = 80.0, max_coalesce_wait_sec: float = 120.0) -> None:
         self.window_sec = max(0.0, float(window_ms) / 1000.0)
+        self.max_coalesce_wait_sec = max(self.window_sec, float(max_coalesce_wait_sec))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._pending: dict[tuple[Any, ...], _PendingCoalescedBatch] = {}
+        self._pending: dict[tuple[Any, ...], collections.deque[_PendingCoalescedBatch]] = {}
+
+    def notify_worker_idle(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
 
     def submit_and_wait(
         self,
@@ -367,34 +381,56 @@ class DynamicBatchCoalescer:
         base_job: dict[str, Any],
         max_batch_size: int,
         execute_fn: Any,
+        is_worker_busy_fn: Any | None = None,
     ) -> dict[str, Any]:
         n_beats = len(beats)
         is_leader = False
-        batch: _PendingCoalescedBatch
+        batch: _PendingCoalescedBatch | None = None
         with self._cond:
-            existing = self._pending.get(compat_key)
-            if existing is not None and not existing.dispatched and (existing.total_beats + n_beats) <= max_batch_size:
-                batch = existing
-                batch.subjobs.append({"subjob_id": subjob_id, "beats": beats, "base_job": base_job})
-                batch.total_beats += n_beats
-                if batch.total_beats >= max_batch_size:
-                    self._cond.notify_all()
-            else:
-                batch = _PendingCoalescedBatch(compat_key, max_batch_size, self.window_sec)
+            q = self._pending.setdefault(compat_key, collections.deque())
+            for existing in q:
+                if not existing.dispatched and (existing.total_beats + n_beats) <= max_batch_size:
+                    batch = existing
+                    batch.subjobs.append({"subjob_id": subjob_id, "beats": beats, "base_job": base_job})
+                    batch.total_beats += n_beats
+                    if batch.total_beats >= max_batch_size:
+                        self._cond.notify_all()
+                    break
+            if batch is None:
+                batch = _PendingCoalescedBatch(
+                    compat_key,
+                    max_batch_size,
+                    self.window_sec,
+                    max_wait_sec=self.max_coalesce_wait_sec,
+                )
                 batch.subjobs.append({"subjob_id": subjob_id, "beats": beats, "base_job": base_job})
                 batch.total_beats = n_beats
-                self._pending[compat_key] = batch
+                q.append(batch)
                 is_leader = True
 
             if is_leader:
                 while batch.total_beats < max_batch_size:
-                    rem = batch.deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    self._cond.wait(timeout=rem)
+                    now = time.monotonic()
+                    gpu_busy = bool(is_worker_busy_fn()) if is_worker_busy_fn is not None else False
+                    if not gpu_busy:
+                        rem = batch.deadline - now
+                        if rem <= 0:
+                            break
+                        self._cond.wait(timeout=rem)
+                    else:
+                        rem_max = batch.hard_deadline - now
+                        if rem_max <= 0:
+                            break
+                        self._cond.wait(timeout=min(0.25, rem_max))
                 batch.dispatched = True
-                if self._pending.get(compat_key) is batch:
-                    self._pending.pop(compat_key, None)
+                cur_q = self._pending.get(compat_key)
+                if cur_q is not None:
+                    try:
+                        cur_q.remove(batch)
+                    except ValueError:
+                        pass
+                    if not cur_q:
+                        self._pending.pop(compat_key, None)
 
         if is_leader:
             try:
@@ -487,6 +523,7 @@ class BreezeWorkerPool:
         device: str = "auto",
         worker_env_overrides: dict[str, str] | None = None,
         polyglot_slot_id: int = 0,
+        pipeline_slots: int | None = None,
     ) -> None:
         self.runtime_root = runtime_root
         self.model_root = model_root
@@ -522,9 +559,33 @@ class BreezeWorkerPool:
         if win_raw is None:
             win_raw = _v4_cfg_get("tts_coalesce_window_ms", "80")
         self.coalesce_window_ms: float = max(0.0, float(win_raw or 80.0))
+        if pipeline_slots is not None and int(pipeline_slots) > 0:
+            raw_ps = int(pipeline_slots)
+        else:
+            ps_env = os.environ.get("OPL_TTS_PIPELINE_SLOTS")
+            if ps_env is not None and str(ps_env).strip().isdigit():
+                raw_ps = int(str(ps_env).strip())
+            elif self.device == "cuda" and self.dynamic_coalesce_enabled:
+                raw_ps = 4 if self.max_batch_size >= 32 else 2
+            else:
+                raw_ps = 1
+        self.pipeline_slots: int = max(1, min(6, raw_ps))
         self.coalescer = DynamicBatchCoalescer(window_ms=self.coalesce_window_ms)
         self._wd = threading.Thread(target=self._watchdog_loop, daemon=True, name="breeze-watchdog")
         self._wd.start()
+
+    def is_backend_busy(self, backend: str) -> bool:
+        req_be = _plugins.canonicalize_plugin_id(backend)
+        with self._cond:
+            alive = [s for s in self._slots if s.alive()]
+            if not alive:
+                return False
+            if any(getattr(s, "backend", "breeze_tts_2") != req_be for s in alive):
+                return True
+            eff_max = self._effective_max_workers(req_be)
+            if len(alive) < eff_max:
+                return False
+            return all((s.inflight > 0 or s.initializing) for s in alive)
 
     def _resolve_plugin(self, plugin_id: str) -> _plugins.ResolvedPluginRuntime | None:
         return _plugins.resolve_plugin_runtime(
@@ -752,6 +813,7 @@ class BreezeWorkerPool:
             self._last_activity = time.monotonic()
             self._publish_state_locked()
             self._cond.notify_all()
+        self.coalescer.notify_worker_idle()
         if kill_slot is not None:
             kill_slot.terminate(grace_sec=1.0)
 
@@ -866,7 +928,7 @@ class BreezeWorkerPool:
             "streams_busy": s_busy,
             "streams_max": s_max,
             "max_batch_size": self.max_batch_size,
-            "pipeline_slots": (2 if (self.device == "cuda" and self.dynamic_coalesce_enabled) else 1),
+            "pipeline_slots": self.pipeline_slots,
             "dynamic_coalesce": bool(self.dynamic_coalesce_enabled),
             "coalesce_window_ms": self.coalesce_window_ms,
             "polyglot_slot_id": self.polyglot_slot_id,
@@ -1011,6 +1073,11 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
     try:
         if can_coalesce:
             rt_p = dict(job.get("runtime_profile") or {})
+            primary_ref = str(
+                (patched_beats[0].get("ref_audio_path") if patched_beats else "")
+                or job.get("reference_audio")
+                or ""
+            )
             compat_key = (
                 req_backend,
                 str(job.get("language") or "zh"),
@@ -1021,6 +1088,7 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
                 rt_p.get("two_turn_best_of_n"),
                 rt_p.get("rescue_n"),
                 int(job.get("seed", 42)),
+                primary_ref,
             )
             receipt = POOL.coalescer.submit_and_wait(
                 compat_key=compat_key,
@@ -1029,6 +1097,7 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
                 base_job=job,
                 max_batch_size=POOL.max_batch_size,
                 execute_fn=_run_on_pool,
+                is_worker_busy_fn=lambda: POOL.is_backend_busy(req_backend),
             )
         else:
             receipt = _run_on_pool(job)
@@ -1169,6 +1238,7 @@ def main() -> None:
     eff_workers = max(1, int(tuning.get("max_workers") or args.workers))
     eff_max_bs = max(1, int(tuning.get("max_batch_size") or args.max_batch_size))
     eff_poly_slot = int(tuning.get("polyglot_slot_id") or 0)
+    eff_pipeline_slots = int(tuning["pipeline_slots"]) if tuning.get("pipeline_slots") is not None else None
     worker_env_ov: dict[str, str] = {}
     for cfg_key, env_key in (
         ("best_of_n", "OPL_BREEZE_BEST_OF_N"),
@@ -1196,6 +1266,7 @@ def main() -> None:
         device=args.device,
         worker_env_overrides=worker_env_ov,
         polyglot_slot_id=eff_poly_slot,
+        pipeline_slots=eff_pipeline_slots,
     )
 
     def _on_term(_signum: int, _frame: Any) -> None:
