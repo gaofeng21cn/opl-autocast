@@ -35,4 +35,5 @@ exec "${BREEZE_PY}" -u "${IMAGE_SCRIPTS_DIR}/tts_daemon.py" \
   --venv-py "${BREEZE_PY}" \
   --workers "${OPL_TTS_WORKERS:-1}" \
   --max-batch-size "${OPL_BREEZE_MAX_BATCH_SIZE:-24}" \
-  --idle-unload-sec "${OPL_TTS_IDLE_UNLOAD_SEC:-180}"
+  --idle-unload-sec "${OPL_TTS_IDLE_UNLOAD_SEC:-600}" \
+  --default-backend "${OPL_TTS_DEFAULT_BACKEND:-breeze_tts_2}"

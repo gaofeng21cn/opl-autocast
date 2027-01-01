@@ -534,6 +534,7 @@ class BreezeWorkerPool:
         polyglot_slot_id: int = 0,
         pipeline_slots: int | None = None,
         coalesce_window_ms: float | None = None,
+        default_backend: str = "breeze_tts_2",
     ) -> None:
         self.runtime_root = runtime_root
         self.model_root = model_root
@@ -550,6 +551,7 @@ class BreezeWorkerPool:
         self.runs_max_gib = float(runs_max_gib)
         self.worker_env_overrides = dict(worker_env_overrides or {})
         self.polyglot_slot_id = max(0, min(self.max_workers - 1, int(polyglot_slot_id)))
+        self.default_backend = _plugins.canonicalize_plugin_id(default_backend or "breeze_tts_2")
         self._thermal_throttled = False
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -560,7 +562,7 @@ class BreezeWorkerPool:
         self._stop = threading.Event()
         self._telemetry_cache = _query_gpu_telemetry(set(), device=self.device)
         self._atomic_state: tuple[int, int, int, int] = (0, 0, 0, self.max_workers)
-        self._active_backend: str = "breeze_tts_2"
+        self._active_backend: str = self.default_backend
         dyn_raw = os.environ.get("OPL_TTS_DYNAMIC_COALESCE")
         if dyn_raw is None:
             dyn_raw = _v4_cfg_get("tts_dynamic_coalesce", "1" if self.device == "cuda" else "0")
@@ -841,6 +843,8 @@ class BreezeWorkerPool:
                     s.draining = True
                     keep.append(s)
             self._slots = keep
+            if not keep:
+                self._active_backend = self.default_backend
             self._publish_state_locked()
             self._cond.notify_all()
         for s in to_kill:
@@ -919,6 +923,8 @@ class BreezeWorkerPool:
             "engine": "unified_multi_plugin_tts",
             "tts_backend": self._active_backend,
             "active_backend": self._active_backend,
+            "loaded_backend": (self._active_backend if loaded > 0 else None),
+            "idle_unload_sec": self.idle_unload_sec,
             "voice_engine": "3.0.0",
             "audio_dsp_kernel": (_resolve_audio_dsp_kernel_tag()),
             "device": self.device,
@@ -945,7 +951,12 @@ class BreezeWorkerPool:
             "dynamic_coalesce": bool(self.dynamic_coalesce_enabled),
             "coalesce_window_ms": self.coalesce_window_ms,
             "polyglot_slot_id": self.polyglot_slot_id,
-            "daemon_tuning": dict(self.worker_env_overrides),
+            "daemon_tuning": {
+                **dict(self.worker_env_overrides),
+                "OPL_BREEZE_FAST_BACKBONE": os.environ.get("OPL_BREEZE_FAST_BACKBONE", "auto"),
+                "OPL_BREEZE_FAST_DEPTH": os.environ.get("OPL_BREEZE_FAST_DEPTH", "auto"),
+                "OPL_TTS_DEFAULT_BACKEND": self.default_backend,
+            },
             "thermal_throttled": self._thermal_throttled,
             "formats": ["tar", "tar-flac", "json"],
             "runtime_files_sha256": files_sha,
@@ -1237,7 +1248,8 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=int(_v4_cfg_get('tts_workers', "1")))
     ap.add_argument("--device", choices=("auto", "cuda", "mps"), default=_v4_cfg_get('tts_device', "auto"))
     ap.add_argument("--max-batch-size", type=int, default=int(_v4_cfg_get('breeze_max_batch_size', "24")))
-    ap.add_argument("--idle-unload-sec", type=float, default=float(_v4_cfg_get('tts_idle_unload_sec', "180")))
+    ap.add_argument("--idle-unload-sec", type=float, default=float(_v4_cfg_get('tts_idle_unload_sec', "600")))
+    ap.add_argument("--default-backend", default=os.environ.get("OPL_TTS_DEFAULT_BACKEND", _v4_cfg_get("tts_default_backend", "breeze_tts_2")))
     ap.add_argument("--max-temp-c", type=int, default=82)
     ap.add_argument("--soft-throttle-temp-c", type=int, default=79)
     ap.add_argument("--soft-resume-temp-c", type=int, default=74)
@@ -1310,6 +1322,7 @@ def main() -> None:
         polyglot_slot_id=eff_poly_slot,
         pipeline_slots=eff_pipeline_slots,
         coalesce_window_ms=eff_coalesce_win,
+        default_backend=args.default_backend,
     )
 
     def _on_term(_signum: int, _frame: Any) -> None:

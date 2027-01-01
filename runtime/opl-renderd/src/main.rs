@@ -996,13 +996,13 @@ async fn main() {
 
     let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
     let default_jobs = default_max_jobs_for_cores(cpu_cores);
-    let max_jobs: usize = parse_arg(&args, "--max-jobs")
-        .or_else(|| pipeline::renderd_setting("renderd_max_jobs"))
+    let max_jobs: usize = pipeline::renderd_setting("renderd_max_jobs")
+        .or_else(|| parse_arg(&args, "--max-jobs"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(default_jobs)
         .max(1);
-    let workers_per_job: usize = parse_arg(&args, "--workers-per-job")
-        .or_else(|| pipeline::renderd_setting("renderd_workers_per_job"))
+    let workers_per_job: usize = pipeline::renderd_setting("renderd_workers_per_job")
+        .or_else(|| parse_arg(&args, "--workers-per-job"))
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| compute_workers_per_job(cpu_cores, max_jobs))
         .clamp(2, 6);
@@ -1665,5 +1665,22 @@ for (let f = 0; f < cfg.frames; f++) {{
         let center_idx = (44 * 128 + 64) * 4;
         assert_eq!(raw_rgba.stdout[center_idx + 3], 255, "center square must stay opaque");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn renderd_setting_prefers_declarative_override_over_cli_flag() {
+        let resolve = |setting: Option<&str>, cli: Option<&str>, default_val: usize| -> usize {
+            setting
+                .map(str::to_string)
+                .or_else(|| cli.map(str::to_string))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(default_val)
+                .max(1)
+        };
+        assert_eq!(resolve(Some("3"), Some("2"), 2), 3);
+        assert_eq!(resolve(None, Some("2"), 3), 2);
+        assert_eq!(resolve(None, None, 3), 3);
+        assert_eq!(compute_workers_per_job(24, 3), 6);
+        assert_eq!(compute_workers_per_job(18, 3), 5);
     }
 }

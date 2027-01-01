@@ -555,18 +555,23 @@ def _compute_effective_render_slots(
     if tier == "software_fallback":
         daemon_cap = min(int(raw_daemon_max), 2) if raw_daemon_max is not None else (3 if for_shot else 2)
         return max(1, min(cfg_slots, daemon_cap))
-    # CUDA NVENC tier: allow configurable co-hosted NVENC slots on high-core (>=20) nodes
+    # CUDA NVENC tier: allow configurable co-hosted NVENC slots on high-core nodes
     # alongside single-worker Breeze TTS 2 while keeping smaller nodes capped at 1 slot.
     if bool((tts_load or {}).get("nvenc_cohost_single_slot")):
         cpu_cores = int((rd_caps or {}).get("_cpu_cores") or node.get("cpu_cores") or 0)
-        if cpu_cores >= 20:
+        if cpu_cores >= 24:
+            raw_cohost_max = str(_v4_cfg_get("render_nvenc_cohost_max_slots", "3") or "3").strip()
+            cohost_cap = max(1, min(4, int(raw_cohost_max))) if raw_cohost_max.isdigit() else 3
+            daemon_cap = min(int(raw_daemon_max), 4) if raw_daemon_max is not None else cohost_cap
+            return max(1, min(cohost_cap, cfg_slots, daemon_cap))
+        if cpu_cores >= 16:
             raw_cohost_max = str(_v4_cfg_get("render_nvenc_cohost_max_slots", "2") or "2").strip()
             cohost_cap = max(1, min(3, int(raw_cohost_max))) if raw_cohost_max.isdigit() else 2
             daemon_cap = min(int(raw_daemon_max), 3) if raw_daemon_max is not None else cohost_cap
             return max(1, min(cohost_cap, cfg_slots, daemon_cap))
         return 1
     default_cuda_cap = 3 if for_shot else 2
-    daemon_cap = min(int(raw_daemon_max), 3) if raw_daemon_max is not None else default_cuda_cap
+    daemon_cap = min(int(raw_daemon_max), 4) if raw_daemon_max is not None else default_cuda_cap
     return max(1, min(cfg_slots, daemon_cap))
 
 
