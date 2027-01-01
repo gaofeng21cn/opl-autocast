@@ -828,6 +828,9 @@ class NarrationTextGuardTests(unittest.TestCase):
             {"id": "B04", "text": "落地二十二十二十护眼法，咕噜咕噜漱口，脚尖啪嗒啪嗒拖地，尿量达到两升到两升半以上。"},
             {"id": "B05", "text": "让老张回家该干嘛干嘛，看一看一九八三年，笑一笑一边嘴角往下掉。"},
             {"id": "B06", "text": "我们参观了卡拉卡拉浴场遗址。"},
+            {"id": "B07", "text": "婴儿呼哧呼哧用鼻子喘气，工人吭哧吭哧往里搬，咕咚咕咚喝水，壶里咕嘟咕嘟响。"},
+            {"id": "B08", "text": "墙壁里掺的是死沉死沉的玄武岩碎石，赢了整箱整箱的金币，大把大把漂浮，成批成批倒下，脸色惨白惨白，在家里走动走动。"},
+            {"id": "B09", "text": "二零二零年全球航班大幅减少。"},
         ]
         ok_res = validate_narration_beats(ok, normalize=False)
         ok_codes = {e["code"] for e in ok_res["errors"]}
@@ -836,6 +839,42 @@ class NarrationTextGuardTests(unittest.TestCase):
         healed, n = cpl.heal_duplicate_word_stutters("全身全身扫描与甲胎蛋白甲胎蛋白")
         self.assertEqual(healed, "全身扫描与甲胎蛋白")
         self.assertEqual(n, 2)
+
+    def test_compound_conjunction_and_mid_phrase_false_positives_vs_real_splits(self):
+        import chinese_prosody_lexicon as cpl
+
+        ok_commas = [
+            "卷烟还没普及，室内抽雪茄怕熏着人。",
+            "与全欧洲普及，小铜币早就进了市集。",
+            "态度非常温和，说话也有条理。",
+            "多方积极参与，方案终于定下来。",
+            "算出这笔总和，账本才能对齐。",
+            "离子选择电极，上机前先按默认参数校准。",
+            "竖轴怎么变向，地窖底下的水轮决定转速。",
+            "试验贪多求全，把检验水准拆散了。",
+            "两到四周复查，只要血肌酐升幅不超标就继续观察。",
+            "每隔半年复测，只有异常再升级检查。",
+        ]
+        for s in ok_commas:
+            self.assertEqual(
+                cpl.detect_mid_word_punctuation_splits(s),
+                [],
+                f"unexpected false positive on: {s}",
+            )
+
+        bad_commas = [
+            "的佛罗伦萨与，锡耶纳还没修好城墙。",
+            "百条古希腊和，古罗马游客留下的刻字。",
+            "行只要原地站，定不动歇一两分钟。",
+            "心电图叠在一，起比对究竟是不是同一条波形。",
+            "已经出现脂肪性，肝炎甚至明显纤维化。",
+            "街角咖啡店买，杯自己拎走的美式。",
+        ]
+        for s in bad_commas:
+            self.assertTrue(
+                cpl.detect_mid_word_punctuation_splits(s),
+                f"missed genuine split on: {s}",
+            )
 
     def test_de_noun_and_complete_clause_not_flagged_as_broken_split(self):
         ok_endings = [
