@@ -335,6 +335,138 @@ class WorkerSlot:
                 continue
 
 
+class _PendingCoalescedBatch:
+    def __init__(self, compat_key: tuple[Any, ...], max_batch_size: int, window_sec: float) -> None:
+        self.compat_key = compat_key
+        self.max_batch_size = max_batch_size
+        self.deadline = time.monotonic() + window_sec
+        self.subjobs: list[dict[str, Any]] = []
+        self.total_beats = 0
+        self.dispatched = False
+        self.done = False
+        self.error: BaseException | None = None
+        self.receipt_by_subjob: dict[str, dict[str, Any]] = {}
+
+
+class DynamicBatchCoalescer:
+    """Coalesce compatible `breeze_tts_2` subjobs arriving within `coalesce_window_ms` up to `max_batch_size`."""
+
+    def __init__(self, *, window_ms: float = 80.0) -> None:
+        self.window_sec = max(0.0, float(window_ms) / 1000.0)
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pending: dict[tuple[Any, ...], _PendingCoalescedBatch] = {}
+
+    def submit_and_wait(
+        self,
+        *,
+        compat_key: tuple[Any, ...],
+        subjob_id: str,
+        beats: list[dict[str, Any]],
+        base_job: dict[str, Any],
+        max_batch_size: int,
+        execute_fn: Any,
+    ) -> dict[str, Any]:
+        n_beats = len(beats)
+        is_leader = False
+        batch: _PendingCoalescedBatch
+        with self._cond:
+            existing = self._pending.get(compat_key)
+            if existing is not None and not existing.dispatched and (existing.total_beats + n_beats) <= max_batch_size:
+                batch = existing
+                batch.subjobs.append({"subjob_id": subjob_id, "beats": beats, "base_job": base_job})
+                batch.total_beats += n_beats
+                if batch.total_beats >= max_batch_size:
+                    self._cond.notify_all()
+            else:
+                batch = _PendingCoalescedBatch(compat_key, max_batch_size, self.window_sec)
+                batch.subjobs.append({"subjob_id": subjob_id, "beats": beats, "base_job": base_job})
+                batch.total_beats = n_beats
+                self._pending[compat_key] = batch
+                is_leader = True
+
+            if is_leader:
+                while batch.total_beats < max_batch_size:
+                    rem = batch.deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._cond.wait(timeout=rem)
+                batch.dispatched = True
+                if self._pending.get(compat_key) is batch:
+                    self._pending.pop(compat_key, None)
+
+        if is_leader:
+            try:
+                merged_beats: list[dict[str, Any]] = []
+                for sj in batch.subjobs:
+                    sid = sj["subjob_id"]
+                    for b in sj["beats"]:
+                        bc = dict(b)
+                        bc["_subjob_id"] = sid
+                        bc["_orig_key"] = str(b.get("key") or b.get("id") or "")
+                        bc["key"] = f"{sid}__{bc['_orig_key']}"
+                        merged_beats.append(bc)
+                merged_job = {**batch.subjobs[0]["base_job"], "beats": merged_beats}
+                full_receipt = execute_fn(merged_job)
+                if not full_receipt.get("ok"):
+                    raise RuntimeError(str(full_receipt.get("error") or "synthesis_failed"))
+                n_coalesced = len(batch.subjobs)
+                raw_beats = list(full_receipt.get("beats") or [])
+                raw_outputs = list(full_receipt.get("outputs") or [])
+                by_sid_beats: dict[str, list[dict[str, Any]]] = {sj["subjob_id"]: [] for sj in batch.subjobs}
+                by_sid_outs: dict[str, list[str]] = {sj["subjob_id"]: [] for sj in batch.subjobs}
+                for idx_b, evt in enumerate(raw_beats):
+                    sid = str(evt.get("_subjob_id") or "")
+                    if not sid:
+                        ek = str(evt.get("key") or "")
+                        if "__" in ek:
+                            sid = ek.split("__", 1)[0]
+                    if sid not in by_sid_beats:
+                        continue
+                    cleaned = {k: v for k, v in evt.items() if k != "_subjob_id"}
+                    ckey = str(cleaned.get("key") or "")
+                    if ckey.startswith(f"{sid}__"):
+                        cleaned["key"] = ckey[len(sid) + 2 :]
+                    by_sid_beats[sid].append(cleaned)
+                    out_p = str(cleaned.get("output") or (raw_outputs[idx_b] if idx_b < len(raw_outputs) else ""))
+                    if out_p:
+                        by_sid_outs[sid].append(out_p)
+                shared_meta = {
+                    k: v
+                    for k, v in full_receipt.items()
+                    if k not in ("beats", "outputs", "total_audio_seconds", "rescued_beats")
+                }
+                for sj in batch.subjobs:
+                    sid = sj["subjob_id"]
+                    s_beats = by_sid_beats[sid]
+                    s_outs = by_sid_outs[sid]
+                    s_dur = round(sum(float(b.get("duration_seconds") or 0.0) for b in s_beats), 3)
+                    s_resc = sum(1 for b in s_beats if b.get("rescued"))
+                    batch.receipt_by_subjob[sid] = {
+                        **shared_meta,
+                        "ok": True,
+                        "beats": s_beats,
+                        "outputs": s_outs,
+                        "total_audio_seconds": s_dur,
+                        "rescued_beats": s_resc,
+                        "coalesced_subjobs": n_coalesced,
+                    }
+            except BaseException as exc:
+                batch.error = exc
+            finally:
+                with self._cond:
+                    batch.done = True
+                    self._cond.notify_all()
+        else:
+            with self._cond:
+                while not batch.done:
+                    self._cond.wait(timeout=1.0)
+
+        if batch.error is not None:
+            raise batch.error
+        return batch.receipt_by_subjob[subjob_id]
+
+
 class BreezeWorkerPool:
     def __init__(
         self,
@@ -381,6 +513,15 @@ class BreezeWorkerPool:
         self._telemetry_cache = _query_gpu_telemetry(set(), device=self.device)
         self._atomic_state: tuple[int, int, int, int] = (0, 0, 0, self.max_workers)
         self._active_backend: str = "breeze_tts_2"
+        dyn_raw = os.environ.get("OPL_TTS_DYNAMIC_COALESCE")
+        if dyn_raw is None:
+            dyn_raw = _v4_cfg_get("tts_dynamic_coalesce", "1" if self.device == "cuda" else "0")
+        self.dynamic_coalesce_enabled: bool = str(dyn_raw).strip().lower() not in ("0", "false", "no", "off")
+        win_raw = os.environ.get("OPL_TTS_COALESCE_WINDOW_MS")
+        if win_raw is None:
+            win_raw = _v4_cfg_get("tts_coalesce_window_ms", "80")
+        self.coalesce_window_ms: float = max(0.0, float(win_raw or 80.0))
+        self.coalescer = DynamicBatchCoalescer(window_ms=self.coalesce_window_ms)
         self._wd = threading.Thread(target=self._watchdog_loop, daemon=True, name="breeze-watchdog")
         self._wd.start()
 
@@ -724,6 +865,9 @@ class BreezeWorkerPool:
             "streams_busy": s_busy,
             "streams_max": s_max,
             "max_batch_size": self.max_batch_size,
+            "pipeline_slots": (2 if (self.device == "cuda" and self.dynamic_coalesce_enabled) else 1),
+            "dynamic_coalesce": bool(self.dynamic_coalesce_enabled),
+            "coalesce_window_ms": self.coalesce_window_ms,
             "polyglot_slot_id": self.polyglot_slot_id,
             "daemon_tuning": dict(self.worker_env_overrides),
             "thermal_throttled": self._thermal_throttled,
@@ -834,23 +978,60 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
         for bc in patched_beats
     )
     pref_slot = POOL.polyglot_slot_id if needs_polyglot_slot else None
+    can_coalesce = (
+        POOL.dynamic_coalesce_enabled
+        and req_backend == "breeze_tts_2"
+        and (not needs_polyglot_slot)
+        and 0 < len(patched_beats) < POOL.max_batch_size
+        and POOL.coalesce_window_ms > 0.0
+    )
+
+    def _run_on_pool(exec_job: dict[str, Any]) -> dict[str, Any]:
+        eff_wait = float(queue_wait_sec) if float(queue_wait_sec) > 0.0 else 3600.0
+        slot, spawned = POOL.acquire_slot(wait_timeout=eff_wait, backend=req_backend, prefer_slot_id=pref_slot)
+        failed_local = False
+        try:
+            resp = slot.send_and_recv({"cmd": "synthesize", "job": exec_job}, timeout=3600.0)
+            rec = resp.get("receipt") or {"ok": False, "error": f"bad_worker_resp:{resp}"}
+            if not rec.get("ok"):
+                raise HTTPException(status_code=500, detail=str(rec.get("error") or "synthesis_failed"))
+            rec.update({"worker_slot": slot.slot_id, "worker_pid": slot.pid, "worker_spawned": spawned})
+            return rec
+        except HTTPException:
+            raise
+        except Exception:
+            failed_local = True
+            raise
+        finally:
+            POOL.release_slot(slot, failed=failed_local)
+
     with POOL._lock:
         POOL._active_run_dirs[str(run_dir)] = POOL._active_run_dirs.get(str(run_dir), 0) + 1
     try:
-        eff_wait = float(queue_wait_sec) if float(queue_wait_sec) > 0.0 else 3600.0
-        slot, spawned = POOL.acquire_slot(wait_timeout=eff_wait, backend=req_backend, prefer_slot_id=pref_slot)
-    except TimeoutError as exc:
-        with POOL._lock:
-            POOL._active_run_dirs.pop(str(run_dir), None)
-        raise HTTPException(status_code=503, detail="daemon_streams_busy") from exc
-
-    failed = False
-    try:
-        resp = slot.send_and_recv({"cmd": "synthesize", "job": job}, timeout=3600.0)
-        receipt = resp.get("receipt") or {"ok": False, "error": f"bad_worker_resp:{resp}"}
-        if not receipt.get("ok"):
-            raise HTTPException(status_code=500, detail=str(receipt.get("error") or "synthesis_failed"))
-        receipt.update({"worker_slot": slot.slot_id, "worker_pid": slot.pid, "worker_spawned": spawned})
+        if can_coalesce:
+            rt_p = dict(job.get("runtime_profile") or {})
+            compat_key = (
+                req_backend,
+                str(job.get("language") or "zh"),
+                str(rt_p.get("preset") or ""),
+                int(rt_p.get("max_new_tokens") or 1100),
+                bool(rt_p.get("strict_repair", False)),
+                rt_p.get("best_of_n"),
+                rt_p.get("two_turn_best_of_n"),
+                rt_p.get("rescue_n"),
+                int(job.get("seed", 42)),
+            )
+            receipt = POOL.coalescer.submit_and_wait(
+                compat_key=compat_key,
+                subjob_id=run_tag,
+                beats=patched_beats,
+                base_job=job,
+                max_batch_size=POOL.max_batch_size,
+                execute_fn=_run_on_pool,
+            )
+        else:
+            receipt = _run_on_pool(job)
+            receipt.setdefault("coalesced_subjobs", 1)
 
         fmt_low = format.lower().strip()
         if fmt_low in ("tar", "tar-flac"):
@@ -866,10 +1047,11 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
             hdr = urllib.parse.quote(json.dumps(compact, ensure_ascii=False))
             return Response(content=wire, media_type="application/x-tar", headers={"X-Opl-Tts-Receipt": hdr})
         return JSONResponse(receipt)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=503, detail="daemon_streams_busy") from exc
     except HTTPException:
         raise
     except Exception as exc:
-        failed = True
         raise HTTPException(status_code=500, detail=repr(exc)) from exc
     finally:
         with POOL._lock:
@@ -878,7 +1060,6 @@ def _synthesize_shard_sync(job: dict[str, Any], format: str, queue_wait_sec: flo
                 POOL._active_run_dirs.pop(str(run_dir), None)
             else:
                 POOL._active_run_dirs[str(run_dir)] = cnt
-        POOL.release_slot(slot, failed=failed)
 
 
 def _configured_tts_bearer_token() -> str:

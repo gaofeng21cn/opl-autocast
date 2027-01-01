@@ -48,6 +48,42 @@ except Exception:  # pragma: no cover
     firwin2 = None  # type: ignore[assignment]
     sosfiltfilt = None  # type: ignore[assignment]
 
+try:
+    import opl_audio_dsp_rs as _opl_audio_dsp_rs  # type: ignore[import-not-found]
+except Exception:
+    _opl_audio_dsp_rs = None  # type: ignore[assignment]
+
+
+def _rust_dsp_mod() -> Any:
+    if _opl_audio_dsp_rs is None:
+        return None
+    env_raw = os.environ.get("OPL_DISABLE_RUST_AUDIO_DSP")
+    flag = env_raw if env_raw is not None else _v4_cfg_get("disable_rust_audio_dsp", "")
+    if str(flag).strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    if not (hasattr(_opl_audio_dsp_rs, "equalize_episode_takes_rs") and hasattr(_opl_audio_dsp_rs, "apply_shared_stage_acoustics_rs")):
+        return None
+    return _opl_audio_dsp_rs
+
+
+def _resolve_vocative_spec(text: str) -> tuple[float, float, float, int] | None:
+    from brand_rules import get_vocative_head_patterns
+
+    clean_txt = _BRACE_NOTE_RE.sub("", str(text or "")).strip()
+    m_head = None
+    for pat in get_vocative_head_patterns():
+        m_head = pat.match(clean_txt)
+        if m_head is not None:
+            break
+    if m_head is None:
+        return None
+    prefix_txt = m_head.group("prefix") if "prefix" in m_head.re.groupindex else ""
+    prefix_cjk = len(_CJK_CHAR_RE.findall(prefix_txt or ""))
+    rel_lo = 0.18 + (max(0, prefix_cjk - 1) * 0.12 if prefix_cjk >= 2 else 0.0)
+    rel_hi = 0.74 + (prefix_cjk * 0.22 if prefix_cjk >= 2 else 0.0)
+    dur_a_hi = 0.70 + (prefix_cjk * 0.22 if prefix_cjk >= 2 else 0.0)
+    return (rel_lo, rel_hi, dur_a_hi, prefix_cjk)
+
 
 def _read_wav_f64(path: Path | str) -> tuple[np.ndarray, int]:
     """Read a WAV file into float64 [-1.0, 1.0] array + sample rate with stdlib `wave` fallback when `soundfile` is absent."""
@@ -317,7 +353,7 @@ def equalize_beat_articulation_pace(
     target_voiced_cps: float,
     min_ratio: float = 0.89,
     max_ratio: float = 1.11,
-    deadband: float = 0.016,
+    deadband: float = 0.035,
 ) -> dict[str, Any]:
     """Equalize a beat's voiced speaking rate to `target_voiced_cps` without distorting pauses."""
     audio, sr = _read_wav_f64(source)
@@ -571,16 +607,71 @@ def equalize_episode_takes(
     target_voiced_cps_by_speaker: dict[str, float] | None = None,
     dual_speaker_harmonize: bool = False,
     pace_clamp: tuple[float, float] | None = None,
+    deadband: float = 0.035,
 ) -> dict[str, Any]:
     """Universal pre-splice one-take continuity processor across all beats of an episode.
 
     Each item in `beat_specs` is `{"id": str, "speaker": str, "text": str, "wav_path": Path, "skip_pace": bool?}`.
     Writes equalized WAVs into `work_dir` and returns `{"wav_paths": [...], "telemetry": {...}}`.
     """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    dsp = _rust_dsp_mod()
+    if dsp is not None and np is not None and beat_specs:
+        try:
+            pcms: list[np.ndarray] = []
+            srs: list[int] = []
+            beat_ids: list[str] = []
+            speakers: list[str] = []
+            units_list: list[float] = []
+            skip_flags: list[bool] = []
+            voc_specs: list[tuple[float, float, float, int] | None] = []
+            for idx, b in enumerate(beat_specs):
+                w, sr = _read_wav_f64(Path(b["wav_path"]))
+                if w.ndim > 1:
+                    w = w.mean(axis=1)
+                pcms.append(np.ascontiguousarray(w.reshape(-1), dtype=np.float32))
+                srs.append(int(sr))
+                beat_ids.append(str(b.get("id") or idx))
+                speakers.append(str(b.get("speaker") or "default"))
+                txt = str(b.get("text") or "")
+                units_list.append(float(count_spoken_units(txt)))
+                skip_flags.append(bool(b.get("skip_pace")))
+                voc_specs.append(_resolve_vocative_spec(txt))
+            min_r = float(pace_clamp[0]) if pace_clamp else (0.85 if dual_speaker_harmonize else 0.89)
+            max_r = float(pace_clamp[1]) if pace_clamp else (1.16 if dual_speaker_harmonize else 1.11)
+            ov_map = {
+                str(k): float(v)
+                for k, v in (target_voiced_cps_by_speaker or {}).items()
+                if v and float(v) > 0.0
+            }
+            out_wavs, telemetry = dsp.equalize_episode_takes_rs(
+                pcms,
+                srs,
+                beat_ids,
+                speakers,
+                units_list,
+                skip_flags,
+                voc_specs,
+                ov_map,
+                bool(dual_speaker_harmonize),
+                min_r,
+                max_r,
+                float(deadband),
+                -16.0,
+            )
+            final_paths: list[Path] = []
+            for idx, (arr, sr_i) in enumerate(zip(out_wavs, srs)):
+                out_p = work_dir / f"otc_{idx:03d}_final.wav"
+                tmp_p = work_dir / f".otc_{idx:03d}_final.{os.getpid()}.{threading.get_ident()}.wav"
+                _write_wav_pcm16(tmp_p, np.clip(np.asarray(arr, dtype=np.float64), -0.995, 0.995), sr_i)
+                os.replace(tmp_p, out_p)
+                final_paths.append(out_p)
+            return {"wav_paths": final_paths, "telemetry": dict(telemetry)}
+        except Exception:
+            pass
+
     import audio_baseline
     import voice_noise_guard as _vng
-
-    work_dir.mkdir(parents=True, exist_ok=True)
     par_workers = min(8, max(1, len(beat_specs)))
 
     def _pass0_one(item: tuple[int, dict[str, Any]]) -> tuple[int, Path, dict[str, Any], dict[str, Any] | None, bool]:
@@ -675,6 +766,7 @@ def equalize_episode_takes(
             target_voiced_cps=resolved_targets[spk],
             min_ratio=(pace_clamp[0] if pace_clamp else (0.85 if dual_speaker_harmonize else 0.89)),
             max_ratio=(pace_clamp[1] if pace_clamp else (1.16 if dual_speaker_harmonize else 1.11)),
+            deadband=deadband,
         )
         rec_item = {"id": b["id"], "speaker": spk, **rep}
         if voc_meta:
@@ -893,6 +985,24 @@ def apply_shared_stage_acoustics(
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
     audio = audio.reshape(-1)
+    dsp = _rust_dsp_mod()
+    if dsp is not None and np is not None:
+        try:
+            mixed_rs, meta_rs = dsp.apply_shared_stage_acoustics_rs(
+                np.ascontiguousarray(audio, dtype=np.float32),
+                int(sr),
+                float(rt60),
+                float(wet_db),
+                float(room_tone_dbfs),
+                int(seed) & 0xFFFFFFFFFFFFFFFF,
+            )
+            output_wav.parent.mkdir(parents=True, exist_ok=True)
+            tmp_p = output_wav.with_name(f".{output_wav.stem}.stage.{os.getpid()}.{threading.get_ident()}.wav")
+            _write_wav_pcm16(tmp_p, np.asarray(mixed_rs, dtype=np.float64), sr)
+            os.replace(tmp_p, output_wav)
+            return dict(meta_rs)
+        except Exception:
+            pass
     ir = build_wooden_stage_ir(sr=sr, rt60=rt60, seed=seed)
     if fftconvolve is not None:
         wet = fftconvolve(audio, ir, mode="full")[: audio.size]

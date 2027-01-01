@@ -818,11 +818,18 @@ def synthesize_job_with_backend(
             owns_polyglot = True
         return active_polyglot
 
-    def _build_group_reqs(idxs: list[int], n_cand: int, id_prefix: str) -> tuple[list[dict[str, Any]], list[int]]:
+    def _build_group_reqs(
+        idxs: list[int],
+        n_cand: int,
+        id_prefix: str,
+        *,
+        per_idx_cand_counts: dict[int, int] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[int]]:
         reqs: list[dict[str, Any]] = []
         owners: list[int] = []
         for idx in idxs:
             r = resolved[idx]
+            eff_n = per_idx_cand_counts.get(idx, n_cand) if per_idx_cand_counts else n_cand
             anc_stats = anchor_stats_cache.get(r["ref_audio_path"]) or {}
             explicit_g = str(r["rt"].get("gender") or "").strip().lower()
             gender = (
@@ -834,7 +841,7 @@ def synthesize_job_with_backend(
                     anc_stats.get("f0_med"),
                 )
             )
-            for c_i in range(n_cand):
+            for c_i in range(eff_n):
                 reqs.append({
                     "id": f"{id_prefix}{idx}_c{c_i}",
                     "lang": r["lang"],
@@ -873,11 +880,34 @@ def synthesize_job_with_backend(
         # Wave-0 generation: mode-aware candidate count packed inside the SAME batch!
         t_w0 = time.perf_counter()
         wave0_reqs_n = 0
+        free_slack_raw = os.environ.get("OPL_BREEZE_FREE_SLACK_N2")
+        free_slack_n2 = str(free_slack_raw if free_slack_raw is not None else _v4_cfg_get("breeze_free_slack_n2", "1")).strip().lower() not in ("0", "false", "no", "off")
+        backend_max_bs_attr = getattr(backend, "max_batch_size", None)
         candidates_by_idx: dict[int, list[np.ndarray]] = {i: [] for i in range(len(resolved))}
         for gkey, idxs in groups.items():
             mode, preset, _cfg, _ins, _ref_w, _ref_t, _ = gkey
             eff_wave0_n = 1 if mode == "polyglot_seedvc" else (two_turn_wave0_n if mode == "two_turn" else single_wave0_n)
-            reqs_expanded, owner_map = _build_group_reqs(idxs, eff_wave0_n, "b")
+            per_idx_counts: dict[int, int] | None = None
+            if free_slack_n2 and mode == "single_turn" and eff_wave0_n == 1 and idxs:
+                max_bs = max(1, int(backend_max_bs_attr or 24))
+                rem_in_tail = len(idxs) % max_bs
+                slack = (max_bs - rem_in_tail) if rem_in_tail > 0 else 0
+                if slack > 0:
+                    seen_subjobs: set[str] = set()
+                    priority_idxs: list[int] = []
+                    for idx_c in idxs:
+                        sub_id = str(resolved[idx_c]["beat"].get("_subjob_id") or "")
+                        is_first = sub_id not in seen_subjobs
+                        if is_first:
+                            seen_subjobs.add(sub_id)
+                        units_c = estimate_spoken_units(resolved[idx_c]["tts_text"])
+                        if units_c >= 28.0 or (is_first and len(idxs) >= 4 and backend_max_bs_attr is not None):
+                            priority_idxs.append(idx_c)
+                    if priority_idxs:
+                        per_idx_counts = {}
+                        for idx_c in priority_idxs[:slack]:
+                            per_idx_counts[idx_c] = 2
+            reqs_expanded, owner_map = _build_group_reqs(idxs, eff_wave0_n, "b", per_idx_cand_counts=per_idx_counts)
             wave0_reqs_n += len(reqs_expanded)
             if mode == "polyglot_seedvc":
                 wavs, metas = _get_polyglot_client().synthesize_batch(reqs_expanded, seed=seed_base)
@@ -937,9 +967,9 @@ def synthesize_job_with_backend(
                     precomputed_wave0_by_idx.setdefault(idx_w, []).append((trim_w, ac))
 
         # Sequential 4D/6D scoring across beat order + collect rescue list for beats failing hard limits
-        spk_by_idx: dict[int, str] = {}
+        spk_by_idx: dict[int, Any] = {}
         prev_idx_by_idx: dict[int, int | None] = {}
-        last_idx_by_spk: dict[str, int] = {}
+        last_idx_by_spk: dict[Any, int] = {}
         strict_repair_by_idx: dict[int, bool] = {}
         chosen: dict[int, tuple[float, np.ndarray, dict[str, Any], list[str]]] = {}
         rescue_idxs: list[int] = []
@@ -949,7 +979,9 @@ def synthesize_job_with_backend(
         pre_rescue_beats_n = 0
 
         for idx, r in enumerate(resolved):
-            spk = str(r["beat"].get("speaker") or r["ref_audio_path"] or "default")
+            raw_spk = str(r["beat"].get("speaker") or r["ref_audio_path"] or "default")
+            sub_id = str(r["beat"].get("_subjob_id") or "")
+            spk: Any = (sub_id, raw_spk) if sub_id else raw_spk
             spk_by_idx[idx] = spk
             prev_idx = last_idx_by_spk.get(spk)
             prev_idx_by_idx[idx] = prev_idx
@@ -1162,6 +1194,8 @@ def synthesize_job_with_backend(
             }
             if idx in source_engine_by_idx:
                 evt["polyglot_source_engine"] = source_engine_by_idx[idx]
+            if r["beat"].get("_subjob_id"):
+                evt["_subjob_id"] = str(r["beat"]["_subjob_id"])
             beat_events.append(evt)
 
         fd_obj = getattr(backend, "_fast_depth", None)

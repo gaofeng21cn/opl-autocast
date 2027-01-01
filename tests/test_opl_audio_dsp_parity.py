@@ -183,6 +183,84 @@ class TestOplAudioDspParity(unittest.TestCase):
             self.assertTrue(mix_rs_p.is_file())
             self.assertTrue(str(mix_rep.get("dsp_kernel", "")).startswith("opl_audio_dsp_rs/"))
 
+    def test_wave2_continuity_parity_and_25_beat_benchmark(self) -> None:
+        if dsp_rs is None or not hasattr(dsp_rs, "equalize_episode_takes_rs"):
+            self.skipTest("opl_audio_dsp_rs continuity exports not installed in active interpreter")
+        import time
+        import one_take_continuity as otc
+
+        sr = 48000
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            specs = []
+            # 6 diverse beats for Python vs Rust parity (including pace stretch & dual-speaker)
+            for idx in range(6):
+                dur_s = 3.2 + 0.35 * (idx % 3)
+                f0 = 148.0 + 4.0 * idx
+                wav = _synth_voice_clip(sr=sr, dur_s=dur_s, f0_start=f0, f0_end=f0 + 8.0, seed=200 + idx)
+                wp = td / f"b{idx:02d}.wav"
+                sf.write(str(wp), wav, sr, subtype="PCM_16")
+                txt = "今天我们聊聊科学原理，保持稳定清晰的语速节奏和自然停顿。" if idx % 2 == 0 else "这一段稍微长一点点，用来验证语音停顿保护与响度一致。"
+                specs.append({
+                    "id": f"B{idx + 1:02d}",
+                    "speaker": "spk_a" if idx < 4 else "spk_b",
+                    "text": txt,
+                    "wav_path": wp,
+                })
+
+            os.environ["OPL_DISABLE_RUST_AUDIO_DSP"] = "1"
+            t_py0 = time.perf_counter()
+            py_res = otc.equalize_episode_takes(specs, td / "py_otc", dual_speaker_harmonize=True)
+            py_s = time.perf_counter() - t_py0
+
+            os.environ.pop("OPL_DISABLE_RUST_AUDIO_DSP", None)
+            t_rs0 = time.perf_counter()
+            rs_res = otc.equalize_episode_takes(specs, td / "rs_otc", dual_speaker_harmonize=True)
+            rs_s = time.perf_counter() - t_rs0
+
+            self.assertTrue(str(rs_res["telemetry"].get("dsp_kernel", "")).startswith("opl_audio_dsp_rs/"))
+            self.assertEqual([Path(p).name for p in rs_res["wav_paths"]], [f"otc_{i:03d}_final.wav" for i in range(6)])
+            self.assertEqual([b["id"] for b in rs_res["telemetry"]["beats"]], [s["id"] for s in specs])
+
+            for idx, (py_p, rs_p) in enumerate(zip(py_res["wav_paths"], rs_res["wav_paths"])):
+                w_py, _ = sf.read(str(py_p), dtype="float32")
+                w_rs, _ = sf.read(str(rs_p), dtype="float32")
+                self.assertLess(float(np.max(np.abs(w_rs))), 0.996, f"peak clip on beat {idx}")
+                ac_py = tw.measure_waveform_acoustics(w_py, sr)
+                ac_rs = tw.measure_waveform_acoustics(w_rs, sr)
+                self.assertAlmostEqual(float(ac_py["f0_med"]), float(ac_rs["f0_med"]), delta=1.0, msg=f"F0 drift beat {idx}")
+                m_py = ab.measure(py_p)
+                m_rs = ab.measure(rs_p)
+                if math.isfinite(float(m_py["input_i"])) and math.isfinite(float(m_rs["input_i"])):
+                    self.assertAlmostEqual(float(m_py["input_i"]), float(m_rs["input_i"]), delta=0.25, msg=f"LUFS drift beat {idx}")
+                cps_py = float(otc.measure_beat_articulation(w_py, sr, specs[idx]["text"])["voiced_cps"])
+                cps_rs = float(otc.measure_beat_articulation(w_rs, sr, specs[idx]["text"])["voiced_cps"])
+                self.assertAlmostEqual(cps_py, cps_rs, delta=0.30, msg=f"voiced_cps drift beat {idx}")
+
+            # Shared-stage acoustics parity & rollback
+            src_stage = Path(rs_res["wav_paths"][0])
+            os.environ["OPL_DISABLE_RUST_AUDIO_DSP"] = "1"
+            otc.apply_shared_stage_acoustics(src_stage, td / "stage_py.wav", seed=42)
+            os.environ.pop("OPL_DISABLE_RUST_AUDIO_DSP", None)
+            rs_stage_meta = otc.apply_shared_stage_acoustics(src_stage, td / "stage_rs.wav", seed=42)
+            self.assertTrue(str(rs_stage_meta.get("dsp_kernel", "")).startswith("opl_audio_dsp_rs/"))
+            st_py, _ = sf.read(str(td / "stage_py.wav"), dtype="float32")
+            st_rs, _ = sf.read(str(td / "stage_rs.wav"), dtype="float32")
+            self.assertEqual(st_py.shape, st_rs.shape)
+            self.assertLess(float(np.max(np.abs(st_rs))), 0.996)
+
+            # 25-beat throughput benchmark (< 1.0s wall time in Rust)
+            bench_specs = []
+            for idx in range(25):
+                wp = td / f"bench_{idx:02d}.wav"
+                sf.write(str(wp), _synth_voice_clip(sr=sr, dur_s=3.4, f0_start=152.0 + (idx % 5) * 3.0, f0_end=164.0, seed=500 + idx), sr, subtype="PCM_16")
+                bench_specs.append({"id": f"X{idx:02d}", "speaker": "host", "text": "这是一条用于测速的稳定节奏中文语音片段。", "wav_path": wp})
+            t_b0 = time.perf_counter()
+            bench_res = otc.equalize_episode_takes(bench_specs, td / "bench_rs")
+            bench_s = time.perf_counter() - t_b0
+            self.assertEqual(len(bench_res["wav_paths"]), 25)
+            self.assertLess(bench_s, 1.0, f"25-beat Rust continuity too slow: {bench_s:.3f}s (6-beat py={py_s:.3f}s rs={rs_s:.3f}s)")
+
 
 if __name__ == "__main__":
     unittest.main()
