@@ -131,7 +131,7 @@ def _load_fleet_registry_and_routes() -> tuple[dict[str, dict[str, Any]], dict[s
             raw_txt = fp.read_text(encoding='utf-8')
             fdoc = (__import__('yaml').safe_load(raw_txt) if not raw_txt.lstrip().startswith('{') else json.loads(raw_txt)) or {}
         except Exception: continue
-        raw_nodes = sorted([nd for nd in (fdoc.get('nodes') or []) if isinstance(nd, dict) and nd.get('tts_endpoints')], key=lambda nd: (0 if 'nvenc' in str(nd.get('encoder') or '').lower() else 1, str(nd.get('node_id') or '')))
+        raw_nodes = sorted([nd for nd in (fdoc.get('nodes') or []) if isinstance(nd, dict) and nd.get('tts_endpoints')], key=lambda nd: (0 if 'nvenc' in str(nd.get('encoder') or '').lower() else 1, 0 if str(nd.get('workload_role') or '') == 'batch_primary' else 1, str(nd.get('node_id') or '')))
         pn, pr = {}, {}
         for nd in raw_nodes:
             nid, urls = str(nd.get('node_id') or '').strip(), [str(e).strip() if '://' in str(e) else f'http://{str(e).strip()}' for e in (nd.get('tts_endpoints') or []) if str(e).strip()]
