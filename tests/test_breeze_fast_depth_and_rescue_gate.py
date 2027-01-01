@@ -123,6 +123,51 @@ class TestBreezeFastDepthAndRescueGate(unittest.TestCase):
         res_bad = ntg.validate_narration_beats(bad, normalize=False, language="yue")
         self.assertTrue(any(e["code"] == "yue_colloquial_in_mandarin_cues" for e in res_bad["errors"]))
 
+    def test_yue_wenbai_title_and_spoken_mandarin_warning_and_build_cues(self) -> None:
+        import narration_text_guard as ntg
+        import build_episode_timelines as bet
+
+        bad_title = [{
+            "id": "B01",
+            "lang": "yue",
+            "title": "顺气唔喘一盅两件",
+            "goal": "提醒老友街坊靓汤风险",
+            "text": "我们平时吃饭要注意控制油盐糖摄入量，每天坚持适量运动。",
+            "tts_text": "我们平时吃饭要注意控制油盐糖摄入量，每天坚持适量运动。",
+            "cues_spec": [{"text": "咩医生提醒阿公阿婆不要喝汤。"}],
+            "allow_non_verbatim_cues": True,
+        }]
+        res = ntg.validate_narration_beats(bad_title, normalize=False, language="yue")
+        self.assertEqual(sum(1 for e in res["errors"] if e["code"] == "yue_colloquial_in_onscreen_title"), 2)
+        self.assertTrue(any(e["code"] == "yue_colloquial_in_mandarin_cues" for e in res["errors"]))
+        self.assertTrue(any(w["code"] == "yue_spoken_too_mandarin" for w in res["warnings"]))
+
+        ok_title = [{
+            "id": "B01",
+            "lang": "yue",
+            "title": "控制汤水摄入",
+            "goal": "提醒老年朋友与家属",
+            "text": "阿公阿婆饮汤要睇清，唔好乱食。",
+            "tts_text": "阿公阿婆饮汤要睇清，唔好乱食。",
+            "cues_spec": [{"text": "Dr.咩提醒您控制喝汤量。"}],
+            "allow_non_verbatim_cues": True,
+        }]
+        res_ok = ntg.validate_narration_beats(ok_title, normalize=False, language="yue")
+        self.assertEqual(res_ok["errors"], [])
+
+        manifest = {
+            "beats": [{
+                "id": "B01",
+                "text": "阿公阿婆饮汤要睇清，唔好乱食。",
+                "cues_spec": [{"text": "爷爷奶奶喝汤要看清"}, {"text": "不要乱喝。"}],
+                "start": 0.0,
+                "end": 4.0,
+            }]
+        }
+        cues = bet.build_cues(manifest)
+        self.assertEqual([c["text"] for c in cues], ["爷爷奶奶喝汤要看清", "不要乱喝"])
+        self.assertTrue(all(c["timing_source"] == "cues_spec_ratio" for c in cues))
+
 
 if __name__ == "__main__":
     unittest.main()

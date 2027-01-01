@@ -651,7 +651,7 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
     tracks_summary = {}
     all_passed = True
     for (spk, lcode), items in units_by_track.items():
-        if lcode not in ("zh", "cmn", "en") or len(items) < 3:
+        if lcode not in ("zh", "cmn", "yue", "en") or len(items) < 3:
             continue
         _track_intra_cap = max(_intra_cap_trk, 5.8) if lcode == "en" else _intra_cap_trk
         f0s = []
@@ -698,7 +698,7 @@ def audit_episode_voice_consistency_v30(records, composite_plans, settings):
                 intras.append(intra_val)
                 if ac.get("timbre_vec"):
                     tvecs.append(ac["timbre_vec"])
-                is_oob = bool(lcode in ("zh", "cmn") and spk == "default" and (f_val < lo_bound or f_val > hi_bound))
+                is_oob = bool(lcode in ("zh", "cmn", "yue") and spk == "default" and (f_val < lo_bound or f_val > hi_bound))
                 if is_oob:
                     oob_units += 1
                 if intra_val > _track_intra_cap or is_oob:
@@ -1151,6 +1151,18 @@ def synthesize(
             settings["prompt_wav_path"] = p_wav
             if Path(p_wav).is_file():
                 settings["prompt_wav_sha256"] = sha256_file(Path(p_wav))
+        if (
+            eff_tts_backend == "voxcpm_2"
+            and (eff_doc_lang_prim in ("yue", "cantonese") or str(settings.get("language", "")).strip().lower() == "zh-yue")
+            and os.environ.get("OPL_ALLOW_YUE_REFONLY_FALLBACK", "0").strip() != "1"
+        ):
+            _p_wav = str(settings.get("prompt_wav_path") or "").strip()
+            _p_txt = str(settings.get("prompt_text") or "").strip()
+            if not _p_wav or not _p_txt or not Path(_p_wav).is_file():
+                raise FileNotFoundError(
+                    f"粤语 voxcpm_2 双槽合成 fail-closed：缺少有效的 Slot 2 韵律引子 prompt_wav_path={_p_wav!r} 或 prompt_text；"
+                    "严禁回落单槽锚点（引导期如需兜底请显式设置 OPL_ALLOW_YUE_REFONLY_FALLBACK=1）"
+                )
         if Path(settings["reference"]).is_file():
             settings["reference_sha256"] = sha256_file(Path(settings["reference"]))
         if (model / "config.json").is_file():
@@ -1183,8 +1195,11 @@ def synthesize(
         eff_rolling = bool((settings.get("runtime_profile") or {})["rolling_beat_continuation"])
     else:
         # voice_engine 2.8.0 default: enable bounded dual-anchor rolling prosody continuation for all Chinese
-        # & mixed-language Chinese (`zh`, `zh-ja`, `zh-en`, etc.) episodes — foreign segments stay track-isolated.
-        eff_rolling = (prim_lang in ("zh", "cmn")) and (spec["definition"] == "breeze_tts_2")
+        # & mixed-language Chinese (`zh`, `zh-ja`, `zh-en`, etc.) and Cantonese (`yue` on `voxcpm_2`) episodes.
+        eff_rolling = (
+            ((prim_lang in ("zh", "cmn")) and (spec["definition"] == "breeze_tts_2"))
+            or ((prim_lang in ("yue", "cantonese")) and (str(settings.get("tts_backend") or "") == "voxcpm_2"))
+        )
     if eff_rolling:
         rt_p = dict(settings.get("runtime_profile") or {})
         rt_p["rolling_beat_continuation"] = True
@@ -1193,6 +1208,10 @@ def synthesize(
     import brand_pronunciation_gate as _bpg
     _bpg_rules = _bpg.get_brand_anchor_rules()
 
+    def _is_yue_lang_tag(lang_raw: str) -> bool:
+        lr = str(lang_raw or "").strip().lower()
+        return lr in ("yue", "zh-yue", "cantonese") or lr.startswith("yue-")
+
     def _expand_zh_with_brand_splits(
         p_txt: str,
         t_txt: str,
@@ -1200,7 +1219,12 @@ def synthesize(
         *,
         comma_split_override: int | None = None,
     ) -> list[tuple[str, str]]:
-        is_breeze = str(spec.get("definition") or "") == "breeze_tts_2"
+        is_yue_u = _is_yue_lang_tag(s_lang_raw)
+        is_breeze = (
+            (str(spec.get("definition") or "") == "breeze_tts_2")
+            and (str(settings.get("tts_backend") or "breeze_tts_2") == "breeze_tts_2")
+            and not is_yue_u
+        )
         eff_comma = (
             max(16, int(comma_split_override))
             if comma_split_override is not None
@@ -1215,7 +1239,7 @@ def synthesize(
             comma_split_cjk=eff_comma,
         )
         base_pairs = list(sent_pairs) if sent_pairs else [(p_txt, t_txt)]
-        if not _bpg_rules:
+        if not _bpg_rules or is_yue_u:
             return base_pairs if sent_pairs else []
         expanded: list[tuple[str, str]] = []
         changed = bool(sent_pairs)
@@ -1238,7 +1262,7 @@ def synthesize(
             for orig_si, seg in enumerate(raw_segs):
                 s_lang_raw = str(seg.get("lang") or b_lang_raw).strip()
                 s_lang_prim = s_lang_raw.lower().split("-")[0]
-                if s_lang_prim not in ("zh", "cmn"):
+                if s_lang_prim not in ("zh", "cmn", "yue"):
                     continue
                 s_txt = str(seg.get("text") or "").strip()
                 s_tts = tts_text({
@@ -1254,7 +1278,7 @@ def synthesize(
                 tails[(s_spk, s_lang_prim)] = (s_lang_raw, tail_tts)
             return tails
         b_prim = b_lang_raw.lower().split("-")[0]
-        if b_prim in ("zh", "cmn"):
+        if b_prim in ("zh", "cmn", "yue"):
             b_txt = str(b_raw.get("text") or "")
             b_tts = tts_text(b_raw)
             base_pairs = _expand_zh_with_brand_splits(
@@ -1284,7 +1308,7 @@ def synthesize(
                     "tts_text": str(seg.get("tts_text", s_txt)).strip(),
                 })
                 sent_pairs = None
-                if eff_rolling and s_lang_prim in ("zh", "cmn"):
+                if eff_rolling and s_lang_prim in ("zh", "cmn", "yue"):
                     sent_pairs = _expand_zh_with_brand_splits(
                         s_txt, s_tts, s_lang_raw, comma_split_override=comma_ovr
                     )
@@ -1323,7 +1347,7 @@ def synthesize(
             continue
         b_lang_raw = str(b.get("lang") or prim_lang).strip()
         b_lang_prim = b_lang_raw.lower().split("-")[0]
-        if eff_rolling and not segs_orig and prim_lang in ("zh", "cmn") and b_lang_prim in ("zh", "cmn"):
+        if eff_rolling and not segs_orig and prim_lang in ("zh", "cmn", "yue") and b_lang_prim in ("zh", "cmn", "yue"):
             sent_pairs = _expand_zh_with_brand_splits(
                 str(b.get("text") or ""), tts_text(b), prim_lang, comma_split_override=comma_ovr
             )
@@ -1434,7 +1458,7 @@ def synthesize(
                         reference_path=s_eff_settings.get("reference") or s_eff_settings.get("prompt_wav_path"),
                         current_prompt_text=s_eff_settings.get("prompt_text"),
                     )
-                    if not s_clear_mismatched_prompt and not s_is_breeze_en_xling
+                    if not s_clear_mismatched_prompt and not s_is_breeze_en_xling and not _is_yue_lang_tag(s_lang)
                     else None
                 )
                 if s_brand_rule is not None:
@@ -1468,7 +1492,7 @@ def synthesize(
                 ):
                     s_cache_in["brand_anchor_sha256"] = s_brand_rule["prompt_wav_sha256"]
                     s_cache_in["brand_anchor_prompt_text"] = str(s_brand_rule.get("prompt_text") or "")
-                if eff_rolling and s_lang_prim in ("zh", "cmn") and s_brand_rule is None:
+                if eff_rolling and s_lang_prim in ("zh", "cmn", "yue") and s_brand_rule is None:
                     s_cache_in["rolling_prev_model_text"] = rolling_prev_by_track.get(s_trk, "")
                 s_raw_seed = seg.get("seed") if seg.get("seed") is not None else b.get("seed")
                 s_beat_seed = int(s_raw_seed) if s_raw_seed is not None else None
@@ -1481,7 +1505,7 @@ def synthesize(
                 if s_controls:
                     s_cache_in["pronunciation_controls"] = s_controls
                 s_key = digest(s_cache_in)
-                if eff_rolling and s_lang_prim in ("zh", "cmn"):
+                if eff_rolling and s_lang_prim in ("zh", "cmn", "yue"):
                     rolling_prev_by_track[s_trk] = s_actual
                 s_target = output / "segments" / f"{s_key}.wav"
                 s_receipt = s_target.with_suffix(".json")
@@ -1515,7 +1539,7 @@ def synthesize(
                     brand_jobs_meta[s_key] = s_brand_rule
                 if s_rt_override is not None:
                     cand_job_row["runtime_profile"] = s_rt_override
-                if eff_rolling and s_lang_prim in ("zh", "cmn") and not selected:
+                if eff_rolling and s_lang_prim in ("zh", "cmn", "yue") and not selected:
                     rolling_track_all_jobs.setdefault(s_trk, []).append(cand_job_row)
                 if not s_valid or (force and (not selected or b["id"] in selected)):
                     s_target.parent.mkdir(exist_ok=True)
@@ -1532,7 +1556,7 @@ def synthesize(
                         s_valid = True
                     else:
                         jobs.append(cand_job_row)
-                        if eff_rolling and s_lang_prim in ("zh", "cmn") and not selected:
+                        if eff_rolling and s_lang_prim in ("zh", "cmn", "yue") and not selected:
                             rolling_track_missed.add(s_trk)
                 sub_entries.append({
                     **seg,
@@ -1599,12 +1623,16 @@ def synthesize(
         if isinstance(b.get("runtime_profile"), dict):
             b_rt_override = _merge_breeze_runtime_profile(settings.get("runtime_profile", {}), b["runtime_profile"])
             eff_settings = {**eff_settings, "runtime_profile": b_rt_override}
-        b_brand_rule = _bpg.match_brand_anchor_rule(
-            actual,
-            b_lang,
-            root,
-            reference_path=eff_settings.get("reference") or eff_settings.get("prompt_wav_path"),
-            current_prompt_text=eff_settings.get("prompt_text"),
+        b_brand_rule = (
+            _bpg.match_brand_anchor_rule(
+                actual,
+                b_lang,
+                root,
+                reference_path=eff_settings.get("reference") or eff_settings.get("prompt_wav_path"),
+                current_prompt_text=eff_settings.get("prompt_text"),
+            )
+            if not _is_yue_lang_tag(b_lang)
+            else None
         )
         if b_brand_rule is not None:
             b_cur_rt = dict(b_rt_override if isinstance(b_rt_override, dict) else (eff_settings.get("runtime_profile") or {}))
@@ -1640,7 +1668,7 @@ def synthesize(
         ):
             cache_input["brand_anchor_sha256"] = b_brand_rule["prompt_wav_sha256"]
             cache_input["brand_anchor_prompt_text"] = str(b_brand_rule.get("prompt_text") or "")
-        if eff_rolling and b_lang_prim in ("zh", "cmn") and b_brand_rule is None:
+        if eff_rolling and b_lang_prim in ("zh", "cmn", "yue") and b_brand_rule is None:
             cache_input["rolling_prev_model_text"] = rolling_prev_by_track.get(b_trk, "")
         b_beat_seed = int(b["seed"]) if b.get("seed") is not None else None
         if b_beat_seed is not None:
@@ -1652,7 +1680,7 @@ def synthesize(
         if controls:
             cache_input["pronunciation_controls"] = controls
         key = digest(cache_input)
-        if eff_rolling and b_lang_prim in ("zh", "cmn"):
+        if eff_rolling and b_lang_prim in ("zh", "cmn", "yue"):
             rolling_prev_by_track[b_trk] = actual
         target = output / "segments" / f"{key}.wav"
         receipt = target.with_suffix(".json")
@@ -1680,7 +1708,7 @@ def synthesize(
             brand_jobs_meta[key] = b_brand_rule
         if b_rt_override is not None:
             cand_b_job["runtime_profile"] = b_rt_override
-        if eff_rolling and b_lang_prim in ("zh", "cmn") and not selected:
+        if eff_rolling and b_lang_prim in ("zh", "cmn", "yue") and not selected:
             rolling_track_all_jobs.setdefault(b_trk, []).append(cand_b_job)
         if not valid or (force and (not selected or b["id"] in selected)):
             target.parent.mkdir(exist_ok=True)
@@ -1697,7 +1725,7 @@ def synthesize(
                 valid = True
             else:
                 jobs.append(cand_b_job)
-                if eff_rolling and b_lang_prim in ("zh", "cmn") and not selected:
+                if eff_rolling and b_lang_prim in ("zh", "cmn", "yue") and not selected:
                     rolling_track_missed.add(b_trk)
         records.append({
             **b,
@@ -1725,6 +1753,16 @@ def synthesize(
     # dedupe, two staging entries tried to move the same temporary file and the
     # second move failed after the first one had already succeeded.
     jobs = list({b["key"]: b for b in jobs}.values())
+    if jobs and os.environ.get("OPL_ALLOW_YUE_REFONLY_FALLBACK", "0").strip() != "1":
+        for _jb in jobs:
+            _jl = str(_jb.get("lang") or settings.get("language") or "").strip().lower()
+            if _is_yue_lang_tag(_jl):
+                _jpw = str(_jb.get("prompt_wav_path") or settings.get("prompt_wav_path") or "").strip()
+                _jpt = str(_jb.get("prompt_text") if "prompt_text" in _jb else (settings.get("prompt_text") or "")).strip()
+                if not _jpw or not _jpt or not Path(_jpw).is_file():
+                    raise FileNotFoundError(
+                        f"粤语 job {_jb.get('id')} fail-closed：缺少有效 Slot 2 prompt_wav_path={_jpw!r} 或 prompt_text"
+                    )
     cuda_routing_receipt = None
     if jobs:
         # Synthesize into a private staging directory; failed retries preserve successful takes.

@@ -181,13 +181,17 @@ class TestTtsEnginePlugins(unittest.TestCase):
             self.assertTrue(yue_r["disable_direction_prefix"])
             self.assertEqual(yue_r["cfg_value"], 1.82)
 
-            # 2) Hypothetical 3rd male host with ZERO style_profiles & NO primer wav yet
+            # 2) Hypothetical 3rd male host with ZERO style_profiles & NO primer wav yet:
+            # fail-closed by default, fallback only when OPL_ALLOW_YUE_REFONLY_FALLBACK=1.
             h3_dir = Path(td) / "host3"
             h3_dir.mkdir()
             h3_s1 = h3_dir / "breeze_h3_01_storyteller_clean.wav"
             h3_s1.write_bytes(b"RIFF")
             h3_voice = {"reference_audio": str(h3_s1), "gender": "male"}
-            h3_yue = tep.resolve_unified_language_route("yue", author_voice=h3_voice, author_assets_dir=h3_dir)
+            with self.assertRaises(FileNotFoundError):
+                tep.resolve_unified_language_route("yue", author_voice=h3_voice, author_assets_dir=h3_dir)
+            with patch.dict(os.environ, {"OPL_ALLOW_YUE_REFONLY_FALLBACK": "1"}, clear=False):
+                h3_yue = tep.resolve_unified_language_route("yue", author_voice=h3_voice, author_assets_dir=h3_dir)
             self.assertEqual(h3_yue["tts_backend"], "voxcpm_2")
             self.assertEqual(h3_yue["reference_audio"], str(h3_s1))
             self.assertEqual(h3_yue["prompt_wav_path"], "")
