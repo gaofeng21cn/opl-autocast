@@ -14,10 +14,12 @@ from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting a
 from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 from typing import Any, Callable
 import uuid
@@ -28,6 +30,22 @@ TARGET_FPS = 30
 TARGET_TIMESCALE = 15360
 TARGET_SAMPLE_RATE = 48000
 MAX_SEAM_LUFS_DELTA = 1.2
+
+
+@lru_cache(maxsize=1)
+def _select_h264_video_encoder() -> tuple[str, list[str]]:
+    """Prefer h264_videotoolbox on macOS when available; fall back to libx264 elsewhere."""
+    if sys.platform == "darwin":
+        try:
+            r = _v4_run_cmd(
+                ["ffmpeg", "-hide_banner", "-encoders"],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            if r.returncode == 0 and "h264_videotoolbox" in (r.stdout or ""):
+                return "h264_videotoolbox", ["-c:v", "h264_videotoolbox", "-profile:v", "high", "-b:v", "5500k"]
+        except Exception:
+            pass
+    return "libx264", ["-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-b:v", "5500k"]
 
 
 def _probe_media_duration_sec(media_path: Path) -> float:
@@ -489,6 +507,8 @@ def concat_segments_robust(
             else:
                 to_reencode = list(enumerate(clip_paths))
 
+            enc_name, enc_args = _select_h264_video_encoder()
+
             def _reencode_video(pair: tuple[int, Path]) -> tuple[int, Path]:
                 idx, cp = pair
                 seg_v = work_dir / f"seg_v_{idx:03d}.mp4"
@@ -496,7 +516,7 @@ def concat_segments_robust(
                     [
                         "ffmpeg", "-y", "-v", "error", "-i", str(cp), "-an",
                         "-vf", f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,scale=out_range=limited:out_color_matrix=bt709,format=yuv420p",
-                        "-c:v", "h264_videotoolbox", "-profile:v", "high", "-b:v", "5500k", "-pix_fmt", "yuv420p",
+                        *enc_args, "-pix_fmt", "yuv420p",
                         "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                         "-r", str(target_fps), "-video_track_timescale", str(reencode_timescale),
                         str(seg_v),
@@ -532,7 +552,7 @@ def concat_segments_robust(
                     and verify_mp4_3point_decode(master_video_p, v_sel_dur)
                 )
                 if sel_ok:
-                    mode = "h264_videotoolbox_selective_audio_normalized"
+                    mode = f"{enc_name}_selective_audio_normalized"
                 else:
                     master_video_p.unlink(missing_ok=True)
                     remaining = [(idx, cp) for idx, cp in enumerate(clip_paths) if idx not in reencoded_map]
@@ -551,14 +571,14 @@ def concat_segments_robust(
                          "-an", "-c:v", "copy", str(master_video_p)],
                         check=True, timeout=300,
                     )
-                    mode = "h264_videotoolbox_audio_normalized"
+                    mode = f"{enc_name}_audio_normalized"
             else:
                 _v4_run_cmd(
                     ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(video_norm_list_p),
                      "-an", "-c:v", "copy", str(master_video_p)],
                     check=True, timeout=300,
                 )
-                mode = "h264_videotoolbox_audio_normalized"
+                mode = f"{enc_name}_audio_normalized"
 
         _v4_run_cmd(
             ["ffmpeg", "-y", "-v", "error", "-i", str(master_video_p), "-i", str(master_audio_p),
