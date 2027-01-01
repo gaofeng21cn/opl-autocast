@@ -352,6 +352,15 @@ class TestVerbatimSubtitleContract(unittest.TestCase):
         short_line = "公元前（约两百年前）的记载很短"
         self.assertEqual(cpl.split_zh_cues_word_safe(short_line, max_units=20.8), [short_line])
 
+    def test_split_avoids_orphan_language_name_cue(self) -> None:
+        line = "西班牙语依然原汁原味保留着开头那个鼻音字母"
+        cues = cpl.split_zh_cues_word_safe(line, max_units=20.4)
+        self.assertGreaterEqual(len(cues), 2)
+        self.assertFalse(any(c.rstrip("：:") in cpl.KNOWN_INLINE_LANG_ORPHAN_SET for c in cues), msg=str(cues))
+        nar_doc = {"language": "zh-mul", "beats": [{"id": "B01", "text": line, "tts_text": line}]}
+        errs = cpl.audit_subtitle_typography_v2(nar_doc, cues=[{"text": c, "subtext": ""} for c in cues])
+        self.assertEqual(errs, [], msg=str(errs))
+
 
 if __name__ == "__main__":
     unittest.main()
