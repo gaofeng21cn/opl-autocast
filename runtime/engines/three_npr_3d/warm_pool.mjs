@@ -67,7 +67,14 @@ function resetIdleTimer() {
 
 async function ensureBrowser() {
   if (browser && browser.isConnected()) return browser;
-  browser = await chromium.launch(buildChromiumLaunchOptions());
+  const explicitSw = String(process.env.OPL_THREE_ANGLE_BACKEND || '').trim().toLowerCase() === 'swiftshader';
+  try {
+    browser = await chromium.launch(buildChromiumLaunchOptions({ forceSoftware: explicitSw }));
+  } catch (err) {
+    if (explicitSw || process.platform !== 'linux') throw err;
+    console.error(`[three_npr_3d] hardware WebGL failed (${err?.message || err}), falling back to swiftshader`);
+    browser = await chromium.launch(buildChromiumLaunchOptions({ forceSoftware: true }));
+  }
   return browser;
 }
 

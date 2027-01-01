@@ -659,10 +659,57 @@ class TestRenderdDynamicTtsAffinity(unittest.TestCase):
 
         cuda_24c = {"node_id": "gpu-24c", "max_slots": 4, "encoder_hint": "h264_nvenc"}
         caps_24c = {"_encoder": "h264_nvenc", "_max_jobs": 3, "_cpu_cores": 24}
-        caps_16c = {"_encoder": "h264_nvenc", "_max_jobs": 2, "_cpu_cores": 16}
+        caps_18c = {"_encoder": "h264_nvenc", "_max_jobs": 3, "_cpu_cores": 18}
+        caps_12c = {"_encoder": "h264_nvenc", "_max_jobs": 2, "_cpu_cores": 12}
+        caps_4j = {"_encoder": "h264_nvenc", "_max_jobs": 4, "_cpu_cores": 24}
         tts_cohost = {"nvenc_cohost_single_slot": True}
-        self.assertEqual(rcc._compute_effective_render_slots(cuda_24c, caps_24c, tts_load=tts_cohost), 2)
-        self.assertEqual(rcc._compute_effective_render_slots(cuda_24c, caps_16c, tts_load=tts_cohost), 1)
+        self.assertEqual(rcc._compute_effective_render_slots(cuda_24c, caps_24c, tts_load=tts_cohost), 3)
+        self.assertEqual(rcc._compute_effective_render_slots(cuda_24c, caps_18c, tts_load=tts_cohost), 2)
+        self.assertEqual(rcc._compute_effective_render_slots(cuda_24c, caps_12c, tts_load=tts_cohost), 1)
+        self.assertEqual(rcc._compute_effective_render_slots(cuda_24c, caps_4j), 4)
+
+    def test_cold_unloaded_tts_backend_affinity_and_unload_reset(self) -> None:
+        import fleet_cuda_pool as fcp
+        import tts_daemon as td
+
+        self.assertEqual(
+            fcp._effective_hot_backend({"workers_loaded": 0, "active_backend": "voxcpm_2", "loaded_backend": None}),
+            "",
+        )
+        self.assertEqual(
+            fcp._effective_hot_backend({"workers_loaded": 1, "loaded_backend": "voxcpm_2", "active_backend": "breeze_tts_2"}),
+            "voxcpm_2",
+        )
+        self.assertEqual(fcp._effective_hot_backend({"active_backend": "voxcpm_2"}), "voxcpm_2")
+
+        with tempfile.TemporaryDirectory(prefix="opl_tts_unload_") as tmp:
+            tp = Path(tmp)
+            pool = td.BreezeWorkerPool(
+                runtime_root=tp,
+                model_root=tp,
+                worker_py=tp / "tts_worker.py",
+                venv_py=Path(sys.executable),
+                max_workers=1,
+                max_batch_size=24,
+                idle_unload_sec=600.0,
+                max_temp_c=82,
+                soft_throttle_temp_c=79,
+                soft_resume_temp_c=74,
+                runs_ttl_hours=24.0,
+                runs_max_gib=4.0,
+                device="cpu",
+                default_backend="breeze_tts_2",
+            )
+            try:
+                pool._active_backend = "voxcpm_2"
+                cold_h = pool.health_snapshot_nonblocking()
+                self.assertIsNone(cold_h["loaded_backend"])
+                self.assertEqual(cold_h["idle_unload_sec"], 600.0)
+                pool.unload(force=True)
+                self.assertEqual(pool._active_backend, "breeze_tts_2")
+                self.assertEqual(pool.health_snapshot_nonblocking()["active_backend"], "breeze_tts_2")
+            finally:
+                pool.shutdown()
 
 
 if __name__ == "__main__":

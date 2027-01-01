@@ -197,24 +197,34 @@ async function ensureWarmPoolDaemon(socketPath) {
 }
 
 async function runViaOneshotChromium(port, drainAllFramesPromise) {
-  let browser;
-  try {
-    browser = await chromium.launch(buildChromiumLaunchOptions());
-    const page = await browser.newPage({ viewport: { width: W, height: H } });
-    page.on('pageerror', (e) => console.error('THREE_PAGE_ERR:', e.message));
-    page.on('console', (m) => {
-      if (m.type() === 'error') console.error('THREE_CONSOLE_ERR:', m.text());
-    });
-    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(() => window.__ready === true, { timeout: 15000 });
-    await page.evaluate((url) => window.__connectWs(url), `ws://127.0.0.1:${port}/`);
-    for (let f = 0; f < FRAMES; f++) {
-      const ts = TIME_OFFSET + f / FPS;
-      await page.evaluate(([fi, t]) => window.__renderAndSend(fi, t), [f, ts]);
+  const runOnce = async (forceSoftware) => {
+    let browser;
+    try {
+      browser = await chromium.launch(buildChromiumLaunchOptions({ forceSoftware }));
+      const page = await browser.newPage({ viewport: { width: W, height: H } });
+      page.on('pageerror', (e) => console.error('THREE_PAGE_ERR:', e.message));
+      page.on('console', (m) => {
+        if (m.type() === 'error') console.error('THREE_CONSOLE_ERR:', m.text());
+      });
+      await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => window.__ready === true, { timeout: 15000 });
+      await page.evaluate((url) => window.__connectWs(url), `ws://127.0.0.1:${port}/`);
+      for (let f = 0; f < FRAMES; f++) {
+        const ts = TIME_OFFSET + f / FPS;
+        await page.evaluate(([fi, t]) => window.__renderAndSend(fi, t), [f, ts]);
+      }
+      await drainAllFramesPromise;
+    } finally {
+      if (browser) await browser.close().catch(() => {});
     }
-    await drainAllFramesPromise;
-  } finally {
-    if (browser) await browser.close().catch(() => {});
+  };
+  const explicitSw = String(process.env.OPL_THREE_ANGLE_BACKEND || '').trim().toLowerCase() === 'swiftshader';
+  try {
+    await runOnce(explicitSw);
+  } catch (err) {
+    if (explicitSw || process.platform !== 'linux') throw err;
+    console.error(`[three_npr_3d] hardware WebGL failed (${err?.message || err}), falling back to swiftshader`);
+    await runOnce(true);
   }
 }
 

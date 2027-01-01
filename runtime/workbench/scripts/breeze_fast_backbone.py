@@ -46,8 +46,11 @@ def resolve_fast_backbone_mode(raw: str | None = None, *, is_cuda: bool = False)
         return "compile" if is_cuda else "hook_only"
     if val in ("hook", "hook_only", "strip"):
         return "hook_only"
-    # `auto` promotes `compile` on CUDA (verified <70s cold compile, 0 fallbacks, ~2x ep/h at bs=40),
-    # keeping zero-compile `hook_only` on MPS/CPU.
+    # `auto` promotes `compile` on CUDA (verified <70s cold compile, 0 fallbacks, ~27.7x RT at bs=24
+    # and ~41.1x RT at bs=56 on WS-4090; ~21.0x RT at bs=24 on WS-3090). `compile_ro` is rejected
+    # as default: DynamicCache triggers non-GPU cudagraph partitions + Inductor g++ missing in the
+    # slim runtime image, falling back to hook_only (-16% to -18% slower). Keeps zero-compile
+    # `hook_only` on MPS/CPU.
     return "compile" if is_cuda else "hook_only"
 
 
