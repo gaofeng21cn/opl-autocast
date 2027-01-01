@@ -391,7 +391,7 @@ def resolve_node_from_grant(resource_grant: dict[str, Any], *, routes: dict[str,
     rc = str(resource_grant.get('resource_class') or 'cuda_tts')
     return LeasedCudaNode(node_id=node_id, ssh_alias=ssh_alias, gpu_name=str(health.get('device_name') or rc), lease_id=str(resource_grant.get('lease_id') or resource_grant.get('grant_id') or ''), generation=int(resource_grant.get('fencing_epoch') or 1), owner_task=str(resource_grant.get('episode_key') or 'state-hub-grant'), daemon_url=d_url, daemon_formats=fmts, local_coexec_only=rc == 'mps_tts' or ssh_alias == 'local', slot_index=int(resource_grant.get('slot_index') or 0), resource_class=rc, fencing_epoch=int(resource_grant.get('fencing_epoch') or 1))
 
-def acquire_cuda_pool(*, owner_prefix: str='tts-proxy', local_worker_py: Path | None=None, local_anchor_wavs: dict[str, Path] | None=None, required_sub_engines: dict[str, Any] | None=None, resource_grant: dict[str, Any] | None=None, max_nodes: int=1, ttl_seconds: int=DEFAULT_LEASE_TTL_SECONDS, **_: Any) -> FleetCudaLeasePool:
+def acquire_cuda_pool(*, owner_prefix: str='tts-proxy', local_worker_py: Path | None=None, local_anchor_wavs: dict[str, Path] | None=None, required_sub_engines: dict[str, Any] | None=None, resource_grant: dict[str, Any] | None=None, max_nodes: int=1, ttl_seconds: int=DEFAULT_LEASE_TTL_SECONDS, preferred_backend: str | None=None, **_: Any) -> FleetCudaLeasePool:
     grant_doc = dict(resource_grant) if isinstance(resource_grant, dict) else None
     if grant_doc is None:
         raw_env_grant = _v4_cfg_get('resource_grant_json', '').strip()
@@ -410,12 +410,21 @@ def acquire_cuda_pool(*, owner_prefix: str='tts-proxy', local_worker_py: Path | 
         node.ttl_seconds = int(ttl_seconds or DEFAULT_LEASE_TTL_SECONDS)
         return FleetCudaLeasePool([node], desired_max_nodes=1)
     selected: list[LeasedCudaNode] = []
-    for nid, route in routes.items():
-        if len(selected) >= max(1, int(max_nodes)): break
+    pref_clean = str(preferred_backend or '').strip().lower()
+    eligible: list[tuple[int, int, str, str, dict[str, Any]]] = []
+    route_items = list(routes.items())
+    for orig_idx, (nid, route) in enumerate(route_items):
         d_url, health = _probe_tts_daemon(nid, route)
         if not d_url: continue
         if required_sub_engines and isinstance(health.get('sub_engines'), dict):
             if not sub_engines_satisfy(health['sub_engines'], required_sub_engines): continue
+        hot_be = str((health or {}).get('active_backend') or (health or {}).get('tts_backend') or '').strip().lower()
+        be_rank = 0 if (pref_clean and hot_be == pref_clean) else 1
+        order_tie = (-orig_idx) if (pref_clean and pref_clean != 'breeze_tts_2') else orig_idx
+        eligible.append((be_rank, order_tie, nid, d_url, health))
+    eligible.sort(key=lambda item: (item[0], item[1]))
+    for _be_rank, _tie, nid, _d_url, _health in eligible:
+        if len(selected) >= max(1, int(max_nodes)): break
         node = resolve_node_from_grant({'node_id': nid, 'episode_key': owner_prefix}, routes=routes, local_worker_py=local_worker_py, local_anchor_wavs=local_anchor_wavs, required_sub_engines=required_sub_engines)
         node.ttl_seconds = int(ttl_seconds or DEFAULT_LEASE_TTL_SECONDS)
         selected.append(node)
