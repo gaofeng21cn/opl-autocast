@@ -332,11 +332,55 @@ BOUND_COMPLEMENT_DE_END_RE = re.compile(r"(?<![获取赢博落购测算录所心
 BOUND_ADVERB_END_RE = re.compile(r"(?:还没|尚未|未曾|从未|偏偏全|全都)$")
 
 
-# Cross-domain polyphone lexicon:
-# phrase -> (canonical_voxcpm_pinyin, target_polyphone_char, auto_annotate_tier1, note)
-# Every Tier-1 (`auto_annotate=True`) entry has a single unambiguous standard Putonghua reading
-# verified against 《现代汉语词典》（第7版）and VoxCPM2 native `{pinyin}` syllable inventory.
+# Load single declarative pronunciation SSOT shared with `breeze_homophone_compiler.py` and Rust `opl-preflight`.
+_PRON_SSOT_PATH = Path(__file__).with_name("mandarin_pronunciation_ssot.json")
+try:
+    _PRON_SSOT_DATA: dict[str, Any] = (
+        json.loads(_PRON_SSOT_PATH.read_text(encoding="utf-8"))
+        if _PRON_SSOT_PATH.is_file()
+        else {}
+    )
+except Exception:  # pragma: no cover
+    _PRON_SSOT_DATA = {}
+
+# Cross-domain polyphone lexicon derived from `mandarin_pronunciation_ssot.json`:
+# phrase -> (canonical_pinyin, target_polyphone_char, auto_annotate_tier1, note)
 POLYPHONE_LEXICON: dict[str, tuple[str, str, bool, str]] = {
+    phrase: (
+        str(entry["pinyin"]),
+        str(entry.get("target_char") or phrase[0]),
+        bool(entry.get("auto_annotate", False)),
+        str(entry.get("note") or ""),
+    )
+    for phrase, entry in (_PRON_SSOT_DATA.get("lexicon") or {}).items()
+    if isinstance(entry, dict) and entry.get("pinyin")
+}
+
+_LEXICON_BLOCK_GUARDS: dict[str, tuple[re.Pattern[str] | None, re.Pattern[str] | None]] = {
+    phrase: (
+        re.compile(str(entry["block_left_re"])) if entry.get("block_left_re") else None,
+        re.compile(str(entry["block_right_re"])) if entry.get("block_right_re") else None,
+    )
+    for phrase, entry in (_PRON_SSOT_DATA.get("lexicon") or {}).items()
+    if isinstance(entry, dict) and (entry.get("block_left_re") or entry.get("block_right_re"))
+}
+
+_POLYPHONE_CONTEXT_RULES: list[dict[str, Any]] = [
+    {
+        "id": str(r["id"]),
+        "regex": re.compile(str(r["pattern"])),
+        "pinyin": str(r.get("pinyin") or ""),
+        "annotate_word": str(r.get("annotate_word") or ""),
+        "auto_annotate": bool(r.get("auto_annotate", False)),
+        "note": str(r.get("note") or ""),
+    }
+    for r in (_PRON_SSOT_DATA.get("context_rules") or [])
+    if isinstance(r, dict) and r.get("pattern") and r.get("pinyin")
+]
+
+# Legacy fallback dictionary retained only if SSOT JSON is absent during partial sync.
+if not POLYPHONE_LEXICON:
+    POLYPHONE_LEXICON = {
     # --- Historical, Archaeological & Geographical Proper Nouns / Terms ---
     "龟兹": ("QIU1 CI2", "龟", True, "西域古国名读 qiū cí，勿读 guī zī"),
     "吐蕃": ("TU3 BO1", "蕃", True, "唐代藏族政权名读 tǔ bō，勿读 tǔ fān"),
@@ -589,7 +633,92 @@ POLYPHONE_LEXICON: dict[str, tuple[str, str, bool, str]] = {
     "心率": ("XIN1 LV4", "率", False, "心率读 lǜ"),
     "发生率": ("FA1 SHENG1 LV4", "率", False, "发生率读 lǜ"),
     "综合征": ("ZONG1 HE2 ZHENG1", "征", False, "综合征读阴平 zhēng"),
-}
+    }
+
+# Accidental duplicate word stutters (e.g. `全身全身`, `甲胎蛋白甲胎蛋白`, `所谓所谓`, `到两升到两升半`).
+_DUPLICATE_STUTTER_RE = re.compile(r"([\u4e00-\u9fff]{2,6})\1")
+_LEGIT_DUPLICATE_WORDS: frozenset[str] = frozenset({
+    "研究", "考虑", "商量", "打听", "观察", "比较", "活动", "放松", "休息", "整理", "收拾", "检查",
+    "运动", "锻炼", "讨论", "学习", "体验", "感受", "尝试", "了解", "打扫", "清理", "练习", "沟通",
+    "交流", "互相", "彼此", "仔细", "认真", "慢慢", "轻轻", "悄悄", "稳稳", "踏实", "清楚", "明白",
+    "干净", "整齐", "漂亮", "舒服", "开心", "高兴", "热闹", "暖和", "凉快", "痛快", "利索", "稳当",
+    "妥当", "简单", "容易", "平常", "普通", "平时", "日常", "稍微", "略微", "干嘛", "咕噜", "啪嗒",
+    "咔嚓", "嘀嗒", "哗啦", "隆隆", "呼呼", "吱嘎", "嗡嗡", "扑通", "轰隆", "卡拉", "二十", "一百",
+    "看看", "想想", "走走", "听听", "说说", "问问", "试试", "比比", "动动", "歇歇", "转转", "搓搓",
+    "揉揉", "按按", "敲敲", "拍拍", "洗洗", "刷刷", "漱漱", "吃吃", "喝喝", "睡睡", "坐坐", "站站",
+    "是不是", "要不要", "通不通", "行不行", "好不好", "对不对", "能不能", "会不会", "长不长", "干不干",
+    "重不重", "切不切", "看一看", "笑一笑", "试一试", "想一想", "说一说", "走一走", "动一动", "查一查",
+    "问一问", "听一听", "测一测", "量一量", "数一数", "晃一晃", "捏一捏", "按一按", "揉一揉", "摸一摸",
+})
+_LEGIT_DUPLICATE_ALLOW_FULL: tuple[str, ...] = (
+    "是不是不", "要不要不", "通不通不", "看一看一", "笑一笑一", "二十二十", "卡拉卡拉",
+    "走着走着", "吃着走着", "吃着吃着", "玩着玩着", "打着打着", "抄着抄着", "说着说着",
+    "想着想着", "看着看着", "听着听着", "走着", "吃着", "玩着", "打着", "抄着",
+    "干嘛干嘛", "咕噜咕噜", "啪嗒啪嗒",
+)
+
+
+def _is_legit_duplicate_stutter(dup_match: str, unit: str) -> bool:
+    if unit in _LEGIT_DUPLICATE_WORDS:
+        return True
+    if unit[0] in ("一", "越") or len(set(unit)) == 1:
+        return True
+    if len(unit) == 2 and unit[1] in ("着", "了", "过", "看", "听", "说", "笑", "走", "跑"):
+        return True
+    if len(unit) == 3 and unit[1] in ("不", "没", "一"):
+        return True
+    if len(unit) == 4 and unit[0] == unit[2] and unit[1] == unit[3]:
+        return True
+    if dup_match in _LEGIT_DUPLICATE_ALLOW_FULL or any(dup_match.startswith(p) for p in _LEGIT_DUPLICATE_ALLOW_FULL):
+        return True
+    if unit.startswith(("是", "要", "通", "看", "笑", "试", "想", "说", "走", "动", "查", "问")) and len(unit) == 2 and unit[0] == unit[1]:
+        return True
+    # Natural `X到X半` / `X到X多` numeral-unit ranges (e.g. `到两升到两升半`)
+    if re.fullmatch(r"到[零一二三四五六七八九十百千万亿两半\d]+[\u4e00-\u9fff]{1,2}", unit):
+        return True
+    # Natural conversational `V着V着`
+    if re.fullmatch(r"[\u4e00-\u9fff]着[\u4e00-\u9fff]着", dup_match):
+        return True
+    # Natural `X不X不` / `X一X一` overlapping phrasing
+    if len(unit) == 2 and unit[1] in ("不", "没", "一", "下"):
+        return True
+    return False
+
+
+def detect_duplicate_word_stutters(text: str) -> list[dict[str, str]]:
+    """Detect accidental duplicated CJK word stutters like `全身全身`, `甲胎蛋白甲胎蛋白`, `所谓所谓`, `到两升到两升半`."""
+    plain = strip_annotations(text or "")
+    if not plain:
+        return []
+    hits: list[dict[str, str]] = []
+    for m in _DUPLICATE_STUTTER_RE.finditer(plain):
+        unit = m.group(1)
+        full = m.group(0)
+        if _is_legit_duplicate_stutter(full, unit):
+            continue
+        # Special guard for `到两升到两升` style repeated numeral+unit spans
+        ctx = plain[max(0, m.start() - 6) : min(len(plain), m.end() + 6)].replace("\n", " ")
+        hits.append({"word": unit, "matched": full, "snippet": ctx})
+    return hits
+
+
+def heal_duplicate_word_stutters(text: str) -> tuple[str, int]:
+    """Collapse accidental duplicated CJK word stutters (`全身全身` -> `全身`) while preserving tags & legit reduplications."""
+    if not text or not _DUPLICATE_STUTTER_RE.search(text):
+        return text, 0
+    count = 0
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal count
+        unit = m.group(1)
+        full = m.group(0)
+        if _is_legit_duplicate_stutter(full, unit):
+            return full
+        count += 1
+        return unit
+
+    out = _DUPLICATE_STUTTER_RE.sub(_repl, text)
+    return out, count
 
 # Context-dependent homographs (included in review indices, never blindly auto-replaced)
 CONTEXT_HOMOGRAPH_NOTES: dict[str, tuple[str, str]] = {
@@ -2338,9 +2467,42 @@ _POLYPHONE_BOUNDARY_COMMON_WORDS: tuple[str, ...] = (
     "重罪",
     "重担",
     "重任",
+    "重感冒",
     "手推车",
     "大宛",
     "良马",
+    "体重",
+    "头围",
+    "提供",
+    "神秘",
+    "色彩",
+    "强调",
+    "手机",
+    "手指",
+    "重力",
+    "陆上",
+    "宿命",
+    "看着",
+    "盯着",
+    "捧着",
+    "顺着",
+    "抬着",
+    "顶着",
+    "封存着",
+    "户外",
+    "野外",
+    "城内",
+    "行走",
+    "行动",
+    "下咽",
+    "长没长",
+    "长不长",
+    "干不干",
+    "结不结实",
+    "有益菌群",
+    "脚踝泵",
+    "踝泵",
+    "菌群",
 )
 
 
@@ -2373,17 +2535,25 @@ def _is_polyphone_cross_boundary(
     phrase: str,
     toks: list[tuple[str, int, int]],
 ) -> bool:
+    guards = _LEXICON_BLOCK_GUARDS.get(phrase)
+    if guards is not None:
+        l_re, r_re = guards
+        if l_re is not None and l_re.search(plain[:idx]):
+            return True
+        if r_re is not None and r_re.match(plain[end:]):
+            return True
     for _t, s, e in toks:
-        if idx < s < end < e:
+        if (s < idx < e < end) or (idx < s < end < e):
             return True
     if phrase in _ASPECT_ZHE_POLYPHONES:
-        for _t, s, e in toks:
-            if s < idx < e < end:
-                return True
+        if idx > 0 and plain[idx - 1 : idx] in "抬顶举看盯捧顺推背扛抱拿握摸贴按沿踩踏伏趴靠":
+            return True
         if phrase == "着重" and _ZHUO_ZHONG_BLOCK_RIGHT_RE.match(plain[end:]):
             return True
         if phrase == "着手" and plain[end : end + 1] in _ZHUO_SHOU_BLOCK_RIGHT_CHARS:
             return True
+    if phrase == "供给" and idx > 0 and plain[idx - 1 : idx] == "提":
+        return True
     return False
 
 
@@ -2454,6 +2624,26 @@ def find_unannotated_high_risk_polyphones(tts_text: str) -> list[dict[str, str]]
 
     covered = list(annotated_mask)
     hits: list[dict[str, str]] = []
+    # 1. Context-disambiguated rules (e.g. 长没长, 长不长, 干不干, 结不结实, 调去年/旧片)
+    for rule in _POLYPHONE_CONTEXT_RULES:
+        if not rule["auto_annotate"]:
+            continue
+        for m in rule["regex"].finditer(plain):
+            idx, end = m.start(), m.end()
+            if idx == end or any(covered[idx:end]):
+                continue
+            phrase = m.group(0)
+            py = rule["pinyin"]
+            hits.append({
+                "phrase": phrase,
+                "expected_pinyin": py,
+                "suggestion": f"<{phrase}|{py}>",
+                "note": rule["note"],
+            })
+            for k in range(idx, end):
+                covered[k] = True
+
+    # 2. Static Tier-1 lexicon rules (longest first, strict half-overlap boundary guard)
     for phrase, py in AUTO_ANNOTATE_SORTED:
         if phrase not in plain:
             continue
@@ -2518,6 +2708,21 @@ def annotate_unambiguous_polyphones(tts_text: str) -> tuple[str, int]:
             return chunk
         spans_to_apply: list[tuple[int, int, str, str]] = []
         taken = [False] * len(chunk)
+        # 1. Context-disambiguated rules (highest specificity first; evaluated against full `plain`)
+        for rule in _POLYPHONE_CONTEXT_RULES:
+            if not rule["auto_annotate"]:
+                continue
+            for m in rule["regex"].finditer(plain):
+                p_st, p_en = m.start(), m.end()
+                if p_st < chunk_offset or p_en > chunk_offset + len(chunk):
+                    continue
+                loc_st, loc_en = p_st - chunk_offset, p_en - chunk_offset
+                if loc_st == loc_en or any(taken[loc_st:loc_en]):
+                    continue
+                spans_to_apply.append((loc_st, loc_en, m.group(0), rule["pinyin"]))
+                for k in range(loc_st, loc_en):
+                    taken[k] = True
+        # 2. Static Tier-1 lexicon rules
         for phrase, py in AUTO_ANNOTATE_SORTED:
             if phrase not in chunk:
                 continue
@@ -3184,6 +3389,7 @@ def polish_narration_doc(
         "polyphones_stripped": 0,
         "polyphones_injected": 0,
         "typos_fixed": 0,
+        "stutters_fixed": 0,
     }
 
     if auto_typos:
@@ -3229,6 +3435,10 @@ def polish_narration_doc(
                     if preserve_spoken_text:
                         healed_text = s_orig
                     else:
+                        if auto_typos:
+                            s_raw, n_sst = heal_duplicate_word_stutters(s_raw)
+                            s_tts, _ = heal_duplicate_word_stutters(s_tts)
+                            stats["stutters_fixed"] += n_sst
                         healed_text = heal_zh_spoken_text(s_raw, protected_terms, insert_commas=False)
                         if healed_text != s_orig:
                             stats["healed_text_units"] += 1
@@ -3310,6 +3520,10 @@ def polish_narration_doc(
             if preserve_spoken_text:
                 healed_text = b_orig
             else:
+                if auto_typos:
+                    b_raw, n_bst = heal_duplicate_word_stutters(b_raw)
+                    b_tts, _ = heal_duplicate_word_stutters(b_tts)
+                    stats["stutters_fixed"] += n_bst
                 healed_text = heal_zh_spoken_text(b_raw, protected_terms, insert_commas=False)
                 if healed_text != b_orig:
                     stats["healed_text_units"] += 1

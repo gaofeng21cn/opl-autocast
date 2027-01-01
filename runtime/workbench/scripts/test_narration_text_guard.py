@@ -802,6 +802,41 @@ class NarrationTextGuardTests(unittest.TestCase):
             )
             self.assertEqual(cpl.heal_zh_spoken_text(s), s)
 
+    def test_duplicate_stutter_and_silent_drop_guard(self):
+        import chinese_prosody_lexicon as cpl
+
+        bad = [
+            {"id": "B01", "text": "健康人全身全身正电子断层扫描。"},
+            {"id": "B02", "text": "抽血查甲胎蛋白甲胎蛋白。"},
+            {"id": "B03", "text": "不用吃所谓所谓护瓣丸。"},
+            {"id": "B04", "text": "检查发现结石结石反复发作。"},
+            {"id": "B05", "text": "他去某某地办私事。", "tts_text": "他去<某|XYZ9>某地办私事。"},
+        ]
+        res = validate_narration_beats(bad, normalize=False)
+        by_b = {(e["beat"], e["code"]) for e in res["errors"]}
+        self.assertIn(("B01", "duplicate_word_stutter"), by_b)
+        self.assertIn(("B02", "duplicate_word_stutter"), by_b)
+        self.assertIn(("B03", "duplicate_word_stutter"), by_b)
+        self.assertIn(("B04", "duplicate_word_stutter"), by_b)
+        self.assertIn(("B05", "non_pinyin_phoneme_annotation"), by_b)
+
+        # Legitimate conversational reduplications & numeral ranges MUST pass with zero duplicate_word_stutter errors
+        ok = [
+            {"id": "B01", "text": "走着走着就偏了，吃着吃着变成天天疼。"},
+            {"id": "B02", "text": "胃不难受了，是不是不用复查？"},
+            {"id": "B03", "text": "爱要不要不要拉倒，查腿动脉通不通不用上来就扎针。"},
+            {"id": "B04", "text": "落地二十二十二十护眼法，咕噜咕噜漱口，脚尖啪嗒啪嗒拖地，尿量达到两升到两升半以上。"},
+            {"id": "B05", "text": "让老张回家该干嘛干嘛，看一看一九八三年，笑一笑一边嘴角往下掉。"},
+            {"id": "B06", "text": "我们参观了卡拉卡拉浴场遗址。"},
+        ]
+        ok_res = validate_narration_beats(ok, normalize=False)
+        ok_codes = {e["code"] for e in ok_res["errors"]}
+        self.assertNotIn("duplicate_word_stutter", ok_codes, f"False positive stutter: {ok_res['errors']}")
+
+        healed, n = cpl.heal_duplicate_word_stutters("全身全身扫描与甲胎蛋白甲胎蛋白")
+        self.assertEqual(healed, "全身扫描与甲胎蛋白")
+        self.assertEqual(n, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

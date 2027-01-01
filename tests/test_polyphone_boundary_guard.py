@@ -90,6 +90,23 @@ class TestPolyphoneBoundaryGuard(unittest.TestCase):
                 self.assertGreaterEqual(count, 1)
                 self.assertIn(expected_tag, out)
 
+    def test_context_rules_annotated_and_guarded(self) -> None:
+        self.assertIn(
+            "<长没长|ZHANG3 MEI2 ZHANG3>",
+            cpl.annotate_unambiguous_polyphones("想比这一年长没长")[0],
+        )
+        self.assertIn(
+            "<干不干|GAN1 BU4 GAN1>",
+            cpl.annotate_unambiguous_polyphones("不管干不干先挤一支")[0],
+        )
+        self.assertIn(
+            "<结不结实|JIE1 BU4 JIE1 SHI2>",
+            cpl.annotate_unambiguous_polyphones("检验木笼结不结实")[0],
+        )
+        # Non-fetch uses stay untouched
+        self.assertEqual(cpl.annotate_unambiguous_polyphones("报告上的字越长越吓人")[0], "报告上的字越长越吓人")
+        self.assertEqual(cpl.annotate_unambiguous_polyphones("调出好味道需要火候")[0], "调出好味道需要火候")
+
 
 if __name__ == "__main__":
     unittest.main()

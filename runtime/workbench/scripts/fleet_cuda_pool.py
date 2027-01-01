@@ -37,7 +37,7 @@ _ROUTES_CACHE: dict[tuple[str, int], tuple[dict[str, dict[str, Any]], dict[str, 
 RUNTIME_SYNC_MODULES: tuple[str, ...] = (
     'tts_worker.py', 'tts_engine_plugins.py', 'voxcpm_plugin_worker.py', 'voxcpm_plugin_backends.py',
     'chatterbox_plugin_worker.py', 'tts_daemon.py', 'tts_backends.py', 'breeze_fast_depth.py', 'breeze_fast_backbone.py',
-    'polyglot_seedvc.py', 'breeze_homophone_compiler.py', 'brand_rules.py', 'brand_pronunciation_gate.py',
+    'polyglot_seedvc.py', 'breeze_homophone_compiler.py', 'mandarin_pronunciation_ssot.json', 'brand_rules.py', 'brand_pronunciation_gate.py',
     '_opl_audio_codec.py', 'chinese_prosody_lexicon.py', 'narration_text_guard.py', 'compliance_pack_loader.py',
     'opl_tts_client.py', 'one_take_continuity.py', 'voice_noise_guard.py', 'conlang_proxies.json',
     'workbench_core/__init__.py', 'workbench_core/node_config.py', 'workbench_core/native_exec.py',

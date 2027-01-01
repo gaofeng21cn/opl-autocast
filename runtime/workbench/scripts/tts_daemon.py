@@ -74,6 +74,7 @@ _SYNC_FILES = (
     "breeze_fast_backbone.py",
     "polyglot_seedvc.py",
     "breeze_homophone_compiler.py",
+    "mandarin_pronunciation_ssot.json",
     "brand_rules.py",
     "brand_pronunciation_gate.py",
     "_opl_audio_codec.py",

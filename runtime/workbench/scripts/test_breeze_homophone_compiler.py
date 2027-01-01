@@ -69,6 +69,69 @@ class TestBreezeHomophoneCompiler(unittest.TestCase):
         self.assertIn("善县", dyn["tts_text"])
         self.assertNotIn("<", dyn["tts_text"])
 
+    def test_pinyin_fallback_map_verified(self) -> None:
+        self.assertEqual(bhc.verify_pinyin_fallback_map(), [])
+
+    def test_ssot_auto_polyphones_compile_without_silent_drop(self) -> None:
+        import chinese_prosody_lexicon as cpl
+
+        for phrase, (py_up, _tc, auto_flag, _note) in cpl.POLYPHONE_LEXICON.items():
+            if not auto_flag:
+                continue
+            res = bhc.compile_for_breeze(f"请检查<{phrase}|{py_up}>是否正常。", lang="zh")
+            self.assertEqual(
+                res["uncompiled_annotations"],
+                [],
+                f"Silent drop for <{phrase}|{py_up}>: {res}",
+            )
+            self.assertNotIn("<", res["tts_text"])
+
+    def test_cross_boundary_zero_false_positives(self) -> None:
+        cases = [
+            "看着手机屏幕越怕睡",
+            "整天盯着手机曲线",
+            "捧着手机刷短视频",
+            "顺着手指腱鞘蹿成",
+            "血液会顺着重力哗啦",
+            "抬着重达三十二公斤",
+            "封存着重达一吨的",
+            "顶着重感冒上班",
+            "顺着陆上丝绸之路",
+            "凌驾群星宿命之上",
+            "提供给患者清晰的方案",
+            "身高体重头围同屏看",
+            "按体重算毫升",
+            "强调药物安全性",
+            "带有神秘色彩的传说",
+            "适合户外行走锻炼",
+        ]
+        for s in cases:
+            res = bhc.compile_for_breeze(s, lang="zh")
+            self.assertEqual(res["tts_text"], s, f"Unexpected rewrite: {s} -> {res['tts_text']}")
+
+    def test_context_rules_and_verified_overrides(self) -> None:
+        cases = [
+            ("胸外科想比这一年长没长，实心成分", "掌没掌"),
+            ("超声点名看它长没长大就很稳妥", "掌没掌大"),
+            ("黑硬发逼成了长不长的细软汗毛", "掌不长"),
+            ("半年后复查肺结节到底长不长", "掌不掌"),
+            ("没有阻挡越长越长往下掉", "越掌越长"),
+            ("报告上的字越长越吓人", "越长越吓人"),
+            ("确认没长东西后调稳方案", "没掌东西"),
+            ("每天不管干不干先挤一支", "甘不甘"),
+            ("重点看头皮底色干不干净", "甘不甘净"),
+            ("检验木笼到底结不结实", "接不接实"),
+            ("系统并排调去年薄层原片", "掉去年薄层原片"),
+            ("高烧伴随寒颤和房颤要警惕", "寒站和房颤"),
+            ("使用蒙脱石散止泻", "蒙脱石伞"),
+            ("哮喘患者换季注意保暖", "哮喘患者"),
+            ("各地检测水平参差不齐", "参差不齐"),
+            ("调出好味道需要火候", "调出好味道"),
+        ]
+        for src, expected_sub in cases:
+            res = bhc.compile_for_breeze(src, lang="zh")
+            self.assertIn(expected_sub, res["tts_text"], f"{src} -> {res['tts_text']}")
+
     def test_english_punctuation_preserved(self) -> None:
         res = bhc.compile_for_breeze("Welcome back — it’s Dr. Mie’s lab.", lang="en")
         self.assertEqual(res["tts_text"], "Welcome back, it's Dr. Mie's lab.")
