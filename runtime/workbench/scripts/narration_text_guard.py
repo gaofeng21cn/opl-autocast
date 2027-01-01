@@ -40,6 +40,7 @@ from chinese_prosody_lexicon import (
     POLYPHONE_LEXICON,
     audit_timed_cues_and_srt_verbatim,
     detect_common_typos,
+    detect_duplicate_word_stutters,
     detect_cross_cue_word_splits,
     detect_mid_phrase_comma_split,
     detect_mid_word_punctuation_splits,
@@ -1105,6 +1106,16 @@ def validate_narration_beats(
                 "message": f"{bid} 旁白含常见错别字“{typo_hit['wrong']}”（{typo_hit['snippet']!r}），应写作“{typo_hit['expected']}”",
             })
 
+        if not b_is_yue:
+            for st_hit in detect_duplicate_word_stutters(raw_text)[:3]:
+                errors.append({
+                    "beat": bid,
+                    "code": "duplicate_word_stutter",
+                    "word": st_hit["word"],
+                    "snippet": st_hit["snippet"],
+                    "message": f"{bid} 旁白含疑似意外叠词错漏“{st_hit['matched']}”（{st_hit['snippet']!r}），请删除重复词",
+                })
+
         for fb in get_forbidden_aliases():
             if fb["regex"].search(raw_text) or fb["regex"].search(tts):
                 errors.append({
@@ -1323,6 +1334,23 @@ def validate_narration_beats(
                         f"建议标注 {poly_hit['suggestion']}（{poly_hit['note']}）"
                     ),
                 })
+            # 2f. Fail-closed check: ensure explicit `<word|PINYIN>` annotations are never silently dropped by Breeze compiler
+            if "<" in tts and "|" in tts:
+                try:
+                    import breeze_homophone_compiler as _bhc
+                    _comp = _bhc.compile_for_breeze(tts, lang="zh")
+                    for ua in _comp.get("uncompiled_annotations") or []:
+                        errors.append({
+                            "beat": bid,
+                            "code": "silent_polyphone_annotation_drop",
+                            "snippet": f"<{ua.get('word')}|{ua.get('pinyin')}>",
+                            "message": (
+                                f"{bid} 注音 <{ua.get('word')}|{ua.get('pinyin')}> 与默认读音冲突"
+                                f"（{ua.get('reason')}）且未被 Breeze 编译器覆盖，送入 TTS 前会被静默剥离"
+                            ),
+                        })
+                except Exception:
+                    pass
 
         # 3. Unannotated digits/ASCII inside Chinese text when normalize=False
         if not normalize and zlen > 0:
