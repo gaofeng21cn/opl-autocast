@@ -361,6 +361,34 @@ class TestVerbatimSubtitleContract(unittest.TestCase):
         errs = cpl.audit_subtitle_typography_v2(nar_doc, cues=[{"text": c, "subtext": ""} for c in cues])
         self.assertEqual(errs, [], msg=str(errs))
 
+    def test_yue_clause_index_excludes_spoken_cantonese_and_colloquial_leaks(self) -> None:
+        import autocast_v2_rebuilder as av2
+
+        nar_doc = {
+            "language": "yue",
+            "beats": [
+                {
+                    "id": "B03",
+                    "title": "控释片靠外膜激光微孔匀速放药，掰开瞬间倾泻",
+                    "text": "咁点解控释片更加唔掰得呢？因为佢外层包住一层特殊保护膜，咩医生提过千祈唔好掰。",
+                    "tts_text": "咁点解控释片更加唔掰得呢？因为佢外层包住一层特殊保护膜，咩医生提过千祈唔好掰。",
+                    "cues_spec": [
+                        {"text": "那控释片为何不能掰？"},
+                        {"text": "它外层有特殊半透膜"},
+                        {"text": "很多长辈都会问咩医生骨头摔断后"},
+                    ],
+                }
+            ],
+        }
+        clauses = av2._build_narration_clause_index(nar_doc, is_pure_en=False)
+        joined = " ".join(sent for sent, _nk in clauses)
+        self.assertIn("那控释片为何不能掰", joined)
+        self.assertIn("它外层有特殊半透膜", joined)
+        self.assertNotIn("佢", joined)
+        self.assertNotIn("咩医生", joined)
+        for sent, _nk in clauses:
+            self.assertFalse(ntg.YUE_WRITTEN_BAN_RE.search(sent), msg=f"colloquial leak: {sent}")
+
 
 if __name__ == "__main__":
     unittest.main()

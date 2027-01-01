@@ -2041,6 +2041,7 @@ def _build_narrative_episode_shots(
     score_doc: dict[str, Any],
     director_plan: dict[str, Any] | None = None,
     staged_assets: set[str] | None = None,
+    is_yue: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], bool]:
     """Build fixed-geography Puppet Theatre + Storybook shots and real `score.json` foley cues."""
     is_storyteller = format_mode in NARRATIVE_STORYTELLER_MODES
@@ -2082,6 +2083,8 @@ def _build_narrative_episode_shots(
             if float(q["end"]) > s0 + 0.1 and float(q["start"]) < s1 - 0.1
         )
         raw_heading = str(sh.get("title") or ep_title)
+        if is_yue and narration_text_guard.YUE_WRITTEN_BAN_RE.search(raw_heading):
+            raw_heading = ""
         heading, metric_val, metric_lbl = extract_narrative_stage_copy(
             raw_heading,
             shot_txt,
@@ -3506,20 +3509,45 @@ def _norm_match_key(text: str) -> str:
 
 
 def _build_narration_clause_index(nar_doc: dict[str, Any], is_pure_en: bool) -> list[tuple[str, str]]:
-    """Extract author-punctuated sentences/clauses from `preproduction/narration.json` for cue recovery."""
+    """Extract author-punctuated sentences/clauses from `preproduction/narration.json` for cue recovery.
+
+    For Cantonese (`yue`) or beats carrying authored written `cues_spec`/`cues`, index written
+    mandarin sources only so colloquial spoken `beat.text` never leaks back into stage titles.
+    """
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     seps = ".!?;" if is_pure_en else "。！？；"
+    is_yue = str(nar_doc.get("language") or "").strip().lower() in ("yue", "zh-yue", "cantonese")
     for b in nar_doc.get("beats") or []:
         raw_texts: list[str] = []
-        if b.get("text"):
-            raw_texts.append(str(b["text"]))
-        for seg in b.get("segments") or []:
-            if isinstance(seg, dict) and seg.get("text"):
-                raw_texts.append(str(seg["text"]))
+        written_cues = (
+            b.get("cues_spec")
+            if isinstance(b.get("cues_spec"), list) and b.get("cues_spec")
+            else (b.get("cues") if isinstance(b.get("cues"), list) and b.get("cues") else None)
+        )
+        if is_yue or written_cues:
+            if b.get("title"):
+                raw_texts.append(str(b["title"]))
+            if written_cues:
+                cue_strs = [
+                    str(c.get("text") if isinstance(c, dict) else c).strip()
+                    for c in written_cues
+                    if str(c.get("text") if isinstance(c, dict) else c).strip()
+                ]
+                raw_texts.extend(cue_strs)
+                if cue_strs:
+                    raw_texts.append("".join(cue_strs))
+        else:
+            if b.get("text"):
+                raw_texts.append(str(b["text"]))
+            for seg in b.get("segments") or []:
+                if isinstance(seg, dict) and seg.get("text"):
+                    raw_texts.append(str(seg["text"]))
         for rt in raw_texts:
             cleaned = _PROSODY_STRIP_RE.sub(lambda m: m.group(1) or "", rt).strip()
             for sent in _split_clauses_preserving_quotes(cleaned, seps):
+                if is_yue and narration_text_guard.YUE_WRITTEN_BAN_RE.search(sent):
+                    continue
                 nk = _norm_match_key(sent)
                 if len(nk) >= 4 and nk not in seen:
                     seen.add(nk)
@@ -3949,8 +3977,12 @@ def extract_shot_phrases(
             if pt not in prop_tag_pool:
                 prop_tag_pool.append(pt)
 
-    # Never trust legacy pre-truncated `shot.get("title")` when authored narration clauses exist
-    title_sources = [beat_title] if nar_clauses else [beat_title, str(shot.get("title") or "")]
+    # Never trust legacy pre-truncated `shot.get("title")` when authored narration clauses exist,
+    # and never reuse a shot title containing spoken Cantonese colloquialisms.
+    raw_sh_title = str(shot.get("title") or "")
+    if raw_sh_title and narration_text_guard.YUE_WRITTEN_BAN_RE.search(raw_sh_title):
+        raw_sh_title = ""
+    title_sources = [beat_title] if nar_clauses else [beat_title, raw_sh_title]
     heading = _extract_heading_from_sources(
         title_sources,
         overlapping[:6],
@@ -4933,6 +4965,7 @@ def _rebuild_episode_v2_inner(
             score_doc=score_doc,
             director_plan=director_plan,
             staged_assets=staged_plate_ids,
+            is_yue=(str(nar_doc.get("language") or "").strip().lower() in ("yue", "zh-yue", "cantonese")),
         )
         if nar_sc_changed:
             score_changed = True
