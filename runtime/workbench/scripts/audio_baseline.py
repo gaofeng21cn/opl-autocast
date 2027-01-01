@@ -127,12 +127,15 @@ def _apply_pedalboard_gain_and_limit(source: Path, output: Path, gain_db: float,
         return False
     try:
         audio, sr = _sf.read(str(source), dtype="float32", always_2d=True)
+        # Note: `pedalboard.Limiter` applies JUCE auto-makeup gain even well below threshold,
+        # which defeats negative leveling gains. Use HPF + Gain + pure ceiling clamp instead.
         board = _Pedalboard([
             _PbHighpass(cutoff_frequency_hz=45.0),
             _PbGain(gain_db=float(gain_db)),
-            _PbLimiter(threshold_db=float(max_tp_db), release_ms=60.0),
         ])
         processed = board(audio.T, sr).T
+        ceiling_lin = float(10.0 ** (float(max_tp_db) / 20.0))
+        processed = _np.clip(processed, -ceiling_lin, ceiling_lin)
         tmp = output.with_name(f".{output.name}.pb.{os.getpid()}.{threading.get_ident()}.wav")
         try:
             _sf.write(str(tmp), processed[:, 0] if processed.shape[1] == 1 else processed, sr, format="WAV", subtype="PCM_16")
