@@ -333,6 +333,7 @@ def resolve_unified_language_route(
     author_voice: dict[str, Any],
     style_profile: dict[str, Any] | None = None,
     author_assets_dir: Path | None = None,
+    allow_refonly_fallback: bool = False,
 ) -> dict[str, Any]:
     """Host-agnostic authoritative 4-route multilingual TTS policy (2026-12-28).
 
@@ -407,6 +408,11 @@ def resolve_unified_language_route(
                 "gap_seconds": 0.34,
                 "gender": gender,
             }
+        if not allow_refonly_fallback and os.environ.get("OPL_ALLOW_YUE_REFONLY_FALLBACK", "0").strip() != "1":
+            raise FileNotFoundError(
+                f"粤语双槽语音缺少 Slot 2 韵律引子 yue_prosody_primer_*_warm_v*.wav 或 .txt sidecar（dir={author_assets_dir}）；"
+                "严禁静默回落单槽普通话锚点。如需引导期初始化兜底，请显式设置 OPL_ALLOW_YUE_REFONLY_FALLBACK=1"
+            )
         fallback_dir = (
             "沉稳温润的中低音广州女医生，地道广州白话，温和笃定慢声细语，胸腔共鸣厚实，自然口语聊天"
             if gender == "female"

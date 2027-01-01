@@ -75,6 +75,7 @@ def _load_route_resolver() -> Callable[..., dict[str, Any]]:
             author_voice: dict[str, Any],
             style_profile: dict[str, Any] | None = None,
             author_assets_dir: Path | None = None,
+            allow_refonly_fallback: bool = False,
         ) -> dict[str, Any]:
             raw = str(target_lang or "zh").strip().lower().replace("_", "-")
             prim = "zh" if raw in ("", "cmn") else ("yue" if raw in ("yue", "zh-yue", "cantonese") else raw.split("-", 1)[0])
@@ -201,6 +202,7 @@ def build_voice_audition_pack(
             lang_code,
             author_voice=voice_cfg,
             author_assets_dir=assets_dir,
+            allow_refonly_fallback=True,
         )
         gender = _normalize_gender(str(route_info.get("gender") or voice_cfg.get("gender") or "female"))
         corpus_item = AUDITION_SAMPLE_CORPUS.get(lang_code) or {

@@ -94,6 +94,19 @@ def is_valid_pinyin_annotation(word: str, phones: list[str]) -> bool:
 
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+YUE_WRITTEN_BAN_RE = re.compile(
+    r"[唔嘅啲佢喺咗嚟嘢哋睇咁乜冇咪仲俾攞搵拗喎㗎嘞嗰捽屙瞓]|"
+    r"(?:超|融|糊|舒服|死|松|去|用|排|停|清|发|睇|灭|熄|齐|好|醒|贴|换|转|洗|装|摆)晒|"
+    r"定系|点解|点样|净系|净饮|净食|千祈|屋企|返到|返去|返来|靓仔|靓汤|靓茶|稳阵|同埋|系咪|我地|佢地|你地|"
+    r"哩啲|呢啲|呢个|呢种|呢条|呢招|呢两|呢三|呢四|呢张|嗰阵|嗰层|嗰啲|嗰边|嗰度|隔篱|先至|"
+    r"阿公|阿婆|叹早茶|叹茶|叹世界|叹一盅|一盅两件|讲古|老友记|老友群|老友|街坊|后生仔|后生女|"
+    r"冻水|冲凉|飞滋|手痹|寒背|跌亲|锡住|记实|撞中|整甩|犀利|热气|腰骨|分分钟|"
+    r"倾偈|倾清|倾完|倾吓|饮汤|饮茶|食饭|食药|食法|食肉|睇医生|睇清|睇下|行路|企直|走油|豉油|咩医生"
+)
+YUE_SPOKEN_MARKER_RE = re.compile(
+    r"[唔嘅啲佢喺咗嚟嘢哋睇咁乜冇咪仲俾攞搵拗喎㗎嘞嗰捽屙瞓]|"
+    r"系|呢|返|饮|食|屋企|千祈|点解|点样|稳阵|同埋|好似|成日|先至|即刻|倾|记实|阿公|阿婆|街坊|老友|靓|冻水|冲凉|行路|企|拣|晒|一齐|跟住|紧要|细碗|少少|埋|搞|整|摆|执|煲|渌|飞水|叹|嗌|啖|头先|依家|而家|正话|咁样|好易|边个|几多"
+)
 DOUBLE_PUNCT_RE = re.compile(r"([。！？；：，])\s*[。！？；：，]|、、|—+\s*，\s*—+|，\s*——+|——+\s*，|[吗呢]；")
 DANGLING_ORDINAL_END_RE = re.compile(r"[：；，。]?\s*第[一二三四五六七八九十两\d]+[。！？]$")
 COND_OPEN_END_RE = re.compile(
@@ -900,6 +913,20 @@ def validate_narration_beats(
 
     for idx, beat in enumerate(beats):
         bid = str(beat.get("id") or f"B{idx + 1:02d}")
+        b_meta_lang = str(beat.get("lang") or default_lang).strip().lower()
+        b_title_is_yue = is_default_yue or b_meta_lang in ("yue", "zh-yue", "cantonese")
+        if b_title_is_yue:
+            for t_key in ("title", "goal"):
+                t_val = str(beat.get(t_key) or "").strip()
+                if t_val:
+                    t_hits = sorted(set(YUE_WRITTEN_BAN_RE.findall(t_val)))
+                    if t_hits:
+                        errors.append({
+                            "beat": bid,
+                            "code": "yue_colloquial_in_onscreen_title",
+                            "snippet": t_val[:72],
+                            "message": f"{bid} 粤语集屏上 {t_key} 混入粤语口语词: {t_hits}",
+                        })
         beat_meta_texts = [
             str(beat.get("title") or ""),
             str(beat.get("goal") or ""),
@@ -1211,9 +1238,13 @@ def validate_narration_beats(
 
         # 2c-3. Block cross-cue word splits & non-verbatim paraphrasing inside beat/segment `cues`
         if b_is_yue:
-            yue_colloq_re = re.compile(
-                r"[唔嘅啲佢喺咗嚟嘢哋睇咁乜冇咪仲俾攞搵拗喎㗎嘞嗰]|定系|点解|点样|净系|千祈|屋企|返到|靓仔|稳阵|同埋|系咪|我地|哩啲|超晒标|融晒|糊晒|舒服晒|死晒|松晒|去晒"
-            )
+            if zh_len(tts) >= 18 and not YUE_SPOKEN_MARKER_RE.search(tts):
+                warnings.append({
+                    "beat": bid,
+                    "code": "yue_spoken_too_mandarin",
+                    "snippet": tts[:72],
+                    "message": f"{bid} 粤语口播 tts_text 超过 18 字却缺乏明显粤语口语标记，易在合成时漂移回普通话",
+                })
             cs_list = beat.get("cues_spec") if isinstance(beat.get("cues_spec"), list) and beat.get("cues_spec") else beat.get("cues")
             if not isinstance(cs_list, list) or not cs_list:
                 if _v4_cfg_get('allow_legacy_yue_no_cues_spec', "0") != "1":
@@ -1224,7 +1255,7 @@ def validate_narration_beats(
                     })
             else:
                 cs_joined = " ".join(str(x.get("text") if isinstance(x, dict) else x) for x in cs_list)
-                cs_hits = sorted(set(yue_colloq_re.findall(cs_joined)))
+                cs_hits = sorted(set(YUE_WRITTEN_BAN_RE.findall(cs_joined)))
                 if cs_hits:
                     errors.append({
                         "beat": bid,
@@ -1982,6 +2013,17 @@ def main() -> None:
                     report["errors"].extend({"beat": "episode", **e} for e in title_errs)
                     report["stats"]["error_count"] = len(report["errors"])
                     failed = True
+                if str(lang or "").strip().lower() in ("yue", "zh-yue", "cantonese"):
+                    t_yue_hits = sorted(set(YUE_WRITTEN_BAN_RE.findall(ep_title)))
+                    if t_yue_hits:
+                        report["errors"].append({
+                            "beat": "episode",
+                            "code": "yue_colloquial_in_onscreen_title",
+                            "snippet": ep_title[:72],
+                            "message": f"episode.{t_field} 粤语集标题混入粤语口语词: {t_yue_hits}",
+                        })
+                        report["stats"]["error_count"] = len(report["errors"])
+                        failed = True
     elif args.audit_compliance:
         if not args.publish_dir and not args.project_dir:
             ap.error("--audit-compliance requires --publish-dir and/or --project-dir")

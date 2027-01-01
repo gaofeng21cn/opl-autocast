@@ -283,7 +283,21 @@ def build_cues(manifest: dict, alignment: dict | None = None) -> list[dict]:
     cues = []
     alignment_beats = {beat["id"]: beat for beat in alignment.get("beats", [])} if alignment else {}
     for beat in manifest["beats"]:
-        units = split_units(beat["text"])
+        custom_raw = (
+            beat.get("cues_spec")
+            if isinstance(beat.get("cues_spec"), list) and beat.get("cues_spec")
+            else (beat.get("cues") if isinstance(beat.get("cues"), list) and beat.get("cues") else None)
+        )
+        using_custom_cues = False
+        if custom_raw:
+            extracted_units = [
+                str(item.get("text") if isinstance(item, dict) else item).strip()
+                for item in custom_raw
+            ]
+            units = [u for u in extracted_units if u]
+            using_custom_cues = bool(units)
+        if not using_custom_cues:
+            units = split_units(beat["text"])
         unit_lengths = [len(alignment_text(unit)) for unit in units]
         if any(length == 0 for length in unit_lengths):
             raise ValueError(f"Empty subtitle unit in {beat['id']}")
@@ -292,7 +306,10 @@ def build_cues(manifest: dict, alignment: dict | None = None) -> list[dict]:
         char_times = None
         match_ratio = None
         timing_note = None
-        if beat["id"] in alignment_beats:
+        cues_match_spoken = (not using_custom_cues) or (
+            alignment_text("".join(units)) == alignment_text(beat["text"])
+        )
+        if cues_match_spoken and beat["id"] in alignment_beats:
             try:
                 local_alignment = source_local_alignment(alignment, alignment_beats[beat["id"]])
                 if (beat.get("source_sha256") and local_alignment.get("source_sha256")
@@ -310,6 +327,8 @@ def build_cues(manifest: dict, alignment: dict | None = None) -> list[dict]:
                 # Keep the complete editorial proposal available when timing
                 # evidence is incomplete; do not guess an origin or ASR words.
                 timing_note = str(error)
+        elif using_custom_cues and not cues_match_spoken:
+            timing_note = "cues_spec_editorial_ratio"
         cursor_chars = 0
         for unit, unit_length in zip(units, unit_lengths):
             if char_times:
@@ -324,7 +343,11 @@ def build_cues(manifest: dict, alignment: dict | None = None) -> list[dict]:
                     "end": round(end, 6),
                     "text": wrap_caption(unit),
                     "beat_id": beat["id"],
-                    "timing_source": "whisper_word_alignment" if char_times else "character_ratio_fallback",
+                    "timing_source": (
+                        "whisper_word_alignment"
+                        if char_times
+                        else ("cues_spec_ratio" if using_custom_cues and not cues_match_spoken else "character_ratio_fallback")
+                    ),
                     "alignment_match_ratio": round(match_ratio, 4) if match_ratio is not None else None,
                     "timing_note": timing_note,
                 }
