@@ -58,8 +58,6 @@ TOOLS = {
         "只读汇集当前 Score 声明为待审材料；不写 Score、不推断反应/落定或批准真实动作",
     ),
     "build_episode_timelines": ("write", "审定字幕、节拍和制作单"),
-    "build_episode_video": ("write", "旧制作单合成器：字幕、品牌、画布、混音"),
-    "qa_series_videos": ("write", "技术 QA 与所选范围联系表"),
     "build_release_packages": ("write", "原正式 final 合同与双平台文案"),
     "build_keyframe_library": ("write", "已审目录校验及 HTML、CSV、缩略图投影"),
     "project_lifecycle": (
