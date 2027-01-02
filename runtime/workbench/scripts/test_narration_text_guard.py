@@ -991,6 +991,10 @@ class NarrationTextGuardTests(unittest.TestCase):
         self.assertIn("double_punctuation", defect_kinds)
 
         self.assertEqual(cpl.heal_copy_text_safe("先停下来，，再观察。，别慌！！\n#健康科普"), "先停下来，再观察。别慌！\n#健康科普")
+        self.assertEqual(cpl.heal_copy_text_safe("真的吗？。太好了！。行了。？"), "真的吗？太好了！行了？")
+        self.assertEqual(cpl.heal_copy_text_safe("真的吗？！。"), "真的吗？！")
+        self.assertEqual({d["kind"] for d in cpl.audit_copy_text_defects("真的吗？。")}, {"double_punctuation"})
+        self.assertEqual({d["kind"] for d in cpl.audit_copy_text_defects("太好了！。")}, {"double_punctuation"})
         self.assertEqual(cpl.heal_copy_text_safe("真的吗……这是重点——别急！？"), "真的吗……这是重点——别急！？")
         self.assertEqual(cpl.audit_copy_text_defects("真的吗……这是重点——别急！？"), [])
 
