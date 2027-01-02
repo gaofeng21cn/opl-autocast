@@ -10,10 +10,24 @@ os.environ.setdefault("OPL_FORCE_STANDALONE_NATIVE_EXEC", "1")
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _REPO_PATHS = [str(_REPO_ROOT / "runtime/workbench/scripts"), str(_REPO_ROOT / "runtime/native_helpers")]
-_INSTALLED_OPL_PREFIX = str(Path.home() / ".local" / "share" / "opl")
+_INSTALLED_OPL_PREFIX = os.path.normpath(str(Path.home() / ".local" / "share" / "opl"))
+
+
+def _is_shadowing_installed_opl_src(entry: str) -> bool:
+    if not entry:
+        return False
+    norm = os.path.normpath(entry)
+    if norm != _INSTALLED_OPL_PREFIX and not norm.startswith(_INSTALLED_OPL_PREFIX + os.sep):
+        return False
+    parts = set(Path(norm).parts)
+    if "site-packages" in parts or "dist-packages" in parts:
+        return False
+    return "site_src" in parts or "autocast" in parts
+
+
 sys.path[:] = [
     *_REPO_PATHS,
-    *(p for p in sys.path if p not in _REPO_PATHS and not p.startswith(_INSTALLED_OPL_PREFIX)),
+    *(p for p in sys.path if p not in _REPO_PATHS and not _is_shadowing_installed_opl_src(p)),
 ]
 
 

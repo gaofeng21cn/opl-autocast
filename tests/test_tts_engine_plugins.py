@@ -15,10 +15,24 @@ os.environ.setdefault("OPL_FORCE_STANDALONE_NATIVE_EXEC", "1")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "runtime/workbench/scripts"
 _scripts_str = str(SCRIPTS_DIR)
-_installed_opl_prefix = str(Path.home() / ".local" / "share" / "opl")
+_installed_opl_prefix = os.path.normpath(str(Path.home() / ".local" / "share" / "opl"))
+
+
+def _is_shadowing_installed_opl_src(entry: str) -> bool:
+    if not entry:
+        return False
+    norm = os.path.normpath(entry)
+    if norm != _installed_opl_prefix and not norm.startswith(_installed_opl_prefix + os.sep):
+        return False
+    parts = set(Path(norm).parts)
+    if "site-packages" in parts or "dist-packages" in parts:
+        return False
+    return "site_src" in parts or "autocast" in parts
+
+
 sys.path[:] = [
     _scripts_str,
-    *(p for p in sys.path if p != _scripts_str and not p.startswith(_installed_opl_prefix)),
+    *(p for p in sys.path if p != _scripts_str and not _is_shadowing_installed_opl_src(p)),
 ]
 
 import tts_engine_plugins as plugins  # noqa: E402
