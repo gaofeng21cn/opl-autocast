@@ -2986,11 +2986,24 @@ def compose_episode_cover(
     layout_mode = int(best_item["lm"])
     pal_idx = int(best_item["pi"])
     if best_item["layout_qa"].get("proxy"):
-        # Render ONLY the winning candidate at full 1440x1080 with complete layout QA;
-        # fall back to runner-up candidates if the winner fails full typography bounds.
+        # Render the winning candidate at full 1440x1080 with complete layout QA and exact dedup check;
+        # continue down ranked candidates if a proxy winner collides at full resolution.
         ranked_final = [best_item] + [c for c in rendered_cands if c is not best_item]
+        seen_pairs_final: set[tuple[int, int]] = {(int(c["lm"]), int(c["pi"])) for c in ranked_final}
+        extended_queue: list[dict[str, Any]] = list(ranked_final)
+        for cand_lm, cand_pi in candidates:
+            if (cand_lm, cand_pi) not in seen_pairs_final:
+                seen_pairs_final.add((cand_lm, cand_pi))
+                extended_queue.append({
+                    "lm": cand_lm, "pi": cand_pi, "all_min_d": 64, "all_max_c": 0.0,
+                    "closest": "", "pri_min_d": 64, "pri_max_c": 0.0, "pri_ok": True,
+                    "max_emb_sim": 0.0, "pri_max_emb_sim": 0.0,
+                    "mmr_score": 0.0, "bandit_bonus": 0.0,
+                    "template_family": TEMPLATE_FAMILY_BY_LAYOUT.get(cand_lm, "museum_framed"),
+                })
         rendered_full = None
-        for cand in ranked_final:
+        fallback_full = None
+        for cand in extended_queue:
             try:
                 f_base, f_h, f_sub, f_pill, f_qa = _render_cover_canvas(
                     layout_mode=int(cand["lm"]),
@@ -3006,22 +3019,36 @@ def compose_episode_cover(
                     highlight_terms=highlight_terms,
                     paper_grain=True,
                 )
-                # Recompute exact full-res dHash/RGB against peers for final receipt accuracy.
-                if peer_hashes:
-                    f_dh = compute_cover_dhash(f_base)
-                    f_vec = compute_cover_rgb_vec(f_base)
-                    cand["all_min_d"], cand["all_max_c"], cand["closest"] = _measure_group(f_dh, f_vec, peer_hashes)
-                    if priority_hashes:
-                        cand["pri_min_d"], cand["pri_max_c"], _ = _measure_group(f_dh, f_vec, priority_hashes)
-                        cand["pri_ok"] = bool(cand["pri_min_d"] >= min_dhash_dist and cand["pri_max_c"] < max_cos_sim)
-                best_item = cand
-                layout_mode = int(cand["lm"])
-                pal_idx = int(cand["pi"])
-                rendered_full = (f_base, f_h, f_sub, f_pill, f_qa)
-                break
             except ValueError as exc:
                 last_cand_err = str(exc)
                 continue
+            if peer_hashes:
+                f_dh = compute_cover_dhash(f_base)
+                f_vec = compute_cover_rgb_vec(f_base)
+                f_min_d, f_max_c, f_closest = _measure_group(f_dh, f_vec, peer_hashes)
+                cand["all_min_d"], cand["all_max_c"], cand["closest"] = f_min_d, f_max_c, f_closest
+                all_ok = bool(f_min_d >= min_dhash_dist and f_max_c < max_cos_sim)
+                if priority_hashes:
+                    pm_d, pm_c, _ = _measure_group(f_dh, f_vec, priority_hashes)
+                    cand["pri_min_d"], cand["pri_max_c"] = pm_d, pm_c
+                    cand["pri_ok"] = bool(pm_d >= min_dhash_dist and pm_c < max_cos_sim)
+                else:
+                    cand["pri_ok"] = True
+                score_key = (int(all_ok), int(cand["pri_ok"]), f_min_d, -f_max_c)
+                if fallback_full is None or score_key > fallback_full[0]:
+                    fallback_full = (score_key, cand, (f_base, f_h, f_sub, f_pill, f_qa))
+                if not (all_ok and cand["pri_ok"]):
+                    continue
+            best_item = cand
+            layout_mode = int(cand["lm"])
+            pal_idx = int(cand["pi"])
+            rendered_full = (f_base, f_h, f_sub, f_pill, f_qa)
+            break
+        if rendered_full is None and fallback_full is not None:
+            best_item = fallback_full[1]
+            layout_mode = int(best_item["lm"])
+            pal_idx = int(best_item["pi"])
+            rendered_full = fallback_full[2]
         if rendered_full is None:
             raise RuntimeError(f"cover_no_valid_full_candidate:{series_id}:{episode_id}:{last_cand_err}")
         base, h_lines, sub_lines, pill_text, layout_qa = rendered_full
