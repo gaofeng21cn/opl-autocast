@@ -12,7 +12,7 @@ from delivery_layout import install, locations
 from render_javascript_animation import renderer_selection_report
 from scene_scale_contract import default_scale_contract, fresh_contract_for_manifest
 from workbench_config import load_author_profile
-from workbench_core.native_exec import DEVNULL_SENTINEL as _V4_DEVNULL, NativeCommandError as _V4_cmd_err, PIPE_SENTINEL as _V4_PIPE, run_compat as _v4_run_cmd
+from workbench_core.native_exec import DEVNULL_SENTINEL as _V4_DEVNULL, NativeCommandError as _v4_cmd_err, PIPE_SENTINEL as _V4_PIPE, run_compat as _v4_run_cmd
 
 BUNDLE = Path(__file__).resolve().parents[1]
 _STYLE_PROFILE_DEF = "runtime/engines/papercut_theatre/engine.manifest.json"
