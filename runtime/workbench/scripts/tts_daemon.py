@@ -506,6 +506,10 @@ def _remap_obj(obj: dict[str, Any], rr: pathlib.Path) -> dict[str, Any]:
     return out
 
 
+_remap_container_anchor_path = _remap_anchor
+_remap_obj_anchor_fields = _remap_obj
+
+
 def _configured_tts_bearer_token() -> str:
     if (tok := _v4_cfg_get("tts_bearer_token", "").strip()): return tok
     rf = _v4_cfg_get("tts_bearer_token_file", "").strip()
