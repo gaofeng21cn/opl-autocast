@@ -310,10 +310,10 @@ ENCLITIC_DE_OK_RE = re.compile(r"^的(?:确|士|卢)")
 ENCLITIC_LE_OK_RE = re.compile(r"^了(?:解|不起|结|断|然|却|如指掌|无|得|事)")
 ENCLITIC_ZHE_OK_RE = re.compile(r"^着(?:手|陆|重|想|迷|急|落|眼|力|实|火|凉|魔|装|色)")
 ENCLITIC_GUO_OK_RE = re.compile(
-    r"^过(?:去|来|度|于|多|少|分|程|后|年|冬|节|半|关|河|夜|目|世|失|滤|敏|山|往|早|晚|快|慢|高|低|长|短|重|轻|硬|量|载|剩|期|瘾|错|问|日|不|人|客|路|桥|境|界|堂|场|火|水|电)"
+    r"^过(?:去|来|度|于|多|少|分|程|后|年|冬|节|半|关|河|夜|目|世|失|滤|敏|山|往|早|晚|快|慢|高|低|长|短|重|轻|硬|量|载|剩|期|瘾|错|问|日|不|人|客|路|桥|境|界|堂|场|火|水|电|了|一|两|二|三|四|五|六|七|八|九|十|几|\d|道|劳|激|头|时)"
 )
 ENCLITIC_DEI_OK_RE = re.compile(
-    r"^得(?:到|以|知|失|罪|体|当|力|意|救|病|分|主|天|不|益|宠|逞|胜|手|志|道|名|利)"
+    r"^得(?:到|以|知|失|罪|体|当|力|意|救|病|分|主|天|不|益|宠|逞|胜|手|志|道|名|利|靠|看|先|用|去|做|吃|喝|查|防|找|等|问|把|让|请|赶紧|立刻|马上|注意|小心|过敏|感冒|流感|肺炎|癌|心梗|脑梗|痛风|结石|糖尿|高血压|湿疹|鼻炎|哮喘|胃炎|肝炎|肾炎|甲亢|甲减)"
 )
 DEGREE_PROCLITIC_END_RE = re.compile(r"(?:(?<!之)最|(?<![变修改])更|(?<![北南两终太无登达至电阳阴正负磁栅源])极)$")
 BOUND_LOC_VERB_END_RE = re.compile(
@@ -705,6 +705,13 @@ def detect_duplicate_word_stutters(text: str) -> list[dict[str, str]]:
         full = m.group(0)
         if _is_legit_duplicate_stutter(full, unit):
             continue
+        if (
+            unit in {"头对", "手把", "面对", "背靠", "心贴", "肩并", "点对", "一对", "心连", "门对", "眼对", "口对"}
+            and bool(plain[m.end() : m.end() + 1])
+        ):
+            continue
+        if unit == "防晒" and plain[m.end() : m.end() + 1] in "黑伤斑老皱红":
+            continue
         # Special guard for `到两升到两升` style repeated numeral+unit spans
         ctx = plain[max(0, m.start() - 6) : min(len(plain), m.end() + 6)].replace("\n", " ")
         hits.append({"word": unit, "matched": full, "snippet": ctx})
@@ -963,7 +970,7 @@ def ends_with_dangling_proclitic(left_str: str, right_str: str, *, is_comma_boun
     if is_comma_boundary:
         if l.endswith("以及"):
             return "以及"
-        if re.search(r"(?<![普涉触波危提顾企追累推惠遍殃谈论不所])及$", l):
+        if re.search(r"(?<![普涉触波危提顾企追累推惠遍殃谈论不所可埃来赶难易远近莫未能犹既])及$", l):
             return "及"
         if re.search(r"(?<![温暖平缓柔中饱共总亲附应掺搀搅讲求议太祥调融协随])和$", l):
             return "和"
@@ -1496,22 +1503,61 @@ _GHOST_CROSS_COMMA_WORDS = frozenset({
     "是日", "汁熬", "旁听", "根大", "一六个", "白一", "里约", "尽先", "内保", "影人",
     "吃请", "好吃", "数半年", "月老", "宝三", "事先", "乐调", "下冲", "后身体", "钻钻",
     "拖带着", "三十六十", "人才", "后跟", "一刀切", "表记", "袋装", "时量",
-    "正常人", "上将", "水边",
+    "正常人", "上将", "水边", "后头", "上十年", "六万人", "家帮", "抬肩", "冷温水", "高下", "第二半夜",
     "十九九七百二十四", "百分之十到二十千万", "一百二千万", "里雾里总",
 })
 
 
 def _is_ghost_cross_comma_merge(hit_word: str, left: str, right: str, explicit_set: set[str]) -> bool:
     """Suppress verified false-positive generic-tokenizer cross-clause merges."""
-    if hit_word in explicit_set:
-        return False
     l = (left or "").strip()
     r = (right or "").strip()
+    # Even explicit `X为` compounds (`名为`/`分为`/`称为`) MUST NOT swallow `为什么`/`为何`/`为了`.
+    if hit_word.endswith("为") and len(hit_word) == 2 and r.startswith(
+        ("为什么", "为何", "为了", "为人", "为难", "为期", "为数", "为主", "为止", "为准", "为生", "为重", "为由", "为辅", "为限", "为伴", "为荣")
+    ):
+        return True
+    if hit_word in explicit_set:
+        return False
     if r.startswith(("反而", "反倒", "用来", "用于", "却是", "则是", "仍是", "也是", "都是", "只是", "就是", "千万", "才能", "一查")):
         return True
     if l and r and l[-1] == r[0]:
         return True
+    # Two distinct 2-char lexical tokens accidentally matching `AXAY` (`不同，不可`, `起来，起飞`, `一粒，一日`).
+    if (
+        len(hit_word) == 4
+        and hit_word[0] == hit_word[2]
+        and l.endswith(hit_word[:2])
+        and r.startswith(hit_word[2:])
+    ):
+        lt_toks = _segment_cjk_run(hit_word[:2], set())
+        rt_toks = _segment_cjk_run(hit_word[2:], set())
+        if (
+            (lt_toks == [hit_word[:2]] or bool(NUMERAL_QUANTIFIER_RE.fullmatch(hit_word[:2])))
+            and (rt_toks == [hit_word[2:]] or bool(NUMERAL_QUANTIFIER_RE.fullmatch(hit_word[2:])))
+        ):
+            return True
+    # Ordinal marker followed by temporal/list head (`第二，半夜醒来`).
+    if re.search(r"第[一二两三四五六七八九十百\d]+$", l) and re.match(
+        r"^(?:半夜|晚上|早上|上午|下午|中午|清晨|凌晨|傍晚|深夜|夜间|白天|周|月|年|天|次|阶段|步|条|项|层|种|类|个)", r
+    ):
+        return True
+    # Numeral-percentage tail + `万人`/`千人` (`两成六，万人三期`).
+    if re.search(r"成[一二两三四五六七八九]$", l) and re.match(r"^[百千万亿]人", r):
+        return True
+    if re.match(r"^上[一二两三四五六七八九十百千万\d]+(?:年|个月|天|周|岁|次|倍)$", hit_word) and l.endswith("上"):
+        return True
     if hit_word in _GHOST_CROSS_COMMA_WORDS:
+        if hit_word == "后头":
+            return l.endswith("后") and r.startswith("头")
+        if hit_word == "家帮":
+            return l.endswith("家") and r.startswith("帮")
+        if hit_word == "抬肩":
+            return l.endswith("抬") and r.startswith("肩")
+        if hit_word == "冷温水":
+            return l.endswith("冷") and r.startswith("温水")
+        if hit_word == "高下":
+            return l.endswith("高") and r.startswith(("下一步", "下步", "下次", "下周", "下月", "下季", "下回"))
         if hit_word == "正常人":
             return l.endswith("正常") and bool(
                 re.match(
@@ -1607,6 +1653,18 @@ _MID_PHRASE_PAIRS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"^(?:急诊|门诊|医院|诊所|病房|手术室|抢救室|观察室|产房|重症|监护|药店|卫生院|社区|发热门诊|急诊室|急诊科|心内科|神经内科|骨科|消化科|儿科|妇科|产科|口腔科|眼科|耳鼻喉|皮肤科|肿瘤科|检验科|影像科|体检中心|现场|科室)"),
     ),
     (
+        re.compile(r"撒了$"),
+        re.compile(r"^把[\u4e00-\u9fff]{2,}"),
+    ),
+    (
+        re.compile(r"拿着$"),
+        re.compile(r"^(?:钱|票|单子|报告|卡|书|药|筷子|水杯|手机|钥匙)"),
+    ),
+    (
+        re.compile(r"、大$"),
+        re.compile(r"^汗"),
+    ),
+    (
         re.compile(r"(?:一[位名个群批]|这位|那位)[^，。！？；：]{1,12}$"),
         re.compile(r"^(?:政治家|历史学家|人类学家|考古学家|天文学家|科学家|哲学家|神学家|思想家|民俗学家|语言学家|医学家|航海家|探险家|银行家)"),
     ),
@@ -1668,6 +1726,9 @@ _MID_PHRASE_HUI_EXCLUDE_RE = re.compile(
 _MID_PHRASE_HUI_RIGHT_RE = re.compile(
     r"^(?:把|将|被|让|使|给|导致|引起|诱发|造成|增加|降低|减少|破坏|伤害|影响|变成|成为|出现|带来|直接|触发|加重|加速|拖延|放大|引发|拉高|压低)"
 )
+_MID_PHRASE_NENG_EXCLUDE_RE = re.compile(
+    r"(?:可能|本能|才能|只能|功能|技能|潜能|效能|性能|智能|万能|失能|体能|动能|势能|热能|电能|光能|核能|产能|耗能|节能|低能|高能|全能|无能|不能|还能|也能|就能|都能|总能)$"
+)
 
 
 def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
@@ -1681,8 +1742,10 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
     # 0. Orphan 1-char CJK syllable severed right before `、` or clause stop (`虎皮，裤、`, `软，帽、`, `迷，糊、`, `妖，化`)
     if (len(r) == 1 or (len(r) >= 2 and r[1] == "、")) and len(l) >= 1:
         r_ch = r[0]
+        is_truncated_frag = (len(r) == 1 and (l.endswith(("吗", "呢", "吧", "啊", "呀", "么")) or r_ch in "看先用查做说讲记读听吃喝买拿带走问选"))
         if (
-            r_ch not in "吗呢吧啊呀哦噢嗯哼唉呸咦嘿哈哟呐哩嘛罢啦呗"
+            not is_truncated_frag
+            and r_ch not in "吗呢吧啊呀哦噢嗯哼唉呸咦嘿哈哟呐哩嘛罢啦呗"
             and not re.search(
                 r"(?:第[一二三四五六七八九十]|其[一二三四]|方法|如下|包括|例如|比如|洋葱|大蒜|生姜|辣椒)$",
                 l,
@@ -1719,6 +1782,11 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
             l_toks = _segment_cjk_run(l_tail_m.group(0), set()) if l_tail_m else ["会"]
             if l_toks and l_toks[-1] == "会":
                 return f"会，{hm_r.group(0)}"
+    if l.endswith("能") and not _MID_PHRASE_NENG_EXCLUDE_RE.search(l) and re.match(r"^(?:把|将|被|让)", r):
+        l_tail_m = re.search(r"[\u4e00-\u9fff]{1,6}$", l)
+        l_toks = _segment_cjk_run(l_tail_m.group(0), set()) if l_tail_m else ["能"]
+        if l_toks and l_toks[-1] == "能":
+            return f"能，{r[:1]}"
     # 3. Single-char independent function words / adverbs / prepositions (`都，要` / `都不，信` / `没，赌完` / `曾，打过` / `按，完全相同` / `改，信`)
     if l.endswith("都") and not _MID_PHRASE_DOU_EXCLUDE_RE.search(l):
         dm = _MID_PHRASE_DOU_RIGHT_RE.match(r)
@@ -1770,8 +1838,10 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
         return f"{l[-2:]}，{r[:2]}"
     vm = _MID_PHRASE_VERB_END_RE.search(l)
     if vm:
+        is_time_dian = vm.group(0) == "点" and bool(re.search(r"[一二两三四五六七八九十半几整零\d]点$", l))
+        is_title_once = bool(re.match(r"^一次(?:讲清|打通|说清|说完|看懂|搞定|搞懂|理清|摸清|学会|解决|读懂|记牢|查清)", r))
         is_adverbial_zhi = bool(re.match(r"^只(?:要|有|是|能|会|剩|需|看|在|靠|管|不过)", r))
-        qm = None if is_adverbial_zhi else _MID_PHRASE_QUANT_RIGHT_RE.match(r)
+        qm = None if (is_adverbial_zhi or is_time_dian or is_title_once) else _MID_PHRASE_QUANT_RIGHT_RE.match(r)
         if qm:
             return f"{vm.group(0)}，{qm.group(0)}"
         if len(vm.group(0)) >= 2 or vm.group(0) in ("点", "洗", "喝", "吃", "泡", "煮", "贴", "戴", "查", "测"):
@@ -1879,6 +1949,9 @@ def normalize_zh_punctuation_anomalies(text: str) -> str:
 
 
 _URL_MASK_RE = re.compile(r"https?://\S+")
+_LATEX_TIMES_SIMPLE_RE = re.compile(
+    r"\$\s*(\d+(?:\.\d+)?)\s*\\times\s*(\d+(?:\.\d+)?)\s*\$"
+)
 _LATEX_TIMES_POW_RE = re.compile(
     r"\$\s*(\d+(?:\.\d+)?)\s*\\times\s*(\d+(?:\.\d+)?)\s*\^\s*\{\s*(-?)(\d+)\s*\}\s*\$"
 )
@@ -1889,7 +1962,7 @@ _LATEX_NUM_POW_BARE_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*\^\s*\{\s*(-?)(\d+)\s*\}"
 )
 _LATEX_AUDIT_RE = re.compile(
-    r"\$[^$\n]*\^\{[^}]+\}[^$\n]*\$|[A-Za-z0-9.]+\^\{[^}]+\}"
+    r"\$[^$\n]*(?:\^\{[^}]+\}|\\times)[^$\n]*\$|[A-Za-z0-9.]+\^\{[^}]+\}"
 )
 _DOUBLE_PUNCT_AUDIT_RE = re.compile(
     r"，{2,}|。{2,}|、{2,}|；{2,}|：{2,}|？{2,}|！{2,}|[，、][。！？；：]|[。！？；：][，、；：]+|—+，—+|，——+|——+，"
@@ -1897,13 +1970,14 @@ _DOUBLE_PUNCT_AUDIT_RE = re.compile(
 
 
 def _normalize_latex_exponents(text: str) -> str:
-    """Convert inline LaTeX powers (`10^{170}`, `$3\\times 10^{170}$`) into readable Chinese (`10的170次方`)."""
-    if not text or "^" not in text:
+    """Convert inline LaTeX powers/products (`10^{170}`, `$3\\times 10^{170}$`, `$19\\times 19$`) into readable text."""
+    if not text or ("^" not in text and "\\times" not in text):
         return text
     out = _LATEX_TIMES_POW_RE.sub(
         lambda m: f"{m.group(1)}×{m.group(2)}的{'负' if m.group(3) else ''}{m.group(4)}次方",
         text,
     )
+    out = _LATEX_TIMES_SIMPLE_RE.sub(lambda m: f"{m.group(1)}×{m.group(2)}", out)
     out = _LATEX_NUM_POW_DOLLAR_RE.sub(
         lambda m: f"{m.group(1)}的{'负' if m.group(2) else ''}{m.group(3)}次方",
         out,
@@ -2024,14 +2098,34 @@ def heal_zh_spoken_text(
     return res
 
 
+def _restore_inline_annotations(old_annotated: str, healed_plain: str) -> str:
+    """Re-insert `<word|PINYIN>` tags from `old_annotated` back onto `healed_plain` in order."""
+    if not ANNOTATION_RE.search(old_annotated):
+        return healed_plain
+    if strip_annotations(old_annotated) == healed_plain:
+        return old_annotated
+    res = healed_plain
+    cursor = 0
+    for m in ANNOTATION_RE.finditer(old_annotated):
+        w = m.group(1)
+        tag = m.group(0)
+        pos = res.find(w, cursor)
+        if pos < 0:
+            return old_annotated
+        res = res[:pos] + tag + res[pos + len(w) :]
+        cursor = pos + len(tag)
+    return res if strip_annotations(res) == healed_plain else old_annotated
+
+
 def heal_copy_text_safe(
     text: str,
     protected_terms: list[str] | None = None,
 ) -> str:
-    """Safely heal editorial/platform copy text without EVER inserting new commas.
+    """Safely heal editorial/platform copy text without EVER inserting new commas or stripping `<word|PINYIN>` tags.
 
     - Strictly enforces `insert_commas=False` and `allow_long_clause_split=False`.
-    - Normalizes inline LaTeX powers (`10^{170}` -> `10的170次方`).
+    - Preserves inline `<word|PINYIN>` polyphone annotations verbatim.
+    - Normalizes inline LaTeX powers/products (`10^{170}` -> `10的170次方`, `$19\\times 19$` -> `19×19`).
     - Collapses duplicate/colliding CJK punctuation while keeping `……`, `——`, `！？`, `？！`, URLs, and line breaks.
     """
     if not text:
@@ -2061,19 +2155,22 @@ def heal_copy_text_safe(
 
         core_masked = _URL_MASK_RE.sub(_mask_url, core)
         core_masked = _normalize_latex_exponents(core_masked)
-        if cjk_count(core_masked) > 0:
-            core_masked = heal_zh_spoken_text(
-                core_masked,
+        has_ann = bool(ANNOTATION_RE.search(core_masked))
+        plain_in = strip_annotations(core_masked) if has_ann else core_masked
+        if cjk_count(plain_in) > 0:
+            healed_plain = heal_zh_spoken_text(
+                plain_in,
                 protected_terms,
                 insert_commas=False,
                 allow_long_clause_split=False,
             )
         else:
-            core_masked = _collapse_double_punctuation(normalize_zh_punctuation_anomalies(core_masked))
+            healed_plain = _collapse_double_punctuation(normalize_zh_punctuation_anomalies(plain_in))
+        core_out = _restore_inline_annotations(core_masked, healed_plain) if has_ann else healed_plain
 
         for idx, url in enumerate(masked_urls):
-            core_masked = core_masked.replace(f"__OPLURL{idx}__", url)
-        out_lines.append(f"{lead_ws}{core_masked}{trail_ws}{nl}")
+            core_out = core_out.replace(f"__OPLURL{idx}__", url)
+        out_lines.append(f"{lead_ws}{core_out}{trail_ws}{nl}")
     return "".join(out_lines)
 
 

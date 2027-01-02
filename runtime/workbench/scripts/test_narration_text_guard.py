@@ -994,6 +994,56 @@ class NarrationTextGuardTests(unittest.TestCase):
         self.assertEqual(cpl.heal_copy_text_safe("真的吗……这是重点——别急！？"), "真的吗……这是重点——别急！？")
         self.assertEqual(cpl.audit_copy_text_defects("真的吗……这是重点——别急！？"), [])
 
+        # Round-3 real-corpus regression guards (annotations, false merges, leaks, stutters, `\times`).
+        self.assertEqual(cpl.heal_copy_text_safe("含<抗菌|KANG4 JUN1>药"), "含<抗菌|KANG4 JUN1>药")
+        self.assertEqual(cpl.heal_copy_text_safe("这会，把<抗菌|KANG4 JUN1>药吃错"), "这会把<抗菌|KANG4 JUN1>药吃错")
+        self.assertEqual(cpl.heal_copy_text_safe("棋盘是$19\\times 19$，约有$10^{170}$种。"), "棋盘是19×19，约有10的170次方种。")
+        self.assertTrue(cpl.audit_copy_text_defects("棋盘是$19\\times 19$"))
+        for leak, fixed in (
+            ("像撒了，把黑胡椒", "像撒了把黑胡椒"),
+            ("拿着，钱想摘镜", "拿着钱想摘镜"),
+            ("心慌、大，汗配血压", "心慌、大汗配血压"),
+            ("能，把药吃对", "能把药吃对"),
+        ):
+            self.assertEqual(cpl.heal_copy_text_safe(leak), fixed, leak)
+        for keep_r3 in (
+            "用上护肾新药后，头两个月",
+            "地板上，十年后",
+            "大降两成六，万人三期",
+            "养肌、简药、改家，帮长辈",
+            "别人帮抬，肩痛差在哪",
+            "两点至四点，两条路径",
+            "倒掉母乳吗，看",
+            "AVS排查，一次讲清",
+            "肝功化验单解读，一次打通",
+            "热量散不出去，过十分钟",
+            "越干净，得过敏性鼻炎",
+            "白血栓，得靠阿司匹林",
+            "可及，但尚未",
+            "而在古埃及，当百姓",
+            "很灵，过一两年",
+            "没怎么咳，过两天",
+            "椅，过道配好",
+            "压达标，过劳肥",
+            "续打盹，过了五",
+            "倒在地，过了十",
+            "可补一粒，一日两次",
+            "第二，半夜醒来",
+            "莫冲冷，温水慢饮",
+            "同一个病名，为什么",
+            "靶点大不同，不可混吃",
+            "神经炎怎么分，为什么",
+            "上刮宫手术吗，先",
+            "个月出血日历，看",
+            "一次血糖高，下一步",
+            "再推起来，起飞台重量",
+            "头对头对比",
+            "手把手把你教会",
+            "防晒防晒黑",
+        ):
+            self.assertEqual(cpl.audit_copy_text_defects(keep_r3), [], f"false positive r3: {keep_r3}")
+            self.assertEqual(cpl.heal_copy_text_safe(keep_r3), keep_r3, f"corrupted r3: {keep_r3}")
+
 
 if __name__ == "__main__":
     unittest.main()
