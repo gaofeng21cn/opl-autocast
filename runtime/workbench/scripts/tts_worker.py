@@ -1199,6 +1199,11 @@ def synthesize_job_with_backend(
                 "f0_med": ac.get("f0_med"),
                 "intra_f0_span_st": ac.get("intra_f0_span_st"),
                 "voiced_cps": ac.get("voiced_cps"),
+                "spectral_tilt_db": ac.get("spectral_tilt_db"),
+                "timbre_vec": ac.get("timbre_vec"),
+                "snr_db": ac.get("snr_db"),
+                "pause_hiss_p80_db": ac.get("pause_hiss_p80_db"),
+                "active_rms_db": ac.get("active_rms_db"),
                 "output": str(out_p),
             }
             if idx in source_engine_by_idx:

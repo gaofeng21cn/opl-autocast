@@ -2511,6 +2511,68 @@ def _style_balance_score(
     return max(0.0, 1.0 - min(1.0, penalty * 1.8))
 
 
+_PEER_HASH_CACHE: dict[tuple[str, int, int], tuple[int, list[float]]] = {}
+
+
+def _render_cover_thumbnail_proxy(
+    *,
+    layout_mode: int,
+    palette: tuple[str, str, str, str, str, str, str, bool],
+    valid_cutouts: list[Path],
+    thumb_cache: dict[tuple[str, int], Any],
+    video_frame_path: Path | None = None,
+    size: tuple[int, int] = (360, 270),
+) -> Any:
+    """Fast 1/4-scale (`360x270`, -94% pixels) layout+palette+cutout proxy for MMR dedup scoring."""
+    tw, th = size
+    bg_hex, card_hex, acc_hex, fg_hex, _sub_hex, pill_bg_hex, _pill_fg_hex, _is_dark = palette
+    img = Image.new("RGBA", (tw, th), _hex_rgba(bg_hex))
+    dr = ImageDraw.Draw(img, "RGBA")
+    lm = int(layout_mode) % 9 if int(layout_mode) >= 6 else int(layout_mode) % 6
+    if lm == 6 and video_frame_path is not None and video_frame_path.is_file():
+        try:
+            vf = Image.open(video_frame_path).convert("RGBA").resize((tw, th), Image.Resampling.BILINEAR)
+            img = vf
+            dr = ImageDraw.Draw(img, "RGBA")
+            dr.rectangle((0, int(th * 0.56), tw, th), fill=(10, 14, 18, 190))
+        except Exception:
+            pass
+    elif lm == 7:
+        dr.rectangle((0, 0, tw // 2, th), fill=_hex_rgba(bg_hex))
+        dr.rectangle((tw // 2, 0, tw, th), fill=_hex_rgba(acc_hex))
+        dr.rectangle((tw // 2 - 2, 0, tw // 2 + 2, th), fill=_hex_rgba(card_hex))
+    elif lm == 8:
+        dr.rectangle((0, 0, tw, int(th * 0.22)), fill=_hex_rgba(acc_hex))
+        dr.rectangle((18, int(th * 0.28), int(tw * 0.58), int(th * 0.78)), fill=_hex_rgba(fg_hex, 210))
+    else:
+        dr.rounded_rectangle((14, 14, tw - 14, th - 14), radius=10, fill=_hex_rgba(card_hex))
+        if lm in (0, 2, 4):
+            dr.rectangle((22, 22, int(tw * 0.56), int(th * 0.44)), fill=_hex_rgba(fg_hex, 220))
+            dr.rectangle((22, int(th * 0.74), int(tw * 0.46), int(th * 0.86)), fill=_hex_rgba(pill_bg_hex))
+        else:
+            dr.rectangle((int(tw * 0.44), 22, tw - 22, int(th * 0.44)), fill=_hex_rgba(fg_hex, 220))
+            dr.rectangle((int(tw * 0.54), int(th * 0.74), tw - 22, int(th * 0.86)), fill=_hex_rgba(acc_hex))
+    if valid_cutouts:
+        cp = valid_cutouts[0]
+        ckey = (str(cp), th)
+        st = thumb_cache.get(ckey)
+        if st is None:
+            try:
+                raw = Image.open(cp).convert("RGBA")
+                box = int(th * 0.62)
+                raw.thumbnail((box, box), Image.Resampling.BILINEAR)
+                st = raw
+                thumb_cache[ckey] = st
+            except Exception:
+                st = False
+                thumb_cache[ckey] = st
+        if st is not False:
+            px = int(tw * 0.60) if lm in (0, 2, 4, 8) else int(tw * 0.08)
+            py = int(th * 0.24)
+            img.alpha_composite(st, (max(0, min(tw - st.width, px)), max(0, min(th - st.height, py))))
+    return img
+
+
 def compose_episode_cover(
     *,
     series_id: str,
@@ -2644,7 +2706,15 @@ def compose_episode_cover(
                 if (out_resolved is not None and pp_res == out_resolved) or pp_res in seen_paths:
                     continue
                 seen_paths.add(pp_res)
-                loaded.append((str(pp), compute_cover_dhash(pp), compute_cover_rgb_vec(pp)))
+                st_sig = pp_res.stat()
+                ckey = (str(pp_res), int(st_sig.st_mtime_ns), int(st_sig.st_size))
+                cached = _PEER_HASH_CACHE.get(ckey)
+                if cached is None:
+                    cached = (compute_cover_dhash(pp), compute_cover_rgb_vec(pp))
+                    if len(_PEER_HASH_CACHE) > 2048:
+                        _PEER_HASH_CACHE.clear()
+                    _PEER_HASH_CACHE[ckey] = cached
+                loaded.append((str(pp), cached[0], cached[1]))
             except OSError:
                 continue
         return loaded
@@ -2716,36 +2786,49 @@ def compose_episode_cover(
                 g_max_c = c
         return g_min_d, g_max_c, g_closest
 
-    # Top-K MMR candidate evaluation (replaces first-hit greedy break).
+    # Fast 1/4-scale (360x270, -94% pixels) Top-K MMR candidate evaluation:
+    # avoids rasterizing up to 16 full 1440x1080 canvases when only Top-1 is emitted.
     eval_budget = 1 if len(candidates) == 1 else (16 if peer_hashes else min(6, len(candidates)))
     target_passing = 6 if peer_hashes else 1
     rendered_cands: list[dict[str, Any]] = []
     passing_count = 0
+    thumb_cache: dict[tuple[str, int], Any] = {}
+    use_thumb_proxy = len(candidates) > 1
 
     last_cand_err: str = ""
     for idx_c, (lm, pi) in enumerate(candidates):
         if idx_c >= eval_budget and (passing_count >= 1 or idx_c >= len(candidates)):
             break
-        try:
-            base, h_lines, sub_lines, pill_text, layout_qa = _render_cover_canvas(
+        if use_thumb_proxy:
+            base = _render_cover_thumbnail_proxy(
                 layout_mode=lm,
                 palette=palette_bank[pi],
-                sig=sig,
-                s_short=s_short,
-                ep_badge=ep_badge,
-                hook_raw=hook_raw,
-                sub_clean=sub_clean,
                 valid_cutouts=valid_cutouts,
-                sticker_cache=sticker_cache,
+                thumb_cache=thumb_cache,
                 video_frame_path=vframe_p,
-                highlight_terms=highlight_terms,
-                paper_grain=True,
             )
-        except ValueError as exc:
-            last_cand_err = str(exc)
-            if len(candidates) == 1:
-                raise
-            continue
+            h_lines, sub_lines, pill_text, layout_qa = [], [], "", {"ok": True, "proxy": True}
+        else:
+            try:
+                base, h_lines, sub_lines, pill_text, layout_qa = _render_cover_canvas(
+                    layout_mode=lm,
+                    palette=palette_bank[pi],
+                    sig=sig,
+                    s_short=s_short,
+                    ep_badge=ep_badge,
+                    hook_raw=hook_raw,
+                    sub_clean=sub_clean,
+                    valid_cutouts=valid_cutouts,
+                    sticker_cache=sticker_cache,
+                    video_frame_path=vframe_p,
+                    highlight_terms=highlight_terms,
+                    paper_grain=True,
+                )
+            except ValueError as exc:
+                last_cand_err = str(exc)
+                if len(candidates) == 1:
+                    raise
+                continue
 
         if not peer_hashes:
             rendered_cands.append({
@@ -2900,19 +2983,60 @@ def compose_episode_cover(
             best_item = c
 
     assert best_item is not None
-    base = best_item["base"]
-    h_lines = best_item["h_lines"]
-    sub_lines = best_item["sub_lines"]
-    pill_text = best_item["pill_text"]
     layout_mode = int(best_item["lm"])
     pal_idx = int(best_item["pi"])
+    if best_item["layout_qa"].get("proxy"):
+        # Render ONLY the winning candidate at full 1440x1080 with complete layout QA;
+        # fall back to runner-up candidates if the winner fails full typography bounds.
+        ranked_final = [best_item] + [c for c in rendered_cands if c is not best_item]
+        rendered_full = None
+        for cand in ranked_final:
+            try:
+                f_base, f_h, f_sub, f_pill, f_qa = _render_cover_canvas(
+                    layout_mode=int(cand["lm"]),
+                    palette=palette_bank[int(cand["pi"])],
+                    sig=sig,
+                    s_short=s_short,
+                    ep_badge=ep_badge,
+                    hook_raw=hook_raw,
+                    sub_clean=sub_clean,
+                    valid_cutouts=valid_cutouts,
+                    sticker_cache=sticker_cache,
+                    video_frame_path=vframe_p,
+                    highlight_terms=highlight_terms,
+                    paper_grain=True,
+                )
+                # Recompute exact full-res dHash/RGB against peers for final receipt accuracy.
+                if peer_hashes:
+                    f_dh = compute_cover_dhash(f_base)
+                    f_vec = compute_cover_rgb_vec(f_base)
+                    cand["all_min_d"], cand["all_max_c"], cand["closest"] = _measure_group(f_dh, f_vec, peer_hashes)
+                    if priority_hashes:
+                        cand["pri_min_d"], cand["pri_max_c"], _ = _measure_group(f_dh, f_vec, priority_hashes)
+                        cand["pri_ok"] = bool(cand["pri_min_d"] >= min_dhash_dist and cand["pri_max_c"] < max_cos_sim)
+                best_item = cand
+                layout_mode = int(cand["lm"])
+                pal_idx = int(cand["pi"])
+                rendered_full = (f_base, f_h, f_sub, f_pill, f_qa)
+                break
+            except ValueError as exc:
+                last_cand_err = str(exc)
+                continue
+        if rendered_full is None:
+            raise RuntimeError(f"cover_no_valid_full_candidate:{series_id}:{episode_id}:{last_cand_err}")
+        base, h_lines, sub_lines, pill_text, layout_qa = rendered_full
+    else:
+        base = best_item["base"]
+        h_lines = best_item["h_lines"]
+        sub_lines = best_item["sub_lines"]
+        pill_text = best_item["pill_text"]
+        layout_qa = best_item["layout_qa"]
     min_d = int(best_item["all_min_d"])
     max_c = float(best_item["all_max_c"])
     closest = str(best_item["closest"])
     pri_min_d = int(best_item["pri_min_d"])
     pri_max_c = float(best_item["pri_max_c"])
     pri_ok = bool(best_item["pri_ok"])
-    layout_qa = best_item["layout_qa"]
     max_emb_sim_v = float(best_item["max_emb_sim"])
     pri_max_emb_sim_v = float(best_item["pri_max_emb_sim"])
     win_family = str(best_item["template_family"])

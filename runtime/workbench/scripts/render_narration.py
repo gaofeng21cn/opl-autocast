@@ -2441,13 +2441,15 @@ def synthesize(
                 raise ValueError(f"旁白拼接输出不是 {rate // 1000} kHz 单声道 PCM")
             raw_duration = w.getnframes() / w.getframerate()
         normalized = tmp_dir / "narration-normalized.wav"
-        normalize(raw, normalized, rate=rate)
         if use_otc and bool(narration_doc.get("shared_stage_acoustics", True)):
+            # Apply linear stage room acoustics first, then run a SINGLE loudness normalization pass.
             stage_norm = tmp_dir / "narration-stage.wav"
-            stage_info = _otc.apply_shared_stage_acoustics(normalized, stage_norm)
+            stage_info = _otc.apply_shared_stage_acoustics(raw, stage_norm)
             normalize(stage_norm, normalized, rate=rate)
             if otc_telemetry is not None:
                 otc_telemetry["shared_stage_acoustics"] = stage_info
+        else:
+            normalize(raw, normalized, rate=rate)
         with wave.open(str(normalized), "rb") as w:
             actual_duration = w.getnframes() / w.getframerate()
         if abs(actual_duration - raw_duration) > 1 / rate:
