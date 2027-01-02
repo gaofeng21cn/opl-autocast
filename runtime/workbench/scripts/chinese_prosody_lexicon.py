@@ -395,7 +395,6 @@ _POLYPHONE_CONTEXT_RULES: list[dict[str, Any]] = [
     if isinstance(r, dict) and r.get("pattern") and r.get("pinyin")
 ]
 
-# Canonical lexicon lives in `mandarin_pronunciation_ssot.json` (synced with Rust `opl-preflight`).
 
 # Accidental duplicate word stutters (e.g. `全身全身`, `甲胎蛋白甲胎蛋白`, `所谓所谓`, `到两升到两升半`).
 _DUPLICATE_STUTTER_RE = re.compile(r"([\u4e00-\u9fff]{2,6})\1")
