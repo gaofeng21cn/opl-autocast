@@ -1,10 +1,24 @@
 #!/usr/bin/env python3
 """Build reviewed subtitles and beat-aligned production plans for the series."""
-import argparse, difflib, json, re
+import argparse, difflib, json, os, re, tempfile
 from copy import deepcopy
 from pathlib import Path
 import yaml
 from workbench_config import load_author_profile, load_backend_profile, production_root_for, series_paths, select_audio_backend
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 EPISODE_RE = re.compile(r"^(\d{2})_(.+)$")
 LINE_END_PUNCTUATION_RE = re.compile(r"[，。；：、！？,.!?;:]+$")
@@ -186,8 +200,7 @@ def build_cues(manifest: dict, alignment: dict | None = None) -> list[dict]:
 
 
 def write_srt(cues: list[dict], target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text("\n".join(f"{i}\n{timestamp(c['start'])} --> {timestamp(c['end'])}\n{c['text']}\n" for i, c in enumerate(cues, 1)), encoding="utf-8")
+    _atomic_write_text(target, "\n".join(f"{i}\n{timestamp(c['start'])} --> {timestamp(c['end'])}\n{c['text']}\n" for i, c in enumerate(cues, 1)))
 
 
 def validate_cues(cues: list[dict], duration: float) -> None:
@@ -256,7 +269,7 @@ def main() -> None:
         alignment = json.loads(ap.read_text(encoding="utf-8")) if ap.is_file() else None
         cues = build_cues(manifest, alignment); validate_cues(cues, float(manifest["duration"]))
         write_srt(cues, ep_dir / "audio/local_voice/narration.srt")
-        (ep_dir / "production_plan.yaml").write_text(yaml.safe_dump(build_plan(ep_dir.name, manifest, cues, alignment is not None, author, vb, ab, backends["video"][vb].get("kind") == "javascript_animation"), allow_unicode=True, sort_keys=False), encoding="utf-8")
+        _atomic_write_text(ep_dir / "production_plan.yaml", yaml.safe_dump(build_plan(ep_dir.name, manifest, cues, alignment is not None, author, vb, ab, backends["video"][vb].get("kind") == "javascript_animation"), allow_unicode=True, sort_keys=False))
         results.append({"episode": ep_dir.name, "duration": manifest["duration"], "cues": len(cues), "timing": "whisper_word_alignment" if alignment else "character_ratio_fallback"})
     print(json.dumps(results, ensure_ascii=False, indent=2))
 
