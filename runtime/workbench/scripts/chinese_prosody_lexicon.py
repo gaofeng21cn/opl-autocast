@@ -103,6 +103,10 @@ def heal_tts_broken_commas(text: str) -> str:
             r_cur += 1
         prefix_cjk = text[l_cur:s_idx]
         suffix_cjk = text[e_idx:r_cur]
+        if raw == "好，吃" and prefix_cjk.endswith(("刚刚", "正好", "恰恰", "最", "更", "就")) and suffix_cjk.startswith("得"):
+            return raw
+        if raw == "写，在" and prefix_cjk.endswith("拼"):
+            return raw
         if not prefix_cjk and not suffix_cjk:
             return merged
         combined = prefix_cjk + merged + suffix_cjk
@@ -310,7 +314,7 @@ ENCLITIC_DE_OK_RE = re.compile(r"^的(?:确|士|卢)")
 ENCLITIC_LE_OK_RE = re.compile(r"^了(?:解|不起|结|断|然|却|如指掌|无|得|事)")
 ENCLITIC_ZHE_OK_RE = re.compile(r"^着(?:手|陆|重|想|迷|急|落|眼|力|实|火|凉|魔|装|色)")
 ENCLITIC_GUO_OK_RE = re.compile(
-    r"^过(?:去|来|度|于|多|少|分|程|后|年|冬|节|半|关|河|夜|目|世|失|滤|敏|山|往|早|晚|快|慢|高|低|长|短|重|轻|硬|量|载|剩|期|瘾|错|问|日|不|人|客|路|桥|境|界|堂|场|火|水|电|了|一|两|二|三|四|五|六|七|八|九|十|几|\d|道|劳|激|头|时)"
+    r"^过(?:去|来|度|于|多|少|分|程|后|年|冬|节|半|关|河|夜|目|世|失|滤|敏|山|往|早|晚|快|慢|高|低|长|短|重|轻|硬|量|载|剩|期|瘾|错|问|日|不|人|客|路|桥|境|界|堂|场|火|水|电|了|一|两|二|三|四|五|六|七|八|九|十|几|\d|道|劳|激|头|时|站)"
 )
 ENCLITIC_DEI_OK_RE = re.compile(
     r"^得(?:到|以|知|失|罪|体|当|力|意|救|病|分|主|天|不|益|宠|逞|胜|手|志|道|名|利|靠|看|先|用|去|做|吃|喝|查|防|找|等|问|把|让|请|赶紧|立刻|马上|注意|小心|过敏|感冒|流感|肺炎|癌|心梗|脑梗|痛风|结石|糖尿|高血压|湿疹|鼻炎|哮喘|胃炎|肝炎|肾炎|甲亢|甲减)"
@@ -691,6 +695,9 @@ def _is_legit_duplicate_stutter(dup_match: str, unit: str) -> bool:
     # Natural `X不X不` / `X一X一` overlapping phrasing
     if len(unit) == 2 and unit[1] in ("不", "没", "一", "下"):
         return True
+    # Natural `成X成X` emphatic quantifier reduplications (`成吨成吨`, `成批成批`, `成千成千`)
+    if len(unit) == 2 and unit[0] == "成":
+        return True
     return False
 
 
@@ -924,6 +931,9 @@ def starts_with_bare_enclitic(right_str: str) -> str | None:
     if ch == "得" and not ENCLITIC_DEI_OK_RE.match(r):
         return "得"
     if ch in "们吗呢吧啊呀嘛":
+        # Cantonese demonstrative `呢` (`呢类`, `呢两年`, `呢个`, `呢间`, `呢套`, `呢种`, `呢位`, `呢排`, `呢班`, `呢啲`)
+        if ch == "呢" and re.match(r"^呢(?:类|两|个|间|套|种|位|排|班|啲|次|期|阵|边|度|样|句|件|条|本|幅|张|张|块|晚|日|年|月)", r):
+            return None
         return ch
     return None
 
@@ -941,7 +951,9 @@ def ends_with_dangling_proclitic(left_str: str, right_str: str, *, is_comma_boun
         return "恰恰是"
     m_loc = BOUND_LOC_VERB_END_RE.search(l)
     if m_loc and r.startswith("在"):
-        return m_loc.group(0) + "在"
+        # Exclude ordinal stop noun `第01站` and noun `拼写` before locative clause `在...`
+        if not re.search(r"(?:第[一二两三四五六七八九十百\d]+站|拼写)$", l):
+            return m_loc.group(0) + "在"
     if re.search(r"(?:百分之|千分之|万分之)$", l) and re.match(
         r"^[零一二三四五六七八九十百千万亿两半\d]", r
     ):
@@ -959,7 +971,8 @@ def ends_with_dangling_proclitic(left_str: str, right_str: str, *, is_comma_boun
         return m_prep.group(0) + r[:1]
     m_comp = BOUND_COMPLEMENT_DE_END_RE.search(l)
     if m_comp:
-        return m_comp.group(0) + r[:1]
+        if not (l.endswith("得") and r.startswith(("唯独", "唯有", "只有", "只是", "却是", "倒是", "反而"))):
+            return m_comp.group(0) + r[:1]
     m_adv = BOUND_ADVERB_END_RE.search(l)
     if m_adv:
         return m_adv.group(0) + r[:1]
@@ -1240,6 +1253,18 @@ def detect_mid_word_punctuation_splits(
                         hit_word = surface
                         break
             if hit_word and not _is_ghost_cross_comma_merge(hit_word, left_p, right_p, explicit_set):
+                # Skip legitimate book-title commas enclosed directly within `《...》` (e.g. `《我们，领航者》`)
+                open_bm = left_p.rfind("《")
+                close_bm_l = left_p.rfind("》")
+                close_bm_r = right_p.find("》")
+                open_bm_r = right_p.find("《")
+                in_book_title = (
+                    open_bm > close_bm_l
+                    and close_bm_r != -1
+                    and (open_bm_r == -1 or close_bm_r < open_bm_r)
+                )
+                if in_book_title:
+                    continue
                 ctx_left = left_p[-6:]
                 ctx_right = right_p[:6]
                 violations.append({
@@ -1517,6 +1542,13 @@ def _is_ghost_cross_comma_merge(hit_word: str, left: str, right: str, explicit_s
         ("为什么", "为何", "为了", "为人", "为难", "为期", "为数", "为主", "为止", "为准", "为生", "为重", "为由", "为辅", "为限", "为伴", "为荣")
     ):
         return True
+    # Explicit 2-char lexical words that collide across legit clause boundaries (`水源，自制`, `第01站，在`, `拼写，在`).
+    if (
+        (hit_word == "源自" and l.endswith("水源") and r.startswith("自制"))
+        or (hit_word == "站在" and re.search(r"第[一二两三四五六七八九十百\d]+站$", l) and r.startswith("在"))
+        or (hit_word == "写在" and l.endswith("拼写") and r.startswith("在"))
+    ):
+        return True
     if hit_word in explicit_set:
         return False
     if r.startswith(("反而", "反倒", "用来", "用于", "却是", "则是", "仍是", "也是", "都是", "只是", "就是", "千万", "才能", "一查")):
@@ -1546,6 +1578,25 @@ def _is_ghost_cross_comma_merge(hit_word: str, left: str, right: str, explicit_s
     if re.search(r"成[一二两三四五六七八九]$", l) and re.match(r"^[百千万亿]人", r):
         return True
     if re.match(r"^上[一二两三四五六七八九十百千万\d]+(?:年|个月|天|周|岁|次|倍)$", hit_word) and l.endswith("上"):
+        return True
+    # Temporal `时，` + new clause verb (`时报`, `时分`, `时点`, `时会`)
+    if l.endswith("时") and hit_word in {"时报", "时分", "时点", "时会"} and r.startswith(("报信", "分到", "点杯", "打开", "会")):
+        return True
+    # Locative/positional tail + quantifier or independent subject/verb (`后下，两条`, `岛上，一种`, `很高，能一边`, `水源，自制`, `刚刚好，吃得`, `太累，倒贴`, `偷了个懒，定下`, `半尺远，非得`, `不赌船，只雇`, `万千百十两，把`, `高清视频，信号`, `哈雷，全天下`)
+    if (
+        (l.endswith(("后下", "往下", "朝下")) and r.startswith(("一条", "两条", "三条", "几条", "一个", "两个")))
+        or (l.endswith("上") and r.startswith(("一种", "一个", "一条", "一项", "一部", "一场")))
+        or (l.endswith("高") and r.startswith("能") and hit_word == "高能")
+        or (l.endswith("源") and r.startswith("自制"))
+        or (l.endswith("好") and r.startswith("吃得"))
+        or (l.endswith("累") and r.startswith("倒贴"))
+        or (l.endswith("懒") and r.startswith("定下"))
+        or (l.endswith("远") and r.startswith("非得"))
+        or (l.endswith("船") and r.startswith("只雇"))
+        or (l.endswith("两") and r.startswith("把"))
+        or (l.endswith("视频") and r.startswith("信号"))
+        or (hit_word.endswith("全") and r.startswith("全天下"))
+    ):
         return True
     if hit_word in _GHOST_CROSS_COMMA_WORDS:
         if hit_word == "后头":
@@ -1759,8 +1810,8 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
             return f"全，{qm.group(0)}"
     if l.endswith("几乎") and r.startswith("都"):
         return "几乎，都"
-    # Guard genuine discourse pauses / continuations (e.g., `全留给自己吃，只把剔干净的`, `释放，条件是`).
-    if _MID_PHRASE_SAFE_RIGHT_START_RE.match(r):
+    # Guard genuine discourse pauses / continuations (e.g., `全留给自己吃，只把剔干净的`, `释放，条件是`, `就刚刚好，吃得太饱`).
+    if _MID_PHRASE_SAFE_RIGHT_START_RE.match(r) or l.endswith("刚刚好"):
         return None
     # 1. Fixed tight modifier-head / locative-state pairs
     for l_re, r_re in _MID_PHRASE_PAIRS:
@@ -2072,7 +2123,16 @@ def heal_zh_spoken_text(
                 nxt_p = parts[idx + 1]
                 cur_left = merged_parts[-1]
                 is_mid_word = False
-                if cur_left and nxt_p and CJK_CHAR_RE.match(cur_left[-1]) and CJK_CHAR_RE.match(nxt_p[0]):
+                open_bm = cur_left.rfind("《")
+                close_bm_l = cur_left.rfind("》")
+                close_bm_r = nxt_p.find("》")
+                open_bm_r = nxt_p.find("《")
+                in_book_title = (
+                    open_bm > close_bm_l
+                    and close_bm_r != -1
+                    and (open_bm_r == -1 or close_bm_r < open_bm_r)
+                )
+                if not in_book_title and cur_left and nxt_p and CJK_CHAR_RE.match(cur_left[-1]) and CJK_CHAR_RE.match(nxt_p[0]):
                     for st, en, surface in spans:
                         if st < offset < en and _boundary_leaves_dangling_chars(
                             unsplit[:offset],
@@ -2087,9 +2147,9 @@ def heal_zh_spoken_text(
                         ) and not _is_ghost_cross_comma_merge(surface, cur_left, nxt_p, explicit_set):
                             is_mid_word = True
                             break
-                if not is_mid_word and cur_left.endswith("的") and not _is_safe_de_comma(cur_left, nxt_p):
+                if not in_book_title and not is_mid_word and cur_left.endswith("的") and not _is_safe_de_comma(cur_left, nxt_p):
                     is_mid_word = True
-                if not is_mid_word and _creates_mechanical_mid_phrase_comma(cur_left, nxt_p):
+                if not in_book_title and not is_mid_word and _creates_mechanical_mid_phrase_comma(cur_left, nxt_p):
                     is_mid_word = True
 
                 if is_mid_word:
