@@ -2,7 +2,7 @@
 """Pre-synthesis text/prosody guard and post-alignment acoustic audit for Chinese narration."""
 from __future__ import annotations
 
-import argparse, array, functools as _ft, json, math, os, re
+import argparse, array, functools as _ft, json, math, os, re, shutil, subprocess
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +105,65 @@ def _py_re_flags(fl: str) -> int:
     return (re.I if "i" in s else 0) | (re.M if "m" in s else 0) | (re.S if "s" in s else 0)
 
 
+_PREFLIGHT_STDIN_CACHE: dict[str, bool] = {}
+
+
+def _probe_opl_preflight_bin() -> str | None:
+    for c in (os.environ.get("OPL_PREFLIGHT_BIN"), str(Path.home() / ".local/share/opl/current/bin/opl-preflight"), shutil.which("opl-preflight")):
+        if c and Path(c).is_file() and os.access(c, os.X_OK) and _PREFLIGHT_STDIN_CACHE.get(str(c)) is not False:
+            return str(c)
+    return None
+
+
+_RUST_CODE_TO_XHS: dict[str, str] = {
+    "rule195_recreational_inhalant_slang": "xhs_recreational_inhalant_term",
+    "rule195_controlled_substance_recreational": "xhs_controlled_substance_recreational_framing",
+    "rule195_unnegated_medical_superlative": "xhs_medical_superlative_claim",
+    "rule195_graphic_surgical_gore": "xhs_graphic_gore_phrasing",
+    "rule195_high_risk_cervical_manipulation": "xhs_high_risk_manipulation_phrasing",
+    "rule195_unregulated_iv_or_cosmetic_injection": "xhs_street_iv_infusion_claim",
+}
+_BACKTICK_TOK_RE = re.compile(r"`([^`]+)`")
+
+
+def _map_preflight_code(code: str) -> str:
+    return _RUST_CODE_TO_XHS.get(code) or (code[8:] if code.startswith("rule195_") else code)
+
+
+def _delegate_opl_preflight_text(text: str, *, surface: str, compliance_profile: str, is_subtitle_or_spoken: bool, pack_path: Path | str | None) -> list[dict[str, Any]] | None:
+    if pack_path is not None:
+        return None
+    bin_path = _probe_opl_preflight_bin()
+    if not bin_path or _PREFLIGHT_STDIN_CACHE.get(bin_path) is False:
+        return None
+    cmd = [bin_path, "--check-text-stdin"]
+    payload = {"items": [{"episode_key": "", "surface": surface, "text": text, "profile": compliance_profile, "is_subtitle": bool(is_subtitle_or_spoken)}]}
+    try:
+        proc = subprocess.run(cmd, input=json.dumps(payload, ensure_ascii=False), text=True, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        _PREFLIGHT_STDIN_CACHE[bin_path] = False; return None
+    if proc.returncode not in (0, 2):
+        if "unexpected argument" in (proc.stderr or ""):
+            _PREFLIGHT_STDIN_CACHE[bin_path] = False
+        return None
+    try:
+        data = json.loads(proc.stdout or "")
+    except ValueError:
+        _PREFLIGHT_STDIN_CACHE[bin_path] = False; return None
+    if not isinstance(data, dict) or not isinstance(data.get("errors"), list):
+        _PREFLIGHT_STDIN_CACHE[bin_path] = False; return None
+    _PREFLIGHT_STDIN_CACHE[bin_path] = True
+    out: list[dict[str, Any]] = []
+    for err in data["errors"]:
+        if not isinstance(err, dict):
+            continue
+        msg = str(err.get("message") or "")
+        toks = _BACKTICK_TOK_RE.findall(msg)
+        matched = toks[-1] if toks else msg[:48]
+        out.append({"surface": surface, "code": _map_preflight_code(str(err.get("code") or "")), "snippet": matched, "matched": matched, "message": msg})
+    return out
+
+
 def resolve_shared_compliance_pack_path(explicit_path: Path | str | None = None) -> Path | None:
     import compliance_pack_loader as _cpl
     resolved = _cpl.resolve_rule195_pack_path(explicit_path)
@@ -167,6 +226,22 @@ def audit_platform_compliance_text(text: str, *, surface: str = "text", pack_pat
     """Scan text against the single-source Rule195 compliance pack loaded via `compliance_pack_loader`."""
     if not text or (eff := _normalize_compliance_profile(compliance_profile)) == "off":
         return []
+    is_sub = bool(is_subtitle_or_spoken) or surface.startswith("subtitle/") or surface.endswith(".sub")
+    if (delegated := _delegate_opl_preflight_text(text, surface=surface, compliance_profile=eff, is_subtitle_or_spoken=is_sub, pack_path=pack_path)) is not None:
+        if _VISUAL_SURFACE_HINT_RE.search(surface) or (eff == "medical-science" and not is_sub):
+            rules, cleaned = load_shared_compliance_rules(pack_path), ANNOTATION_RE.sub(lambda m: m.group(1), text)
+            if _VISUAL_SURFACE_HINT_RE.search(surface):
+                vc = re.sub(r'"(?:episode_id|episode|project_id|project_root|slug|source|source_dir)"\s*:\s*"[^"\n]*"', "", cleaned)
+                for m in rules["visual_iv_re"].finditer(vc):
+                    delegated.append({"surface": surface, "code": "xhs_stage_iv_or_injection_visual", "snippet": m.group(0), "matched": m.group(0), "message": f"[{surface}] 画面含输液袋/注射笔/针管视觉元素“{m.group(0)}”"})
+                for mc in _SPLIT_COMPARE_CALL_RE.finditer(cleaned):
+                    for side in ("left", "right"):
+                        ma, mm = re.search(rf"{side}Asset\s*:\s*['\"]([^'\"]+)['\"]", mc.group(1)), re.search(rf"{side}Mode\s*:\s*['\"]([^'\"]+)['\"]", mc.group(1))
+                        if ma and mm and mm.group(1) == "check" and _HAZARD_ASSET_RE.search(ma.group(1)):
+                            delegated.append({"surface": surface, "code": "xhs_split_compare_endorsement_on_hazard", "snippet": f"{side}Asset={ma.group(1)}, {side}Mode=check", "matched": ma.group(1), "message": f"[{surface}] 高危道具 `{ma.group(1)}` 误用绿色 check 印记，须改为 warn"})
+            if eff == "medical-science" and not is_sub and (gg := rules.get("med_guideline_guard")) is not None and gg[1] in cleaned and not gg[2].search(cleaned.replace(gg[1], "")):
+                delegated.append({"surface": surface, "code": gg[0], "snippet": gg[1], "matched": gg[1], "message": f"[{surface}] 疑似错误引用临床指南《{gg[1]}》"})
+        return delegated
     rules, cleaned = load_shared_compliance_rules(pack_path), ANNOTATION_RE.sub(lambda m: m.group(1), text)
     violations, seen = [], set()
 

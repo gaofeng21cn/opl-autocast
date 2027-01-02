@@ -152,6 +152,61 @@ def normalize_breeze_device(device: str | None, torch_mod: Any) -> str:
     return raw
 
 
+def decode_codec_tokens_bucketed(
+    audio_tokenizer: Any,
+    token_seqs: list[Any],
+    *,
+    bucket_size: int = 4,
+    max_batch_size: int = 8,
+    pad_token_id: int = 0,
+    samples_per_token: int | None = None,
+) -> list[np.ndarray]:
+    """Length-bucketed batched Mimi/codec decode to cut padding waste; fail-open to per-item decode."""
+    if not token_seqs:
+        return []
+    def _seq_len(seq: Any) -> int:
+        if hasattr(seq, "shape"): return int(seq.shape[-1])
+        return len(seq[-1]) if (isinstance(seq, (list, tuple)) and seq and isinstance(seq[0], (list, tuple))) else len(seq)
+    def _to_1d(wav: Any) -> np.ndarray:
+        if hasattr(wav, "detach"): wav = wav.detach().float().cpu().numpy()
+        return np.asarray(wav, dtype=np.float32).reshape(-1)
+    def _single(seq: Any) -> np.ndarray:
+        fn = getattr(audio_tokenizer, "decode", None)
+        if fn is None: raise RuntimeError("audio_tokenizer_missing_decode")
+        return _to_1d(fn(seq))
+    indexed = sorted(((i, s, _seq_len(s)) for i, s in enumerate(token_seqs)), key=lambda it: (it[2], it[0]))
+    out: dict[int, np.ndarray] = {}
+    step = max(1, min(int(bucket_size), int(max_batch_size)))
+    batch_fn = getattr(audio_tokenizer, "decode_batch", None) or getattr(audio_tokenizer, "decode", None)
+    for start in range(0, len(indexed), step):
+        chunk = indexed[start : start + step]
+        if len(chunk) == 1 or batch_fn is None:
+            for orig_i, seq, _ in chunk: out[orig_i] = _single(seq)
+            continue
+        max_l = max(c[2] for c in chunk)
+        try:
+            padded = []
+            for _, seq, slen in chunk:
+                arr = np.asarray(seq.detach().cpu().numpy() if hasattr(seq, "detach") else seq)
+                if slen < max_l:
+                    pw = [(0, 0)] * (arr.ndim - 1) + [(0, max_l - slen)]
+                    arr = np.pad(arr, pw, mode="constant", constant_values=pad_token_id)
+                padded.append(arr)
+            batch_arr = np.stack(padded, axis=0)
+            decoded = batch_fn(batch_arr)
+            if len(decoded) != len(chunk): raise RuntimeError("batch_decode_len_mismatch")
+            for (orig_i, _, slen), wav in zip(chunk, decoded):
+                w1 = _to_1d(wav)
+                if samples_per_token is not None and slen < max_l:
+                    w1 = w1[: slen * int(samples_per_token)]
+                elif slen < max_l and max_l > 0:
+                    w1 = w1[: max(1, int(round(w1.size * (slen / max_l))))]
+                out[orig_i] = w1
+        except Exception:
+            for orig_i, seq, _ in chunk: out[orig_i] = _single(seq)
+    return [out[i] for i in range(len(token_seqs))]
+
+
 def upsample_24k_to_48k(audio: Any, src_sr: int = MODEL_SAMPLE_RATE, dst_sr: int = OUTPUT_SAMPLE_RATE) -> Any:
     """Polyphase/sinc resample Breeze 24 kHz mono float32 audio up to 48 kHz studio PCM."""
     if np is None:
@@ -383,11 +438,23 @@ class BreezeTTS2Backend:
                 self.fast_backbone_mode = self._fast_backbone.active_mode
         except Exception as _fb_exc:
             print(f"[breeze_tts_2] fast backbone disabled: {_fb_exc!r}", flush=True)
+        self.quant_report: dict[str, Any] = {"ok": True, "active_mode": "none", "requested_mode": "none", "quantized_layers": 0, "rolled_back": False}
+        try:
+            import breeze_fast_backbone as _bfb_q
+            if _bfb_q.resolve_weight_quant_mode() != "none":
+                self.quant_report = _bfb_q.apply_weight_only_quant_with_gate(self.model, torch_mod=self._torch)
+        except Exception as _q_exc:
+            print(f"[breeze_tts_2] weight quant disabled: {_q_exc!r}", flush=True)
         self.load_seconds = round(time.perf_counter() - t0, 3)
+
+    def decode_codec_tokens(self, token_seqs: list[Any], *, bucket_size: int = 4, samples_per_token: int | None = 1920) -> list[Any]:
+        return decode_codec_tokens_bucketed(self.audio_tokenizer, token_seqs, bucket_size=bucket_size, max_batch_size=self.max_batch_size, samples_per_token=samples_per_token)
 
     def clear_cache(self) -> None:
         with self._lock:
             self._audio_token_cache.clear()
+            if getattr(self, "_fast_backbone", None) is not None and hasattr(self._fast_backbone, "clear_cache"):
+                self._fast_backbone.clear_cache()
 
     def _prepare_batch_inputs(self, requests: list[dict[str, Any]], mode: str) -> dict[str, Any]:
         if mode == "two_turn":
