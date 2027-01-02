@@ -1774,19 +1774,43 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
         mm_r = _MID_PHRASE_MOD_VERB_RIGHT_RE.match(r)
         if mm_r:
             return f"{mm_l.group(0)}，{mm_r.group(0)}"
-    if l.endswith("会") and not _MID_PHRASE_HUI_EXCLUDE_RE.search(l):
+    if l.endswith("会"):
         hm_r = _MID_PHRASE_HUI_RIGHT_RE.match(r)
-        if hm_r:
-            # Cross-check with segmentation so nouns/verbs ending in `会` (e.g. `学会`, `发布会`) are never fused.
+        if hm_r and not l.endswith(("待会", "一会", "那会")):
+            # Prefer jieba token boundary so `气体会` (`气体`+`会`) is caught without matching substring `体会`.
             l_tail_m = re.search(r"[\u4e00-\u9fff]{1,6}$", l)
-            l_toks = _segment_cjk_run(l_tail_m.group(0), set()) if l_tail_m else ["会"]
-            if l_toks and l_toks[-1] == "会":
+            if _get_jieba_tokenizer() is not None and l_tail_m:
+                l_toks = _segment_cjk_run(l_tail_m.group(0), set())
+                if l_toks and l_toks[-1] == "会":
+                    return f"会，{hm_r.group(0)}"
+            elif not _MID_PHRASE_HUI_EXCLUDE_RE.search(l):
                 return f"会，{hm_r.group(0)}"
-    if l.endswith("能") and not _MID_PHRASE_NENG_EXCLUDE_RE.search(l) and re.match(r"^(?:把|将|被|让)", r):
+    if l.endswith("能") and re.match(r"^(?:把|将|被|让)", r):
         l_tail_m = re.search(r"[\u4e00-\u9fff]{1,6}$", l)
-        l_toks = _segment_cjk_run(l_tail_m.group(0), set()) if l_tail_m else ["能"]
-        if l_toks and l_toks[-1] == "能":
+        if _get_jieba_tokenizer() is not None and l_tail_m:
+            l_toks = _segment_cjk_run(l_tail_m.group(0), set())
+            if l_toks and l_toks[-1] == "能":
+                return f"能，{r[:1]}"
+        elif not _MID_PHRASE_NENG_EXCLUDE_RE.search(l):
             return f"能，{r[:1]}"
+    if (
+        l.endswith("还")
+        and not l.endswith(
+            (
+                "不还", "没还", "未还", "拒还", "拖还", "补还", "少还", "多还", "早还", "晚还", "先还",
+                "归还", "偿还", "退还", "发还", "返还", "生还", "奉还", "清还", "交还", "借还", "倒还",
+            )
+        )
+    ):
+        hai_r = re.match(
+            r"^(?:会|能|要|得|把|将|被|让|使|在|有|没|不|更|可以|可能|需要|必须|应该|容易|一直|正在|继续|反复)",
+            r,
+        )
+        if hai_r:
+            l_tail_m = re.search(r"[\u4e00-\u9fff]{1,6}$", l)
+            l_toks = _segment_cjk_run(l_tail_m.group(0), set()) if l_tail_m else ["还"]
+            if l_toks and l_toks[-1] == "还":
+                return f"还，{hai_r.group(0)}"
     # 3. Single-char independent function words / adverbs / prepositions (`都，要` / `都不，信` / `没，赌完` / `曾，打过` / `按，完全相同` / `改，信`)
     if l.endswith("都") and not _MID_PHRASE_DOU_EXCLUDE_RE.search(l):
         dm = _MID_PHRASE_DOU_RIGHT_RE.match(r)
@@ -2195,6 +2219,14 @@ def audit_copy_text_defects(
             continue
         for v in detect_mid_word_punctuation_splits(line, protected_terms):
             defects.append({**v, "line": line_no})
+        for m in re.finditer(r"、大，汗", line):
+            ctx = line[max(0, m.start() - 6) : min(len(line), m.end() + 6)]
+            defects.append({
+                "kind": "mid_phrase_comma_split",
+                "word": "、大，汗",
+                "snippet": ctx,
+                "line": line_no,
+            })
         for m in _LATEX_AUDIT_RE.finditer(line):
             ctx = line[max(0, m.start() - 6) : min(len(line), m.end() + 6)]
             defects.append({

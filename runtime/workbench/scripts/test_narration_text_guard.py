@@ -1008,9 +1008,14 @@ class NarrationTextGuardTests(unittest.TestCase):
             ("拿着，钱想摘镜", "拿着钱想摘镜"),
             ("心慌、大，汗配血压", "心慌、大汗配血压"),
             ("能，把药吃对", "能把药吃对"),
+            ("破口漏出的气体会，把整叶好肺压扁。", "破口漏出的气体会把整叶好肺压扁。"),
+            ("张力性气胸还，会挤歪大血管。", "张力性气胸还会挤歪大血管。"),
         ):
             self.assertEqual(cpl.heal_copy_text_safe(leak), fixed, leak)
+            self.assertTrue(cpl.audit_copy_text_defects(leak), f"missed leak: {leak}")
         for keep_r3 in (
+            "债务一直不还，会被起诉。",
+            "钱还没还，会出问题。",
             "用上护肾新药后，头两个月",
             "地板上，十年后",
             "大降两成六，万人三期",
