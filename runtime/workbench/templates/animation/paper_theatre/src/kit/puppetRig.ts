@@ -7,7 +7,7 @@ import {
   recordActorState,
   resolveShotCues,
   type CueSpan,
-} from "./actor";
+} from "./cueHelpers";
 import { clamp, mix } from "./motion";
 
 export type PuppetMouthViseme = "closed" | "softOpen" | "midOpen";

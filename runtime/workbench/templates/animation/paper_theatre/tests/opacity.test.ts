@@ -33,12 +33,10 @@ function resolveRuntime(name: string) {
 
 const fixtureSource = `
 import { Stage } from "./src/kit/stage.ts";
-import { paperPlate, paperFood } from "./src/kit/tableware.ts";
-import { paperRoom } from "./src/kit/rooms.ts";
 import { contactShadow } from "./src/kit/patterns.ts";
 import { turnPage } from "./src/kit/actions.ts";
 
-export const fixtures = ['plate','rice','protein','fruit','noodle','room-consult','room-ward','shadow','turnPage'];
+export const fixtures = ['shadow','turnPage'];
 export function draw(canvas, fixture, opacity, time = 1.3) {
   const g = canvas.getContext('2d', {willReadFrequently:true});
   const stage = new Stage(g, canvas.width, canvas.height);

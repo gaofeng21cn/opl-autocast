@@ -22,6 +22,9 @@ for nd in \
   "$(command -v node 2>/dev/null || true)" \
   "${HOME}/.bun/bin/bun"; do
   if [ -n "${nd}" ] && [ -x "${nd}" ]; then
+    if [ ! -f "${BUNDLE}" ] && [ -f "${REPO_ROOT}/media-review/build.mjs" ]; then
+      "${nd}" "${REPO_ROOT}/media-review/build.mjs" >/dev/null
+    fi
     exec "${nd}" "${BUNDLE}" "$@"
   fi
 done
