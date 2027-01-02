@@ -37,7 +37,7 @@
 
 逐集 Review、Meta Review，以及静态/表意、连续动态、无 BGM 听辨、最终用户 MP4 听辨、医学和发布资格分别记录实际范围。所有状态初始 pending；机器只定位正文覆盖、格式、采样、资源与字节绑定，不代艺术、听感或医学判断，该记录不签发 OPL 运行回执或批准。
 
-整季复核可由工作台或 MAC 随包的 `scripts/build_episode_review_queue.py --workspace <工作台> --output work/episode-review-queue.json` 定位逐集任务；缺项可继续，不把队列完成或代表集结果当作各集通过。Meta Review 后回读用户唯一最新版 MP4、字幕与文案。
+整季复核可逐集定位 `score.json`、导演稿、`audio/narration_beats.json` 与 `out/current.json`；缺项可继续，不把队列完成或代表集结果当作各集通过。Meta Review 后回读用户唯一最新版 MP4、字幕与文案。
 
 方法入口：`docs/28_初版质量与高效返修流程.md`（相对工作台根目录）。
 

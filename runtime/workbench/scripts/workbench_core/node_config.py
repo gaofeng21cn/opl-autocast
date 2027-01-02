@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import stat
 import sys
 import tomllib
 from typing import Any, Mapping
@@ -50,11 +51,11 @@ def _load_node_toml(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     else:
         home_dir = Path(str(env_map.get("HOME") or Path.home()))
         cand = home_dir / ".config" / "opl" / "node.toml"
-    if not cand.is_file():
-        return {}
     key = str(cand)
     try:
-        st = cand.stat()
+        st = os.stat(cand)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
         mtime_ns = int(st.st_mtime_ns)
         cached = _TOML_CACHE.get(key)
         if cached is not None and cached[0] == mtime_ns:

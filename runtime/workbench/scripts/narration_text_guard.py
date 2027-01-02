@@ -2,7 +2,7 @@
 """Pre-synthesis text/prosody guard and post-alignment acoustic audit for Chinese narration."""
 from __future__ import annotations
 
-import argparse, array, functools as _ft, json, math, os, re, shutil, subprocess
+import argparse, array, functools as _ft, json, math, os, re
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +72,6 @@ _VISUAL_SURFACE_HINT_RE = re.compile(r"(?i:(?:^|/)(?:src|storyboard|asset_manife
 _SPLIT_COMPARE_CALL_RE = re.compile(r"drawSplitWorldTornCompare\s*\(\s*c\s*,\s*\{([^}]*)\}\s*\)", re.DOTALL)
 _HAZARD_ASSET_RE = re.compile(r"(?i:(?:warning|hazard|danger|dissection|stroke|bleed|hemorrhage|thrombus|clot|embol|rupture|tear|trap|myth|poison|toxin|infection|necrosis|fracture|iv_|syringe|injection))")
 _DEFAULT_PACK_CANDIDATES = (Path(__file__).resolve().parents[3] / "compliance_packs/xiaohongshu_rule195.json", Path(__file__).resolve().parent / "xiaohongshu_rule195.json")
-_PREFLIGHT_STDIN_CACHE: dict[str, bool] = {}
 
 WRONG_PINYIN_RULES: list[tuple[str, str, str]] = [
     ("血", "XUE3", "「血」医学复合词应标 XUE4，XUE3 为错调"), ("菌", "JUN4", "「菌」在细菌/耐药菌/头孢菌素等词中应读 JUN1"),
@@ -104,33 +103,6 @@ def is_valid_pinyin_annotation(word: str, phones: list[str]) -> bool:
 def _py_re_flags(fl: str) -> int:
     s = fl or ""
     return (re.I if "i" in s else 0) | (re.M if "m" in s else 0) | (re.S if "s" in s else 0)
-
-
-def _probe_opl_preflight_bin() -> str | None:
-    return next((str(c) for c in (os.environ.get("OPL_PREFLIGHT_BIN"), shutil.which("opl-preflight"), str(Path.home() / ".local/share/opl/current/bin/opl-preflight")) if c and Path(c).is_file() and os.access(c, os.X_OK)), None)
-
-
-def _delegate_opl_preflight_text(text: str, *, surface: str, compliance_profile: str, is_subtitle_or_spoken: bool, pack_path: Path | str | None) -> list[dict[str, Any]] | None:
-    bin_path = _probe_opl_preflight_bin()
-    if not bin_path or _PREFLIGHT_STDIN_CACHE.get(bin_path) is False:
-        return None
-    payload = {"text": text, "surface": surface, "compliance_profile": compliance_profile, "is_subtitle_or_spoken": is_subtitle_or_spoken}
-    if pack_path is not None:
-        payload["pack_path"] = str(pack_path)
-    try:
-        proc = subprocess.run([bin_path, "--check-text-stdin"], input=json.dumps(payload, ensure_ascii=False), text=True, capture_output=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        _PREFLIGHT_STDIN_CACHE[bin_path] = False; return None
-    if proc.returncode != 0:
-        if "unexpected argument '--check-text-stdin'" in (proc.stderr or "") or proc.returncode == 2:
-            _PREFLIGHT_STDIN_CACHE[bin_path] = False
-        return None
-    try:
-        data = json.loads(proc.stdout or "{}")
-    except ValueError:
-        _PREFLIGHT_STDIN_CACHE[bin_path] = False; return None
-    _PREFLIGHT_STDIN_CACHE[bin_path] = True
-    return data.get("violations") if isinstance(data, dict) and isinstance(data.get("violations"), list) else None
 
 
 def resolve_shared_compliance_pack_path(explicit_path: Path | str | None = None) -> Path | None:
@@ -192,11 +164,9 @@ def _normalize_compliance_profile(profile: str | None) -> str:
 
 
 def audit_platform_compliance_text(text: str, *, surface: str = "text", pack_path: Path | str | None = None, compliance_profile: str | None = None, is_subtitle_or_spoken: bool = False) -> list[dict[str, Any]]:
-    """Scan text against Rule195/compliance pack via `opl-preflight --check-text-stdin` or JSON rule fallback."""
+    """Scan text against the single-source Rule195 compliance pack loaded via `compliance_pack_loader`."""
     if not text or (eff := _normalize_compliance_profile(compliance_profile)) == "off":
         return []
-    if (delegated := _delegate_opl_preflight_text(text, surface=surface, compliance_profile=eff, is_subtitle_or_spoken=is_subtitle_or_spoken, pack_path=pack_path)) is not None:
-        return delegated
     rules, cleaned = load_shared_compliance_rules(pack_path), ANNOTATION_RE.sub(lambda m: m.group(1), text)
     violations, seen = [], set()
 
