@@ -549,8 +549,12 @@ def query_assets_core(root: Path | str, *, query: str = "", category: str = "", 
     return {"ok": False, "layout": "unknown", "count": 0, "assets": [], "error": f"no_catalog_found:{r}"}
 
 
+ASSET_KIT_TOOLING_CONTRACT_VERSION = "1.0"
+
 __all__ = [
-    "THREE_BG_MAX_BYTES", "VALID_ASSET_KINDS", "VALID_REUSE_POLICIES",
+    "ASSET_KIT_TOOLING_CONTRACT_VERSION",
+    "IGNORED_SCAN_DIRS", "IGNORED_SCAN_SUFFIXES", "KIND_ALIASES",
+    "THREE_BG_MAX_BYTES", "VALID_ASSET_KINDS", "VALID_REUSE_POLICIES", "WITHDRAWN_STATUSES",
     "atomic_write_json", "atomic_write_text", "defringe_cutout_edge", "detect_background_mode",
     "detect_catalog_layout", "encode_lossless_webp", "evaluate_rig_pose", "extract_foreground_rgba",
     "find_alpha_components", "load_font", "measure_alpha", "normalize_cutout_canvas",
