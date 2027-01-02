@@ -294,7 +294,9 @@ def board(root, records):
         poster = next((f["path"] for f in item["files"] if f["role"] == "poster"), None)
         sample = next((f["path"] for f in item["files"] if f["role"] == "sample"), None)
         if path.suffix.lower() in IMAGE_SUFFIXES: media = f'<div class="image"><img loading="lazy" src="{html.escape(src)}" alt=""></div>'
-        elif sample and Path(sample).suffix.lower() in {".mp4", ".webm"}: media = f'<video controls muted playsinline preload="none"{f" poster=\"{html.escape(str((pkg / poster).relative_to(root)))}\"" if poster else ""} src="{html.escape(str((pkg / sample).relative_to(root)))}"></video>'
+        elif sample and Path(sample).suffix.lower() in {".mp4", ".webm"}:
+            poster_attr = f' poster="{html.escape(str((pkg / poster).relative_to(root)))}"' if poster else ""
+            media = f'<video controls muted playsinline preload="none"{poster_attr} src="{html.escape(str((pkg / sample).relative_to(root)))}"></video>'
         elif path.suffix.lower() in {".wav", ".mp3", ".flac", ".m4a", ".ogg"}: media = f'<audio controls preload="none" src="{html.escape(src)}"></audio>'
         elif poster: media = f'<div class="image"><img loading="lazy" src="{html.escape(str((pkg / poster).relative_to(root)))}" alt=""></div>'
         else: media = ""
