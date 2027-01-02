@@ -937,6 +937,63 @@ class NarrationTextGuardTests(unittest.TestCase):
             self.assertNotIn("rule30_specific_rx_or_device_name", bili_codes)
             self.assertIn("medical_efficacy_or_drug_absolute", bili_codes)
 
+    def test_copy_comma_guard_leaks_false_merges_latex_and_safe_heal(self):
+        import chinese_prosody_lexicon as cpl
+
+        must_heal = [
+            ("这会，把风险放大很多。", "这会把风险放大很多。"),
+            ("吃完药消，失血块就会减少。", "吃完药消失血块就会减少。"),
+            ("出现胸痛必须直奔，急诊。", "出现胸痛必须直奔急诊。"),
+            ("医生说可，待因不能乱用。", "医生说可待因不能乱用。"),
+            ("止咳糖浆含有可，待因，不能随便喝。", "止咳糖浆含有可待因，不能随便喝。"),
+            ("这会，导致病情加重。", "这会导致病情加重。"),
+            ("直接直奔，医院急诊室。", "直接直奔医院急诊室。"),
+            ("消，失血块", "消失血块"),
+        ]
+        for broken, expected in must_heal:
+            self.assertTrue(cpl.detect_mid_word_punctuation_splits(broken), f"missed split: {broken}")
+            self.assertEqual(cpl.heal_zh_spoken_text(broken), expected)
+            self.assertEqual(cpl.heal_copy_text_safe(broken), expected)
+            self.assertTrue(cpl.audit_copy_text_defects(broken), f"missed copy defect: {broken}")
+
+        must_keep = [
+            "这项指标正常，人就安心了。",
+            "血压升高，下面说说怎么测。",
+            "水压大流速快，快见底时要关阀。",
+            "挂在树枝上，将下巴套进去。",
+            "电解质水，边喝边走动。",
+            "影像提示肝脏占位，需要进一步增强扫描。",
+            "抓紧机会，把检查做了。",
+            "深入体会，把方法记牢。",
+            "待会，把药吃了。",
+            "整个社会，把健康放在第一位。",
+            "一场误会，把关系弄僵了。",
+            "详情见 https://example.com/a,b?x=1&y=2 即可。",
+        ]
+        for ok_s in must_keep:
+            self.assertEqual(cpl.detect_mid_word_punctuation_splits(ok_s), [], f"false positive on: {ok_s}")
+            self.assertEqual(cpl.heal_zh_spoken_text(ok_s), ok_s)
+            self.assertEqual(cpl.heal_copy_text_safe(ok_s), ok_s)
+            self.assertEqual(cpl.audit_copy_text_defects(ok_s), [], f"copy false positive on: {ok_s}")
+
+        # `heal_copy_text_safe` NEVER inserts new commas even for >42-char single clauses,
+        # normalizes LaTeX exponents, and collapses double/colliding punctuation.
+        long_no_comma = "这是一句非常长非常长没有任何逗号停顿但完全通顺的自然语言科普说明用来确保安全修复函数绝不会强行插入新的人工逗号。"
+        self.assertGreater(cpl.cjk_count(long_no_comma), 42)
+        self.assertEqual(cpl.heal_copy_text_safe(long_no_comma), long_no_comma)
+        self.assertEqual(cpl.heal_copy_text_safe(long_no_comma).count("，"), 0)
+
+        latex_in = "合法棋局总数约有10^{170}种，另一写法是$3\\times 10^{170}$以及$10^{-5}$。。"
+        latex_out = cpl.heal_copy_text_safe(latex_in)
+        self.assertEqual(latex_out, "合法棋局总数约有10的170次方种，另一写法是3×10的170次方以及10的负5次方。")
+        defect_kinds = {d["kind"] for d in cpl.audit_copy_text_defects(latex_in)}
+        self.assertIn("latex_exponent", defect_kinds)
+        self.assertIn("double_punctuation", defect_kinds)
+
+        self.assertEqual(cpl.heal_copy_text_safe("先停下来，，再观察。，别慌！！\n#健康科普"), "先停下来，再观察。别慌！\n#健康科普")
+        self.assertEqual(cpl.heal_copy_text_safe("真的吗……这是重点——别急！？"), "真的吗……这是重点——别急！？")
+        self.assertEqual(cpl.audit_copy_text_defects("真的吗……这是重点——别急！？"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

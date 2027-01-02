@@ -1097,6 +1097,7 @@ def _boundary_leaves_dangling_chars(
     span_start: int | None = None,
     span_end: int | None = None,
     cut_offset: int | None = None,
+    unsplit_spans: list[tuple[int, int, str]] | None = None,
 ) -> bool:
     """Distinguish true word splits (`自|己`, `发|明`, `公|厕`, `不存|在`, `方|向`) from cross-clause overlaps (`契约|一三五一年`, `铜唱片|刻满`).
 
@@ -1109,6 +1110,7 @@ def _boundary_leaves_dangling_chars(
     right_head_m = re.match(r"[\u4e00-\u9fff]{1,12}", right_str)
     left_k = (cut_offset - span_start) if (cut_offset is not None and span_start is not None) else None
     right_k = (span_end - cut_offset) if (cut_offset is not None and span_end is not None) else None
+    l_has_boundary_span = False
     if left_tail_m:
         l_sub = left_tail_m.group(0)
         l_spans = iter_protected_word_spans(l_sub, protected_terms, include_clitics=False)
@@ -1117,14 +1119,37 @@ def _boundary_leaves_dangling_chars(
             if any(st < l_boundary < en for st, en, _ in l_spans):
                 return False
         if len(word) == 2 and any(en == len(l_sub) and (en - st) >= 2 for st, en, _ in l_spans):
+            l_has_boundary_span = True
             return False
     if right_head_m:
         r_sub = right_head_m.group(0)
         r_spans = iter_protected_word_spans(r_sub, protected_terms, include_clitics=False)
         if right_k is not None:
-            if any(st < right_k < en for st, en, _ in r_spans):
+            crossing_r = [(st, en) for st, en, _ in r_spans if st < right_k < en]
+            if crossing_r:
+                # Shifted-comma guard (`消，失血块`): if left char dangles alone (`len(word)==2, left_k==1`)
+                # and the crossing right span splits a >=2-char lexical span starting at `span_end` in unsplit text,
+                # treat the comma as a genuine mid-word split rather than suppressing it.
+                is_shifted_comma = False
+                if (
+                    len(word) == 2
+                    and left_k == 1
+                    and right_k == 1
+                    and not l_has_boundary_span
+                    and unsplit_spans
+                    and span_end is not None
+                    and cut_offset is not None
+                ):
+                    for _, r_en in crossing_r:
+                        r_end_abs = cut_offset + r_en
+                        if any(u_st >= span_end and u_st < r_end_abs < u_en for u_st, u_en, _ in unsplit_spans):
+                            is_shifted_comma = True
+                            break
+                if not is_shifted_comma:
+                    return False
+            elif len(word) == 2 and any(st == 0 and (en - st) >= 2 for st, en, _ in r_spans):
                 return False
-        if len(word) == 2 and any(st == 0 and (en - st) >= 2 for st, en, _ in r_spans):
+        elif len(word) == 2 and any(st == 0 and (en - st) >= 2 for st, en, _ in r_spans):
             return False
     if word == "高新" and re.search(r"越[\u4e00-\u9fff]越高$", left_str):
         return False
@@ -1203,6 +1228,7 @@ def detect_mid_word_punctuation_splits(
                         span_start=st,
                         span_end=en,
                         cut_offset=offset,
+                        unsplit_spans=spans,
                     ):
                         hit_word = surface
                         break
@@ -1470,6 +1496,7 @@ _GHOST_CROSS_COMMA_WORDS = frozenset({
     "是日", "汁熬", "旁听", "根大", "一六个", "白一", "里约", "尽先", "内保", "影人",
     "吃请", "好吃", "数半年", "月老", "宝三", "事先", "乐调", "下冲", "后身体", "钻钻",
     "拖带着", "三十六十", "人才", "后跟", "一刀切", "表记", "袋装", "时量",
+    "正常人", "上将", "水边",
     "十九九七百二十四", "百分之十到二十千万", "一百二千万", "里雾里总",
 })
 
@@ -1485,6 +1512,23 @@ def _is_ghost_cross_comma_merge(hit_word: str, left: str, right: str, explicit_s
     if l and r and l[-1] == r[0]:
         return True
     if hit_word in _GHOST_CROSS_COMMA_WORDS:
+        if hit_word == "正常人":
+            return l.endswith("正常") and bool(
+                re.match(
+                    r"^人(?:就|也|会|能|才|便|却|倒|还|更|不|没|都|只|真|自然|反而|反倒|心里|精神|身体|整个|立马|立刻|马上|瞬间|明显)",
+                    r,
+                )
+            )
+        if hit_word == "上将":
+            return (
+                l.endswith("上")
+                and not l.endswith(("海军上", "陆军上", "空军上", "三星上", "四星上", "五星上", "晋升上"))
+                and r.startswith("将")
+                and not bool(re.match(r"^将(?:军|领|官|衔)", r))
+                and len(r) >= 3
+            )
+        if hit_word == "水边":
+            return bool(re.match(r"^边[\u4e00-\u9fff]边", r))
         if hit_word == "上吊":
             return r.startswith("吊起")
         if hit_word == "石像":
@@ -1559,6 +1603,10 @@ _MID_PHRASE_PAIRS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"^(?:氏族|部落|部族|先民|民族|族群|居民)"),
     ),
     (
+        re.compile(r"(?:直奔|奔向|奔赴|赶往|赶赴|前往|送往|转往|急送|直送|送进|送入|冲进|赶到|送到)$"),
+        re.compile(r"^(?:急诊|门诊|医院|诊所|病房|手术室|抢救室|观察室|产房|重症|监护|药店|卫生院|社区|发热门诊|急诊室|急诊科|心内科|神经内科|骨科|消化科|儿科|妇科|产科|口腔科|眼科|耳鼻喉|皮肤科|肿瘤科|检验科|影像科|体检中心|现场|科室)"),
+    ),
+    (
         re.compile(r"(?:一[位名个群批]|这位|那位)[^，。！？；：]{1,12}$"),
         re.compile(r"^(?:政治家|历史学家|人类学家|考古学家|天文学家|科学家|哲学家|神学家|思想家|民俗学家|语言学家|医学家|航海家|探险家|银行家)"),
     ),
@@ -1614,6 +1662,12 @@ _MID_PHRASE_AN_RIGHT_RE = re.compile(
 _MID_PHRASE_GAI_EXCLUDE_RE = re.compile(
     r"(?:修改|更改|篡改|整改|悔改|批改|删改|涂改|劳改|医改|教改|房改|土改|不改|未改|难改)$"
 )
+_MID_PHRASE_HUI_EXCLUDE_RE = re.compile(
+    r"(?:待会|一会|那会|多会|早会|晚会|开会|聚会|约会|舞会|机会|社会|学会|误会|体会|协会|教会|国会|商会|工会|公会|都会|展会|年会|峰会|大会|小会|例会|散会|休会|参会|赴会|与会|盛会|庆会|庙会|茶会|酒会|宴会|法会|联会|总会|分会|支会|全会|两会|融会|领会|理会|附会|议会|省会|笔会|诗会|画会|歌会|球会|棋会|帮会|拜会|照会|行会|灯会|花会|班会|院会|团会|部会|委会|员会|事会|农会|书会|堂会|财会|相会|再会|重会|会会)$"
+)
+_MID_PHRASE_HUI_RIGHT_RE = re.compile(
+    r"^(?:把|将|被|让|使|给|导致|引起|诱发|造成|增加|降低|减少|破坏|伤害|影响|变成|成为|出现|带来|直接|触发|加重|加速|拖延|放大|引发|拉高|压低)"
+)
 
 
 def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
@@ -1651,12 +1705,20 @@ def detect_mid_phrase_comma_split(left: str, right: str) -> str | None:
         rm = r_re.match(r)
         if lm and rm:
             return f"{lm.group(0)[-4:]}，{rm.group(0)[:4]}"
-    # 2. Modal / adverb + verb (`就能，直接改写` / `还能，在热带` / `还会，让` / `普遍，居住`)
+    # 2. Modal / adverb + verb (`就能，直接改写` / `还能，在热带` / `还会，让` / `普遍，居住` / `会，把`)
     mm_l = _MID_PHRASE_MOD_VERB_LEFT_RE.search(l)
     if mm_l:
         mm_r = _MID_PHRASE_MOD_VERB_RIGHT_RE.match(r)
         if mm_r:
             return f"{mm_l.group(0)}，{mm_r.group(0)}"
+    if l.endswith("会") and not _MID_PHRASE_HUI_EXCLUDE_RE.search(l):
+        hm_r = _MID_PHRASE_HUI_RIGHT_RE.match(r)
+        if hm_r:
+            # Cross-check with segmentation so nouns/verbs ending in `会` (e.g. `学会`, `发布会`) are never fused.
+            l_tail_m = re.search(r"[\u4e00-\u9fff]{1,6}$", l)
+            l_toks = _segment_cjk_run(l_tail_m.group(0), set()) if l_tail_m else ["会"]
+            if l_toks and l_toks[-1] == "会":
+                return f"会，{hm_r.group(0)}"
     # 3. Single-char independent function words / adverbs / prepositions (`都，要` / `都不，信` / `没，赌完` / `曾，打过` / `按，完全相同` / `改，信`)
     if l.endswith("都") and not _MID_PHRASE_DOU_EXCLUDE_RE.search(l):
         dm = _MID_PHRASE_DOU_RIGHT_RE.match(r)
@@ -1816,17 +1878,72 @@ def normalize_zh_punctuation_anomalies(text: str) -> str:
     return out
 
 
+_URL_MASK_RE = re.compile(r"https?://\S+")
+_LATEX_TIMES_POW_RE = re.compile(
+    r"\$\s*(\d+(?:\.\d+)?)\s*\\times\s*(\d+(?:\.\d+)?)\s*\^\s*\{\s*(-?)(\d+)\s*\}\s*\$"
+)
+_LATEX_NUM_POW_DOLLAR_RE = re.compile(
+    r"\$\s*(\d+(?:\.\d+)?)\s*\^\s*\{\s*(-?)(\d+)\s*\}\s*\$"
+)
+_LATEX_NUM_POW_BARE_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*\^\s*\{\s*(-?)(\d+)\s*\}"
+)
+_LATEX_AUDIT_RE = re.compile(
+    r"\$[^$\n]*\^\{[^}]+\}[^$\n]*\$|[A-Za-z0-9.]+\^\{[^}]+\}"
+)
+_DOUBLE_PUNCT_AUDIT_RE = re.compile(
+    r"，{2,}|。{2,}|、{2,}|；{2,}|：{2,}|？{2,}|！{2,}|[，、][。！？；：]|[。！？；：][，、；：]+|—+，—+|，——+|——+，"
+)
+
+
+def _normalize_latex_exponents(text: str) -> str:
+    """Convert inline LaTeX powers (`10^{170}`, `$3\\times 10^{170}$`) into readable Chinese (`10的170次方`)."""
+    if not text or "^" not in text:
+        return text
+    out = _LATEX_TIMES_POW_RE.sub(
+        lambda m: f"{m.group(1)}×{m.group(2)}的{'负' if m.group(3) else ''}{m.group(4)}次方",
+        text,
+    )
+    out = _LATEX_NUM_POW_DOLLAR_RE.sub(
+        lambda m: f"{m.group(1)}的{'负' if m.group(2) else ''}{m.group(3)}次方",
+        out,
+    )
+    out = _LATEX_NUM_POW_BARE_RE.sub(
+        lambda m: f"{m.group(1)}的{'负' if m.group(2) else ''}{m.group(3)}次方",
+        out,
+    )
+    return out
+
+
+def _collapse_double_punctuation(text: str) -> str:
+    """Collapse duplicate/colliding CJK punctuation while keeping `……`, `——`, `！？`, `？！` intact."""
+    if not text:
+        return text
+    out = re.sub(r"，{2,}", "，", text)
+    out = re.sub(r"。{2,}", "。", out)
+    out = re.sub(r"、{2,}", "、", out)
+    out = re.sub(r"；{2,}", "；", out)
+    out = re.sub(r"：{2,}", "：", out)
+    out = re.sub(r"？{2,}", "？", out)
+    out = re.sub(r"！{2,}", "！", out)
+    out = re.sub(r"[，、]([。！？；：])", r"\1", out)
+    out = re.sub(r"([。！？；：])[，、；：]+", r"\1", out)
+    return out
+
+
 def heal_zh_spoken_text(
     text: str,
     protected_terms: list[str] | None = None,
     *,
     max_cjk: int = 38,
     insert_commas: bool = False,
+    allow_long_clause_split: bool = True,
 ) -> str:
     """Remove mid-word/clitic/mid-phrase commas (`里，斯本`->`里斯本`, `点，杯`->`点杯`, `核心，体温`->`核心体温`).
 
     By default `insert_commas=False` so TTS spoken prose is NEVER chopped with artificial
     subtitle-width commas; subtitle wrapping runs strictly post-TTS via forced alignment.
+    Pass `allow_long_clause_split=False` to guarantee zero new commas are ever inserted even above 42 chars.
     """
     plain = heal_tts_broken_commas(normalize_zh_punctuation_anomalies(strip_annotations(text or "").strip()))
     if not plain or cjk_count(plain) == 0:
@@ -1866,6 +1983,7 @@ def heal_zh_spoken_text(
                             span_start=st,
                             span_end=en,
                             cut_offset=offset,
+                            unsplit_spans=spans,
                         ) and not _is_ghost_cross_comma_merge(surface, cur_left, nxt_p, explicit_set):
                             is_mid_word = True
                             break
@@ -1882,7 +2000,7 @@ def heal_zh_spoken_text(
                 healed_clauses = [
                     split_zh_clause_word_safe(cl, protected_terms, max_cjk=max_cjk) for cl in merged_parts if cl
                 ]
-            else:
+            elif allow_long_clause_split:
                 healed_clauses = [
                     split_zh_clause_word_safe(cl, protected_terms, max_cjk=min(max_cjk, 38))
                     if cjk_count(cl) > 42
@@ -1890,18 +2008,118 @@ def heal_zh_spoken_text(
                     for cl in merged_parts
                     if cl
                 ]
+            else:
+                healed_clauses = [cl for cl in merged_parts if cl]
             rebuilt.append("，".join(healed_clauses))
         else:
             if insert_commas:
                 rebuilt.append(split_zh_clause_word_safe(tok, protected_terms, max_cjk=max_cjk))
-            elif cjk_count(tok) > 42:
+            elif allow_long_clause_split and cjk_count(tok) > 42:
                 rebuilt.append(split_zh_clause_word_safe(tok, protected_terms, max_cjk=min(max_cjk, 38)))
             else:
                 rebuilt.append(tok)
 
     res = "".join(rebuilt)
-    res = re.sub(r"([，。！？；：])\s*[，。！？；：]+", r"\1", res)
+    res = _collapse_double_punctuation(re.sub(r"([，。！？；：])\s+([，。！？；：])", r"\1\2", res))
     return res
+
+
+def heal_copy_text_safe(
+    text: str,
+    protected_terms: list[str] | None = None,
+) -> str:
+    """Safely heal editorial/platform copy text without EVER inserting new commas.
+
+    - Strictly enforces `insert_commas=False` and `allow_long_clause_split=False`.
+    - Normalizes inline LaTeX powers (`10^{170}` -> `10的170次方`).
+    - Collapses duplicate/colliding CJK punctuation while keeping `……`, `——`, `！？`, `？！`, URLs, and line breaks.
+    """
+    if not text:
+        return text
+    out_lines: list[str] = []
+    for raw_line in text.splitlines(keepends=True):
+        nl = ""
+        if raw_line.endswith("\r\n"):
+            body, nl = raw_line[:-2], "\r\n"
+        elif raw_line.endswith("\n"):
+            body, nl = raw_line[:-1], "\n"
+        else:
+            body = raw_line
+        if not body.strip():
+            out_lines.append(raw_line)
+            continue
+        lead_ws = body[: len(body) - len(body.lstrip(" \t"))]
+        trail_ws = body[len(body.rstrip(" \t")) :]
+        core = body[len(lead_ws) : len(body) - len(trail_ws) if trail_ws else len(body)]
+
+        masked_urls: list[str] = []
+
+        def _mask_url(m: re.Match[str]) -> str:
+            idx = len(masked_urls)
+            masked_urls.append(m.group(0))
+            return f"__OPLURL{idx}__"
+
+        core_masked = _URL_MASK_RE.sub(_mask_url, core)
+        core_masked = _normalize_latex_exponents(core_masked)
+        if cjk_count(core_masked) > 0:
+            core_masked = heal_zh_spoken_text(
+                core_masked,
+                protected_terms,
+                insert_commas=False,
+                allow_long_clause_split=False,
+            )
+        else:
+            core_masked = _collapse_double_punctuation(normalize_zh_punctuation_anomalies(core_masked))
+
+        for idx, url in enumerate(masked_urls):
+            core_masked = core_masked.replace(f"__OPLURL{idx}__", url)
+        out_lines.append(f"{lead_ws}{core_masked}{trail_ws}{nl}")
+    return "".join(out_lines)
+
+
+def audit_copy_text_defects(
+    text: str,
+    protected_terms: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """High-recall read-only defect audit for editorial/platform copy text.
+
+    Reports mid-word/clitic/mid-phrase commas, emdash-comma collisions, LaTeX exponents,
+    double/colliding punctuation, duplicate word stutters, and common unambiguous typos.
+    Never flags legitimate medical terms such as `占位`.
+    """
+    if not text:
+        return []
+    defects: list[dict[str, Any]] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = _URL_MASK_RE.sub("", raw_line).strip()
+        if not line:
+            continue
+        for v in detect_mid_word_punctuation_splits(line, protected_terms):
+            defects.append({**v, "line": line_no})
+        for m in _LATEX_AUDIT_RE.finditer(line):
+            ctx = line[max(0, m.start() - 6) : min(len(line), m.end() + 6)]
+            defects.append({
+                "kind": "latex_exponent",
+                "word": m.group(0),
+                "snippet": ctx,
+                "line": line_no,
+            })
+        for m in _DOUBLE_PUNCT_AUDIT_RE.finditer(line):
+            ctx = line[max(0, m.start() - 6) : min(len(line), m.end() + 6)]
+            # Em-dash collisions already emitted by detect_mid_word_punctuation_splits
+            if "—" in m.group(0):
+                continue
+            defects.append({
+                "kind": "double_punctuation",
+                "word": m.group(0),
+                "snippet": ctx,
+                "line": line_no,
+            })
+        for st in detect_duplicate_word_stutters(line):
+            defects.append({**st, "kind": "duplicate_word_stutter", "line": line_no})
+        for tp in detect_common_typos(line):
+            defects.append({**tp, "kind": "common_typo", "line": line_no})
+    return defects
 
 
 def _split_single_unpunctuated_cue(
