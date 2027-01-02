@@ -1,10 +1,4 @@
 //! Pluggable animation engine registry & manifest resolver (v0.6.0).
-//!
-//! Discovers engine plugins from:
-//! 1. `<workbench_dir>/../engines/*/engine.manifest.json`
-//! 2. `<workbench_dir>/engines/*/engine.manifest.json`
-//! 3. `renderd.engine_plugin_paths` (OS path-list separated directories containing plugins or manifests)
-//!
 //! Unknown manifest fields are intentionally ignored for forward compatibility.
 
 use crate::qa50::QaProfile;
@@ -18,42 +12,24 @@ pub const DEFAULT_ENGINE_ID: &str = "papercut_theatre";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EngineManifest {
-    #[serde(default)]
-    pub schema: Option<String>,
+    #[serde(default)] pub schema: Option<String>,
     pub engine_id: String,
-    #[serde(default = "default_semver")]
-    pub semver: String,
-    #[serde(default)]
-    pub display_name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default = "default_protocol")]
-    pub protocol: String,
-    #[serde(default)]
-    pub uses_skia_warm_pool: bool,
-    #[serde(default)]
-    pub command: Vec<String>,
-    #[serde(default)]
-    pub styles: Vec<String>,
-    #[serde(default)]
-    pub required_capabilities: Vec<String>,
-    #[serde(default)]
-    pub optional_capabilities: Vec<String>,
-    #[serde(default)]
-    pub qa_profile: Option<String>,
-    #[serde(default)]
-    pub maturity: Option<String>,
-    #[serde(default)]
-    pub digest_paths: Vec<String>,
+    #[serde(default = "default_semver")] pub semver: String,
+    #[serde(default)] pub display_name: Option<String>,
+    #[serde(default)] pub description: Option<String>,
+    #[serde(default = "default_protocol")] pub protocol: String,
+    #[serde(default)] pub uses_skia_warm_pool: bool,
+    #[serde(default)] pub command: Vec<String>,
+    #[serde(default)] pub styles: Vec<String>,
+    #[serde(default)] pub required_capabilities: Vec<String>,
+    #[serde(default)] pub optional_capabilities: Vec<String>,
+    #[serde(default)] pub qa_profile: Option<String>,
+    #[serde(default)] pub maturity: Option<String>,
+    #[serde(default)] pub digest_paths: Vec<String>,
 }
 
-fn default_semver() -> String {
-    "0.1.0".into()
-}
-
-fn default_protocol() -> String {
-    "raw_rgba_stream".into()
-}
+fn default_semver() -> String { "0.1.0".into() }
+fn default_protocol() -> String { "raw_rgba_stream".into() }
 
 #[derive(Debug, Clone)]
 pub struct EnginePlugin {
@@ -83,583 +59,277 @@ pub struct EngineHealthEntry {
 }
 
 #[derive(Debug, Clone)]
-pub struct EngineRegistry {
-    plugins: BTreeMap<String, EnginePlugin>,
-}
+pub struct EngineRegistry { plugins: BTreeMap<String, EnginePlugin> }
 
 fn sha256_file_hex(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let mut h = Sha256::new();
-    h.update(&bytes);
-    Some(format!("{:x}", h.finalize()))
+    Some(format!("{:x}", Sha256::digest(std::fs::read(path).ok()?)))
 }
 
 fn hash_path_recursive(base: &Path, target: &Path, agg: &mut Sha256) {
     if target.is_file() {
-        let rel = target
-            .strip_prefix(base)
-            .unwrap_or(target)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if let Some(sh) = sha256_file_hex(target) {
-            agg.update(format!("{rel}:{sh}\n").as_bytes());
-        }
+        let rel = target.strip_prefix(base).unwrap_or(target).to_string_lossy().replace('\\', "/");
+        if let Some(sh) = sha256_file_hex(target) { agg.update(format!("{rel}:{sh}\n").as_bytes()); }
         return;
     }
     if target.is_dir() {
-        let mut items: Vec<PathBuf> = std::fs::read_dir(target)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .collect();
+        let mut items: Vec<PathBuf> = std::fs::read_dir(target).ok().into_iter().flatten().flatten().map(|e| e.path()).collect();
         items.sort();
         for p in items {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(name, "node_modules" | "__pycache__" | ".git" | "target" | ".cache" | "dist") {
-                continue;
+            if !matches!(name, "node_modules" | "__pycache__" | ".git" | "target" | ".cache" | "dist") {
+                hash_path_recursive(base, &p, agg);
             }
-            hash_path_recursive(base, &p, agg);
         }
     }
 }
 
 fn compute_plugin_digest(engine_dir: &Path, manifest: &EngineManifest) -> String {
     let mut agg = Sha256::new();
-    let manifest_path = engine_dir.join("engine.manifest.json");
-    if let Some(sh) = sha256_file_hex(&manifest_path) {
+    if let Some(sh) = sha256_file_hex(&engine_dir.join("engine.manifest.json")) {
         agg.update(format!("engine.manifest.json:{sh}\n").as_bytes());
     }
     if let Some(ref qp) = manifest.qa_profile {
-        let qp_path = engine_dir.join(qp);
-        if let Some(sh) = sha256_file_hex(&qp_path) {
-            agg.update(format!("qa_profile:{sh}\n").as_bytes());
-        }
+        if let Some(sh) = sha256_file_hex(&engine_dir.join(qp)) { agg.update(format!("qa_profile:{sh}\n").as_bytes()); }
     }
     if manifest.digest_paths.is_empty() {
         hash_path_recursive(engine_dir, engine_dir, &mut agg);
     } else {
         for rel in &manifest.digest_paths {
             let p = engine_dir.join(rel);
-            if p.exists() {
-                hash_path_recursive(engine_dir, &p, &mut agg);
-            } else {
-                agg.update(format!("{rel}:MISSING\n").as_bytes());
-            }
+            if p.exists() { hash_path_recursive(engine_dir, &p, &mut agg); } else { agg.update(format!("{rel}:MISSING\n").as_bytes()); }
         }
     }
     format!("{:x}", agg.finalize())
 }
 
+fn configured_file(setting_key: &str) -> Option<String> {
+    crate::pipeline::renderd_setting(setting_key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && Path::new(s).is_file())
+}
+
 pub fn resolve_manim_python() -> Option<String> {
-    if let Ok(p) = crate::pipeline::renderd_setting("manim_python").ok_or(()) {
-        let t = p.trim();
-        if !t.is_empty() && Path::new(t).is_file() {
-            return Some(t.to_string());
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let cand = Path::new(&home).join(".opl/venvs/manim/bin/python");
-        if cand.is_file() {
-            return Some(cand.to_string_lossy().to_string());
-        }
-    }
-    which_bin("manim").and_then(|_| which_bin("python3"))
+    configured_file("manim_python")
+        .or_else(|| std::env::var("HOME").ok().map(|h| Path::new(&h).join(".opl/venvs/manim/bin/python")).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()))
+        .or_else(|| which_bin("manim").and_then(|_| which_bin("python3")))
 }
 
 pub fn resolve_blender_bin() -> Option<String> {
-    if let Ok(p) = crate::pipeline::renderd_setting("blender_bin").ok_or(()) {
-        let t = p.trim();
-        if !t.is_empty() && Path::new(t).is_file() {
-            return Some(t.to_string());
-        }
-    }
-    let mac_app = "/Applications/Blender.app/Contents/MacOS/Blender";
-    if Path::new(mac_app).is_file() {
-        return Some(mac_app.to_string());
-    }
-    which_bin("blender")
+    configured_file("blender_bin")
+        .or_else(|| Path::new("/Applications/Blender.app/Contents/MacOS/Blender").is_file().then(|| "/Applications/Blender.app/Contents/MacOS/Blender".into()))
+        .or_else(|| which_bin("blender"))
 }
 
 pub fn resolve_python_bin() -> String {
-    if let Ok(p) = crate::pipeline::renderd_setting("python_bin").ok_or(()) {
-        let t = p.trim();
-        if !t.is_empty() {
-            return t.to_string();
-        }
-    }
-    which_bin("python3").unwrap_or_else(|| "python3".into())
+    crate::pipeline::renderd_setting("python_bin").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        .or_else(|| which_bin("python3")).unwrap_or_else(|| "python3".into())
 }
 
 fn which_bin(name: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(name);
-        if cand.is_file() {
-            return Some(cand.to_string_lossy().to_string());
-        }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{name}.exe"));
-            if exe.is_file() {
-                return Some(exe.to_string_lossy().to_string());
-            }
+        for cand in [dir.join(name), #[cfg(windows)] dir.join(format!("{name}.exe"))] {
+            if cand.is_file() { return Some(cand.to_string_lossy().into_owned()); }
         }
     }
     None
 }
 
-fn node_pkg_exists(workbench_dir: &Path, pkg: &str) -> bool {
-    let nm = workbench_dir.join("node_modules");
-    if nm.join(pkg).exists() {
-        return true;
-    }
-    if let Some(parent) = workbench_dir.parent() {
-        if parent.join("engines/node_modules").join(pkg).exists() {
-            return true;
-        }
-    }
-    false
+fn node_pkg_exists(wb: &Path, pkg: &str) -> bool {
+    wb.join("node_modules").join(pkg).exists()
+        || wb.parent().map(|p| p.join("engines/node_modules").join(pkg).exists()).unwrap_or(false)
 }
 
-fn find_playwright_browsers_json(workbench_dir: &Path) -> Option<PathBuf> {
-    let mut candidates = vec![
-        workbench_dir.join("node_modules/playwright-core/browsers.json"),
-        workbench_dir.join("node_modules/playwright/node_modules/playwright-core/browsers.json"),
-    ];
-    if let Some(parent) = workbench_dir.parent() {
-        candidates.insert(1, parent.join("engines/node_modules/playwright-core/browsers.json"));
-    }
-    candidates.into_iter().find(|p| p.is_file())
+fn find_playwright_browsers_json(wb: &Path) -> Option<PathBuf> {
+    let mut cands = vec![wb.join("node_modules/playwright-core/browsers.json"), wb.join("node_modules/playwright/node_modules/playwright-core/browsers.json")];
+    if let Some(p) = wb.parent() { cands.insert(1, p.join("engines/node_modules/playwright-core/browsers.json")); }
+    cands.into_iter().find(|p| p.is_file())
 }
 
-fn parse_chromium_revision(browsers_json: &serde_json::Value) -> Option<(&'static str, String)> {
-    let arr = browsers_json.get("browsers")?.as_array()?;
-    let mut fallback_chromium: Option<String> = None;
-    for entry in arr {
+fn parse_chromium_revision(doc: &serde_json::Value) -> Option<(&'static str, String)> {
+    let mut fallback: Option<String> = None;
+    for entry in doc.get("browsers")?.as_array()? {
         let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let rev = entry.get("revision").and_then(|v| v.as_str()).unwrap_or("").trim();
-        if rev.is_empty() {
-            continue;
-        }
-        if name == "chromium-headless-shell" {
-            return Some(("chromium_headless_shell", rev.to_string()));
-        }
-        if name == "chromium" && fallback_chromium.is_none() {
-            fallback_chromium = Some(rev.to_string());
-        }
+        if rev.is_empty() { continue; }
+        if name == "chromium-headless-shell" { return Some(("chromium_headless_shell", rev.into())); }
+        if name == "chromium" && fallback.is_none() { fallback = Some(rev.into()); }
     }
-    fallback_chromium.map(|rev| ("chromium", rev))
+    fallback.map(|r| ("chromium", r))
 }
 
-fn resolve_playwright_cache_root(
-    browsers_json_parent: &Path,
-    pw_browsers_path: Option<&str>,
-    home: Option<&str>,
-    xdg_cache_home: Option<&str>,
-    local_app_data: Option<&str>,
-) -> Option<PathBuf> {
-    if let Some(raw) = pw_browsers_path {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            if trimmed == "0" {
-                return Some(browsers_json_parent.join(".local-browsers"));
-            }
-            return Some(PathBuf::from(trimmed));
-        }
+fn resolve_playwright_cache_root(bj_parent: &Path, pw_path: Option<&str>, home: Option<&str>, xdg: Option<&str>, local_app: Option<&str>) -> Option<PathBuf> {
+    if let Some(t) = pw_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(if t == "0" { bj_parent.join(".local-browsers") } else { PathBuf::from(t) });
     }
+    let _ = (xdg, local_app);
     #[cfg(target_os = "macos")]
-    {
-        let _ = (xdg_cache_home, local_app_data);
-        home.filter(|s| !s.trim().is_empty())
-            .map(|h| PathBuf::from(h).join("Library/Caches/ms-playwright"))
-    }
+    return home.filter(|s| !s.trim().is_empty()).map(|h| PathBuf::from(h).join("Library/Caches/ms-playwright"));
     #[cfg(target_os = "linux")]
-    {
-        let _ = local_app_data;
-        if let Some(xdg) = xdg_cache_home.filter(|s| !s.trim().is_empty()) {
-            return Some(PathBuf::from(xdg).join("ms-playwright"));
-        }
-        home.filter(|s| !s.trim().is_empty())
-            .map(|h| PathBuf::from(h).join(".cache/ms-playwright"))
-    }
+    return xdg.filter(|s| !s.trim().is_empty()).map(|d| PathBuf::from(d).join("ms-playwright"))
+        .or_else(|| home.filter(|s| !s.trim().is_empty()).map(|h| PathBuf::from(h).join(".cache/ms-playwright")));
     #[cfg(target_os = "windows")]
-    {
-        let _ = (home, xdg_cache_home);
-        local_app_data
-            .filter(|s| !s.trim().is_empty())
-            .map(|d| PathBuf::from(d).join("ms-playwright"))
-    }
+    return local_app.filter(|s| !s.trim().is_empty()).map(|d| PathBuf::from(d).join("ms-playwright"));
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = (xdg_cache_home, local_app_data);
-        home.filter(|s| !s.trim().is_empty())
-            .map(|h| PathBuf::from(h).join(".cache/ms-playwright"))
-    }
+    return home.filter(|s| !s.trim().is_empty()).map(|h| PathBuf::from(h).join(".cache/ms-playwright"));
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
+    let Ok(meta) = std::fs::metadata(path) else { return false; };
+    if !meta.is_file() { return false; }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
+    { use std::os::unix::fs::PermissionsExt; return meta.permissions().mode() & 0o111 != 0; }
     #[cfg(not(unix))]
-    {
-        true
-    }
+    { true }
 }
 
 fn find_executable_in_dir(dir: &Path, names: &[&str], depth: usize) -> bool {
-    if depth > 3 {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
+    if depth > 3 { return false; }
+    let Ok(entries) = std::fs::read_dir(dir) else { return false; };
+    entries.flatten().any(|e| {
+        let p = e.path();
         if p.is_file() {
-            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                if names.contains(&fname) && is_executable_file(&p) {
-                    return true;
-                }
-            }
-        } else if p.is_dir() && depth < 3 && find_executable_in_dir(&p, names, depth + 1) {
-            return true;
+            p.file_name().and_then(|n| n.to_str()).map(|n| names.contains(&n) && is_executable_file(&p)).unwrap_or(false)
+        } else {
+            p.is_dir() && depth < 3 && find_executable_in_dir(&p, names, depth + 1)
         }
-    }
-    false
+    })
 }
 
-fn has_playwright_chromium_binary_with_env(
-    workbench_dir: &Path,
-    chrome_override: Option<&str>,
-    chrome_path: Option<&str>,
-    pw_browsers_path: Option<&str>,
-    home: Option<&str>,
-    xdg_cache_home: Option<&str>,
-    local_app_data: Option<&str>,
-) -> bool {
-    for raw in [chrome_override, chrome_path].into_iter().flatten() {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-            return true;
-        }
+fn has_playwright_chromium_binary_with_env(wb: &Path, chrome_ov: Option<&str>, chrome_p: Option<&str>, pw_p: Option<&str>, home: Option<&str>, xdg: Option<&str>, local_app: Option<&str>) -> bool {
+    if [chrome_ov, chrome_p].into_iter().flatten().any(|r| !r.trim().is_empty() && Path::new(r.trim()).is_file()) {
+        return true;
     }
-    let Some(browsers_json_path) = find_playwright_browsers_json(workbench_dir) else {
-        return false;
-    };
-    let Ok(raw_json) = std::fs::read_to_string(&browsers_json_path) else {
-        return false;
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_json) else {
-        return false;
-    };
-    let Some((dir_prefix, rev)) = parse_chromium_revision(&parsed) else {
-        return false;
-    };
-    let Some(bj_parent) = browsers_json_path.parent() else {
-        return false;
-    };
-    let Some(cache_root) = resolve_playwright_cache_root(
-        bj_parent,
-        pw_browsers_path,
-        home,
-        xdg_cache_home,
-        local_app_data,
-    ) else {
-        return false;
-    };
-    let rev_dir = cache_root.join(format!("{dir_prefix}-{rev}"));
-    if !rev_dir.is_dir() {
-        return false;
-    }
-    let exe_names: &[&str] = if dir_prefix == "chromium_headless_shell" {
-        &[
-            "chrome-headless-shell",
-            "headless_shell",
-            "chrome-headless-shell.exe",
-            "headless_shell.exe",
-        ]
+    let Some(bj_path) = find_playwright_browsers_json(wb) else { return false; };
+    let Ok(parsed) = std::fs::read_to_string(&bj_path).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(Into::into)) else { return false; };
+    let Some((pfx, rev)) = parse_chromium_revision(&parsed) else { return false; };
+    let Some(cache) = bj_path.parent().and_then(|p| resolve_playwright_cache_root(p, pw_p, home, xdg, local_app)) else { return false; };
+    let rev_dir = cache.join(format!("{pfx}-{rev}"));
+    if !rev_dir.is_dir() { return false; }
+    let exe_names: &[&str] = if pfx == "chromium_headless_shell" {
+        &["chrome-headless-shell", "headless_shell", "chrome-headless-shell.exe", "headless_shell.exe"]
     } else {
         &["chrome", "chrome.exe", "Google Chrome for Testing", "Chromium"]
     };
     find_executable_in_dir(&rev_dir, exe_names, 0)
 }
 
-pub fn has_playwright_chromium_binary(workbench_dir: &Path) -> bool {
-    let chrome_override = crate::pipeline::renderd_setting("three_chrome_bin");
-    let chrome_path = std::env::var("CHROME_PATH").ok();
-    let pw_browsers_path = std::env::var("PLAYWRIGHT_BROWSERS_PATH").ok();
-    let home = std::env::var("HOME").ok();
-    let xdg_cache_home = std::env::var("XDG_CACHE_HOME").ok();
-    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+pub fn has_playwright_chromium_binary(wb: &Path) -> bool {
     has_playwright_chromium_binary_with_env(
-        workbench_dir,
-        chrome_override.as_deref(),
-        chrome_path.as_deref(),
-        pw_browsers_path.as_deref(),
-        home.as_deref(),
-        xdg_cache_home.as_deref(),
-        local_app_data.as_deref(),
+        wb,
+        crate::pipeline::renderd_setting("three_chrome_bin").as_deref(),
+        std::env::var("CHROME_PATH").ok().as_deref(),
+        std::env::var("PLAYWRIGHT_BROWSERS_PATH").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("XDG_CACHE_HOME").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
     )
 }
 
-fn check_capability(cap: &str, workbench_dir: &Path, node_bin: &str) -> bool {
+fn check_capability(cap: &str, wb: &Path, node_bin: &str) -> bool {
     match cap {
         "node" => Path::new(node_bin).is_file() || which_bin(node_bin).is_some(),
-        "python3" | "python" => which_bin(&resolve_python_bin()).is_some() || Path::new(&resolve_python_bin()).is_file(),
+        "python3" | "python" => { let py = resolve_python_bin(); which_bin(&py).is_some() || Path::new(&py).is_file() }
         "ffmpeg" => which_bin("ffmpeg").is_some(),
-        "skia_canvas" => node_pkg_exists(workbench_dir, "skia-canvas"),
-        "roughjs" => node_pkg_exists(workbench_dir, "roughjs"),
-        "d3" => node_pkg_exists(workbench_dir, "d3-shape") && node_pkg_exists(workbench_dir, "d3-scale"),
-        "three" => node_pkg_exists(workbench_dir, "three"),
-        "ws" => node_pkg_exists(workbench_dir, "ws"),
-        "playwright_webgl" => {
-            node_pkg_exists(workbench_dir, "playwright")
-                && node_pkg_exists(workbench_dir, "three")
-                && has_playwright_chromium_binary(workbench_dir)
-        }
-        "python_manim" => resolve_manim_python()
-            .map(|py| {
-                Command::new(py)
-                    .args(["-c", "import manim"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false),
+        "skia_canvas" => node_pkg_exists(wb, "skia-canvas"),
+        "roughjs" => node_pkg_exists(wb, "roughjs"),
+        "d3" => node_pkg_exists(wb, "d3-shape") && node_pkg_exists(wb, "d3-scale"),
+        "three" => node_pkg_exists(wb, "three"),
+        "ws" => node_pkg_exists(wb, "ws"),
+        "playwright_webgl" => node_pkg_exists(wb, "playwright") && node_pkg_exists(wb, "three") && has_playwright_chromium_binary(wb),
+        "python_manim" => resolve_manim_python().map(|py| Command::new(py).args(["-c", "import manim"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)).unwrap_or(false),
         "blender_bpy" => resolve_blender_bin().is_some(),
         "comfyui_local" => false,
-        _ => true, // unknown capabilities remain open/advisory
+        _ => true,
     }
 }
 
 fn load_qa_profile(engine_dir: &Path, manifest: &EngineManifest) -> QaProfile {
-    if let Some(ref qp_rel) = manifest.qa_profile {
-        let qp_path = engine_dir.join(qp_rel);
-        if let Ok(raw) = std::fs::read_to_string(&qp_path) {
-            if let Ok(parsed) = serde_json::from_str::<QaProfile>(&raw) {
-                return parsed;
-            }
-        }
-    }
-    if manifest.engine_id == DEFAULT_ENGINE_ID {
-        QaProfile::papercut_default()
-    } else {
-        QaProfile::full_frame_default(&manifest.engine_id)
-    }
+    manifest.qa_profile.as_ref()
+        .and_then(|rel| std::fs::read_to_string(engine_dir.join(rel)).ok())
+        .and_then(|raw| serde_json::from_str::<QaProfile>(&raw).ok())
+        .unwrap_or_else(|| if manifest.engine_id == DEFAULT_ENGINE_ID { QaProfile::papercut_default() } else { QaProfile::full_frame_default(&manifest.engine_id) })
 }
 
-fn collect_manifest_paths_from_root(root: &Path, out: &mut Vec<PathBuf>) {
-    if !root.exists() {
-        return;
-    }
-    if root.is_file() && root.file_name().and_then(|n| n.to_str()) == Some("engine.manifest.json") {
-        out.push(root.to_path_buf());
-        return;
-    }
+fn collect_manifests(root: &Path, out: &mut Vec<PathBuf>) {
+    if !root.exists() { return; }
+    if root.is_file() && root.file_name().and_then(|n| n.to_str()) == Some("engine.manifest.json") { out.push(root.to_path_buf()); return; }
     let direct = root.join("engine.manifest.json");
-    if direct.is_file() {
-        out.push(direct);
-        return;
-    }
+    if direct.is_file() { out.push(direct); return; }
     if let Ok(entries) = std::fs::read_dir(root) {
         let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         dirs.sort();
         for d in dirs {
             let mf = d.join("engine.manifest.json");
-            if mf.is_file() {
-                out.push(mf);
-            }
+            if mf.is_file() { out.push(mf); }
         }
     }
 }
 
 impl EngineRegistry {
-    pub fn discover(workbench_dir: &Path, node_bin: &str) -> Self {
-        Self::discover_with_extra(workbench_dir, node_bin, &[])
-    }
+    pub fn discover(wb: &Path, node_bin: &str) -> Self { Self::discover_with_extra(wb, node_bin, &[]) }
 
-    pub fn discover_with_extra(workbench_dir: &Path, node_bin: &str, extra_roots: &[PathBuf]) -> Self {
-        let mut roots: Vec<PathBuf> = Vec::new();
-        if let Some(parent) = workbench_dir.parent() {
-            roots.push(parent.join("engines"));
+    pub fn discover_with_extra(wb: &Path, node_bin: &str, extra_roots: &[PathBuf]) -> Self {
+        let mut roots = Vec::new();
+        if let Some(p) = wb.parent() { roots.push(p.join("engines")); }
+        roots.push(wb.join("engines"));
+        if let Some(ep) = crate::pipeline::renderd_setting("engine_plugin_paths") {
+            roots.extend(std::env::split_paths(&ep).filter(|p| !p.as_os_str().is_empty()));
         }
-        roots.push(workbench_dir.join("engines"));
-        if let Ok(env_paths) = crate::pipeline::renderd_setting("engine_plugin_paths").ok_or(()) {
-            for p in std::env::split_paths(&env_paths) {
-                if !p.as_os_str().is_empty() {
-                    roots.push(p);
-                }
-            }
-        }
-        for r in extra_roots {
-            roots.push(r.clone());
-        }
-
-        let mut manifest_files: Vec<PathBuf> = Vec::new();
-        for r in &roots {
-            collect_manifest_paths_from_root(r, &mut manifest_files);
-        }
-
-        let mut plugins: BTreeMap<String, EnginePlugin> = BTreeMap::new();
-        for mf in manifest_files {
-            let Some(engine_dir) = mf.parent().map(|p| p.to_path_buf()) else {
-                continue;
-            };
-            let Ok(raw) = std::fs::read_to_string(&mf) else {
-                continue;
-            };
-            let Ok(manifest) = serde_json::from_str::<EngineManifest>(&raw) else {
-                continue;
-            };
+        roots.extend(extra_roots.iter().cloned());
+        let mut mfs = Vec::new();
+        for r in &roots { collect_manifests(r, &mut mfs); }
+        let mut plugins = BTreeMap::new();
+        for mf in mfs {
+            let (Some(engine_dir), Ok(raw)) = (mf.parent().map(Path::to_path_buf), std::fs::read_to_string(&mf)) else { continue; };
+            let Ok(manifest) = serde_json::from_str::<EngineManifest>(&raw) else { continue; };
             let engine_id = manifest.engine_id.trim().to_string();
-            if engine_id.is_empty() {
-                continue;
-            }
-            let missing_capabilities: Vec<String> = manifest
-                .required_capabilities
-                .iter()
-                .filter(|cap| !check_capability(cap, workbench_dir, node_bin))
-                .cloned()
-                .collect();
+            if engine_id.is_empty() { continue; }
+            let missing_capabilities: Vec<String> = manifest.required_capabilities.iter().filter(|c| !check_capability(c, wb, node_bin)).cloned().collect();
             let available = missing_capabilities.is_empty();
             let manifest_sha256 = compute_plugin_digest(&engine_dir, &manifest);
             let qa_profile = load_qa_profile(&engine_dir, &manifest);
-
-            plugins.insert(
-                engine_id,
-                EnginePlugin {
-                    manifest,
-                    engine_dir,
-                    qa_profile,
-                    manifest_sha256,
-                    available,
-                    missing_capabilities,
-                },
-            );
+            plugins.insert(engine_id, EnginePlugin { manifest, engine_dir, qa_profile, manifest_sha256, available, missing_capabilities });
         }
-
-        // Synthesize fallback built-in papercut_theatre descriptor if manifest directory wasn't mounted.
-        if !plugins.contains_key(DEFAULT_ENGINE_ID) {
-            let fallback_manifest = EngineManifest {
-                schema: Some("opl.autocast.animation_engine.v1".into()),
-                engine_id: DEFAULT_ENGINE_ID.into(),
-                semver: "2.6.0".into(),
-                display_name: Some("2.5头身立体剪纸剧场".into()),
-                description: Some("Builtin fallback papercut_theatre descriptor".into()),
-                protocol: "raw_rgba_stream".into(),
-                uses_skia_warm_pool: true,
-                command: vec![
-                    "{node}".into(),
-                    "{workbench_dir}/scripts/skia_raw_stream.mjs".into(),
-                    "{config}".into(),
-                ],
-                styles: vec![
-                    "papercut_theatre".into(),
-                    "papercut_theatre_en".into(),
-                    "papercut_theatre_yue".into(),
-                    "papercut_theatre_sjn".into(),
-                ],
-                required_capabilities: vec!["node".into(), "skia_canvas".into()],
-                optional_capabilities: vec![],
-                qa_profile: None,
-                maturity: Some("production".into()),
-                digest_paths: vec![],
-            };
-            plugins.insert(
-                DEFAULT_ENGINE_ID.into(),
-                EnginePlugin {
-                    manifest: fallback_manifest,
-                    engine_dir: workbench_dir.to_path_buf(),
-                    qa_profile: QaProfile::papercut_default(),
-                    manifest_sha256: "builtin-fallback".into(),
-                    available: true,
-                    missing_capabilities: vec![],
-                },
-            );
-        }
-
+        plugins.entry(DEFAULT_ENGINE_ID.into()).or_insert_with(|| EnginePlugin {
+            manifest: EngineManifest {
+                schema: Some("opl.autocast.animation_engine.v1".into()), engine_id: DEFAULT_ENGINE_ID.into(), semver: "2.6.0".into(),
+                display_name: Some("2.5头身立体剪纸剧场".into()), description: Some("Builtin fallback papercut_theatre descriptor".into()),
+                protocol: "raw_rgba_stream".into(), uses_skia_warm_pool: true,
+                command: vec!["{node}".into(), "{workbench_dir}/scripts/skia_raw_stream.mjs".into(), "{config}".into()],
+                styles: ["papercut_theatre", "papercut_theatre_en", "papercut_theatre_yue", "papercut_theatre_sjn"].into_iter().map(String::from).collect(),
+                required_capabilities: vec!["node".into(), "skia_canvas".into()], optional_capabilities: vec![], qa_profile: None,
+                maturity: Some("production".into()), digest_paths: vec![],
+            },
+            engine_dir: wb.to_path_buf(), qa_profile: QaProfile::papercut_default(),
+            manifest_sha256: "builtin-fallback".into(), available: true, missing_capabilities: vec![],
+        });
         Self { plugins }
     }
 
-    pub fn get(&self, engine_id: &str) -> Option<&EnginePlugin> {
-        self.plugins.get(engine_id)
-    }
+    pub fn get(&self, engine_id: &str) -> Option<&EnginePlugin> { self.plugins.get(engine_id) }
 
     pub fn to_health_map(&self) -> BTreeMap<String, EngineHealthEntry> {
-        let mut out = BTreeMap::new();
-        for (id, p) in &self.plugins {
-            out.insert(
-                id.clone(),
-                EngineHealthEntry {
-                    engine_id: p.manifest.engine_id.clone(),
-                    semver: p.manifest.semver.clone(),
-                    display_name: p
-                        .manifest
-                        .display_name
-                        .clone()
-                        .unwrap_or_else(|| p.manifest.engine_id.clone()),
-                    protocol: p.manifest.protocol.clone(),
-                    uses_skia_warm_pool: p.manifest.uses_skia_warm_pool,
-                    styles: p.manifest.styles.clone(),
-                    required_capabilities: p.manifest.required_capabilities.clone(),
-                    optional_capabilities: p.manifest.optional_capabilities.clone(),
-                    missing_capabilities: p.missing_capabilities.clone(),
-                    available: p.available,
-                    maturity: p.manifest.maturity.clone().unwrap_or_else(|| "experimental".into()),
-                    manifest_sha256: p.manifest_sha256.clone(),
-                    qa_profile_id: p
-                        .qa_profile
-                        .profile_id
-                        .clone()
-                        .unwrap_or_else(|| p.manifest.engine_id.clone()),
-                },
-            );
-        }
-        out
+        self.plugins.iter().map(|(id, p)| (id.clone(), EngineHealthEntry {
+            engine_id: p.manifest.engine_id.clone(), semver: p.manifest.semver.clone(),
+            display_name: p.manifest.display_name.clone().unwrap_or_else(|| p.manifest.engine_id.clone()),
+            protocol: p.manifest.protocol.clone(), uses_skia_warm_pool: p.manifest.uses_skia_warm_pool,
+            styles: p.manifest.styles.clone(), required_capabilities: p.manifest.required_capabilities.clone(),
+            optional_capabilities: p.manifest.optional_capabilities.clone(), missing_capabilities: p.missing_capabilities.clone(),
+            available: p.available, maturity: p.manifest.maturity.clone().unwrap_or_else(|| "experimental".into()),
+            manifest_sha256: p.manifest_sha256.clone(),
+            qa_profile_id: p.qa_profile.profile_id.clone().unwrap_or_else(|| p.manifest.engine_id.clone()),
+        })).collect()
     }
 
-    pub fn resolve_command(
-        plugin: &EnginePlugin,
-        workbench_dir: &Path,
-        node_bin: &str,
-        config_path: &Path,
-    ) -> Result<Vec<String>, String> {
-        if plugin.manifest.command.is_empty() {
-            return Err(format!("引擎 {} 未声明 command", plugin.manifest.engine_id));
-        }
-        let python_bin = resolve_python_bin();
-        let manim_py = resolve_manim_python().unwrap_or_else(|| python_bin.clone());
-        let blender_bin = resolve_blender_bin().unwrap_or_else(|| "blender".into());
-        let engine_dir_s = plugin.engine_dir.to_string_lossy();
-        let wb_dir_s = workbench_dir.to_string_lossy();
-        let cfg_s = config_path.to_string_lossy();
-
-        let mut out = Vec::with_capacity(plugin.manifest.command.len());
-        for tok in &plugin.manifest.command {
-            let replaced = tok
-                .replace("{node}", node_bin)
-                .replace("{python}", &python_bin)
-                .replace("{manim_python}", &manim_py)
-                .replace("{blender}", &blender_bin)
-                .replace("{engine_dir}", &engine_dir_s)
-                .replace("{workbench_dir}", &wb_dir_s)
-                .replace("{config}", &cfg_s);
-            out.push(replaced);
-        }
-        Ok(out)
+    pub fn resolve_command(plugin: &EnginePlugin, wb: &Path, node_bin: &str, cfg_path: &Path) -> Result<Vec<String>, String> {
+        if plugin.manifest.command.is_empty() { return Err(format!("引擎 {} 未声明 command", plugin.manifest.engine_id)); }
+        let py = resolve_python_bin();
+        let mpy = resolve_manim_python().unwrap_or_else(|| py.clone());
+        let bl = resolve_blender_bin().unwrap_or_else(|| "blender".into());
+        let (ed, wd, cf) = (plugin.engine_dir.to_string_lossy(), wb.to_string_lossy(), cfg_path.to_string_lossy());
+        Ok(plugin.manifest.command.iter().map(|t| {
+            t.replace("{node}", node_bin).replace("{python}", &py).replace("{manim_python}", &mpy)
+                .replace("{blender}", &bl).replace("{engine_dir}", &ed).replace("{workbench_dir}", &wd).replace("{config}", &cf)
+        }).collect())
     }
 }
 
@@ -667,149 +337,45 @@ impl EngineRegistry {
 mod tests {
     use super::*;
     use std::fs;
-    use uuid::Uuid;
 
-    struct TempDirGuard(PathBuf);
-
-    impl TempDirGuard {
-        fn new(prefix: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("{prefix}_{}", Uuid::new_v4()));
-            fs::create_dir_all(&p).expect("create temp dir");
-            Self(p)
-        }
+    struct TmpGuard(PathBuf);
+    impl TmpGuard {
+        fn new(pfx: &str) -> Self { let p = std::env::temp_dir().join(format!("{pfx}_{}", uuid::Uuid::new_v4())); fs::create_dir_all(&p).unwrap(); Self(p) }
     }
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    impl Drop for TmpGuard { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
     fn setup_wb(root: &Path) -> PathBuf {
         let wb = root.join("workbench");
-        let pw_core = wb.join("node_modules/playwright-core");
-        fs::create_dir_all(&pw_core).unwrap();
-        fs::create_dir_all(wb.join("node_modules/playwright")).unwrap();
-        fs::create_dir_all(wb.join("node_modules/three")).unwrap();
-        fs::write(
-            pw_core.join("browsers.json"),
-            r#"{"browsers":[{"name":"chromium","revision":"1243"},{"name":"chromium-headless-shell","revision":"1243"}]}"#,
-        )
-        .unwrap();
+        for sub in ["playwright-core", "playwright", "three"] { fs::create_dir_all(wb.join("node_modules").join(sub)).unwrap(); }
+        fs::write(wb.join("node_modules/playwright-core/browsers.json"), r#"{"browsers":[{"name":"chromium","revision":"1243"},{"name":"chromium-headless-shell","revision":"1243"}]}"#).unwrap();
         wb
     }
 
+    fn write_bin(dir: &Path, name: &str, mode: u32) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let p = dir.join(name);
+        fs::write(&p, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap(); }
+        p
+    }
+
     #[test]
-    fn playwright_probe_false_when_cache_empty() {
-        let tmp = TempDirGuard::new("opl_pw_empty");
+    fn playwright_chromium_probe_matrix() {
+        let tmp = TmpGuard::new("opl_pw_matrix");
         let wb = setup_wb(&tmp.0);
         let cache = tmp.0.join("cache");
         fs::create_dir_all(&cache).unwrap();
-        assert!(!has_playwright_chromium_binary_with_env(
-            &wb,
-            None,
-            None,
-            Some(cache.to_str().unwrap()),
-            None,
-            None,
-            None,
-        ));
-    }
-
-    #[test]
-    fn playwright_probe_false_on_stale_or_missing_headless_shell_rev() {
-        let tmp = TempDirGuard::new("opl_pw_mismatch");
-        let wb = setup_wb(&tmp.0);
-        let cache = tmp.0.join("cache");
-        let old_dir = cache.join("chromium_headless_shell-1217/chrome-headless-shell-linux64");
-        let full_dir = cache.join("chromium-1243/chrome-linux64");
-        fs::create_dir_all(&old_dir).unwrap();
-        fs::create_dir_all(&full_dir).unwrap();
-        let old_bin = old_dir.join("chrome-headless-shell");
-        let full_bin = full_dir.join("chrome");
-        fs::write(&old_bin, b"#!/bin/sh\n").unwrap();
-        fs::write(&full_bin, b"#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&old_bin, fs::Permissions::from_mode(0o755)).unwrap();
-            fs::set_permissions(&full_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        assert!(!has_playwright_chromium_binary_with_env(
-            &wb,
-            None,
-            None,
-            Some(cache.to_str().unwrap()),
-            None,
-            None,
-            None,
-        ));
-    }
-
-    #[test]
-    fn playwright_probe_true_when_matching_headless_shell_executable_exists() {
-        let tmp = TempDirGuard::new("opl_pw_ok");
-        let wb = setup_wb(&tmp.0);
-        let cache = tmp.0.join("cache");
-        let exe_dir = cache.join("chromium_headless_shell-1243/chrome-headless-shell-linux64");
-        fs::create_dir_all(&exe_dir).unwrap();
-        let bin = exe_dir.join("chrome-headless-shell");
-        fs::write(&bin, b"#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        assert!(has_playwright_chromium_binary_with_env(
-            &wb,
-            None,
-            None,
-            Some(cache.to_str().unwrap()),
-            None,
-            None,
-            None,
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn playwright_probe_false_when_binary_not_executable() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = TempDirGuard::new("opl_pw_noexec");
-        let wb = setup_wb(&tmp.0);
-        let cache = tmp.0.join("cache");
-        let exe_dir = cache.join("chromium_headless_shell-1243/chrome-headless-shell-linux64");
-        fs::create_dir_all(&exe_dir).unwrap();
-        let bin = exe_dir.join("chrome-headless-shell");
-        fs::write(&bin, b"not-exec").unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(!has_playwright_chromium_binary_with_env(
-            &wb,
-            None,
-            None,
-            Some(cache.to_str().unwrap()),
-            None,
-            None,
-            None,
-        ));
-    }
-
-    #[test]
-    fn playwright_probe_true_with_explicit_chrome_override() {
-        let tmp = TempDirGuard::new("opl_pw_override");
-        let wb = setup_wb(&tmp.0);
-        let empty_cache = tmp.0.join("empty_cache");
-        fs::create_dir_all(&empty_cache).unwrap();
-        let custom_bin = tmp.0.join("custom-chrome");
-        fs::write(&custom_bin, b"#!/bin/sh\n").unwrap();
-        assert!(has_playwright_chromium_binary_with_env(
-            &wb,
-            Some(custom_bin.to_str().unwrap()),
-            None,
-            Some(empty_cache.to_str().unwrap()),
-            None,
-            None,
-            None,
-        ));
+        let cstr = cache.to_str().unwrap();
+        assert!(!has_playwright_chromium_binary_with_env(&wb, None, None, Some(cstr), None, None, None));
+        let custom = write_bin(&tmp.0, "custom-chrome", 0o755);
+        assert!(has_playwright_chromium_binary_with_env(&wb, Some(custom.to_str().unwrap()), None, Some(cstr), None, None, None));
+        write_bin(&cache.join("chromium_headless_shell-1217/chrome-headless-shell-linux64"), "chrome-headless-shell", 0o755);
+        write_bin(&cache.join("chromium-1243/chrome-linux64"), "chrome", 0o755);
+        assert!(!has_playwright_chromium_binary_with_env(&wb, None, None, Some(cstr), None, None, None));
+        let exe = write_bin(&cache.join("chromium_headless_shell-1243/chrome-headless-shell-linux64"), "chrome-headless-shell", 0o644);
+        #[cfg(unix)] assert!(!has_playwright_chromium_binary_with_env(&wb, None, None, Some(cstr), None, None, None));
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap(); }
+        let _ = exe;
+        assert!(has_playwright_chromium_binary_with_env(&wb, None, None, Some(cstr), None, None, None));
     }
 }
