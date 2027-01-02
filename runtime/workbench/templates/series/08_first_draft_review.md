@@ -47,7 +47,7 @@
 
 先看核心道具状态图（开合、持握、放入后的真实样子），再看完整小戏与整集 animatic。换句测试定位通用摆图；有角色再看重心/视线、表情来由和保持，动作快慢与结果停顿由内容决定。参考 docs/42_paper-collage-mv制作方法适配.md。resolve_motion_audit 只读汇集声明，不写 Score、不猜反应/落定/承接，声明不得当成实际动作证据。
 
-整季或长批次必须按单集写入回执，使用 `scripts/rebuild_current_episodes.py` 从最近完整阶段继续；中断后先核对当前 Score、build、mix、render、package 和 `out/current.json`，不重复生成已完成音轨或回写旧 publish。批处理完成后仍逐集检查当前 MP4、段首/接缝、连续动态和医学范围，批量成功不替代逐集 Review。
+整季或长批次必须按单集写入回执，使用现行重编与合片脚本（如 `scripts/autocast_v2_rebuilder.py`、`scripts/render_hybrid_episode.py`、`scripts/build_release_packages.py`）从最近完整阶段继续；中断后先核对当前 Score、build、mix、render、package 和 `out/current.json`，不重复生成已完成音轨或回写旧 publish。批处理完成后仍逐集检查当前 MP4、段首/接缝、连续动态和医学范围，批量成功不替代逐集 Review。
 
 ## 本集首稿与经验回流
 

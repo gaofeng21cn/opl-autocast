@@ -222,7 +222,7 @@ def synthesize_job_with_model(model: Any, job: dict[str, Any], *, device: str, p
     job = {**job, "reference": ref, "prompt_wav_path": pw, "beats": [{**b, **({"reference": _resolve_plugin_anchor_path(str(b["reference"]), rr)} if b.get("reference") else {}), **({"prompt_wav_path": _resolve_plugin_anchor_path(str(b["prompt_wav_path"]), rr)} if b.get("prompt_wav_path") else {})} if isinstance(b, dict) else b for b in (job.get("beats") or [])]}
     po_cont, direction, jlang = bool(rt.get("prompt_only_continuation", False)), (job.get("direction") or "").strip() or "Professional science education narration, clear and composed.", str(job.get("language") or "zh").strip().lower().split("-")[0]
     auto_lc, roll_c, seed = bool(rt.get("auto_lang_continuation", True)), bool(rt.get("rolling_beat_continuation", False)), int(job.get("seed", 1601))
-    settings = {"cfg_value": float(rt.get("cfg_value", 2.0)), "inference_timesteps": int(rt.get("inference_timesteps", 10)), "max_len": int(rt.get("max_len", 4096)), "retry_badcase": bool(rt.get("retry_badcase", False)), **({k: int(rt[k]) if k == "retry_badcase_max_times" else float(rt[k])} for k in ("retry_badcase_max_times", "retry_badcase_ratio_threshold") if k in rt)}
+    settings = {"cfg_value": float(rt.get("cfg_value", 2.0)), "inference_timesteps": int(rt.get("inference_timesteps", 10)), "max_len": int(rt.get("max_len", 4096)), "retry_badcase": bool(rt.get("retry_badcase", False)), **{k: int(rt[k]) if k == "retry_badcase_max_times" else float(rt[k]) for k in ("retry_badcase_max_times", "retry_badcase_ratio_threshold") if k in rt}}
     t_pc = time.perf_counter(); pc_b, hit = _lru_get_prompt_bundle(model, lru, reference=ref, prompt_wav=pw, prompt_text=pt, sf_mod=sf, prompt_only_continuation=po_cont)
     if need_sync: _sync_device(torch, device)
     f0_on, f0_lims = bool(rt.get("f0_guard", True)), resolve_f0_guard_limits(pc_b["ref_f0_med"], rt)
@@ -296,11 +296,16 @@ def synthesize_job_with_model(model: Any, job: dict[str, Any], *, device: str, p
                 if bac.get("voiced_cps") is not None: spk_cps.setdefault(trk, []).append(float(bac["voiced_cps"]))
                 spk_prev[trk] = bac; spk_anc.setdefault(trk, bac)
             op = Path(c["beat"]["output"]); op.parent.mkdir(parents=True, exist_ok=True); tid = threading.get_ident(); to = op.with_name(f".{op.stem}.tmp.{os.getpid()}.{tid}{op.suffix}")
-            if abs(c["psr"] - 1.0) > 1e-4:
-                ro = op.with_name(f".{op.stem}.raw.{os.getpid()}.{tid}{op.suffix}"); sf.write(ro, ba, sr, format="WAV")
-                _v4_run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(ro), "-af", f"asetrate={sr}*{c['psr']:.8f},aresample={sr},atempo={1.0 / c['psr']:.8f}", "-c:a", "pcm_s16le", str(to)], check=True); ro.unlink(missing_ok=True)
-            else: sf.write(to, ba, sr, format="WAV")
-            os.replace(to, op); fd = float(ba.size) / float(max(1, sr)); tot_s += fd; tot_a += att_u; rerolled += int(att_u > 1); outs.append(str(op))
+            ro: Path | None = None
+            try:
+                if abs(c["psr"] - 1.0) > 1e-4:
+                    ro = op.with_name(f".{op.stem}.raw.{os.getpid()}.{tid}{op.suffix}"); sf.write(ro, ba, sr, format="WAV")
+                    _v4_run_cmd(["ffmpeg", "-y", "-v", "error", "-i", str(ro), "-af", f"asetrate={sr}*{c['psr']:.8f},aresample={sr},atempo={1.0 / c['psr']:.8f}", "-c:a", "pcm_s16le", str(to)], check=True)
+                else: sf.write(to, ba, sr, format="WAV")
+                os.replace(to, op)
+            finally:
+                if ro is not None: ro.unlink(missing_ok=True)
+                to.unlink(missing_ok=True); fd = float(ba.size) / float(max(1, sr)); tot_s += fd; tot_a += att_u; rerolled += int(att_u > 1); outs.append(str(op))
             del ba, bfeat
             if need_sync: _sync_device(torch, device)
             evt = {"beat": c["beat"]["id"], "speaker": c["beat"].get("speaker"), "lang": c["bl"], "clone_mode": c["apc"].get("mode", "reference"), "rolling_continuation_used": c["ur"], "status": "synthesized", "sample_rate": sr, "duration_seconds": round(fd, 3), **{k: bac.get(k) for k in ("voiced_cps", "f0_med", "f0_p98", "voiced_frames", "voiced_duration_s", "intra_f0_span_st", "spectral_tilt_db", "active_rms_db", "timbre_vec")}, "attempts": att_u, "wave0_width": c["cs"].get("wave0_width"), "candidate_waves": waves_u, "microbatch_size": len(grp), "tts_backend": backend.backend_id, "rerolled": att_u > 1, "f0_penalty": bp, "f0_guard_reasons": breas, "seconds": round((bg_el / len(grp) if len(grp) > 1 else 0.0) + (time.perf_counter() - tb), 3)}

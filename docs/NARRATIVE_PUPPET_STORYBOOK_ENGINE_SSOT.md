@@ -56,7 +56,7 @@
      - `drawChapterScrollInterlude`（章回篆印卡 + 醒木拍击波纹）
      - `drawComicPanelStrip`（2–3 格剪纸连环画递进板，兼容 `assetId` 与程序化 `StoryPuppet` 迷你格）
      - `drawStoryPuppetTheatreStage`（内拱纸剧场 2.5D 多层实景底板：医学基础 8 套 `vienna_snow_street | hospital_twin_doors | anatomy_crossroad | laboratory_bench | victorian_salon | teahouse_parlor | evolution_blueprint | generic_theatre` + 跨账号人文 6 套 `harbor_bazaar | stock_exchange_hall | european_palace_court | office_cubicle_floor | railway_terminal_platform | artisan_workshop_guild` + 动态雪花/水波/蒸汽/吊灯视差 + 群演偶演出 + 可选核心数据铭牌）
-3. **`scripts/sound_materials.py`**：
+3. **`runtime/workbench/templates/animation/paper_theatre/scripts/sound_materials.py`**：
    - 新增 4 类程序化叙事/喜剧拟音：`rimshot`、`whoosh_flip`、`stamp_thud`、`record_stop`（原有 10 类保持不变）。
 
 ### Layer 3：体裁感知自动编排、严格资产隔离与拟音事件接线

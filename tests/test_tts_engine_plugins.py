@@ -261,6 +261,53 @@ class TestTtsEnginePlugins(unittest.TestCase):
             src = Path(tb.__file__).read_text(encoding="utf-8")
             self.assertTrue("OPL_BREEZE_TTS_REPO" in src or "breeze_tts_repo" in src)
 
+    def test_voxcpm_worker_cleans_temp_wavs_on_error(self) -> None:
+        import numpy as np  # type: ignore
+        import soundfile as sf  # type: ignore
+
+        class FakeBackend:
+            backend_id = "nano_vllm"
+            sample_rate = 16000
+            inference_timesteps = 10
+
+            def build_prompt_cache(self, **_kwargs):
+                return {"mode": "reference"}
+
+            def generate_candidates_batch(self, *, candidate_seeds, **_kwargs):
+                t = np.linspace(0.0, 0.1, 1600, dtype=np.float32)
+                wav = 0.2 * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
+                return [(wav, None) for _ in candidate_seeds]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ref_wav = root / "ref.wav"
+            sf.write(str(ref_wav), np.zeros(1600, dtype=np.float32), 16000, format="WAV")
+            out_dir = root / "out"
+
+            out_shift = out_dir / "beat_shift.wav"
+            job_shift = {
+                "reference": str(ref_wav),
+                "beats": [{"id": "b1", "text": "测试文本", "output": str(out_shift), "pitch_shift_ratio": 1.15}],
+                "runtime_profile": {"f0_guard": False, "auto_lang_continuation": False},
+            }
+            with patch.object(vpw, "_v4_run_cmd", side_effect=RuntimeError("ffmpeg boom")):
+                with self.assertRaisesRegex(RuntimeError, "ffmpeg boom"):
+                    vpw.synthesize_job_with_model(FakeBackend(), job_shift, device="cpu")
+            self.assertFalse(out_shift.exists())
+            self.assertEqual(list(out_dir.glob("*.wav")), [])
+
+            out_plain = out_dir / "beat_plain.wav"
+            job_plain = {
+                "reference": str(ref_wav),
+                "beats": [{"id": "b2", "text": "测试文本", "output": str(out_plain), "pitch_shift_ratio": 1.0}],
+                "runtime_profile": {"f0_guard": False, "auto_lang_continuation": False},
+            }
+            with patch.object(vpw.os, "replace", side_effect=OSError("replace boom")):
+                with self.assertRaisesRegex(OSError, "replace boom"):
+                    vpw.synthesize_job_with_model(FakeBackend(), job_plain, device="cpu")
+            self.assertFalse(out_plain.exists())
+            self.assertEqual(list(out_dir.glob("*.wav")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
