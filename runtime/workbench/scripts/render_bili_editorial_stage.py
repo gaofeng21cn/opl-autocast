@@ -35,6 +35,131 @@ FONT_SPECS = [
     ("Noto Sans CJK SC", 700, "NotoSansCJKsc-Bold.otf"),
 ]
 
+
+_SKIA_STREAM_DRIVER = r"""
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+function loadSkiaCanvas() {
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const cfgPre = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+  const cands = [
+    process.env.OPL_SKIA_CANVAS_PATH || "",
+    cfgPre.skia_canvas_path || "",
+    home ? path.join(home, "workspace/opl-autocast/runtime/workbench/templates/animation/paper_theatre/node_modules/skia-canvas") : "",
+    home ? path.join(home, "node_modules/skia-canvas") : "",
+    "skia-canvas",
+  ].filter(Boolean);
+  for (const c of cands) {
+    try { return require(c); } catch {}
+  }
+  return null;
+}
+
+const skia = loadSkiaCanvas();
+if (!skia) {
+  process.stderr.write("skia_canvas_unavailable\n");
+  process.exit(42);
+}
+
+const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const fps = Number(cfg.fps || 30);
+const dur = Math.max(0.5, Number(cfg.duration || 3.0));
+const totalFrames = Math.max(1, Math.round(dur * fps));
+const width = Number(cfg.width || 1280);
+const height = Number(cfg.height || 720);
+
+const { Canvas, FontLibrary, loadImage } = skia;
+const canvas = new Canvas(width, height);
+const html = fs.readFileSync(cfg.template_html, "utf8");
+const mScript = html.match(/<script>([\s\S]*?)<\/script>/);
+if (!mScript) throw new Error("bili_editorial script tag missing");
+
+for (const fe of cfg.font_files_local || []) {
+  FontLibrary.use(fe.family, fe.path);
+}
+const win = { __ready: false, __frameTime: 0, __total: dur, __cuts: [0, dur] };
+const ctxMock = {
+  window: win,
+  document: {
+    getElementById: () => canvas,
+    createElement: (tag) => (tag === "canvas" ? new Canvas(320, 180) : {}),
+    fonts: { add: () => {}, ready: Promise.resolve() },
+  },
+  FontFace: class {
+    constructor(family, src, desc) { this.family = family; this.weight = (desc && desc.weight) || "400"; }
+    async load() { return this; }
+  },
+  Image: class {
+    set crossOrigin(_) {}
+    set src(u) {
+      loadImage(cfg.cutout_local_path || u).then((img) => {
+        Object.assign(this, img);
+        this.naturalWidth = img.width; this.naturalHeight = img.height;
+        if (this.onload) this.onload();
+      }).catch((e) => { if (this.onerror) this.onerror(e); });
+    }
+  },
+  console, Math, Date, Promise, Object, Array, Number, String, Boolean, JSON,
+};
+vm.runInNewContext(mScript[1], ctxMock, { filename: "bili_editorial.js" });
+
+const hwArgs = process.platform === "darwin"
+  ? ["-c:v", "h264_videotoolbox", "-b:v", "6M", "-allow_sw", "1"]
+  : ["-c:v", "libx264", "-profile:v", "high", "-level:v", "3.1", "-preset", "veryfast", "-crf", "20"];
+const ffArgs = [
+  "-y", "-v", "error",
+  "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-framerate", String(fps), "-i", "-",
+  "-i", cfg.audio_wav,
+  "-t", dur.toFixed(3),
+  "-vf", "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p",
+  ...hwArgs,
+  "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+  "-r", String(fps),
+  "-video_track_timescale", String(cfg.timescale || 15360),
+  "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+  "-shortest", "-movflags", "+faststart",
+  cfg.output_mp4,
+];
+const ff = spawn("ffmpeg", ffArgs, { stdio: ["pipe", "inherit", "pipe"] });
+let ffErr = "";
+ff.stderr.on("data", (d) => { ffErr += d.toString(); });
+const ffExit = new Promise((resolve, reject) => {
+  ff.on("error", reject);
+  ff.on("close", (code) => {
+    if (code === 0) resolve();
+    else reject(new Error(`ffmpeg exit ${code}: ${ffErr.slice(-600)}`));
+  });
+});
+const writeChunk = (buf) => new Promise((resolve, reject) => {
+  if (ff.stdin.write(buf)) resolve();
+  else ff.stdin.once("drain", resolve);
+  ff.stdin.once("error", reject);
+});
+
+const t0 = Date.now();
+const initInfo = await win.__initBiliStage(Object.assign({}, cfg.stage_spec, {
+  cutout_url: cfg.cutout_local_path ? cfg.cutout_local_path : "",
+}));
+for (let i = 0; i < totalFrames; i++) {
+  win.__seek(i / fps);
+  await writeChunk(canvas.toBufferSync("raw"));
+}
+ff.stdin.end();
+await ffExit;
+process.stdout.write(JSON.stringify({
+  ok: true,
+  backend: "skia_canvas_raw",
+  total_frames: totalFrames,
+  elapsed_sec: Number(((Date.now() - t0) / 1000).toFixed(2)),
+  init_info: initInfo,
+}) + "\n");
+"""
+
 _NODE_STREAM_DRIVER = r"""
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -242,12 +367,21 @@ def render_bili_editorial_segment(spec: dict[str, Any], *, node_bin: str = "/opt
         }
         with tempfile.TemporaryDirectory(prefix="bili_stage_") as td:
             driver_mjs = Path(td) / "driver.mjs"
+            skia_mjs = Path(td) / "skia_driver.mjs"
             cfg_json = Path(td) / "cfg.json"
             driver_mjs.write_text(_NODE_STREAM_DRIVER, encoding="utf-8")
+            skia_mjs.write_text(_SKIA_STREAM_DRIVER, encoding="utf-8")
+            font_files_local = [
+                {"family": f["family"], "weight": f["weight"], "path": str(file_map[f["route"]])}
+                for f in font_entries
+            ]
             cfg_json.write_text(
                 json.dumps(
                     {
                         "stage_url": f"{base_url}/index.html",
+                        "template_html": str(TEMPLATE_HTML),
+                        "cutout_local_path": str(file_map[cutout_route]) if cutout_route else "",
+                        "font_files_local": font_files_local,
                         "stage_spec": stage_spec,
                         "audio_wav": str(Path(spec["audio_wav"]).resolve()),
                         "output_mp4": str(out_mp4),
@@ -258,19 +392,29 @@ def render_bili_editorial_segment(spec: dict[str, Any], *, node_bin: str = "/opt
                         "timescale": int(spec.get("timescale") or 15360),
                         "jpeg_quality": float(spec.get("jpeg_quality") or 0.92),
                         "workbench_playwright_path": str((SCRIPT_DIR.parent / "node_modules" / "playwright").resolve()),
+                        "skia_canvas_path": str((SCRIPT_DIR.parent / "templates" / "animation" / "paper_theatre" / "node_modules" / "skia-canvas").resolve()),
                     },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
             )
             t0 = time.monotonic()
+            # Prefer zero-Chromium skia-canvas raw RGBA + HW encoder (~8x-20x faster); fallback to Playwright if unavailable.
             proc = _v4_run_cmd(
-                [node_bin, str(driver_mjs), str(cfg_json)],
+                [node_bin, str(skia_mjs), str(cfg_json)],
                 capture_output=True,
                 text=True,
                 timeout=max(120, int(dur * 6) + 90),
                 check=False,
             )
+            if proc.returncode == 42:
+                proc = _v4_run_cmd(
+                    [node_bin, str(driver_mjs), str(cfg_json)],
+                    capture_output=True,
+                    text=True,
+                    timeout=max(120, int(dur * 6) + 90),
+                    check=False,
+                )
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"render_bili_editorial_stage failed (rc={proc.returncode}): "

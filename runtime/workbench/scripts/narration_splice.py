@@ -192,6 +192,42 @@ def join(takes, out_path: Path, rate: int = 24000, gap_ms: int = 260,
     samples are truncated).
     """
     takes = list(takes)
+    if takes and gap_before_ms_list is None:
+        try:
+            import opl_audio_dsp_rs as _dsp_rs  # type: ignore[import-not-found]
+            if hasattr(_dsp_rs, "splice_wavs_rs"):
+                return _dsp_rs.splice_wavs_rs(
+                    [str(p) for p in takes],
+                    str(out_path),
+                    int(rate),
+                    int(gap_ms),
+                    int(lead_ms),
+                    int(tail_ms),
+                    None if total_seconds is None else float(total_seconds),
+                    None,
+                )
+        except Exception:
+            pass
+    elif takes and gap_before_ms_list is not None:
+        try:
+            import opl_audio_dsp_rs as _dsp_rs  # type: ignore[import-not-found]
+            if hasattr(_dsp_rs, "splice_wavs_rs"):
+                clamped_list = [
+                    None if g is None else max(-180, min(3000, int(g)))
+                    for g in gap_before_ms_list
+                ]
+                return _dsp_rs.splice_wavs_rs(
+                    [str(p) for p in takes],
+                    str(out_path),
+                    int(rate),
+                    int(gap_ms),
+                    int(lead_ms),
+                    int(tail_ms),
+                    None if total_seconds is None else float(total_seconds),
+                    clamped_list,
+                )
+        except Exception:
+            pass
     chunks = []
     reports = []
     payloads = []

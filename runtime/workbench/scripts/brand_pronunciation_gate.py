@@ -260,6 +260,12 @@ def yin_f0_track(arr: Any, sr: int) -> tuple[Any, Any]:
     if vec.ndim > 1:
         vec = vec.mean(axis=-1)
     vec = vec.reshape(-1)
+    try:
+        import opl_audio_dsp_rs as _dsp_rs  # type: ignore[import-not-found]
+        if hasattr(_dsp_rs, "yin_f0_track_rs"):
+            return _dsp_rs.yin_f0_track_rs(vec.astype(np.float32, copy=False), int(sr))
+    except Exception:
+        pass
     step = max(1, int(sr) // 16000)
     a = vec[::step]
     srf = float(sr) / float(step)
