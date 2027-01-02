@@ -2,6 +2,7 @@
 """Unit tests for the Unified Multi-Plugin TTS Scheduler and full-blooded VoxCPM2 / Chatterbox plugins."""
 from __future__ import annotations
 
+import importlib
 import os
 from pathlib import Path
 import sys
@@ -9,14 +10,23 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+os.environ.setdefault("OPL_FORCE_STANDALONE_NATIVE_EXEC", "1")
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "runtime/workbench/scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+_scripts_str = str(SCRIPTS_DIR)
+_installed_opl_prefix = str(Path.home() / ".local" / "share" / "opl")
+sys.path[:] = [
+    _scripts_str,
+    *(p for p in sys.path if p != _scripts_str and not p.startswith(_installed_opl_prefix)),
+]
 
 import tts_engine_plugins as plugins  # noqa: E402
 import voxcpm_plugin_backends as vpb  # noqa: E402
 import voxcpm_plugin_worker as vpw  # noqa: E402
+if Path(vpw.__file__).resolve().parent != SCRIPTS_DIR.resolve():
+    sys.modules.pop("voxcpm_plugin_worker", None)
+    vpw = importlib.import_module("voxcpm_plugin_worker")
 
 
 class TestTtsEnginePlugins(unittest.TestCase):
