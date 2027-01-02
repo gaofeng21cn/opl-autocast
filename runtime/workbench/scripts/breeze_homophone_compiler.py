@@ -47,7 +47,20 @@ except Exception:  # pragma: no cover
 ANNOTATION_RE = re.compile(r"<([^<>|]+)\|([^<>|]+)>")
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
 
-_SSOT_PATH = Path(__file__).with_name("mandarin_pronunciation_ssot.json")
+def _resolve_ssot_path() -> Path:
+    local = Path(__file__).with_name("mandarin_pronunciation_ssot.json")
+    canonical = (
+        Path(__file__).resolve().parents[4]
+        / "opl-content-matrix"
+        / "crates"
+        / "opl-preflight"
+        / "data"
+        / "mandarin_pronunciation_ssot.json"
+    )
+    return canonical if canonical.is_file() else local
+
+
+_SSOT_PATH = _resolve_ssot_path()
 
 
 def _load_ssot() -> dict[str, Any]:

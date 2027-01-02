@@ -2041,6 +2041,62 @@ def validate_narration_evidence_contract(
     return {"errors": errors, "warnings": warnings}
 
 
+def audit_narration_file(
+    narration_path: Path,
+    *,
+    normalize: bool = False,
+    language: str = "",
+    require_evidence: bool = False,
+    strict_warnings: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    doc = json.loads(narration_path.read_text(encoding="utf-8"))
+    beats = doc.get("beats", [])
+    lang = language or doc.get("language", "zh")
+    eff_doc_profile = str(doc.get("compliance_profile") or "").strip()
+    if not eff_doc_profile and (
+        str(doc.get("account_id") or "").strip() in {"dr-mie", "clinician-pro", "dr_mie"}
+        or str(doc.get("author_id") or "").strip() in {"dr-mie", "clinician-pro", "dr_mie"}
+        or str(doc.get("domain_pack") or "").strip().lower() == "medical"
+    ):
+        eff_doc_profile = "medical-science"
+    report = validate_narration_beats(
+        beats,
+        normalize=normalize,
+        language=lang,
+        compliance_profile=eff_doc_profile or None,
+    )
+    ev_rep = validate_narration_evidence_contract(doc, require_evidence=bool(require_evidence))
+    if ev_rep["errors"]:
+        report["errors"].extend(ev_rep["errors"])
+    if ev_rep["warnings"]:
+        report["warnings"].extend(ev_rep["warnings"])
+    report["stats"]["error_count"] = len(report["errors"])
+    report["stats"]["warning_count"] = len(report["warnings"])
+    failed = bool(report["errors"]) or (strict_warnings and bool(report["warnings"]))
+    for t_field in ("title", "title_zh"):
+        ep_title = str(doc.get(t_field) or "")
+        if ep_title:
+            title_errs = audit_platform_compliance_text(
+                ep_title, surface=f"episode.{t_field}", compliance_profile=eff_doc_profile or None,
+            )
+            if title_errs:
+                report["errors"].extend({"beat": "episode", **e} for e in title_errs)
+                report["stats"]["error_count"] = len(report["errors"])
+                failed = True
+            if str(lang or "").strip().lower() in ("yue", "zh-yue", "cantonese"):
+                t_yue_hits = sorted(set(YUE_WRITTEN_BAN_RE.findall(ep_title)))
+                if t_yue_hits:
+                    report["errors"].append({
+                        "beat": "episode",
+                        "code": "yue_colloquial_in_onscreen_title",
+                        "snippet": ep_title[:72],
+                        "message": f"episode.{t_field} 粤语集标题混入粤语口语词: {t_yue_hits}",
+                    })
+                    report["stats"]["error_count"] = len(report["errors"])
+                    failed = True
+    return report, failed
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     mode = ap.add_mutually_exclusive_group(required=True)
@@ -2057,51 +2113,13 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.narration:
-        doc = json.loads(args.narration.read_text(encoding="utf-8"))
-        beats = doc.get("beats", [])
-        lang = args.language or doc.get("language", "zh")
-        eff_doc_profile = str(doc.get("compliance_profile") or "").strip()
-        if not eff_doc_profile and (
-            str(doc.get("account_id") or "").strip() in {"dr-mie", "clinician-pro", "dr_mie"}
-            or str(doc.get("author_id") or "").strip() in {"dr-mie", "clinician-pro", "dr_mie"}
-            or str(doc.get("domain_pack") or "").strip().lower() == "medical"
-        ):
-            eff_doc_profile = "medical-science"
-        report = validate_narration_beats(
-            beats,
+        report, failed = audit_narration_file(
+            args.narration,
             normalize=args.normalize,
-            language=lang,
-            compliance_profile=eff_doc_profile or None,
+            language=args.language or "",
+            require_evidence=bool(args.require_evidence),
+            strict_warnings=bool(args.strict_warnings),
         )
-        ev_rep = validate_narration_evidence_contract(doc, require_evidence=bool(args.require_evidence))
-        if ev_rep["errors"]:
-            report["errors"].extend(ev_rep["errors"])
-        if ev_rep["warnings"]:
-            report["warnings"].extend(ev_rep["warnings"])
-        report["stats"]["error_count"] = len(report["errors"])
-        report["stats"]["warning_count"] = len(report["warnings"])
-        failed = bool(report["errors"]) or (args.strict_warnings and bool(report["warnings"]))
-        for t_field in ("title", "title_zh"):
-            ep_title = str(doc.get(t_field) or "")
-            if ep_title:
-                title_errs = audit_platform_compliance_text(
-                    ep_title, surface=f"episode.{t_field}", compliance_profile=eff_doc_profile or None,
-                )
-                if title_errs:
-                    report["errors"].extend({"beat": "episode", **e} for e in title_errs)
-                    report["stats"]["error_count"] = len(report["errors"])
-                    failed = True
-                if str(lang or "").strip().lower() in ("yue", "zh-yue", "cantonese"):
-                    t_yue_hits = sorted(set(YUE_WRITTEN_BAN_RE.findall(ep_title)))
-                    if t_yue_hits:
-                        report["errors"].append({
-                            "beat": "episode",
-                            "code": "yue_colloquial_in_onscreen_title",
-                            "snippet": ep_title[:72],
-                            "message": f"episode.{t_field} 粤语集标题混入粤语口语词: {t_yue_hits}",
-                        })
-                        report["stats"]["error_count"] = len(report["errors"])
-                        failed = True
     elif args.audit_compliance:
         if not args.publish_dir and not args.project_dir:
             ap.error("--audit-compliance requires --publish-dir and/or --project-dir")

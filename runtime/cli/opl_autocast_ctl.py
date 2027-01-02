@@ -272,84 +272,97 @@ def cmd_audit_episode(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _ensure_workbench_scripts_path() -> None:
+    scripts_dir = str(WORKBENCH_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+
 def cmd_audit_narration(args: argparse.Namespace) -> int:
-    guard = WORKBENCH_ROOT / "scripts/narration_text_guard.py"
-    cmd = [sys.executable, str(guard), "--narration", str(args.narration.resolve())]
-    if args.normalize:
-        cmd.append("--normalize")
-    if args.language:
-        cmd.extend(["--language", args.language])
-    if args.strict_warnings:
-        cmd.append("--strict-warnings")
-    cp = _v4_run_cmd(cmd, text=True)
-    return cp.returncode
+    _ensure_workbench_scripts_path()
+    import narration_text_guard as _ntg
+
+    report, failed = _ntg.audit_narration_file(
+        args.narration.resolve(),
+        normalize=bool(args.normalize),
+        language=args.language or "",
+        strict_warnings=bool(args.strict_warnings),
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 1 if failed else 0
 
 
 def cmd_polish_narration(args: argparse.Namespace) -> int:
-    polisher = WORKBENCH_ROOT / "scripts/chinese_prosody_lexicon.py"
-    cmd = [sys.executable, str(polisher), "--narration", str(args.narration.resolve())]
-    if args.terms:
-        cmd.extend(["--terms", str(args.terms.resolve())])
-    for t in args.term:
-        cmd.extend(["--term", t])
-    if args.in_place:
-        cmd.append("--in-place")
-    if args.output:
-        cmd.extend(["--output", str(args.output.resolve())])
-    if args.no_auto_polyphones:
-        cmd.append("--no-auto-polyphones")
-    if getattr(args, "preserve_spoken_text", False):
-        cmd.append("--preserve-spoken-text")
-    cp = _v4_run_cmd(cmd, text=True)
-    return cp.returncode
+    _ensure_workbench_scripts_path()
+    import chinese_prosody_lexicon as _cpl
+
+    terms: list[str] = list(args.term)
+    if args.terms and args.terms.is_file():
+        from zero_split_guard import load_terms
+
+        terms = list(dict.fromkeys([*load_terms(args.terms.resolve()), *terms]))
+
+    nar_path = args.narration.resolve()
+    doc = load_json(nar_path)
+    polished, stats = _cpl.polish_narration_doc(
+        doc,
+        protected_terms=terms,
+        auto_polyphones=not args.no_auto_polyphones,
+        preserve_spoken_text=bool(getattr(args, "preserve_spoken_text", False)),
+    )
+    dst = nar_path if args.in_place else (args.output.resolve() if args.output else None)
+    if dst is not None:
+        atomic_write_json(dst, polished)
+    print(json.dumps({"ok": True, "narration": str(nar_path), "written_to": str(dst) if dst else None, **stats}, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_audit_zero_split(args: argparse.Namespace) -> int:
-    guard = WORKBENCH_ROOT / "scripts/zero_split_guard.py"
-    cmd = [sys.executable, str(guard), "--srt", str(args.srt.resolve()), "--max-line-units", str(args.max_line_units)]
-    if args.terms:
-        cmd.extend(["--terms", str(args.terms.resolve())])
-    for t in args.term:
-        cmd.extend(["--term", t])
-    cp = _v4_run_cmd(cmd, text=True)
-    return cp.returncode
+    _ensure_workbench_scripts_path()
+    import zero_split_guard as _zsg
+
+    terms = list(dict.fromkeys([*_zsg.load_terms(args.terms.resolve() if args.terms else None), *args.term]))
+    report = _zsg.audit_srt_zero_split(
+        args.srt.resolve().read_text(encoding="utf-8"),
+        terms,
+        max_line_units=args.max_line_units,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["ok"] else 1
 
 
 def cmd_audit_compliance(args: argparse.Namespace) -> int:
-    guard = WORKBENCH_ROOT / "scripts/narration_text_guard.py"
-    cmd = [sys.executable, str(guard), "--audit-compliance"]
-    if args.publish_dir:
-        cmd.extend(["--publish-dir", str(args.publish_dir.resolve())])
-    if args.project:
-        cmd.extend(["--project-dir", str(args.project.resolve())])
-    cp = _v4_run_cmd(cmd, text=True)
-    return cp.returncode
+    if not args.publish_dir and not args.project:
+        raise ValueError("audit-compliance requires --publish-dir and/or --project")
+    _ensure_workbench_scripts_path()
+    import narration_text_guard as _ntg
+
+    report = _ntg.audit_delivery_compliance(
+        publish_dir=args.publish_dir.resolve() if args.publish_dir else None,
+        project_dir=args.project.resolve() if args.project else None,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["ok"] else 1
 
 
 def cmd_mix_looped_bgm(args: argparse.Namespace) -> int:
-    mixer = WORKBENCH_ROOT / "scripts/mix_looped_bgm.py"
+    _ensure_workbench_scripts_path()
+    import mix_looped_bgm as _mlb
+
     bgm_p = args.bgm.resolve() if args.bgm else None
     if bgm_p is None:
         assets_root = resolve_companion_assets_root()
         if not assets_root:
             raise FileNotFoundError("Provide --bgm or install opl-autocast-assets")
         bgm_p = assets_root / "assets/audio/bgm/classical_myth_papercut_v1.wav"
-    cp = _v4_run_cmd(
-        [
-            sys.executable,
-            str(mixer),
-            "--voice",
-            str(args.voice.resolve()),
-            "--bgm",
-            str(bgm_p),
-            "--output",
-            str(args.output.resolve()),
-            "--target-lufs",
-            str(args.target_lufs),
-        ],
-        text=True,
+    res = _mlb.mix_looped_bgm(
+        args.voice.resolve(),
+        bgm_p,
+        args.output.resolve(),
+        target_lufs=args.target_lufs,
     )
-    return cp.returncode
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_emit_vault_bundle(args: argparse.Namespace) -> int:
