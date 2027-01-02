@@ -57,42 +57,16 @@ def _trim_waveform_breath_edges(
     fade_in_ms: int = 12,
     fade_out_ms: int = 20,
 ) -> np.ndarray:
-    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
-    if arr.size == 0 or sample_rate <= 0:
-        return arr
-    win = max(1, int(round(sample_rate * 0.005)))
-    if arr.size < win * 12:
-        return arr
-    n_win = arr.size // win
-    env = np.sqrt(np.mean(arr[: n_win * win].reshape(n_win, win) ** 2, axis=1))
-    peak = float(np.max(env))
-    if peak <= 1e-5:
-        return arr
-    hi_thr = max(0.007, peak * 0.055)
-    lo_thr = max(0.0018, peak * 0.010)
-    first_v = next((i for i in range(max(1, n_win - 3)) if bool(np.all(env[i : i + 4] >= hi_thr))), 0)
-    onset = first_v
-    min_back = max(0, first_v - 42)
-    while onset > min_back and env[onset - 1] >= lo_thr:
-        onset -= 1
-    hi_t, lo_t = max(0.008, peak * 0.055), max(0.0025, peak * 0.013)
-    last_v = next((i + 3 for i in range(n_win - 4, -1, -1) if bool(np.all(env[i : i + 4] >= hi_t))), n_win - 1)
-    offset = last_v
-    max_fwd = min(n_win - 1, last_v + 36)
-    while offset < max_fwd and env[offset + 1] >= lo_t:
-        offset += 1
-    s_idx = max(0, onset * win - int(round(sample_rate * pre_cushion_ms / 1000.0)))
-    e_idx = min(arr.size, (offset + 1) * win + int(round(sample_rate * post_cushion_ms / 1000.0)))
-    if e_idx <= s_idx + win * 8:
-        return arr
-    out = arr[s_idx:e_idx].copy()
-    fi = min(out.size // 4, int(round(sample_rate * fade_in_ms / 1000.0)))
-    if fi > 1:
-        out[:fi] *= 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fi, dtype=np.float32)))
-    fo = min(out.size // 4, int(round(sample_rate * fade_out_ms / 1000.0)))
-    if fo > 1:
-        out[-fo:] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fo, dtype=np.float32)))
-    return out
+    from tts_worker import trim_waveform_breath_edges
+
+    return trim_waveform_breath_edges(
+        audio,
+        sample_rate,
+        pre_cushion_ms=pre_cushion_ms,
+        post_cushion_ms=post_cushion_ms,
+        fade_in_ms=fade_in_ms,
+        fade_out_ms=fade_out_ms,
+    )
 
 
 def _normalize_lang_id(raw_lang: str | None) -> str:

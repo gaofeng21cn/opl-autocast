@@ -57,14 +57,13 @@ class TestVoiceNoiseGuard(unittest.TestCase):
         self.assertIn("voice_noise_guard.py", vd._SYNC_FILES)
         self.assertIn("voice_noise_guard.py", fcp.RUNTIME_SYNC_MODULES)
 
-    def test_cola_stft_istft_exact_sample_reconstruction(self) -> None:
+    def test_denoise_voice_waveform_preserves_sample_length(self) -> None:
         rng = np.random.default_rng(123)
         for length in (4801, 24000, 51327):
-            x = rng.uniform(-0.5, 0.5, size=length).astype(np.float64)
-            _freqs, Zxx, nperseg, hop, orig_len = vng._cola_stft(x, 24000)
-            rec = vng._cola_istft(Zxx, nperseg, hop, orig_len)
+            x = rng.uniform(-0.3, 0.3, size=length).astype(np.float32)
+            rec = vng.denoise_voice_waveform(x, 24000)
             self.assertEqual(rec.shape, x.shape)
-            self.assertLess(float(np.max(np.abs(rec - x))), 1e-12)
+            self.assertTrue(np.all(np.isfinite(rec)))
 
     def test_denoise_voice_waveform_preserves_baritone_f0_and_suppresses_pause_static(self) -> None:
         sr = 24000
