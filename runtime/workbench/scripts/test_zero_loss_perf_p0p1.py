@@ -55,14 +55,6 @@ class ZeroLossPerfTests(unittest.TestCase):
         phase = 2.0 * math.pi * np.cumsum(freq) / float(sr)
         sig = 0.22 * np.sin(phase) + 0.08 * np.sin(2.0 * phase) + 0.04 * np.sin(3.0 * phase)
 
-        # Compare vectorized median filter against naive Python loop
-        rng = np.random.default_rng(7)
-        raw = rng.uniform(100.0, 260.0, size=137)
-        naive_med = np.empty_like(raw)
-        for j in range(raw.size):
-            naive_med[j] = np.median(raw[max(0, j - 2) : min(raw.size, j + 3)])
-        np.testing.assert_allclose(vw._median_filter_5_vec(raw), naive_med, rtol=0.0, atol=0.0)
-
         ac = vw.measure_waveform_acoustics(sig.astype(np.float32), sr, spoken_units=18.0)
         # Validate sliding-window F0 matches direct per-window measure_waveform_f0 exactly
         sub_win_n = int(round(2.2 * sr))

@@ -247,25 +247,6 @@ def load_shared_compliance_rules(pack_path: Path | str | None = None) -> dict[st
         st = resolved.stat()
         return _load_compiled_compliance_pack_cached(str(resolved), st.st_mtime_ns)
     return _load_embedded_fallback_compliance_pack()
-    return {
-        "pack_id": "builtin_fallback",
-        "version": "fallback",
-        "source_path": "",
-        "inhalant_re": re.compile(r"笑气"),
-        "controlled_re": re.compile(r"一氧化二氮|氧化亚氮|乙醚|氯仿|吗啡|鸦片|阿片|古柯碱|可卡因|海洛因|冰毒|大麻|致幻剂|迷幻蘑菇|死藤水|佩奥特|麦角酸|麻沸散|通仙散|蒙汗药|曼陀罗"),
-        "recreational_re": re.compile(r"杂耍派对|杂耍秀|狂欢夜|街头派对|致幻派对|娱乐玩具|吸一袋|吸一口|吸完[^，。！？；：\n]{0,12}(?:狂笑|大笑|撞破)|嗨翻"),
-        "superlative_re": re.compile(r"救命神药|包治百病|药到病除|根治百病|一针见效|永不复发|神效奇方|祖传秘方|灵丹妙药|百分之百治愈|100%治愈"),
-        "debunk_prefix_re": re.compile(r"(?:不是|并非|绝非|没有|不存在|别信|勿信|切勿|不要信|不信|别冲着|别被|别买|警惕|远离|拒绝|所谓|号称|宣称|吹嘘|鼓吹|夸大宣传|虚假宣传|三无|迷信|骗局|不能|无法|难保|哪有|世上无|从无)[^。！？；：\n]{0,16}$"),
-        "debunk_suffix_re": re.compile(r"^[^，。！？；：\n]{0,8}(?:虚假宣传|夸大宣传|骗局|迷信|幌子|噱头|谣言|陷阱)"),
-        "gore_re": re.compile(r"清醒锯腿|活生生锯断|活生生锯开|嘴咬血刀|血流如注|血肉横飞|开膛破肚|像屠宰场|如同屠宰场"),
-        "manip_re": re.compile(r"(?:高速|猛力|大力)?暴力(?:旋颈)?(?:推拿|正骨|复位|按摩|扳脖子|掰脖子|扭脖子)|(?:猛|大力|使劲|乱|暴力)?(?:掰|扳)脖子|把脖子(?:掰|扳|扭)得咔哒响|(?i:\bhigh-velocity\s+(?:neck|cervical)\s+manipulation\b)|(?i:\bforceful\s+(?:high-velocity\s+)?neck\s+(?:cracking|manipulation)\b)|(?i:\bforce-crack(?:ing)?\s+(?:your\s+)?neck\b)|(?i:\bneck\s+cracking\b)"),
-        "iv_re": re.compile(r"(?:输|打|挂|排队输)(?:点)?(?:活血|通血管|疏通血管|冲血管)(?:通血管)?(?:针|液|水)|活血通血管针|通血管针|美白针|水光针|溶脂针|童颜针|少女针|(?i:\bvessel-flushing\s+iv\s+drips?\b)|(?i:\bflushing\s+blood\s+vessels\s+with\s+iv\b)"),
-        "visual_iv_re": re.compile(r"(?i:\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|thiamine[_\s-]+bag|infusion[_\s-]+bag|glp1[_\s-]*pen|incretin[_\s-]*pen|injection[_\s-]*pen|insulin[_\s-]*pen|prefilled[_\s-]*pen|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b)|(?i:iv_hydration_[a-z0-9_]+|iv_bag_[a-z0-9_]+|syringe_[a-z0-9_]+|glp1_pen_[a-z0-9_]+)|输液袋|吊瓶|注射器|针管|注射笔|减重针|减肥针|瘦瘦针"),
-        "custom_extra_rules": [],
-        "med_non_subtitle_rules": (),
-        "med_all_surface_rules": (),
-        "med_guideline_guard": None,
-    }
 
 
 _BOOT_RULES = load_shared_compliance_rules()
@@ -723,88 +704,15 @@ def _is_allowed_de_comma(prev_clause: str, after: str) -> bool:
 
 
 def _measure_pcm_f0(samples: array.array, rate: int) -> dict[str, Any]:
-    """Compute 5-frame median filtered F0 percentiles using numpy when available or stdlib fallback."""
+    """Compute 5-frame median filtered F0 percentiles via `tts_worker.measure_waveform_f0` (`opl_audio_dsp_rs`)."""
     if len(samples) < max(64, int(rate * 0.08)):
         return {"voiced_frames": 0, "f0_med_hz": None, "f0_p98_hz": None}
-    try:
-        import numpy as np  # type: ignore
+    import numpy as np
+    import tts_worker as _tw
 
-        stride = max(1, int(rate // 16000))
-        x = np.asarray(samples, dtype=np.float64)[::stride] / 32768.0
-        eff_sr = float(rate) / float(stride)
-        win = max(64, int(round(0.040 * eff_sr)))
-        hop = max(16, int(round(0.010 * eff_sr)))
-        if len(x) < win * 2:
-            return {"voiced_frames": 0, "f0_med_hz": None, "f0_p98_hz": None}
-        min_lag = max(8, int(eff_sr / 520.0))
-        max_lag = min(win - 2, int(eff_sr / 85.0))
-        starts = range(0, len(x) - win + 1, hop)
-        rms = np.array([math.sqrt(float(np.mean(x[i : i + win] ** 2))) for i in starts], dtype=np.float64)
-        if rms.size == 0 or float(np.max(rms)) < 1e-5:
-            return {"voiced_frames": 0, "f0_med_hz": None, "f0_p98_hz": None}
-        thr = max(0.012, float(np.percentile(rms, 85)) * 0.22)
-        f0s: list[float] = []
-        for idx, i in enumerate(starts):
-            if rms[idx] < thr:
-                continue
-            frame = x[i : i + win]
-            frame = frame - float(np.mean(frame))
-            ac = np.correlate(frame, frame, mode="full")[win - 1 :]
-            if ac[0] <= 1e-9:
-                continue
-            sub = ac[min_lag : max_lag + 1] / ac[0]
-            k = int(np.argmax(sub))
-            if sub[k] >= 0.45:
-                f0 = eff_sr / float(min_lag + k)
-                if 85.0 <= f0 <= 520.0:
-                    f0s.append(float(f0))
-    except ImportError:
-        stride = max(1, int(rate // 8000))
-        x_list = [samples[i] / 32768.0 for i in range(0, len(samples), stride)]
-        eff_sr = float(rate) / float(stride)
-        win = max(48, int(round(0.040 * eff_sr)))
-        hop = max(16, int(round(0.015 * eff_sr)))
-        if len(x_list) < win * 2:
-            return {"voiced_frames": 0, "f0_med_hz": None, "f0_p98_hz": None}
-        min_lag = max(6, int(eff_sr / 520.0))
-        max_lag = min(win - 2, int(eff_sr / 85.0))
-        rms_vals = [
-            math.sqrt(sum(v * v for v in x_list[i : i + win]) / win)
-            for i in range(0, len(x_list) - win + 1, hop)
-        ]
-        if not rms_vals or max(rms_vals) < 1e-5:
-            return {"voiced_frames": 0, "f0_med_hz": None, "f0_p98_hz": None}
-        sorted_rms = sorted(rms_vals)
-        thr = max(0.012, sorted_rms[int(0.85 * (len(sorted_rms) - 1))] * 0.22)
-        f0s = []
-        for idx, i in enumerate(range(0, len(x_list) - win + 1, hop)):
-            if rms_vals[idx] < thr:
-                continue
-            seg = x_list[i : i + win]
-            mean_v = sum(seg) / win
-            frame = [v - mean_v for v in seg]
-            e0 = sum(v * v for v in frame)
-            if e0 <= 1e-9:
-                continue
-            best_k, best_c = min_lag, -1.0
-            for lag in range(min_lag, max_lag + 1):
-                c = sum(frame[j] * frame[j + lag] for j in range(win - lag)) / e0
-                if c > best_c:
-                    best_c, best_k = c, lag
-            if best_c >= 0.45:
-                f0 = eff_sr / float(best_k)
-                if 85.0 <= f0 <= 520.0:
-                    f0s.append(float(f0))
-
-    if len(f0s) < 5:
-        return {"voiced_frames": len(f0s), "f0_med_hz": None, "f0_p98_hz": None}
-    med5 = sorted(
-        sorted(f0s[max(0, j - 2) : min(len(f0s), j + 3)])[len(f0s[max(0, j - 2) : min(len(f0s), j + 3)]) // 2]
-        for j in range(len(f0s))
-    )
-    med = med5[len(med5) // 2]
-    p98 = med5[min(len(med5) - 1, int(0.98 * (len(med5) - 1)))]
-    return {"voiced_frames": len(med5), "f0_med_hz": round(med, 1), "f0_p98_hz": round(p98, 1)}
+    arr = np.asarray(samples, dtype=np.float32) / 32768.0
+    out = _tw.measure_waveform_f0(arr, int(rate))
+    return {"voiced_frames": int(out.get("voiced_frames") or 0), "f0_med_hz": out.get("f0_med"), "f0_p98_hz": out.get("f0_p98")}
 
 
 def zh_len(text: str) -> int:
@@ -1612,42 +1520,14 @@ def _read_pcm_ffmpeg(path: Path, rate: int = 24000) -> array.array:
 
 
 def _measure_pcm_spectral_tilt_db(samples: array.array, rate: int) -> float | None:
-    """Measure active-speech high/low spectral tilt (2.0-6.0 kHz minus 0.12-1.0 kHz in dB) when broadband energy exists."""
-    try:
-        import numpy as np  # type: ignore
-    except ImportError:
-        return None
+    """Measure active-speech high/low spectral tilt via `tts_worker.measure_waveform_acoustics` (`opl_audio_dsp_rs`)."""
     if len(samples) < int(rate * 0.15):
         return None
-    x = np.asarray(samples, dtype=np.float64) / 32768.0
-    win = max(256, int(round(0.025 * rate)))
-    hop = max(128, int(round(0.010 * rate)))
-    if len(x) < win * 2:
-        return None
-    n_frames = (len(x) - win) // hop + 1
-    frames = np.lib.stride_tricks.as_strided(
-        x, shape=(n_frames, win), strides=(x.strides[0] * hop, x.strides[0])
-    )
-    rms = np.sqrt(np.mean(frames * frames, axis=1))
-    if rms.size == 0 or float(np.max(rms)) < 1e-4:
-        return None
-    thr = max(0.010, float(np.percentile(rms, 85)) * 0.25)
-    voiced = frames[rms >= thr]
-    if len(voiced) < 4:
-        return None
-    window = np.hanning(win)
-    spec = np.abs(np.fft.rfft(voiced * window, axis=1)) ** 2
-    mean_psd = np.mean(spec, axis=0)
-    freqs = np.fft.rfftfreq(win, d=1.0 / float(rate))
-    lo_mask = (freqs >= 120.0) & (freqs <= 1000.0)
-    hi_mask = (freqs >= 2000.0) & (freqs <= 6000.0)
-    if not np.any(lo_mask) or not np.any(hi_mask):
-        return None
-    e_lo = float(np.mean(mean_psd[lo_mask]))
-    e_hi = float(np.mean(mean_psd[hi_mask]))
-    if e_lo <= 1e-12 or e_hi <= e_lo * 1e-7:
-        return None
-    return round(10.0 * math.log10(e_hi / e_lo), 2)
+    import numpy as np
+    import tts_worker as _tw
+
+    arr = np.asarray(samples, dtype=np.float32) / 32768.0
+    return _tw.measure_waveform_acoustics(arr, int(rate)).get("spectral_tilt_db")
 
 
 def audit_narration_acoustics(
