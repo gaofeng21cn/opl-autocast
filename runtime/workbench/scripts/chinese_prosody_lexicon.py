@@ -1215,7 +1215,8 @@ def format_bilingual_srt(cues: list[dict[str, Any]]) -> str:
     for i, c in enumerate(cues, 1):
         st = max(prev, float(c.get("start", 0.0))); en = max(st + 0.08, float(c.get("end", st + 1.0))); prev = en
         top, sub = str(c.get("text") or "").strip(), str(c.get("subtext") or "").strip()
-        blocks.append(f"{i}\n{_ts(st)} --> {_ts(en)}\n{f'{top}\n{sub}' if (top and sub) else (top or sub or '·')}")
+        text_block = f"{top}\n{sub}" if (top and sub) else (top or sub or "·")
+        blocks.append(f"{i}\n{_ts(st)} --> {_ts(en)}\n{text_block}")
     return ("\n\n".join(blocks) + "\n") if blocks else ""
 
 def _parse_srt_blocks_for_audit(srt_text: str) -> list[dict[str, str]]:
