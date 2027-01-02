@@ -2,7 +2,7 @@
 """Pre-synthesis text/prosody guard and post-alignment acoustic audit for Chinese narration."""
 from __future__ import annotations
 
-import argparse, array, functools as _ft, json, math, os, re
+import argparse, array, functools as _ft, json, math, os, re, shutil, subprocess
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +103,9 @@ def is_valid_pinyin_annotation(word: str, phones: list[str]) -> bool:
 def _py_re_flags(fl: str) -> int:
     s = fl or ""
     return (re.I if "i" in s else 0) | (re.M if "m" in s else 0) | (re.S if "s" in s else 0)
+
+
+_PREFLIGHT_STDIN_CACHE: dict[str, bool] = {}
 
 
 def _probe_opl_preflight_bin() -> str | None:
