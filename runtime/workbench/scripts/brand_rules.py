@@ -80,20 +80,29 @@ def _cached_rules(raw_env: str) -> dict[str, Any]:
     return _load_raw_rules(raw_env)
 
 
+def _raw_brand_rules_env() -> str:
+    return _v4_cfg_get('brand_rules_json', "")
+
+
 def get_brand_rules() -> dict[str, Any]:
-    return _cached_rules(_v4_cfg_get('brand_rules_json', ""))
+    return _cached_rules(_raw_brand_rules_env())
 
 
-def get_brand_terms() -> tuple[str, ...]:
-    rules = get_brand_rules()
+@lru_cache(maxsize=8)
+def _cached_brand_terms(raw_env: str) -> tuple[str, ...]:
+    rules = _cached_rules(raw_env)
     raw = rules.get("brand_terms") or []
     return tuple(str(x).strip() for x in raw if str(x).strip())
 
 
-def _iter_dr_cjk_stems() -> tuple[tuple[str, str], ...]:
-    """Yield `(canonical_term, pure_cjk_stem)` for configured `Dr.<CJK>` brand terms (excluding `*Pro` handles)."""
+def get_brand_terms() -> tuple[str, ...]:
+    return _cached_brand_terms(_raw_brand_rules_env())
+
+
+@lru_cache(maxsize=8)
+def _cached_dr_cjk_stems(raw_env: str) -> tuple[tuple[str, str], ...]:
     out_map: dict[str, tuple[str, str]] = {}
-    for term in sorted(get_brand_terms(), key=len, reverse=True):
+    for term in sorted(_cached_brand_terms(raw_env), key=len, reverse=True):
         clean_t = re.sub(r"[^\w.\u3400-\u9fff-]+", "", term).strip()
         m = re.match(r"(?i)^dr\.?\s*([\u3400-\u9fff]+)$", clean_t)
         if not m:
@@ -102,6 +111,11 @@ def _iter_dr_cjk_stems() -> tuple[tuple[str, str], ...]:
         if stem not in out_map and len(out_map) < 256:
             out_map[stem] = (f"Dr.{stem}", stem)
     return tuple(out_map.values())
+
+
+def _iter_dr_cjk_stems() -> tuple[tuple[str, str], ...]:
+    """Yield `(canonical_term, pure_cjk_stem)` for configured `Dr.<CJK>` brand terms (excluding `*Pro` handles)."""
+    return _cached_dr_cjk_stems(_raw_brand_rules_env())
 
 
 def _compile_whitespace_tolerant_brand_pattern(term: str) -> re.Pattern[str] | None:
@@ -130,14 +144,15 @@ def _compile_whitespace_tolerant_brand_pattern(term: str) -> re.Pattern[str] | N
         return None
 
 
-def get_brand_honorific_patterns() -> tuple[re.Pattern[str], ...]:
+@lru_cache(maxsize=8)
+def _cached_honorific_patterns(raw_env: str) -> tuple[re.Pattern[str], ...]:
     pats: list[re.Pattern[str]] = []
-    for term in sorted(get_brand_terms(), key=len, reverse=True):
+    for term in sorted(_cached_brand_terms(raw_env), key=len, reverse=True):
         pats.append(re.compile(re.escape(term), re.IGNORECASE))
         tol = _compile_whitespace_tolerant_brand_pattern(term)
         if tol is not None and tol.pattern != re.escape(term):
             pats.append(tol)
-    for p in get_brand_rules().get("honorific_patterns") or []:
+    for p in _cached_rules(raw_env).get("honorific_patterns") or []:
         if isinstance(p, str) and p.strip():
             try:
                 pats.append(re.compile(p))
@@ -146,9 +161,14 @@ def get_brand_honorific_patterns() -> tuple[re.Pattern[str], ...]:
     return tuple(pats)
 
 
-def get_forbidden_aliases() -> tuple[dict[str, Any], ...]:
+def get_brand_honorific_patterns() -> tuple[re.Pattern[str], ...]:
+    return _cached_honorific_patterns(_raw_brand_rules_env())
+
+
+@lru_cache(maxsize=8)
+def _cached_forbidden_aliases(raw_env: str) -> tuple[dict[str, Any], ...]:
     out: list[dict[str, Any]] = []
-    for row in get_brand_rules().get("forbidden_aliases") or []:
+    for row in _cached_rules(raw_env).get("forbidden_aliases") or []:
         if isinstance(row, dict) and row.get("pattern"):
             try:
                 out.append({
@@ -160,7 +180,7 @@ def get_forbidden_aliases() -> tuple[dict[str, Any], ...]:
             except re.error:
                 pass
     # Built-in anti-regression gate: block 3-char CJK transliteration `刀客特<CJK>` in editorial text / tts_text
-    for canonical, stem in _iter_dr_cjk_stems():
+    for canonical, stem in _cached_dr_cjk_stems(raw_env):
         esc = re.escape(stem)
         pat = rf"刀客特\s*(?:{esc}|<{esc}\|[^<>|]+>|\{{[a-züv1-5 ]+\}})"
         try:
@@ -173,6 +193,10 @@ def get_forbidden_aliases() -> tuple[dict[str, Any], ...]:
         except re.error:
             pass
     return tuple(out)
+
+
+def get_forbidden_aliases() -> tuple[dict[str, Any], ...]:
+    return _cached_forbidden_aliases(_raw_brand_rules_env())
 
 
 def _build_dr_honorific_tts_patterns() -> tuple[re.Pattern[str], ...]:

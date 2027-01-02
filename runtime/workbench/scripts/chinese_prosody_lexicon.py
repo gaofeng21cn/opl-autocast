@@ -273,6 +273,32 @@ def heal_common_typos(text: str) -> tuple[str, int]:
     if last < len(text): out.append(TYPO_UNION_RE.sub(_rep, text[last:]))
     return "".join(out), fixes
 
+_ENCLITIC_NE_DEMO_RE = re.compile(r"^呢(?:类|两|个|间|套|种|位|排|班|啲|次|期|阵|边|度|样|句|件|条|本|幅|张|块|晚|日|年|月)")
+_PROCLITIC_LOC_EXC_RE = re.compile(r"(?:第[一二两三四五六七八九十百\d]+站|拼写)$")
+_PROCLITIC_PCT_L_RE = re.compile(r"(?:百分之|千分之|万分之)$")
+_PROCLITIC_NUM_R_RE = re.compile(r"^[零一二三四五六七八九十百千万亿两半\d]")
+_PROCLITIC_PT_L_RE = re.compile(r"[零一二三四五六七八九十百千万两]点$")
+_PROCLITIC_DEC_R_RE = re.compile(r"^[零一二三四五六七八九\d]")
+_PROCLITIC_NUM_L_RE = re.compile(r"[零一二三四五六七八九十百千万亿两半]$")
+_PROCLITIC_RANGE_R_RE = re.compile(r"^(?:到|至|比)[零一二三四五六七八九十百千万亿两半\d]")
+_PROCLITIC_ZAI_L_RE = re.compile(r"(?<![存还健不留实自外内现潜无处好重仍尚皆俱全永常])在$")
+_PROCLITIC_ZAI2_L_RE = re.compile(r"(?<![一不再])再$")
+_PROCLITIC_COMMA_CONJ_RES = (
+    (re.compile(r"(?<![普涉触波危提顾企追累推惠遍殃谈论不所可埃来赶难易远近莫未能犹既])及$"), "及"),
+    (re.compile(r"(?<![温暖平缓柔中饱共总亲附应掺搀搅讲求议太祥调融协随])和$"), "和"),
+    (re.compile(r"(?<![参给赋赠授施寄相赐])与$"), "与"),
+)
+_PROCLITIC_YE_R_RE = re.compile(r"^(?:被|把|将)")
+_PROCLITIC_CLF_R_RE = re.compile(r"^(?:回[一两二三四五六七八九十半几][只个件套批把口条张块粒颗盏支台匹艘辆封份幅双对顶面袋包杯碗罐桶]|[出入进起][一两二三四五六七八九十百千万半几])")
+_PROCLITIC_ZUOLE_R_RE = re.compile(r"^(?:全身|全面|全套|一[次场个套番项])")
+_PROCLITIC_FAST_LAST = frozenset(
+    "最更极恰嵌沉藏落站坐躺挂贴刻写修建设定留困埋悬架排聚挤缩趴跪躲泡浸住睡"
+    "之点零一二三四五六七八九十百千万亿两半把被将向往从拿用得没未曾全在再"
+)
+_TAIL_CJK12_RE = re.compile(r"[\u4e00-\u9fff]{1,12}$")
+_HEAD_CJK12_RE = re.compile(r"[\u4e00-\u9fff]{1,12}")
+_BASE_EXPLICIT_TERMS: frozenset[str] = frozenset(DOMAIN_COMPOUND_WORDS) | frozenset(POLYPHONE_LEXICON.keys())
+
 def starts_with_bare_enclitic(right_str: str) -> str | None:
     r = (right_str or "").lstrip()
     if not r: return None
@@ -280,31 +306,34 @@ def starts_with_bare_enclitic(right_str: str) -> str | None:
     checks = {"的": ENCLITIC_DE_OK_RE, "了": ENCLITIC_LE_OK_RE, "着": ENCLITIC_ZHE_OK_RE, "过": ENCLITIC_GUO_OK_RE, "得": ENCLITIC_DEI_OK_RE}
     if ch in checks: return None if checks[ch].match(r) else ch
     if ch in "们吗呢吧啊呀嘛":
-        if ch == "呢" and re.match(r"^呢(?:类|两|个|间|套|种|位|排|班|啲|次|期|阵|边|度|样|句|件|条|本|幅|张|块|晚|日|年|月)", r): return None
+        if ch == "呢" and _ENCLITIC_NE_DEMO_RE.match(r): return None
         return ch
     return None
 
 def ends_with_dangling_proclitic(left_str: str, right_str: str, *, is_comma_boundary: bool = False) -> str | None:
     l, r = (left_str or "").rstrip(), (right_str or "").lstrip()
-    if not l or not r or not CJK_CHAR_RE.match(r[0]): return None
-    if m := DEGREE_PROCLITIC_END_RE.search(l): return m.group(0) + r[:1]
-    if l.endswith("恰恰") and r.startswith("是"): return "恰恰是"
-    if (m := BOUND_LOC_VERB_END_RE.search(l)) and r.startswith("在") and not re.search(r"(?:第[一二两三四五六七八九十百\d]+站|拼写)$", l): return m.group(0) + "在"
-    if re.search(r"(?:百分之|千分之|万分之)$", l) and re.match(r"^[零一二三四五六七八九十百千万亿两半\d]", r): return l[-3:] + r[:1]
-    if re.search(r"[零一二三四五六七八九十百千万两]点$", l) and re.match(r"^[零一二三四五六七八九\d]", r): return l[-2:] + r[:1]
-    if re.search(r"[零一二三四五六七八九十百千万亿两半]$", l) and re.match(r"^(?:到|至|比)[零一二三四五六七八九十百千万亿两半\d]", r): return l[-1:] + r[:2]
-    if m := PREPOSITION_OR_COVERB_END_RE.search(l): return m.group(0) + r[:1]
-    if (m := BOUND_COMPLEMENT_DE_END_RE.search(l)) and not (l.endswith("得") and r.startswith(("唯独", "唯有", "只有", "只是", "却是", "倒是", "反而"))): return m.group(0) + r[:1]
-    if m := BOUND_ADVERB_END_RE.search(l): return m.group(0) + r[:1]
-    if re.search(r"(?<![存还健不留实自外内现潜无处好重仍尚皆俱全永常])在$", l): return l[-1:] + r[:1]
-    if re.search(r"(?<![一不再])再$", l): return "再" + r[:1]
+    if not l or not r or not ("\u4e00" <= r[0] <= "\u9fff"): return None
+    last_ch = l[-1]
+    if last_ch in _PROCLITIC_FAST_LAST:
+        if last_ch in "最更极" and (m := DEGREE_PROCLITIC_END_RE.search(l)): return m.group(0) + r[:1]
+        if last_ch == "恰" and l.endswith("恰恰") and r.startswith("是"): return "恰恰是"
+        if r[0] == "在" and (m := BOUND_LOC_VERB_END_RE.search(l)) and not _PROCLITIC_LOC_EXC_RE.search(l): return m.group(0) + "在"
+        if last_ch == "之" and _PROCLITIC_PCT_L_RE.search(l) and _PROCLITIC_NUM_R_RE.match(r): return l[-3:] + r[:1]
+        if last_ch == "点" and _PROCLITIC_PT_L_RE.search(l) and _PROCLITIC_DEC_R_RE.match(r): return l[-2:] + r[:1]
+        if _PROCLITIC_NUM_L_RE.search(l) and _PROCLITIC_RANGE_R_RE.match(r): return l[-1:] + r[:2]
+        if last_ch in "把被将向往从拿用" and (m := PREPOSITION_OR_COVERB_END_RE.search(l)): return m.group(0) + r[:1]
+        if last_ch == "得" and (m := BOUND_COMPLEMENT_DE_END_RE.search(l)) and not r.startswith(("唯独", "唯有", "只有", "只是", "却是", "倒是", "反而")): return m.group(0) + r[:1]
+        if last_ch in "没未曾全" and (m := BOUND_ADVERB_END_RE.search(l)): return m.group(0) + r[:1]
+        if last_ch == "在" and _PROCLITIC_ZAI_L_RE.search(l): return l[-1:] + r[:1]
+        if last_ch == "再" and _PROCLITIC_ZAI2_L_RE.search(l): return "再" + r[:1]
     if is_comma_boundary:
         if l.endswith("以及"): return "以及"
-        for pat, lbl in ((r"(?<![普涉触波危提顾企追累推惠遍殃谈论不所可埃来赶难易远近莫未能犹既])及$", "及"), (r"(?<![温暖平缓柔中饱共总亲附应掺搀搅讲求议太祥调融协随])和$", "和"), (r"(?<![参给赋赠授施寄相赐])与$", "与")):
-            if re.search(pat, l): return lbl
-        if l.endswith("也") and re.match(r"^(?:被|把|将)", r): return "也" + r[:1]
-        if CJK_CHAR_RE.match(l[-1]) and re.match(r"^(?:回[一两二三四五六七八九十半几][只个件套批把口条张块粒颗盏支台匹艘辆封份幅双对顶面袋包杯碗罐桶]|[出入进起][一两二三四五六七八九十百千万半几])", r): return l[-1:] + r[:2]
-        if l.endswith("做了") and not l.endswith("照做了") and re.match(r"^(?:全身|全面|全套|一[次场个套番项])", r): return "做了" + r[:2]
+        if last_ch in "及和与":
+            for rx, lbl in _PROCLITIC_COMMA_CONJ_RES:
+                if last_ch == lbl and rx.search(l): return lbl
+        if last_ch == "也" and _PROCLITIC_YE_R_RE.match(r): return "也" + r[:1]
+        if ("\u4e00" <= last_ch <= "\u9fff") and _PROCLITIC_CLF_R_RE.match(r): return last_ch + r[:2]
+        if last_ch == "了" and l.endswith("做了") and not l.endswith("照做了") and _PROCLITIC_ZUOLE_R_RE.match(r): return "做了" + r[:2]
     return None
 
 def iter_protected_word_spans(plain_text: str, protected_terms: list[str] | None = None, *, include_clitics: bool = True) -> list[tuple[int, int, str]]:
@@ -345,9 +374,9 @@ def iter_protected_word_spans(plain_text: str, protected_terms: list[str] | None
     spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
     return spans
 
-def _boundary_leaves_dangling_chars(left_str: str, right_str: str, word: str, explicit_set: set[str], protected_terms: list[str] | None, *, span_start: int | None = None, span_end: int | None = None, cut_offset: int | None = None, unsplit_spans: list[tuple[int, int, str]] | None = None) -> bool:
+def _boundary_leaves_dangling_chars(left_str: str, right_str: str, word: str, explicit_set: set[str] | frozenset[str], protected_terms: list[str] | None, *, span_start: int | None = None, span_end: int | None = None, cut_offset: int | None = None, unsplit_spans: list[tuple[int, int, str]] | None = None) -> bool:
     if word in explicit_set or PERSONA_ROLE_COMPOUND_RE.fullmatch(word): return True
-    lm, rm = re.search(r"[\u4e00-\u9fff]{1,12}$", left_str), re.match(r"[\u4e00-\u9fff]{1,12}", right_str)
+    lm, rm = _TAIL_CJK12_RE.search(left_str), _HEAD_CJK12_RE.match(right_str)
     lk = (cut_offset - span_start) if (cut_offset is not None and span_start is not None) else None
     rk = (span_end - cut_offset) if (cut_offset is not None and span_end is not None) else None
     if lm:
@@ -476,8 +505,10 @@ def _in_book_title_comma(left: str, right: str) -> bool:
     ob, cb_l, cb_r, ob_r = left.rfind("《"), left.rfind("》"), right.find("》"), right.find("《")
     return ob > cb_l and cb_r != -1 and (ob_r == -1 or cb_r < ob_r)
 
-def _explicit_term_set(protected_terms: list[str] | None) -> set[str]:
-    return set(DOMAIN_COMPOUND_WORDS) | set(POLYPHONE_LEXICON.keys()) | {t.strip() for t in (protected_terms or []) if t and len(t.strip()) >= 2}
+def _explicit_term_set(protected_terms: list[str] | None) -> set[str] | frozenset[str]:
+    if not protected_terms:
+        return _BASE_EXPLICIT_TERMS
+    return _BASE_EXPLICIT_TERMS | {t.strip() for t in protected_terms if t and len(t.strip()) >= 2}
 
 def detect_mid_word_punctuation_splits(text: str, protected_terms: list[str] | None = None) -> list[dict[str, Any]]:
     plain = strip_annotations(text or "")
@@ -896,21 +927,27 @@ def annotate_unambiguous_polyphones(tts_text: str) -> tuple[str, int]:
     if not tts_text or cjk_count(tts_text) == 0: return tts_text, 0
     plain, segs = _flatten_annotations(tts_text)
     toks, total = _tokenize_for_polyphone_boundary(plain), 0
+    ctx_matches = [
+        (m.start(), m.end(), m.group(0), rule["pinyin"])
+        for rule in _POLYPHONE_CONTEXT_RULES
+        if rule["auto_annotate"]
+        for m in rule["regex"].finditer(plain)
+        if m.start() < m.end()
+    ]
     def _inj(chunk: str, off: int) -> str:
         nonlocal total
         if not chunk or cjk_count(chunk) == 0: return chunk
         apps, taken = [], [False] * len(chunk)
-        for rule in _POLYPHONE_CONTEXT_RULES:
-            if not rule["auto_annotate"]: continue
-            for m in rule["regex"].finditer(plain):
-                if m.start() >= off and m.end() <= off + len(chunk) and m.start() < m.end():
-                    ls, le = m.start() - off, m.end() - off
-                    if not any(taken[ls:le]):
-                        apps.append((ls, le, m.group(0), rule["pinyin"]))
-                        for k in range(ls, le): taken[k] = True
+        for ms, me, mtxt, mpy in ctx_matches:
+            if ms >= off and me <= off + len(chunk):
+                ls, le = ms - off, me - off
+                if not any(taken[ls:le]):
+                    apps.append((ls, le, mtxt, mpy))
+                    for k in range(ls, le): taken[k] = True
         for phrase, py in AUTO_ANNOTATE_SORTED:
+            if phrase not in chunk: continue
             st = 0
-            while phrase in chunk and (idx := chunk.find(phrase, st)) >= 0:
+            while (idx := chunk.find(phrase, st)) >= 0:
                 en = idx + len(phrase)
                 if _is_polyphone_cross_boundary(plain, off + idx, off + en, phrase, toks): st = idx + 1; continue
                 if not any(taken[idx:en]):

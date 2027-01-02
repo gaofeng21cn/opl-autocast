@@ -2,7 +2,7 @@
 """Pre-synthesis text/prosody guard and post-alignment acoustic audit for Chinese narration."""
 from __future__ import annotations
 
-import argparse, array, functools as _ft, json, math, os, re, shutil, subprocess
+import argparse, array, functools as _ft, json, math, os, re
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +72,6 @@ _VISUAL_SURFACE_HINT_RE = re.compile(r"(?i:(?:^|/)(?:src|storyboard|asset_manife
 _SPLIT_COMPARE_CALL_RE = re.compile(r"drawSplitWorldTornCompare\s*\(\s*c\s*,\s*\{([^}]*)\}\s*\)", re.DOTALL)
 _HAZARD_ASSET_RE = re.compile(r"(?i:(?:warning|hazard|danger|dissection|stroke|bleed|hemorrhage|thrombus|clot|embol|rupture|tear|trap|myth|poison|toxin|infection|necrosis|fracture|iv_|syringe|injection))")
 _DEFAULT_PACK_CANDIDATES = (Path(__file__).resolve().parents[3] / "compliance_packs/xiaohongshu_rule195.json", Path(__file__).resolve().parent / "xiaohongshu_rule195.json")
-_PREFLIGHT_STDIN_CACHE: dict[str, bool] = {}
 
 WRONG_PINYIN_RULES: list[tuple[str, str, str]] = [
     ("血", "XUE3", "「血」医学复合词应标 XUE4，XUE3 为错调"), ("菌", "JUN4", "「菌」在细菌/耐药菌/头孢菌素等词中应读 JUN1"),
@@ -221,7 +220,7 @@ def _normalize_compliance_profile(profile: str | None) -> str:
 
 
 def audit_platform_compliance_text(text: str, *, surface: str = "text", pack_path: Path | str | None = None, compliance_profile: str | None = None, is_subtitle_or_spoken: bool = False) -> list[dict[str, Any]]:
-    """Scan text against Rule195/compliance pack via `opl-preflight --check-text-stdin` or JSON rule fallback."""
+    """Scan text against the single-source Rule195 compliance pack loaded via `compliance_pack_loader`."""
     if not text or (eff := _normalize_compliance_profile(compliance_profile)) == "off":
         return []
     is_sub = bool(is_subtitle_or_spoken) or surface.startswith("subtitle/") or surface.endswith(".sub")
