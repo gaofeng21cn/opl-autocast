@@ -431,7 +431,7 @@ def validate_narration_beats(beats: list[dict[str, Any]], *, normalize: bool = F
         return {"errors": [{"beat": None, "code": "empty_beats", "message": "旁白声段列表为空"}], "warnings": [], "stats": {"beats": 0, "avg_zh": 0.0}}
     def_lang = (language or "zh").strip().lower()
     is_def_yue = def_lang in ("yue", "zh-yue", "cantonese")
-    allow_latin = not def_lang.startswith("zh") and not is_def_yue
+    allow_latin = def_lang not in ("zh", "zh-cn", "cmn") and not is_def_yue
 
     for idx, beat in enumerate(beats):
         bid, b_ml = str(beat.get("id") or f"B{idx + 1:02d}"), str(beat.get("lang") or def_lang).strip().lower()
