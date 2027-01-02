@@ -1,1310 +1,466 @@
 #!/usr/bin/env python3
-"""Necessity-first lifecycle plan, verified pruning, and selective lossless retention.
-
-No project/asset/publish directory is ever a deletion candidate. Plans contain
-exact leaf files (or lockfile-verified rebuildable project `node_modules`
-directories) and preserved substitutes. Apply validates the whole selection before
-its first mutation and refuses changed inputs or active media/build writers.
-"""
+"""Necessity-first lifecycle plan, verified pruning, and selective lossless retention."""
 from __future__ import annotations
-from workbench_core.node_config import get_setting as _v4_cfg_get, has_setting as _v4_cfg_has
-from workbench_core.native_exec import run_compat as _v4_run_cmd, check_output_compat as _v4_chk_out, NativeCommandError as _v4_cmd_err, NativeTimeoutError as _v4_timeout_err, PIPE_SENTINEL as _V4_PIPE, DEVNULL_SENTINEL as _V4_DEVNULL, STDOUT_SENTINEL as _V4_STDOUT
-import argparse
-import gzip
-import hashlib
-import json
-import os
-import re
-import shutil
-import time
+
+import argparse, gzip, hashlib, json, os, re, shutil, time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import yaml
 
-SCHEMA = 'medical_video_retention_plan/v2'
-MEDIA = {'.png', '.webp', '.wav', '.flac', '.mp4', '.jpg', '.jpeg'}
-FRAME = re.compile(r'^(?:clean-\d+-s\d+-|event-|strip-s\d+-\d+|\d+-s\d+-).*\.(?:png|webp)$')
-NUMBERED = re.compile(r'^\d+-s\d+-.+\.(?:png|webp)$')
-STRIP_SOURCE = re.compile(r'^strip-s\d+-\d+\.(?:png|webp)$')
-EVENT_SIDE = re.compile(r'^event-.+-(?:before|after)\.(?:png|webp)$')
+from workbench_core.native_exec import run_compat as _v4_run_cmd
+
+SCHEMA = "medical_video_retention_plan/v2"
+FRAME = re.compile(r"^(?:clean-\d+-s\d+-|event-|strip-s\d+-\d+|\d+-s\d+-).*\.(?:png|webp)$")
+NUMBERED, STRIP_SOURCE = re.compile(r"^\d+-s\d+-.+\.(?:png|webp)$"), re.compile(r"^strip-s\d+-\d+\.(?:png|webp)$")
+EVENT_SIDE = re.compile(r"^event-.+-(?:before|after)\.(?:png|webp)$")
 PATH_TOKEN = re.compile(r'[^\s\"\'`<>\[\](){};,，：]+\.(?:png|webp|wav|flac|mp4)')
-DERIVED_AUDIO = {'foley', 'music-raw', 'music-prepared', 'music-ducked', 'premix'}
-SKIP = {'.git', 'node_modules', '__pycache__', '.venv', '.cache'}
-ASSET_LIBRARY_MARKERS = {'assets', 'entries', 'payloads', 'library'}
+DERIVED_AUDIO, SKIP, ASSET_LIBRARY_MARKERS = {"foley", "music-raw", "music-prepared", "music-ducked", "premix"}, {".git", "node_modules", "__pycache__", ".venv", ".cache"}, {"assets", "entries", "payloads", "library"}
 
 
-def stamp():
-    return time.strftime('%Y-%m-%dT%H:%M:%S%z')
+def stamp(): return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
 def read(path):
-    path = Path(path)
-    if path.suffix == '.gz':
-        with gzip.open(path, 'rt', encoding='utf-8') as stream:
-            return json.load(stream)
-    return json.loads(path.read_text(encoding='utf-8'))
+    p = Path(path)
+    if p.suffix == ".gz":
+        with gzip.open(p, "rt", encoding="utf-8") as s: return json.load(s)
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 def write(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + '.tmp')
-    if path.suffix == '.gz':
-        with gzip.open(temp, 'wt', encoding='utf-8', compresslevel=6) as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2)
-            stream.write('\n')
-    else:
-        temp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    os.replace(temp, path)
+    p = Path(path); p.parent.mkdir(parents=True, exist_ok=True); t = p.with_name(p.name + ".tmp")
+    if p.suffix == ".gz":
+        with gzip.open(t, "wt", encoding="utf-8", compresslevel=6) as s: json.dump(value, s, ensure_ascii=False, indent=2); s.write("\n")
+    else: t.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(t, p)
 
 
 def sha(path, cache=None):
-    if cache is not None and path in cache:
-        return cache[path]
-    digest = hashlib.sha256()
-    with path.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(chunk)
-    value = digest.hexdigest()
-    if cache is not None:
-        cache[path] = value
-    return value
+    if cache is not None and path in cache: return cache[path]
+    h = hashlib.sha256()
+    with path.open("rb") as s:
+        for ch in iter(lambda: s.read(1024 * 1024), b""): h.update(ch)
+    d = h.hexdigest()
+    if cache is not None: cache[path] = d
+    return d
 
 
 def compress_log_file(path: Path) -> Path | None:
-    """Losslessly gzip a large journal/plan file with verified round-trip SHA-256."""
-    if not path.is_file() or path.suffix == '.gz':
-        return None
-    orig_sha = sha(path)
-    target = path.with_name(path.name + '.gz')
-    temp = target.with_name(target.name + '.tmp')
+    if not path.is_file() or path.suffix == ".gz": return None
+    os_, tgt, tmp = sha(path), path.with_name(path.name + ".gz"), path.with_name(path.name + ".gz.tmp")
     try:
-        with path.open('rb') as src, gzip.open(temp, 'wb', compresslevel=6) as dst:
-            shutil.copyfileobj(src, dst, length=1024 * 1024)
-        verify = hashlib.sha256()
-        with gzip.open(temp, 'rb') as chk:
-            for chunk in iter(lambda: chk.read(1024 * 1024), b''):
-                verify.update(chunk)
-        if verify.hexdigest() != orig_sha:
-            raise RuntimeError(f'Gzip verification mismatch: {path}')
-        st = path.stat()
-        os.replace(temp, target)
-        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
-        path.unlink()
-        return target
-    finally:
-        temp.unlink(missing_ok=True)
+        with path.open("rb") as src, gzip.open(tmp, "wb", compresslevel=6) as dst: shutil.copyfileobj(src, dst, length=1024 * 1024)
+        v = hashlib.sha256()
+        with gzip.open(tmp, "rb") as chk:
+            for ch in iter(lambda: chk.read(1024 * 1024), b""): v.update(ch)
+        if v.hexdigest() != os_: raise RuntimeError(f"Gzip verification mismatch: {path}")
+        st = path.stat(); os.replace(tmp, tgt); os.utime(tgt, ns=(st.st_atime_ns, st.st_mtime_ns)); path.unlink(); return tgt
+    finally: tmp.unlink(missing_ok=True)
 
 
 def leaves(root):
-    for directory, names, files in os.walk(root, followlinks=False):
-        names[:] = [n for n in names if n not in SKIP and not (Path(directory) / n).is_symlink()]
-        for name in files:
-            path = Path(directory) / name
-            if not path.is_symlink():
-                yield path
+    for d, dns, fns in os.walk(root, followlinks=False):
+        dns[:] = [n for n in dns if n not in SKIP and not (Path(d) / n).is_symlink()]
+        for n in fns:
+            if not (p := Path(d) / n).is_symlink(): yield p
 
 
 def discover_project_node_modules(workspace, scan_roots=None):
-    """Find non-root, non-cache project `node_modules` directories without descending into them."""
-    workspace = workspace.resolve()
-    roots = [Path(r).resolve() for r in scan_roots] if scan_roots else [workspace]
-    found = []
-    for root in roots:
-        if not root.exists():
-            continue
-        for directory, names, _files in os.walk(root, followlinks=False):
-            current = Path(directory)
-            if 'node_modules' in names:
-                nm = current / 'node_modules'
-                names.remove('node_modules')
-                if not nm.is_symlink() and nm.resolve() != (workspace / 'node_modules').resolve():
-                    rel_parts = nm.relative_to(workspace).parts
-                    if rel_parts and rel_parts[0] not in {'.cache', '.venv', '.git'}:
-                        found.append(nm)
-            names[:] = [
-                n for n in names
-                if n not in {'.git', '__pycache__', '.venv', '.cache'}
-                and not (current / n).is_symlink()
-            ]
+    ws, found = workspace.resolve(), []
+    for root in ([Path(r).resolve() for r in scan_roots] if scan_roots else [ws]):
+        if not root.exists(): continue
+        for d, dns, _ in os.walk(root, followlinks=False):
+            cur = Path(d)
+            if "node_modules" in dns:
+                nm = cur / "node_modules"; dns.remove("node_modules")
+                if not nm.is_symlink() and nm.resolve() != (ws / "node_modules").resolve() and (rel := nm.relative_to(ws).parts) and rel[0] not in {".cache", ".venv", ".git"}: found.append(nm)
+            dns[:] = [n for n in dns if n not in {".git", "__pycache__", ".venv", ".cache"} and not (cur / n).is_symlink()]
     return sorted(set(found))
 
 
 def directory_stats(directory):
-    files_count = 0
-    total_size = 0
-    total_alloc = 0
-    for dp, _dns, fns in os.walk(directory, followlinks=False):
+    fc = sz = al = 0
+    for dp, _, fns in os.walk(directory, followlinks=False):
         for fn in fns:
-            p = Path(dp) / fn
-            try:
-                st = p.lstat()
-            except OSError:
-                continue
-            files_count += 1
-            total_size += st.st_size
-            total_alloc += st.st_blocks * 512
-    return files_count, total_size, total_alloc
+            try: st = (Path(dp) / fn).lstat(); fc += 1; sz += st.st_size; al += st.st_blocks * 512
+            except OSError: pass
+    return fc, sz, al
 
 
 def record(path, workspace, sha_cache=None, **fields):
-    stat = path.stat()
-    return dict(
-        path=str(path),
-        relative_path=str(path.relative_to(workspace)),
-        size=stat.st_size,
-        allocated_bytes=stat.st_blocks * 512,
-        mtime_ns=stat.st_mtime_ns,
-        sha256=sha(path, sha_cache),
-        **fields,
-    )
+    st = path.stat(); return dict(path=str(path), relative_path=str(path.relative_to(workspace)), size=st.st_size, allocated_bytes=st.st_blocks * 512, mtime_ns=st.st_mtime_ns, sha256=sha(path, sha_cache), **fields)
 
 
 def confined(path, workspace):
-    if not path.is_relative_to(workspace) or path == workspace:
-        raise ValueError(f'Path outside workspace: {path}')
-    relative = path.relative_to(workspace)
-    current = workspace
-    for part in relative.parts:
-        current /= part
-        if current.is_symlink():
-            raise ValueError(f'Symlink in action path: {current}')
+    if not path.is_relative_to(workspace) or path == workspace: raise ValueError(f"Path outside workspace: {path}")
+    cur = workspace
+    for pt in path.relative_to(workspace).parts:
+        cur /= pt
+        if cur.is_symlink(): raise ValueError(f"Symlink in action path: {cur}")
     return path
 
 
 def project_for(path, workspace):
-    relative = path.relative_to(workspace).parts
-    if len(relative) >= 4 and relative[0] == 'productions':
-        candidate = workspace.joinpath(*relative[:4])
-        if (candidate / 'project.json').is_file():
-            return candidate
-    return None
+    r = path.relative_to(workspace).parts
+    return c if len(r) >= 4 and r[0] == "productions" and ((c := workspace.joinpath(*r[:4])) / "project.json").is_file() else None
 
 
 def is_render_scratch(path, workspace):
-    parts = path.relative_to(workspace).parts
-    if not parts:
-        return False
-    if parts[0] not in {'productions', 'out', 'work'}:
-        return False
-    if any(marker in parts for marker in ASSET_LIBRARY_MARKERS):
-        return False
-    for idx, part in enumerate(parts):
-        if part.startswith('.render-'):
-            parent_part = parts[idx - 1] if idx > 0 else ''
-            if parent_part == 'out' or (parts[0] == 'productions' and idx == 4):
-                return True
-    return False
+    pts = path.relative_to(workspace).parts
+    return bool(pts and pts[0] in {"productions", "out", "work"} and not any(m in pts for m in ASSET_LIBRARY_MARKERS) and any(p.startswith(".render-") and ((pts[i - 1] == "out" if i > 0 else False) or (pts[0] == "productions" and i == 4)) for i, p in enumerate(pts)))
 
 
 def is_archivable_wav(path, workspace):
-    if path.suffix.lower() != '.wav':
-        return False
-    parts = path.relative_to(workspace).parts
-    if not parts:
-        return False
-    if parts[0] == 'work':
-        return True
-    if len(parts) >= 2 and parts[0] == 'archive' and parts[1] == 'deliveries':
-        return True
-    return False
+    pts = path.relative_to(workspace).parts
+    return path.suffix.lower() == ".wav" and bool(pts) and (pts[0] == "work" or (len(pts) >= 2 and pts[0] == "archive" and pts[1] == "deliveries"))
 
 
 def active_projects(workspace, policy):
-    wb_path = workspace / 'workbench.yaml'
-    config = yaml.safe_load(wb_path.read_text(encoding='utf-8')) if wb_path.is_file() else {}
-    config = config or {}
-    active = set()
-    for series in (config.get('series') or {}).values():
-        for episode in (series.get('episodes') or {}).values():
-            path = episode.get('project')
-            if path:
-                active.add((workspace / path).resolve())
-    wip = {(workspace / p).resolve() for p in policy.get('protected_projects', [])}
-    return active, wip
+    wp = workspace / "workbench.yaml"; cfg = (yaml.safe_load(wp.read_text(encoding="utf-8")) if wp.is_file() else {}) or {}
+    return {(workspace / ep["project"]).resolve() for s in (cfg.get("series") or {}).values() for ep in (s.get("episodes") or {}).values() if ep.get("project")}, {(workspace / p).resolve() for p in policy.get("protected_projects", [])}
 
 
 def semantic_document(path, workspace=None):
-    if path.suffix.lower() not in {'.md', '.json', '.yaml', '.yml', '.txt'}:
-        return False
-    # Inventories and producer receipts enumerate their own inputs. They are
-    # provenance, not requests to retain every enumerated cache forever.
-    if path.name in {
-        'preview.json', 'storage-compaction.json', 'lifecycle-receipt.json', 'snapshot.json',
-        'project.json', 'revision.json', 'mix-receipt.json',
-        'timing-receipt.json', 'narration_beats.json', 'previous-narration_beats.json',
-        'contact-frames.ffconcat', 'motion-audit.json', 'pipeline-progress.json',
-        'package.json', 'package-lock.json', 'kit-lock.json',
-    }:
-        return False
-    if path.suffix == '.json':
-        lower = path.name.lower()
-        if any(word in lower for word in (
-            'prune', 'cleanup', 'retention', 'compaction', 'inventory',
-            'checkpoint', 'queue', 'build-receipt', 'lifecycle',
-            'audio-freshness', 'narration-samples', 'audio-source-samples',
-            'audio-delivery-binding', 'dedup-plan',
-        )):
-            return False
-        if lower.endswith(('.receipt.json', '.motion-audit.json', '.runtime.json')):
-            return False
-    parts = path.relative_to(workspace).parts if workspace and path.is_relative_to(workspace) else path.parts
-    if any(part.startswith(('disk-lifecycle-', 'disk-cleanup-')) for part in parts):
-        return False
-    if 'segments' in parts and 'audio' in parts and path.suffix == '.json':
-        return False
-    if parts and parts[0] == 'archive':
-        return False
-    return True
+    if path.suffix.lower() not in {".md", ".json", ".yaml", ".yml", ".txt"} or path.name in {"preview.json", "storage-compaction.json", "lifecycle-receipt.json", "snapshot.json", "project.json", "revision.json", "mix-receipt.json", "timing-receipt.json", "narration_beats.json", "previous-narration_beats.json", "contact-frames.ffconcat", "motion-audit.json", "pipeline-progress.json", "package.json", "package-lock.json", "kit-lock.json"}: return False
+    if path.suffix == ".json" and (any(w in path.name.lower() for w in ("prune", "cleanup", "retention", "compaction", "inventory", "checkpoint", "queue", "build-receipt", "lifecycle", "audio-freshness", "narration-samples", "audio-source-samples", "audio-delivery-binding", "dedup-plan")) or path.name.lower().endswith((".receipt.json", ".motion-audit.json", ".runtime.json"))): return False
+    pts = path.relative_to(workspace).parts if workspace and path.is_relative_to(workspace) else path.parts
+    return not (any(p.startswith(("disk-lifecycle-", "disk-cleanup-")) for p in pts) or ("segments" in pts and "audio" in pts and path.suffix == ".json") or (pts and pts[0] == "archive"))
 
 
 def references(files, candidates, workspace):
-    """Resolve semantic document references to candidates with indexed O(tokens) lookups."""
-    if not candidates:
-        return defaultdict(set)
-    aliases = defaultdict(set)
-    by_project = defaultdict(set)
-    by_parent_rel = defaultdict(lambda: defaultdict(set))
-    by_parent_abs = defaultdict(lambda: defaultdict(set))
-    candidate_parents = set()
-    for path in candidates:
-        names = {path.name}
-        if path.suffix in {'.png', '.webp'}:
-            names.add(path.with_suffix('.webp' if path.suffix == '.png' else '.png').name)
-        proj = project_for(path, workspace)
-        parent_abs = str(path.parent)
-        parent_rel = str(path.parent.relative_to(workspace))
-        candidate_parents.add((parent_abs, parent_rel))
-        for nm in names:
-            aliases[nm].add(path)
-            if proj is not None:
-                by_project[(proj, nm)].add(path)
-            by_parent_abs[nm][parent_abs].add(path)
-            by_parent_rel[nm][parent_rel].add(path)
-
+    if not candidates: return defaultdict(set)
+    al, by_p, by_ar, by_aa, cpar = defaultdict(set), defaultdict(set), defaultdict(lambda: defaultdict(set)), defaultdict(lambda: defaultdict(set)), set()
+    for p in candidates:
+        pr, pa, prl = project_for(p, workspace), str(p.parent), str(p.parent.relative_to(workspace)); cpar.add((pa, prl))
+        for nm in ({p.name, p.with_suffix(".webp" if p.suffix == ".png" else ".png").name} if p.suffix in {".png", ".webp"} else {p.name}):
+            al[nm].add(p); by_ar[nm][prl].add(p); by_aa[nm][pa].add(p)
+            if pr is not None: by_p[(pr, nm)].add(p)
     refs = defaultdict(set)
     for doc in files:
-        if not semantic_document(doc, workspace):
-            continue
-        try:
-            text = doc.read_text(encoding='utf-8')
-        except (OSError, UnicodeError):
-            continue
-        tokens = set(PATH_TOKEN.findall(text))
-        if not tokens:
-            continue
-        doc_project = project_for(doc, workspace)
-        doc_rel = str(doc.relative_to(workspace))
-        doc_parents = [
-            parent for parent in (workspace, doc.parent, *doc.parent.parents)
-            if parent.is_relative_to(workspace)
-        ]
-        matched_bare_parents = None
-
-        for raw_token in tokens:
-            token = raw_token.rstrip('.:')
-            name = Path(token).name
-            possible = aliases.get(name)
-            if not possible:
-                continue
-            resolved = set()
-            for parent in doc_parents:
-                p = Path(os.path.abspath(parent / token))
-                for variant in (p, p.with_suffix('.png'), p.with_suffix('.webp')):
-                    if variant in possible:
-                        resolved.add(variant)
-            if not resolved and '/' not in token:
-                if doc_project is not None:
-                    resolved = set(by_project.get((doc_project, name), ()))
-                if not resolved:
-                    if matched_bare_parents is None:
-                        matched_bare_parents = {
-                            (p_abs, p_rel)
-                            for (p_abs, p_rel) in candidate_parents
-                            if p_rel in text or p_abs in text
-                        }
-                    if matched_bare_parents:
-                        abs_map = by_parent_abs[name]
-                        rel_map = by_parent_rel[name]
-                        for p_abs, p_rel in matched_bare_parents:
-                            resolved.update(abs_map.get(p_abs, ()))
-                            resolved.update(rel_map.get(p_rel, ()))
-            for p in resolved:
-                refs[p].add(doc_rel)
+        if not semantic_document(doc, workspace): continue
+        try: txt = doc.read_text(encoding="utf-8")
+        except (OSError, UnicodeError): continue
+        if not (toks := set(PATH_TOKEN.findall(txt))): continue
+        dp, drel, dpars, mb = project_for(doc, workspace), str(doc.relative_to(workspace)), [q for q in (workspace, doc.parent, *doc.parent.parents) if q.is_relative_to(workspace)], None
+        for rt in toks:
+            tok = rt.rstrip(".:"); nm = Path(tok).name; poss = al.get(nm)
+            if not poss: continue
+            res = {v for q in dpars for x in (Path(os.path.abspath(q / tok)),) for v in (x, x.with_suffix(".png"), x.with_suffix(".webp")) if v in poss}
+            if not res and "/" not in tok:
+                res = set(by_p.get((dp, nm), ())) if dp is not None else set()
+                if not res:
+                    if mb is None: mb = {(pa, prl) for pa, prl in cpar if prl in txt or pa in txt}
+                    for pa, prl in mb: res |= by_aa[nm].get(pa, set()) | by_ar[nm].get(prl, set())
+            for p in res: refs[p].add(drel)
     return refs
 
 
 def preview_evidence(directory, report, workspace, sha_cache=None):
-    contact = directory / Path(report.get('contact_sheet') or 'contact.jpg').name
-    strips = [directory / s['sheet'] for s in report.get('motionStrips', []) if s.get('sheet')]
-    available = contact.is_file() and bool(strips) and all(p.is_file() for p in strips)
-    return dict(
-        valid=available,
-        substitutes=[record(p, workspace, sha_cache) for p in [contact, *strips] if p.is_file()],
-        exact_rebuild=False,
-    )
+    ct = directory / Path(report.get("contact_sheet") or "contact.jpg").name
+    st = [directory / s["sheet"] for s in report.get("motionStrips", []) if s.get("sheet")]
+    return dict(valid=ct.is_file() and bool(st) and all(p.is_file() for p in st), substitutes=[record(p, workspace, sha_cache) for p in (ct, *st) if p.is_file()], exact_rebuild=False)
 
 
 def plan(workspace, policy, *, project_filter=None):
-    workspace = workspace.resolve()
-    scoped_projects = [Path(p).resolve() for p in project_filter] if project_filter else None
-    if scoped_projects:
-        files = []
-        for proj in scoped_projects:
-            confined(proj, workspace)
-            files.extend(leaves(proj))
-        doc_files = list(files)
-        for top in ('work', 'review', 'content', 'docs', 'deliveries'):
-            top_dir = workspace / top
-            if top_dir.is_dir():
-                for p in leaves(top_dir):
-                    if semantic_document(p, workspace):
-                        doc_files.append(p)
-        nm_dirs = discover_project_node_modules(workspace, scan_roots=scoped_projects)
-    else:
-        files = list(leaves(workspace))
-        doc_files = files
-        nm_dirs = discover_project_node_modules(workspace)
-
-    active, wip = active_projects(workspace, policy)
-    sha_cache = {}
-
-    preview_files = sorted(p for p in files if p.name == 'preview.json')
-    preview_dirs = {p.parent for p in preview_files}
-
-    frame_paths = {
-        p for p in files
-        if FRAME.fullmatch(p.name)
-        and (
-            p.parent in preview_dirs
-            or 'qa' in p.relative_to(workspace).parts
-            or p.relative_to(workspace).parts[0] in {'work', 'qa', 'out'}
-        )
-    }
-    prod_audio_paths = {
-        p for p in files
-        if p.suffix.lower() in {'.wav', '.flac'}
-        and p.relative_to(workspace).parts[0] == 'productions'
-    }
-    archive_work_wavs = {p for p in files if is_archivable_wav(p, workspace)}
-    render_paths = {p for p in files if is_render_scratch(p, workspace)}
-
-    # Identify candidate superseded renders (non-current MP4 in projects with verified current.json)
-    current_render_map = {}
-    superseded_mp4_paths = set()
-    for cur_path in (p for p in files if p.name == 'current.json' and p.parent.name == 'out'):
-        proj = project_for(cur_path, workspace)
-        if proj is None or cur_path.parent != proj / 'out':
-            continue
-        try:
-            cur_data = read(cur_path)
-            cur_mp4 = Path(cur_data.get('path') or '')
-            if not cur_mp4.is_absolute():
-                cur_mp4 = (proj / cur_mp4).resolve()
-            else:
-                cur_mp4 = cur_mp4.resolve()
-            if cur_mp4.is_file() and cur_data.get('sha256') and sha(cur_mp4, sha_cache) == cur_data['sha256']:
-                current_render_map[proj] = (cur_path, cur_mp4)
-                for candidate in cur_path.parent.glob('*.mp4'):
-                    if candidate.is_file() and not candidate.is_symlink() and candidate.resolve() != cur_mp4:
-                        superseded_mp4_paths.add(candidate)
-        except (OSError, ValueError, TypeError):
-            continue
-
-    # Identify candidate orphan audio segment takes not referenced by project's narration_beats.json
-    narration_beats_map = {}
-    orphan_take_paths = set()
-    for nb_path in (p for p in files if p.name == 'narration_beats.json' and p.parent.name == 'audio'):
-        proj = project_for(nb_path, workspace)
-        if proj is None or nb_path.parent != proj / 'audio':
-            continue
-        try:
-            nb_data = read(nb_path)
-            used_stems = {
-                Path(b['audio']).stem
-                for b in nb_data.get('beats', [])
-                if isinstance(b, dict) and b.get('audio')
-            }
-            if not used_stems:
-                continue
-            seg_dir = proj / 'audio' / 'segments'
-            if seg_dir.is_dir():
-                narration_beats_map[proj] = (nb_path, used_stems)
-                for seg in seg_dir.iterdir():
-                    if seg.is_file() and not seg.is_symlink() and seg.suffix.lower() in {'.wav', '.flac'}:
-                        if seg.stem not in used_stems:
-                            orphan_take_paths.add(seg)
-        except (OSError, ValueError, TypeError):
-            continue
-
-    all_candidates = frame_paths | prod_audio_paths | archive_work_wavs | render_paths | superseded_mp4_paths | orphan_take_paths
-    refs = references(doc_files, all_candidates, workspace)
-
-    to_hash = list(all_candidates)
-    if len(to_hash) > 32:
+    ws = workspace.resolve(); scoped = [Path(p).resolve() for p in project_filter] if project_filter else None
+    if scoped:
+        files = [f for pr in scoped if not confined(pr, ws) is None for f in leaves(pr)]
+        doc_files = list(files) + [p for t in ("work", "review", "content", "docs", "deliveries") if (ws / t).is_dir() for p in leaves(ws / t) if semantic_document(p, ws)]
+        nm_dirs = discover_project_node_modules(ws, scan_roots=scoped)
+    else: files = doc_files = list(leaves(ws)); nm_dirs = discover_project_node_modules(ws)
+    active, wip = active_projects(ws, policy); sc: dict = {}
+    pfiles = sorted(p for p in files if p.name == "preview.json"); pdirs = {p.parent for p in pfiles}
+    frames = {p for p in files if FRAME.fullmatch(p.name) and (p.parent in pdirs or "qa" in p.relative_to(ws).parts or p.relative_to(ws).parts[0] in {"work", "qa", "out"})}
+    paud = {p for p in files if p.suffix.lower() in {".wav", ".flac"} and p.relative_to(ws).parts[0] == "productions"}
+    awavs, rtmp = {p for p in files if is_archivable_wav(p, ws)}, {p for p in files if is_render_scratch(p, ws)}
+    cur_map, sup_mp4 = {}, set()
+    for cp in (p for p in files if p.name == "current.json" and p.parent.name == "out"):
+        if (pr := project_for(cp, ws)) and cp.parent == pr / "out":
+            try:
+                cd = read(cp); cm = Path(cd.get("path") or ""); cm = cm.resolve() if cm.is_absolute() else (pr / cm).resolve()
+                if cm.is_file() and cd.get("sha256") and sha(cm, sc) == cd["sha256"]:
+                    cur_map[pr] = (cp, cm); sup_mp4 |= {x for x in cp.parent.glob("*.mp4") if x.is_file() and not x.is_symlink() and x.resolve() != cm}
+            except (OSError, ValueError, TypeError): pass
+    nb_map, orphans = {}, set()
+    for np_ in (p for p in files if p.name == "narration_beats.json" and p.parent.name == "audio"):
+        if (pr := project_for(np_, ws)) and np_.parent == pr / "audio":
+            try:
+                used = {Path(b["audio"]).stem for b in read(np_).get("beats", []) if isinstance(b, dict) and b.get("audio")}
+                if used and (sd := pr / "audio/segments").is_dir():
+                    nb_map[pr] = (np_, used); orphans |= {s for s in sd.iterdir() if s.is_file() and not s.is_symlink() and s.suffix.lower() in {".wav", ".flac"} and s.stem not in used}
+            except (OSError, ValueError, TypeError): pass
+    all_c = frames | paud | awavs | rtmp | sup_mp4 | orphans; refs = references(doc_files, all_c, ws)
+    if len(all_c) > 32:
         with ThreadPoolExecutor(max_workers=8) as pool:
-            for path, digest in zip(to_hash, pool.map(sha, to_hash)):
-                sha_cache[path] = digest
-
-    decisions, groups = [], []
-    handled = set()
-    for preview in preview_files:
-        directory = preview.parent
-        try:
-            data = read(preview)
-        except (OSError, ValueError):
-            continue
-        project = project_for(preview, workspace)
-        report_project = Path(data.get('project') or '')
-        if project is None and report_project.is_absolute() and report_project.is_relative_to(workspace):
-            project = report_project
-        evidence = preview_evidence(directory, data, workspace, sha_cache)
-        frozen = False
-        inputs = (data.get('runtime_receipt') or {}).get('inputs', {})
-        if evidence['valid'] and inputs.get('score') and inputs.get('bundle'):
-            frozen = all(
-                Path(inputs[key].get('path', '')).is_file()
-                and sha(Path(inputs[key]['path']), sha_cache) == inputs[key].get('sha256')
-                for key in ('score', 'bundle')
-            )
-        evidence['source_inputs_match'] = frozen
-        evidence['rebuild_scope'] = 'seekable_source_replay_not_historical_png_bytes'
-        evidence['source_inputs'] = [
-            record(Path(inputs[key]['path']), workspace, sha_cache)
-            for key in ('score', 'bundle')
-            if frozen and Path(inputs[key]['path']).is_relative_to(workspace)
-        ]
-        actions = []
-        for path in sorted(p for p in directory.iterdir() if p in frame_paths):
-            handled.add(path)
-            cited = sorted(refs.get(path, []))
-            if cited:
-                action, reason = 'keep_operational', 'explicit_issue_reference_exact_container'
-            elif not evidence['valid']:
-                action, reason = 'keep_compressed', 'summary_incomplete_unique_evidence'
-            elif STRIP_SOURCE.fullmatch(path.name):
-                action, reason = 'delete_redundant', 'motion_strip_sheet_preserved'
-            elif NUMBERED.fullmatch(path.name):
-                action, reason = 'delete_redundant', 'contact_and_event_evidence_preserved'
-            elif project in wip:
-                action, reason = 'keep_compressed', 'active_independent_repair_evidence'
-            elif frozen:
-                action, reason = 'delete_rebuildable', 'frozen_score_bundle_contact_and_strips_preserved'
-            elif EVENT_SIDE.fullmatch(path.name):
-                at = re.sub(r'-(?:before|after)\.(png|webp)$', r'-at.\1', path.name)
-                if (directory / at).is_file():
-                    action, reason = 'delete_redundant', 'historical_event_center_preserved_no_exact_rebuild_claim'
-                else:
-                    action, reason = 'keep_compressed', 'event_center_missing'
-            elif path.name.startswith('clean-'):
-                midpoint_files = {
-                    'clean-' + f['file']
-                    for f in data.get('frames', [])
-                    if abs(float((f.get('state') or {}).get('progress', -1)) - .5) < .001
-                }
-                midpoint_files |= {
-                    'clean-' + f['file']
-                    for i, f in enumerate(data.get('frames', []))
-                    if i % 6 == 3
-                }
-                if path.name in midpoint_files:
-                    action, reason = 'keep_compressed', 'historical_text_free_scene_anchor'
-                else:
-                    action, reason = 'delete_redundant', 'historical_scene_midpoint_and_contact_preserved'
-            else:
-                action, reason = 'keep_compressed', 'clean_or_event_anchor_for_review'
-            row = record(
-                path, workspace, sha_cache,
-                category='review_frame', decision=action, reason=reason,
-                preview=str(preview), project=str(project) if project else None,
-                references=cited,
-            )
-            if action == 'keep_compressed' and path.suffix == '.png':
-                row['target'] = str(path.with_suffix('.webp'))
-            decisions.append(row)
-            actions.append(row)
-        if actions:
-            groups.append(dict(
-                directory=str(directory),
-                preview=record(preview, workspace, sha_cache),
-                project=str(project) if project else None,
-                evidence=evidence,
-                files=len(actions),
-            ))
-    for path in sorted(frame_paths - handled):
-        decisions.append(record(
-            path, workspace, sha_cache,
-            category='unbound_review_frame',
-            decision='defer_review', reason='no_preview_binding',
-        ))
-
+            for p, d in zip(list(all_c), pool.map(sha, list(all_c))): sc[p] = d
+    decs, groups, handled = [], [], set()
+    for pv in pfiles:
+        try: data = read(pv)
+        except (OSError, ValueError): continue
+        pr = project_for(pv, ws) or (Path(data["project"]) if Path(data.get("project") or "").is_absolute() and Path(data["project"]).is_relative_to(ws) else None)
+        ev = preview_evidence(pv.parent, data, ws, sc); inps = (data.get("runtime_receipt") or {}).get("inputs", {})
+        frz = ev["valid"] and bool(inps.get("score") and inps.get("bundle")) and all(Path(inps[k].get("path", "")).is_file() and sha(Path(inps[k]["path"]), sc) == inps[k].get("sha256") for k in ("score", "bundle"))
+        ev.update(source_inputs_match=frz, rebuild_scope="seekable_source_replay_not_historical_png_bytes", source_inputs=[record(Path(inps[k]["path"]), ws, sc) for k in ("score", "bundle") if frz and Path(inps[k]["path"]).is_relative_to(ws)])
+        acts = []
+        for p in sorted(x for x in pv.parent.iterdir() if x in frames):
+            handled.add(p); cited = sorted(refs.get(p, []))
+            if cited: act, rsn = "keep_operational", "explicit_issue_reference_exact_container"
+            elif not ev["valid"]: act, rsn = "keep_compressed", "summary_incomplete_unique_evidence"
+            elif STRIP_SOURCE.fullmatch(p.name) or NUMBERED.fullmatch(p.name): act, rsn = "delete_redundant", "motion_strip_sheet_preserved" if STRIP_SOURCE.fullmatch(p.name) else "contact_and_event_evidence_preserved"
+            elif pr in wip: act, rsn = "keep_compressed", "active_independent_repair_evidence"
+            elif frz: act, rsn = "delete_rebuildable", "frozen_score_bundle_contact_and_strips_preserved"
+            elif EVENT_SIDE.fullmatch(p.name): act, rsn = ("delete_redundant", "historical_event_center_preserved_no_exact_rebuild_claim") if (pv.parent / re.sub(r"-(?:before|after)\.(png|webp)$", r"-at.\1", p.name)).is_file() else ("keep_compressed", "event_center_missing")
+            elif p.name.startswith("clean-"):
+                mids = {"clean-" + f["file"] for i, f in enumerate(data.get("frames", [])) if i % 6 == 3 or abs(float((f.get("state") or {}).get("progress", -1)) - 0.5) < 0.001}
+                act, rsn = ("keep_compressed", "historical_text_free_scene_anchor") if p.name in mids else ("delete_redundant", "historical_scene_midpoint_and_contact_preserved")
+            else: act, rsn = "keep_compressed", "clean_or_event_anchor_for_review"
+            row = record(p, ws, sc, category="review_frame", decision=act, reason=rsn, preview=str(pv), project=str(pr) if pr else None, references=cited, **({"target": str(p.with_suffix(".webp"))} if act == "keep_compressed" and p.suffix == ".png" else {}))
+            decs.append(row); acts.append(row)
+        if acts: groups.append(dict(directory=str(pv.parent), preview=record(pv, ws, sc), project=str(pr) if pr else None, evidence=ev, files=len(acts)))
+    decs.extend(record(p, ws, sc, category="unbound_review_frame", decision="defer_review", reason="no_preview_binding") for p in sorted(frames - handled))
     recipes = {}
-    for receipt in (p for p in files if p.name == 'mix-receipt.json' and 'mix-history' not in p.parts):
-        project = project_for(receipt, workspace)
-        if project is None:
-            continue
+    for rc in (p for p in files if p.name == "mix-receipt.json" and "mix-history" not in p.parts):
+        if not (pr := project_for(rc, ws)): continue
         try:
-            data = read(receipt)
-            config = read(project / 'project.json')
-            final = project / config.get('audio', 'audio.wav')
-            voice = Path(data.get('voice_source') or project / config.get('voice', 'audio/narration-normalized.wav'))
-            if not voice.is_absolute():
-                voice = project / voice
-            tracks = data.get('music_tracks') or []
-            valid = final.is_file() and data.get('audio_sha256') == sha(final, sha_cache) and voice.is_file()
-            if data.get('voice_sha256'):
-                valid &= sha(voice, sha_cache) == data['voice_sha256']
-            for track in tracks:
-                source = Path(track.get('resolved_path') or track.get('path') or '')
-                if not source.is_absolute():
-                    source = project / source
-                valid &= source.is_file()
-                if source.is_file() and track.get('sha256'):
-                    valid &= sha(source, sha_cache) == track['sha256']
-            if valid:
-                recipes[project] = (receipt, final)
-        except (ValueError, OSError, TypeError):
-            pass
-
-    for path in sorted(prod_audio_paths):
-        project = project_for(path, workspace)
-        if project is None:
-            continue
-        if path in orphan_take_paths and not refs.get(path) and project not in wip:
-            # Tracked separately under explicit `orphan_take` category so default `--parts audio`
-            # never deletes source takes unexpectedly while allowing explicit orphan cleanup.
-            nb_path, _used = narration_beats_map[project]
-            meta_p = path.with_suffix('.json')
-            rejected = False
-            if meta_p.is_file():
-                try:
-                    rejected = (read(meta_p).get('pronunciation_review') or {}).get('status') == 'rejected'
-                except (OSError, ValueError):
-                    pass
-            decisions.append(record(
-                path, workspace, sha_cache,
-                category='orphan_take',
-                decision='delete_rebuildable',
-                reason='rejected_take_not_in_narration_beats' if rejected else 'unreferenced_take_not_in_narration_beats',
-                project=str(project),
-                references=[],
-                substitutes=[record(nb_path, workspace, sha_cache)],
-            ))
-            continue
-        cited = sorted(refs.get(path, []))
-        in_mix_history = 'mix-history' in path.relative_to(project).parts
-        if path.stem in DERIVED_AUDIO and path.parent == project / 'audio' and project in recipes and not cited:
-            action, reason = 'delete_rebuildable', 'final_mix_and_recipe_sources_verified'
-        elif path.suffix == '.flac':
-            action, reason = 'keep_compressed', 'lossless_historical_or_source_audio'
-        elif in_mix_history and not cited:
-            action, reason = 'keep_compressed', 'prior_mix_history_lossless_flac_restorable'
-        elif project in active or project in wip:
-            action, reason = 'keep_operational', 'active_audio_input_or_explicit_reference'
-        else:
-            # Retired revision WAVs are losslessly archived to exact-restore FLAC without losing bytes.
-            action, reason = 'keep_compressed', 'frozen_revision_source_or_mix_for_restoration'
-        row = record(
-            path, workspace, sha_cache,
-            category='audio', decision=action, reason=reason,
-            project=str(project), references=cited,
-        )
-        if action == 'keep_compressed' and path.suffix == '.wav':
-            row['target'] = str(path.with_suffix('.flac'))
-        if project in recipes and action.startswith('delete'):
-            row['substitutes'] = [record(p, workspace, sha_cache) for p in recipes[project]]
-        decisions.append(row)
-
-    for path in sorted(archive_work_wavs):
-        rel_top = path.relative_to(workspace).parts[0]
-        reason = (
-            'archived_delivery_audio_lossless_flac_restorable'
-            if rel_top == 'archive'
-            else 'work_cache_audio_lossless_flac_restorable'
-        )
-        decisions.append(record(
-            path, workspace, sha_cache,
-            category='audio',
-            decision='keep_compressed',
-            reason=reason,
-            target=str(path.with_suffix('.flac')),
-            project=None,
-            references=sorted(refs.get(path, [])),
-        ))
-
-    for path in sorted(superseded_mp4_paths):
-        project = project_for(path, workspace)
-        cited = sorted(refs.get(path, []))
-        cur_path, cur_mp4 = current_render_map[project]
-        if project in wip or cited:
-            decisions.append(record(
-                path, workspace, sha_cache,
-                category='superseded_render',
-                decision='keep_operational',
-                reason='wip_protected_project' if project in wip else 'explicit_reference_to_prior_render',
-                project=str(project),
-                references=cited,
-            ))
-        else:
-            decisions.append(record(
-                path, workspace, sha_cache,
-                category='superseded_render',
-                decision='delete_rebuildable',
-                reason='superseded_by_verified_current_render',
-                project=str(project),
-                references=[],
-                substitutes=[record(cur_path, workspace, sha_cache), record(cur_mp4, workspace, sha_cache)],
-            ))
-
-    for path in sorted(render_paths):
-        decisions.append(record(
-            path, workspace, sha_cache,
-            category='render_temporary',
-            decision='keep_operational' if refs.get(path) else 'delete_rebuildable',
-            reason='explicit_reference' if refs.get(path) else 'renderer_scratch_not_a_source',
-            references=sorted(refs.get(path, [])),
-        ))
-
+            d, cfg = read(rc), read(pr / "project.json"); fin = pr / cfg.get("audio", "audio.wav")
+            v = Path(d.get("voice_source") or pr / cfg.get("voice", "audio/narration-normalized.wav")); v = v if v.is_absolute() else pr / v
+            ok = fin.is_file() and d.get("audio_sha256") == sha(fin, sc) and v.is_file() and (not d.get("voice_sha256") or sha(v, sc) == d["voice_sha256"]) and all((s := Path(t.get("resolved_path") or t.get("path") or "") if Path(t.get("resolved_path") or t.get("path") or "").is_absolute() else pr / (t.get("resolved_path") or t.get("path") or "")).is_file() and (not t.get("sha256") or sha(s, sc) == t["sha256"]) for t in (d.get("music_tracks") or []))
+            if ok: recipes[pr] = (rc, fin)
+        except (ValueError, OSError, TypeError): pass
+    for p in sorted(paud):
+        if not (pr := project_for(p, ws)): continue
+        if p in orphans and not refs.get(p) and pr not in wip:
+            rej = False
+            try: rej = (read(p.with_suffix(".json")).get("pronunciation_review") or {}).get("status") == "rejected" if p.with_suffix(".json").is_file() else False
+            except (OSError, ValueError): pass
+            decs.append(record(p, ws, sc, category="orphan_take", decision="delete_rebuildable", reason="rejected_take_not_in_narration_beats" if rej else "unreferenced_take_not_in_narration_beats", project=str(pr), references=[], substitutes=[record(nb_map[pr][0], ws, sc)])); continue
+        cited = sorted(refs.get(p, []))
+        if p.stem in DERIVED_AUDIO and p.parent == pr / "audio" and pr in recipes and not cited: act, rsn = "delete_rebuildable", "final_mix_and_recipe_sources_verified"
+        elif p.suffix == ".flac": act, rsn = "keep_compressed", "lossless_historical_or_source_audio"
+        elif "mix-history" in p.relative_to(pr).parts and not cited: act, rsn = "keep_compressed", "prior_mix_history_lossless_flac_restorable"
+        elif pr in active or pr in wip: act, rsn = "keep_operational", "active_audio_input_or_explicit_reference"
+        else: act, rsn = "keep_compressed", "frozen_revision_source_or_mix_for_restoration"
+        decs.append(record(p, ws, sc, category="audio", decision=act, reason=rsn, project=str(pr), references=cited, **({"target": str(p.with_suffix(".flac"))} if act == "keep_compressed" and p.suffix == ".wav" else {}), **({"substitutes": [record(x, ws, sc) for x in recipes[pr]]} if pr in recipes and act.startswith("delete") else {})))
+    decs.extend(record(p, ws, sc, category="audio", decision="keep_compressed", reason="archived_delivery_audio_lossless_flac_restorable" if p.relative_to(ws).parts[0] == "archive" else "work_cache_audio_lossless_flac_restorable", target=str(p.with_suffix(".flac")), project=None, references=sorted(refs.get(p, []))) for p in sorted(awavs))
+    for p in sorted(sup_mp4):
+        pr, cited = project_for(p, ws), sorted(refs.get(p, []))
+        decs.append(record(p, ws, sc, category="superseded_render", decision="keep_operational" if (pr in wip or cited) else "delete_rebuildable", reason=("wip_protected_project" if pr in wip else "explicit_reference_to_prior_render") if (pr in wip or cited) else "superseded_by_verified_current_render", project=str(pr), references=cited, **({} if (pr in wip or cited) else {"substitutes": [record(cur_map[pr][0], ws, sc), record(cur_map[pr][1], ws, sc)]})))
+    decs.extend(record(p, ws, sc, category="render_temporary", decision="keep_operational" if refs.get(p) else "delete_rebuildable", reason="explicit_reference" if refs.get(p) else "renderer_scratch_not_a_source", references=sorted(refs.get(p, []))) for p in sorted(rtmp))
     for nm in nm_dirs:
-        parent = nm.parent
-        lockfile = parent / 'package-lock.json'
-        pkgfile = parent / 'package.json'
-        files_count, total_size, total_alloc = directory_stats(nm)
-        proj = project_for(nm, workspace)
-        if lockfile.is_file() and pkgfile.is_file():
-            row = dict(
-                path=str(nm),
-                relative_path=str(nm.relative_to(workspace)),
-                entry_type='directory',
-                files_count=files_count,
-                size=total_size,
-                allocated_bytes=total_alloc,
-                mtime_ns=nm.stat().st_mtime_ns,
-                category='node_modules',
-                decision='delete_rebuildable',
-                reason='lockfile_present_shared_deps_or_npm_ci_rebuildable',
-                project=str(proj) if proj else str(parent),
-                substitutes=[record(lockfile, workspace, sha_cache), record(pkgfile, workspace, sha_cache)],
-                rebuild_command='paper_project build (shared_node_deps) or npm ci --no-audit --no-fund',
-            )
-        else:
-            row = dict(
-                path=str(nm),
-                relative_path=str(nm.relative_to(workspace)),
-                entry_type='directory',
-                files_count=files_count,
-                size=total_size,
-                allocated_bytes=total_alloc,
-                mtime_ns=nm.stat().st_mtime_ns,
-                category='node_modules',
-                decision='defer_review',
-                reason='missing_package_lockfile',
-                project=str(proj) if proj else str(parent),
-            )
-        decisions.append(row)
-
-    totals = defaultdict(lambda: {'files': 0, 'allocated_bytes': 0})
-    for row in decisions:
-        key = f"{row['category']}:{row['decision']}"
-        totals[key]['files'] += 1
-        totals[key]['allocated_bytes'] += row['allocated_bytes']
-
-    inventory = defaultdict(lambda: {'files': 0, 'size': 0, 'allocated_bytes': 0})
+        par, lf, pf, (fc, sz, al), pr = nm.parent, nm.parent / "package-lock.json", nm.parent / "package.json", directory_stats(nm), project_for(nm, ws)
+        decs.append(dict(path=str(nm), relative_path=str(nm.relative_to(ws)), entry_type="directory", files_count=fc, size=sz, allocated_bytes=al, mtime_ns=nm.stat().st_mtime_ns, category="node_modules", decision="delete_rebuildable" if (lf.is_file() and pf.is_file()) else "defer_review", reason="lockfile_present_shared_deps_or_npm_ci_rebuildable" if (lf.is_file() and pf.is_file()) else "missing_package_lockfile", project=str(pr or par), **({"substitutes": [record(lf, ws, sc), record(pf, ws, sc)], "rebuild_command": "paper_project build (shared_node_deps) or npm ci --no-audit --no-fund"} if (lf.is_file() and pf.is_file()) else {})))
+    totals = defaultdict(lambda: {"files": 0, "allocated_bytes": 0})
+    for r in decs: k = f"{r['category']}:{r['decision']}"; totals[k]["files"] += 1; totals[k]["allocated_bytes"] += r["allocated_bytes"]
+    inv = defaultdict(lambda: {"files": 0, "size": 0, "allocated_bytes": 0})
     for p in files:
-        try:
-            s = p.stat()
-            key = p.relative_to(workspace).parts[0]
-            inventory[key]['files'] += 1
-            inventory[key]['size'] += s.st_size
-            inventory[key]['allocated_bytes'] += s.st_blocks * 512
-        except OSError:
-            pass
-    if nm_dirs:
-        inventory['project_node_modules'] = {
-            'directories': len(nm_dirs),
-            'files': sum(r.get('files_count', 0) for r in decisions if r['category'] == 'node_modules'),
-            'size': sum(r['size'] for r in decisions if r['category'] == 'node_modules'),
-            'allocated_bytes': sum(r['allocated_bytes'] for r in decisions if r['category'] == 'node_modules'),
-        }
-
-    vfs = os.statvfs(workspace)
-    return dict(
-        schema=SCHEMA,
-        created_at=stamp(),
-        workspace=str(workspace),
-        status='planned',
-        policy=policy,
-        scoped_projects=[str(p) for p in scoped_projects] if scoped_projects else None,
-        protected_projects=sorted(map(str, active | wip)),
-        groups=groups,
-        decisions=decisions,
-        summary=dict(totals),
-        inventory=dict(inventory),
-        disk_free_bytes=vfs.f_bavail * vfs.f_frsize,
-    )
+        try: s = p.stat(); k = p.relative_to(ws).parts[0]; inv[k]["files"] += 1; inv[k]["size"] += s.st_size; inv[k]["allocated_bytes"] += s.st_blocks * 512
+        except OSError: pass
+    if nm_dirs: inv["project_node_modules"] = {"directories": len(nm_dirs), "files": sum(r.get("files_count", 0) for r in decs if r["category"] == "node_modules"), "size": sum(r["size"] for r in decs if r["category"] == "node_modules"), "allocated_bytes": sum(r["allocated_bytes"] for r in decs if r["category"] == "node_modules")}
+    vfs = os.statvfs(ws)
+    return dict(schema=SCHEMA, created_at=stamp(), workspace=str(ws), status="planned", policy=policy, scoped_projects=[str(p) for p in scoped] if scoped else None, protected_projects=sorted(map(str, active | wip)), groups=groups, decisions=decs, summary=dict(totals), inventory=dict(inv), disk_free_bytes=vfs.f_bavail * vfs.f_frsize)
 
 
 def assert_idle(workspace):
-    try:
-        process = _v4_run_cmd(['ps', '-axo', 'pid=,command='], capture_output=True, text=True, check=True)
-    except PermissionError:
-        return
-    for line in process.stdout.splitlines():
-        if str(workspace) not in line:
-            continue
-        try:
-            pid = int(line.split(None, 1)[0])
-        except ValueError:
-            continue
-        if pid == os.getpid():
-            continue
-        if any(token in line for token in (
-            'preview_local_animation.mjs',
-            'render_local_animation.mjs',
-            'render_javascript_animation.py',
-            'ffmpeg ',
-            'render_narration.py',
-            'npm ci',
-            'npm install',
-            'npm run build',
-            'scripts/build.mjs',
-        )):
-            raise RuntimeError(f'Active media/build writer: {line[:240]}')
+    try: out = _v4_run_cmd(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=True).stdout
+    except PermissionError: return
+    for ln in out.splitlines():
+        if str(workspace) not in ln: continue
+        try: pid = int(ln.split(None, 1)[0])
+        except ValueError: continue
+        if pid != os.getpid() and any(t in ln for t in ("preview_local_animation.mjs", "render_local_animation.mjs", "render_javascript_animation.py", "ffmpeg ", "render_narration.py", "npm ci", "npm install", "npm run build", "scripts/build.mjs")):
+            raise RuntimeError(f"Active media/build writer: {ln[:240]}")
 
 
 def apply(plan_path, output, *, parts):
     data = read(plan_path)
-    if data.get('schema') != SCHEMA:
-        raise ValueError('Expected necessity-first v2 plan')
-    workspace = Path(data['workspace']).resolve()
-    selected = [
-        r for r in data['decisions']
-        if r['category'] in parts and (r['decision'].startswith('delete') or r.get('target'))
-    ]
-    assert_idle(workspace)
-    if any(r.get('target', '').endswith('.webp') for r in selected) and not shutil.which('cwebp'):
-        raise RuntimeError('Missing cwebp; no files changed')
-    if any(r.get('target', '').endswith('.flac') for r in selected) and not shutil.which('flac'):
-        raise RuntimeError('Missing flac; no files changed')
-
-    group_map = {g['preview']['path']: g for g in data['groups']}
-    protected_evidence = {}
-    root_nm = (workspace / 'node_modules').resolve()
-    cache_root = (workspace / '.cache').resolve()
-    for row in selected:
-        path = confined(Path(row['path']), workspace)
-        if row.get('target'):
-            confined(Path(row['target']), workspace)
-        if row['category'] == 'node_modules':
-            if path.name != 'node_modules' or path.resolve() == root_nm or path.resolve().is_relative_to(cache_root):
-                raise ValueError(f'Invalid node_modules candidate: {path}')
-            if not row.get('substitutes'):
-                raise ValueError(f'Missing lockfile substitute for node_modules: {path}')
-            if path.exists() and not path.is_dir():
-                raise ValueError(f'Expected directory for node_modules: {path}')
+    if data.get("schema") != SCHEMA: raise ValueError("Expected necessity-first v2 plan")
+    ws = Path(data["workspace"]).resolve(); sel = [r for r in data["decisions"] if r["category"] in parts and (r["decision"].startswith("delete") or r.get("target"))]
+    assert_idle(ws)
+    if any(r.get("target", "").endswith(".webp") for r in sel) and not shutil.which("cwebp"): raise RuntimeError("Missing cwebp")
+    if any(r.get("target", "").endswith(".flac") for r in sel) and not shutil.which("flac"): raise RuntimeError("Missing flac")
+    gmap, pe, rnm, cr = {g["preview"]["path"]: g for g in data["groups"]}, {}, (ws / "node_modules").resolve(), (ws / ".cache").resolve()
+    for r in sel:
+        p = confined(Path(r["path"]), ws)
+        if r.get("target"): confined(Path(r["target"]), ws)
+        if r["category"] == "node_modules":
+            if p.name != "node_modules" or p.resolve() == rnm or p.resolve().is_relative_to(cr) or not r.get("substitutes") or (p.exists() and not p.is_dir()): raise ValueError(f"Invalid node_modules: {p}")
         else:
-            if row['category'] == 'review_frame' and (
-                not FRAME.fullmatch(path.name) or str(path.parent / 'preview.json') != row.get('preview')
-            ):
-                raise ValueError(f'Invalid review leaf: {path}')
-            if row['category'] == 'render_temporary' and not is_render_scratch(path, workspace):
-                raise ValueError(f'Invalid renderer scratch leaf: {path}')
-            if row['category'] == 'audio':
-                rel_parts = path.relative_to(workspace).parts
-                allowed_audio_root = (
-                    rel_parts[0] in {'productions', 'work'}
-                    or (len(rel_parts) >= 2 and rel_parts[0] == 'archive' and rel_parts[1] == 'deliveries')
-                )
-                if path.suffix.lower() not in {'.wav', '.flac'} or not allowed_audio_root:
-                    raise ValueError(f'Invalid audio leaf: {path}')
-                if row['decision'].startswith('delete'):
-                    project = project_for(path, workspace)
-                    if project is None or path.parent != project / 'audio' or path.stem not in DERIVED_AUDIO:
-                        raise ValueError(f'Audio source cannot be deleted: {path}')
-            if row['category'] == 'orphan_take':
-                project = project_for(path, workspace)
-                if project is None or path.parent != project / 'audio' / 'segments' or path.suffix.lower() not in {'.wav', '.flac'}:
-                    raise ValueError(f'Invalid orphan_take leaf: {path}')
-                if not row.get('substitutes'):
-                    raise ValueError(f'Missing narration_beats substitute for orphan_take: {path}')
-            if row['category'] == 'superseded_render':
-                project = project_for(path, workspace)
-                if project is None or path.parent != project / 'out' or path.suffix.lower() != '.mp4':
-                    raise ValueError(f'Invalid superseded_render leaf: {path}')
-                if not row.get('substitutes') or len(row['substitutes']) < 2:
-                    raise ValueError(f'Missing current render substitutes for superseded_render: {path}')
-            if path.exists() and sha(path) != row['sha256']:
-                raise RuntimeError(f'Changed candidate: {path}')
-        if row.get('preview'):
-            group = group_map[row['preview']]
-            if row['decision'].startswith('delete') and not group['evidence']['valid']:
-                raise ValueError('Missing preserved evidence')
-            for item in [group['preview'], *group['evidence']['substitutes'], *group['evidence'].get('source_inputs', [])]:
-                protected_evidence[item['path']] = item
-        for item in row.get('substitutes', []):
-            protected_evidence[item['path']] = item
-
-    for item in protected_evidence.values():
-        path = confined(Path(item['path']), workspace)
-        if not path.is_file() or sha(path) != item['sha256']:
-            raise RuntimeError(f'Changed substitute: {path}')
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    journal_base = output.with_suffix('') if output.suffix == '.gz' else output
-    journal = journal_base.with_suffix('.jsonl')
-    records = []
-    group_actions = defaultdict(list)
+            pr = project_for(p, ws)
+            if (r["category"] == "review_frame" and (not FRAME.fullmatch(p.name) or str(p.parent / "preview.json") != r.get("preview"))) or (r["category"] == "render_temporary" and not is_render_scratch(p, ws)): raise ValueError(f"Invalid candidate: {p}")
+            if r["category"] == "audio":
+                rp = p.relative_to(ws).parts
+                if p.suffix.lower() not in {".wav", ".flac"} or not (rp[0] in {"productions", "work"} or (len(rp) >= 2 and rp[0] == "archive" and rp[1] == "deliveries")): raise ValueError(f"Invalid audio: {p}")
+                if r["decision"].startswith("delete") and (pr is None or p.parent != pr / "audio" or p.stem not in DERIVED_AUDIO): raise ValueError(f"Audio source cannot be deleted: {p}")
+            if r["category"] == "orphan_take" and (pr is None or p.parent != pr / "audio/segments" or p.suffix.lower() not in {".wav", ".flac"} or not r.get("substitutes")): raise ValueError(f"Invalid orphan_take: {p}")
+            if r["category"] == "superseded_render" and (pr is None or p.parent != pr / "out" or p.suffix.lower() != ".mp4" or len(r.get("substitutes") or []) < 2): raise ValueError(f"Invalid superseded_render: {p}")
+            if p.exists() and sha(p) != r["sha256"]: raise RuntimeError(f"Changed candidate: {p}")
+        if r.get("preview"):
+            g = gmap[r["preview"]]
+            if r["decision"].startswith("delete") and not g["evidence"]["valid"]: raise ValueError("Missing preserved evidence")
+            for it in (g["preview"], *g["evidence"]["substitutes"], *g["evidence"].get("source_inputs", [])): pe[it["path"]] = it
+        for it in r.get("substitutes", []): pe[it["path"]] = it
+    for it in pe.values():
+        if not (p := confined(Path(it["path"]), ws)).is_file() or sha(p) != it["sha256"]: raise RuntimeError(f"Changed substitute: {it['path']}")
+    output.parent.mkdir(parents=True, exist_ok=True); journal = (output.with_suffix("") if output.suffix == ".gz" else output).with_suffix(".jsonl")
+    recs, gacts = [], defaultdict(list)
     from compact_workspace_media import convert_png, convert_wav, update_mix_snapshot
-
-    def emit(row, conversion=None):
-        source = Path(row['path'])
-        if conversion is None:
-            if row['category'] == 'node_modules':
-                shutil.rmtree(source)
-                if source.exists():
-                    raise RuntimeError(f'Failed to remove node_modules: {source}')
-                result = {**row, 'action': 'deleted_directory'}
-            else:
-                source.unlink()
-                result = {**row, 'action': 'deleted'}
+    def _emit(r, conv=None):
+        src = Path(r["path"])
+        if conv is None:
+            if r["category"] == "node_modules": shutil.rmtree(src); res = {**r, "action": "deleted_directory"}
+            else: src.unlink(); res = {**r, "action": "deleted"}
         else:
-            comp = source.parent / 'storage-compaction.json'
-            previous = read(comp) if comp.exists() else {'schema': 'medical_video_storage_compaction_group/v1', 'records': []}
-            previous['records'] = [r for r in previous['records'] if r.get('source') != str(source)] + [conversion]
-            previous['necessity_policy'] = 'retained_after_necessity_decision'
-            write(comp, previous)
-            if 'mix-history' in source.parts and source.suffix == '.wav':
-                update_mix_snapshot(source.parent, {source.name: Path(row['target']).name})
-            source.unlink()
-            result = {**row, **conversion, 'action': 'lossless_compressed'}
-        records.append(result)
-        if row.get('preview'):
-            group_actions[row['preview']].append(result)
-        stream.write(json.dumps(result, ensure_ascii=False) + '\n')
-        stream.flush()
-        if len(records) % 250 == 0:
-            print(json.dumps({'processed': len(records), 'total': len(selected)}), flush=True)
-
-    def convert(row):
-        source = Path(row['path'])
-        converter = convert_png if source.suffix == '.png' else convert_wav
-        return converter(dict(
-            source=str(source),
-            target=row['target'],
-            kind='qa_png' if source.suffix == '.png' else 'audio_retained',
-            allocated_bytes=row['allocated_bytes'],
-            size=row['size'],
-            mtime_ns=row['mtime_ns'],
-        ))
-
-    with journal.open('a', encoding='utf-8') as stream:
-        for index, row in enumerate(r for r in selected if r['decision'].startswith('delete')):
-            source = Path(row['path'])
-            if not source.exists():
-                records.append(dict(path=str(source), action='already_absent'))
-                continue
-            if index % 250 == 0:
-                assert_idle(workspace)
-            emit(row)
-        compression = [r for r in selected if r.get('target') and Path(r['path']).exists()]
+            cp = src.parent / "storage-compaction.json"; pv = read(cp) if cp.exists() else {"schema": "medical_video_storage_compaction_group/v1", "records": []}
+            pv["records"] = [x for x in pv["records"] if x.get("source") != str(src)] + [conv]; pv["necessity_policy"] = "retained_after_necessity_decision"; write(cp, pv)
+            if "mix-history" in src.parts and src.suffix == ".wav": update_mix_snapshot(src.parent, {src.name: Path(r["target"]).name})
+            src.unlink(); res = {**r, **conv, "action": "lossless_compressed"}
+        recs.append(res); gacts[r["preview"]].append(res) if r.get("preview") else None
+        jf.write(json.dumps(res, ensure_ascii=False) + "\n"); jf.flush()
+    with journal.open("a", encoding="utf-8") as jf:
+        for i, r in enumerate(x for x in sel if x["decision"].startswith("delete")):
+            if not Path(r["path"]).exists(): recs.append(dict(path=r["path"], action="already_absent")); continue
+            if i % 250 == 0: assert_idle(ws)
+            _emit(r)
+        comp = [r for r in sel if r.get("target") and Path(r["path"]).exists()]
         with ThreadPoolExecutor(max_workers=8) as pool:
-            for offset in range(0, len(compression), 64):
-                assert_idle(workspace)
-                futures = {pool.submit(convert, r): r for r in compression[offset:offset + 64]}
-                for future in as_completed(futures):
-                    emit(futures[future], future.result())
-
-    for preview, actions in group_actions.items():
-        pp = Path(preview)
-        report = read(pp)
-        mappings = {Path(r['path']).name: Path(r['target']).name for r in actions if r['action'] == 'lossless_compressed'}
-        removed = {Path(r['path']).name for r in actions if r['action'] == 'deleted'}
-
-        def transform(value):
-            if isinstance(value, list):
-                return [transform(v) for v in value]
-            if isinstance(value, dict):
-                result = {k: transform(v) for k, v in value.items()}
-                for key in ('file', 'clean_file', 'evidence_ref'):
-                    if result.get(key) in removed:
-                        result['file_state'] = 'pruned'
-                        result['retention_receipt'] = str(output)
-                return result
-            if isinstance(value, str):
-                return mappings.get(value, value)
-            return value
-
-        report = transform(report)
-        for strip in report.get('motionStrips', []):
-            strip['frames'] = [mappings.get(f, f) for f in strip.get('frames', []) if f not in removed]
-            if not strip['frames']:
-                strip['frames_retained'] = False
-        report.setdefault('storage_lifecycle', []).append(dict(
-            receipt=str(output),
-            deleted_files=len(removed),
-            compressed_files=len(mappings),
-            exact_rebuild=group_map[preview]['evidence']['exact_rebuild'],
-            summary_is_lossy=True,
-            review_states_unchanged=True,
-        ))
-        write(pp, report)
-        concat = pp.parent / 'contact-frames.ffconcat'
-        if concat.exists():
-            concat.unlink()
-        write(pp.parent / 'lifecycle-receipt.json', dict(
-            schema='medical_video_media_lifecycle/v1',
-            plan=str(plan_path),
-            receipt=str(output),
-            actions=actions,
-            substitutes=group_map[preview]['evidence']['substitutes'],
-        ))
-
-    deleted_by_directory = defaultdict(set)
-    for result in records:
-        if result['action'] == 'deleted':
-            deleted_by_directory[Path(result['path']).parent].add(result['path'])
-    for directory, deleted in deleted_by_directory.items():
-        comp = directory / 'storage-compaction.json'
-        if comp.is_file():
-            payload = read(comp)
-            for entry in payload.get('records', []):
-                if entry.get('source') in deleted or entry.get('target') in deleted:
-                    entry['retention_status'] = 'deleted_by_necessity_decision'
-                    entry['retention_receipt'] = str(output)
-            write(comp, payload)
-
-    if 'render_temporary' in parts:
-        scratch_dirs = sorted(
-            {Path(r['path']).parent for r in selected if r['category'] == 'render_temporary'},
-            key=lambda p: len(p.parts),
-            reverse=True,
-        )
-        for directory in scratch_dirs:
-            if directory.exists() and directory.name.startswith('.render-'):
-                try:
-                    directory.rmdir()
-                except OSError:
-                    pass
-
-    # Auto-compress bulky process journals (>256 KiB) to prevent lifecycle receipts from bloating work/.
-    if journal.is_file() and journal.stat().st_size > 256 * 1024:
-        compress_log_file(journal)
-
-    saved = sum(
-        r.get('allocated_bytes', 0) - r.get('target_allocated_bytes', 0)
-        for r in records
-        if r['action'] in {'deleted', 'deleted_directory', 'lossless_compressed'}
-    )
-    vfs = os.statvfs(workspace)
-    receipt = dict(
-        schema='medical_video_retention_apply/v2',
-        created_at=stamp(),
-        plan=str(plan_path),
-        plan_sha256=sha(plan_path),
-        parts=sorted(parts),
-        records=records,
-        summary=dict(actions=dict(Counter(r['action'] for r in records)), allocated_bytes_reduced=saved),
-        disk_free_bytes=vfs.f_bavail * vfs.f_frsize,
-    )
-    write(output, receipt)
-    print(json.dumps(receipt['summary'], ensure_ascii=False))
+            for off in range(0, len(comp), 64):
+                assert_idle(ws)
+                futs = {pool.submit(lambda row: (convert_png if Path(row["path"]).suffix == ".png" else convert_wav)(dict(source=row["path"], target=row["target"], kind="qa_png" if Path(row["path"]).suffix == ".png" else "audio_retained", allocated_bytes=row["allocated_bytes"], size=row["size"], mtime_ns=row["mtime_ns"])), r): r for r in comp[off:off + 64]}
+                for f in as_completed(futs): _emit(futs[f], f.result())
+    for pv, acts in gacts.items():
+        pp = Path(pv); rep = read(pp)
+        mp, rm = {Path(x["path"]).name: Path(x["target"]).name for x in acts if x["action"] == "lossless_compressed"}, {Path(x["path"]).name for x in acts if x["action"] == "deleted"}
+        def _tr(v):
+            if isinstance(v, list): return [_tr(x) for x in v]
+            if isinstance(v, dict):
+                o = {k: _tr(x) for k, x in v.items()}
+                for k in ("file", "clean_file", "evidence_ref"):
+                    if o.get(k) in rm: o.update(file_state="pruned", retention_receipt=str(output))
+                return o
+            return mp.get(v, v) if isinstance(v, str) else v
+        rep = _tr(rep)
+        for st in rep.get("motionStrips", []):
+            st["frames"] = [mp.get(f, f) for f in st.get("frames", []) if f not in rm]
+            if not st["frames"]: st["frames_retained"] = False
+        rep.setdefault("storage_lifecycle", []).append(dict(receipt=str(output), deleted_files=len(rm), compressed_files=len(mp), exact_rebuild=gmap[pv]["evidence"]["exact_rebuild"], summary_is_lossy=True, review_states_unchanged=True))
+        write(pp, rep); (pp.parent / "contact-frames.ffconcat").unlink(missing_ok=True)
+        write(pp.parent / "lifecycle-receipt.json", dict(schema="medical_video_media_lifecycle/v1", plan=str(plan_path), receipt=str(output), actions=acts, substitutes=gmap[pv]["evidence"]["substitutes"]))
+    del_by_d = defaultdict(set)
+    for x in recs:
+        if x["action"] == "deleted": del_by_d[Path(x["path"]).parent].add(x["path"])
+    for d, ds in del_by_d.items():
+        if (cp := d / "storage-compaction.json").is_file():
+            pl = read(cp)
+            for e in pl.get("records", []):
+                if e.get("source") in ds or e.get("target") in ds: e.update(retention_status="deleted_by_necessity_decision", retention_receipt=str(output))
+            write(cp, pl)
+    if "render_temporary" in parts:
+        for d in sorted({Path(r["path"]).parent for r in sel if r["category"] == "render_temporary"}, key=lambda p: len(p.parts), reverse=True):
+            if d.exists() and d.name.startswith(".render-"):
+                try: d.rmdir()
+                except OSError: pass
+    if journal.is_file() and journal.stat().st_size > 256 * 1024: compress_log_file(journal)
+    saved = sum(r.get("allocated_bytes", 0) - r.get("target_allocated_bytes", 0) for r in recs if r["action"] in {"deleted", "deleted_directory", "lossless_compressed"})
+    vfs = os.statvfs(ws); rcpt = dict(schema="medical_video_retention_apply/v2", created_at=stamp(), plan=str(plan_path), plan_sha256=sha(plan_path), parts=sorted(parts), records=recs, summary=dict(actions=dict(Counter(r["action"] for r in recs)), allocated_bytes_reduced=saved), disk_free_bytes=vfs.f_bavail * vfs.f_frsize)
+    write(output, rcpt); print(json.dumps(rcpt["summary"], ensure_ascii=False))
 
 
 def restore_file(requested):
-    receipt = requested.parent / 'storage-compaction.json'
-    data = read(receipt)
-    row = next((r for r in data.get('records', []) if str(requested) in {r.get('source'), r.get('target')}), None)
-    if row is None:
-        raise ValueError('File not found in the local lossless receipt')
-    if row.get('retention_status') == 'deleted_by_necessity_decision':
-        raise ValueError('This rebuildable cache was intentionally retired; use its lifecycle receipt')
-    source, target = Path(row['source']), Path(row['target'])
-    if source.exists():
-        if sha(source) != row.get('source_sha256'):
-            raise ValueError('Existing source differs; preserved')
-        return {'source': str(source), 'action': 'already_restored'}
-    if sha(target) != row['target_sha256']:
-        raise ValueError('Compressed bytes changed')
-    temp = source.with_name('.' + source.name + '.restore-tmp')
+    data = read(requested.parent / "storage-compaction.json")
+    row = next((r for r in data.get("records", []) if str(requested) in {r.get("source"), r.get("target")}), None)
+    if row is None or row.get("retention_status") == "deleted_by_necessity_decision": raise ValueError("File unavailable or intentionally retired")
+    src, tgt = Path(row["source"]), Path(row["target"])
+    if src.exists():
+        if sha(src) != row.get("source_sha256"): raise ValueError("Existing source differs")
+        return {"source": str(src), "action": "already_restored"}
+    if sha(tgt) != row["target_sha256"]: raise ValueError("Compressed bytes changed")
+    tmp = src.with_name("." + src.name + ".restore-tmp")
     try:
-        if target.suffix == '.flac':
-            _v4_run_cmd(['flac', '-s', '-d', '--keep-foreign-metadata', '-f', str(target), '-o', str(temp)], check=True)
-            if sha(temp) != row['source_sha256']:
-                raise ValueError('Restored WAV hash mismatch')
+        if tgt.suffix == ".flac":
+            _v4_run_cmd(["flac", "-s", "-d", "--keep-foreign-metadata", "-f", str(tgt), "-o", str(tmp)], check=True)
+            if sha(tmp) != row["source_sha256"]: raise ValueError("Restored WAV hash mismatch")
         else:
             from compact_workspace_media import pixel_sha256
             from PIL import Image
-            with Image.open(target) as image:
-                image.save(temp, format='PNG')
-            if pixel_sha256(temp) != row['pixel_sha256']:
-                raise ValueError('Restored RGBA mismatch')
-        os.link(temp, source)
-    finally:
-        temp.unlink(missing_ok=True)
-    return {'source': str(source), 'compressed': str(target), 'sha256': sha(source), 'action': 'restored'}
+            with Image.open(tgt) as im: im.save(tmp, format="PNG")
+            if pixel_sha256(tmp) != row["pixel_sha256"]: raise ValueError("Restored RGBA mismatch")
+        os.link(tmp, src)
+    finally: tmp.unlink(missing_ok=True)
+    return {"source": str(src), "compressed": str(tgt), "sha256": sha(src), "action": "restored"}
 
 
 def check_health(workspace):
-    """Fast read-only storage hygiene audit against lifecycle baselines."""
-    workspace = workspace.resolve()
-    nm_dirs = discover_project_node_modules(workspace)
-    nm_alloc = 0
-    for nm in nm_dirs:
-        _, _, al = directory_stats(nm)
-        nm_alloc += al
-
-    active, _ = active_projects(workspace, {})
-    render_scratch_files = 0
-    render_scratch_alloc = 0
-    numbered_or_strip_files = 0
-    numbered_or_strip_alloc = 0
-    mix_history_wavs = 0
-    mix_history_alloc = 0
-    inactive_wavs = 0
-    inactive_wav_alloc = 0
-    archive_wavs = 0
-    archive_wav_alloc = 0
-    work_wavs = 0
-    work_wav_alloc = 0
-    big_lifecycle_logs = 0
-    big_lifecycle_log_alloc = 0
-
-    for p in leaves(workspace):
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-        al = st.st_blocks * 512
-        rel_parts = p.relative_to(workspace).parts
-        if is_render_scratch(p, workspace):
-            render_scratch_files += 1
-            render_scratch_alloc += al
-        elif (NUMBERED.fullmatch(p.name) or STRIP_SOURCE.fullmatch(p.name)) and (p.parent / 'preview.json').is_file():
-            if (p.parent / 'contact.jpg').is_file() and any(p.parent.glob('strip-s*.jpg')):
-                numbered_or_strip_files += 1
-                numbered_or_strip_alloc += al
-        elif p.suffix.lower() == '.wav':
-            if rel_parts[0] == 'productions':
-                proj = project_for(p, workspace)
-                if proj and 'mix-history' in p.relative_to(proj).parts:
-                    mix_history_wavs += 1
-                    mix_history_alloc += al
-                elif proj and proj not in active:
-                    inactive_wavs += 1
-                    inactive_wav_alloc += al
-            elif len(rel_parts) >= 2 and rel_parts[0] == 'archive' and rel_parts[1] == 'deliveries':
-                archive_wavs += 1
-                archive_wav_alloc += al
-            elif rel_parts[0] == 'work':
-                work_wavs += 1
-                work_wav_alloc += al
-        elif (
-            rel_parts[0] == 'work'
-            and len(rel_parts) >= 2
-            and rel_parts[1].startswith('disk-lifecycle-')
-            and p.suffix in {'.json', '.jsonl'}
-            and st.st_size > 2 * 1024 * 1024
-        ):
-            big_lifecycle_logs += 1
-            big_lifecycle_log_alloc += al
-
-    cache_root = workspace / '.cache' / 'node-deps'
-    pools = []
-    if cache_root.is_dir():
-        for child in sorted(cache_root.iterdir()):
-            if child.is_dir() and (child / '.ready.json').is_file():
-                fc, _sz, al = directory_stats(child)
-                pools.append({'fingerprint': child.name, 'files': fc, 'allocated_bytes': al})
-
-    # Three-state lifecycle drift checks: dangling symlinks, misplaced entries mirrors,
-    # unsealed published episodes, retired flat revisions, and excess archived deliveries.
-    dangling_nm_symlinks = 0
-    misplaced_entries_dirs = 0
-    misplaced_entries_alloc = 0
-    retired_revisions = 0
-    retired_revisions_alloc = 0
-    unsealed_published = 0
-    excess_archived_deliveries = 0
-    excess_archived_alloc = 0
-
-    wb_path = workspace / 'workbench.yaml'
-    wb_cfg = yaml.safe_load(wb_path.read_text(encoding='utf-8')) if wb_path.is_file() else {}
-    keep_latest_arch = int(((wb_cfg or {}).get('delivery_policy') or {}).get('archive_keep_latest', 1))
-
-    # Build in-flight unregistered successor protection matching project_lifecycle.retire_revisions
-    ver_re = re.compile(r'^v(\d+)$')
-    in_flight_successors = set()
+    ws = workspace.resolve(); nm_dirs = discover_project_node_modules(ws); nm_al = sum(directory_stats(nm)[2] for nm in nm_dirs)
+    active, _ = active_projects(ws, {})
+    cnt = defaultdict(int); alc = defaultdict(int)
+    for p in leaves(ws):
+        try: st = p.stat()
+        except OSError: continue
+        al, rp = st.st_blocks * 512, p.relative_to(ws).parts
+        if is_render_scratch(p, ws): cnt["rs"] += 1; alc["rs"] += al
+        elif (NUMBERED.fullmatch(p.name) or STRIP_SOURCE.fullmatch(p.name)) and (p.parent / "preview.json").is_file() and (p.parent / "contact.jpg").is_file() and any(p.parent.glob("strip-s*.jpg")): cnt["fr"] += 1; alc["fr"] += al
+        elif p.suffix.lower() == ".wav":
+            if rp[0] == "productions" and (pr := project_for(p, ws)):
+                k = "mh" if "mix-history" in p.relative_to(pr).parts else ("iw" if pr not in active else None)
+                if k: cnt[k] += 1; alc[k] += al
+            elif len(rp) >= 2 and rp[0] == "archive" and rp[1] == "deliveries": cnt["aw"] += 1; alc["aw"] += al
+            elif rp[0] == "work": cnt["ww"] += 1; alc["ww"] += al
+        elif rp[0] == "work" and len(rp) >= 2 and rp[1].startswith("disk-lifecycle-") and p.suffix in {".json", ".jsonl"} and st.st_size > 2 * 1024 * 1024: cnt["lg"] += 1; alc["lg"] += al
+    cr = ws / ".cache/node-deps"; pools = [{"fingerprint": c.name, "files": (s := directory_stats(c))[0], "allocated_bytes": s[2]} for c in (sorted(cr.iterdir()) if cr.is_dir() else ()) if c.is_dir() and (c / ".ready.json").is_file()]
+    wp = ws / "workbench.yaml"; wb = yaml.safe_load(wp.read_text(encoding="utf-8")) if wp.is_file() else {}
+    keep_l = int(((wb or {}).get("delivery_policy") or {}).get("archive_keep_latest", 1))
+    vr, inflight = re.compile(r"^v(\d+)$"), set()
     for cur in active:
-        m = ver_re.match(cur.name)
-        if m and cur.parent.is_dir():
-            cur_n = int(m.group(1))
+        if (m := vr.match(cur.name)) and cur.parent.is_dir():
             for sib in cur.parent.iterdir():
-                sm = ver_re.match(sib.name)
-                if sib.is_dir() and sm and int(sm.group(1)) > cur_n:
-                    if (sib / 'dist/build-receipt.json').is_file() and not (sib / 'out/current.json').is_file():
-                        in_flight_successors.add(sib.resolve())
-
-    prod_root = workspace / 'productions'
-    if prod_root.is_dir():
-        for dp, dns, fns in os.walk(prod_root, followlinks=False):
-            for name in list(dns) + list(fns):
-                if name == 'node_modules':
-                    cand = Path(dp) / name
-                    if cand.is_symlink() and not cand.exists():
-                        dangling_nm_symlinks += 1
-        for pj in prod_root.glob('*/*/*/project.json'):
-            proj = pj.parent.resolve()
-            ent = proj / 'entries'
-            if ent.is_dir() and not ent.is_symlink():
-                misplaced_entries_dirs += 1
-                _, _, eal = directory_stats(ent)
-                misplaced_entries_alloc += eal
-            if proj not in active and proj not in in_flight_successors:
-                retired_revisions += 1
-                _, _, ral = directory_stats(proj)
-                retired_revisions_alloc += ral
-
-    if wb_cfg and (wb_cfg.get('series') or {}):
+                if sib.is_dir() and (sm := vr.match(sib.name)) and int(sm.group(1)) > int(m.group(1)) and (sib / "dist/build-receipt.json").is_file() and not (sib / "out/current.json").is_file(): inflight.add(sib.resolve())
+    dang = mis = mis_a = ret_r = ret_a = uns = exc = exc_a = 0
+    if (pr_r := ws / "productions").is_dir():
+        for dp, dns, fns in os.walk(pr_r, followlinks=False):
+            dang += sum(1 for n in (*dns, *fns) if n == "node_modules" and (Path(dp) / n).is_symlink() and not (Path(dp) / n).exists())
+        for pj in pr_r.glob("*/*/*/project.json"):
+            pr = pj.parent.resolve()
+            if (e := pr / "entries").is_dir() and not e.is_symlink(): mis += 1; mis_a += directory_stats(e)[2]
+            if pr not in active and pr not in inflight: ret_r += 1; ret_a += directory_stats(pr)[2]
+    if wb and wb.get("series"):
         import delivery_layout as dl
-        for sid, srow in (wb_cfg.get('series') or {}).items():
-            for eid, ep in (srow.get('episodes') or {}).items():
-                proj_rel = ep.get('project')
-                if not proj_rel:
-                    continue
-                proj = (workspace / proj_rel).resolve()
-                cur_j = proj / 'out/current.json'
-                if not cur_j.is_file() or (proj / 'storage-hydration.json').is_file():
-                    continue
+        for sid, srow in wb["series"].items():
+            for eid, ep in (srow.get("episodes") or {}).items():
+                if not ep.get("project"): continue
+                pr = (ws / ep["project"]).resolve(); cj = pr / "out/current.json"
+                if not cj.is_file() or (pr / "storage-hydration.json").is_file(): continue
                 try:
-                    loc = dl.locations(workspace, sid, eid, config=wb_cfg)
-                    pub_v = loc['user'] / 'video.mp4'
-                    if not (pub_v.is_file() and (loc['record'] / 'manifest.json').is_file()):
-                        continue
-                    cur_data = read(cur_j)
-                    if cur_data.get('sha256') == sha(pub_v):
-                        # Published & byte-identical yet still carrying unsealed working artifacts
-                        has_unsealed_audio = (proj / 'audio.wav').is_file() and (proj / 'audio.wav').read_bytes()[:4] == b'RIFF'
-                        has_mix_hist = (proj / 'audio/mix-history').is_dir() and any((proj / 'audio/mix-history').iterdir())
-                        if has_unsealed_audio or has_mix_hist:
-                            unsealed_published += 1
-                except (OSError, ValueError, TypeError):
-                    continue
-
-    arch_root = workspace / 'archive/deliveries'
-    if arch_root.is_dir() and keep_latest_arch >= 0:
-        for sdir in arch_root.iterdir():
-            if not sdir.is_dir() or sdir.name.startswith('_'):
-                continue
-            for edir in sdir.iterdir():
-                if not edir.is_dir():
-                    continue
-                snaps = sorted([d for d in edir.iterdir() if d.is_dir()], key=lambda x: x.name)
-                if len(snaps) > keep_latest_arch:
-                    stale = snaps[: len(snaps) - keep_latest_arch] if keep_latest_arch > 0 else snaps
-                    for st_dir in stale:
-                        excess_archived_deliveries += 1
-                        _, _, sal = directory_stats(st_dir)
-                        excess_archived_alloc += sal
-
-    vfs = os.statvfs(workspace)
-    findings = []
-    if nm_dirs:
-        findings.append({'code': 'project_node_modules_present', 'count': len(nm_dirs), 'allocated_bytes': nm_alloc})
-    if dangling_nm_symlinks:
-        findings.append({'code': 'dangling_node_modules_symlinks', 'count': dangling_nm_symlinks, 'allocated_bytes': 0})
-    if misplaced_entries_dirs:
-        findings.append({'code': 'misplaced_entries_mirrors', 'count': misplaced_entries_dirs, 'allocated_bytes': misplaced_entries_alloc})
-    if render_scratch_files:
-        findings.append({'code': 'render_scratch_present', 'count': render_scratch_files, 'allocated_bytes': render_scratch_alloc})
-    if numbered_or_strip_files:
-        findings.append({'code': 'redundant_numbered_or_strip_frames', 'count': numbered_or_strip_files, 'allocated_bytes': numbered_or_strip_alloc})
-    if mix_history_wavs:
-        findings.append({'code': 'uncompressed_mix_history_wavs', 'count': mix_history_wavs, 'allocated_bytes': mix_history_alloc})
-    if inactive_wavs:
-        findings.append({'code': 'inactive_revision_wavs', 'count': inactive_wavs, 'allocated_bytes': inactive_wav_alloc})
-    if archive_wavs:
-        findings.append({'code': 'archive_delivery_uncompressed_wavs', 'count': archive_wavs, 'allocated_bytes': archive_wav_alloc})
-    if work_wavs:
-        findings.append({'code': 'work_cache_uncompressed_wavs', 'count': work_wavs, 'allocated_bytes': work_wav_alloc})
-    if big_lifecycle_logs:
-        findings.append({'code': 'uncompressed_large_lifecycle_logs', 'count': big_lifecycle_logs, 'allocated_bytes': big_lifecycle_log_alloc})
-    if unsealed_published:
-        findings.append({'code': 'unsealed_published_episodes', 'count': unsealed_published, 'allocated_bytes': 0})
-    if retired_revisions:
-        findings.append({'code': 'retired_revisions_present', 'count': retired_revisions, 'allocated_bytes': retired_revisions_alloc})
-    if excess_archived_deliveries:
-        findings.append({'code': 'excess_archived_deliveries', 'count': excess_archived_deliveries, 'allocated_bytes': excess_archived_alloc})
-
-    return {
-        'schema': 'medical_video_storage_health/v1',
-        'checked_at': stamp(),
-        'workspace': str(workspace),
-        'status': 'clean' if not findings else 'attention_needed',
-        'shared_node_deps_pools': pools,
-        'project_node_modules': {'directories': len(nm_dirs), 'allocated_bytes': nm_alloc},
-        'dangling_node_modules_symlinks': {'count': dangling_nm_symlinks},
-        'misplaced_entries_mirrors': {'directories': misplaced_entries_dirs, 'allocated_bytes': misplaced_entries_alloc},
-        'render_scratch': {'files': render_scratch_files, 'allocated_bytes': render_scratch_alloc},
-        'redundant_preview_frames': {'files': numbered_or_strip_files, 'allocated_bytes': numbered_or_strip_alloc},
-        'uncompressed_mix_history_wavs': {'files': mix_history_wavs, 'allocated_bytes': mix_history_alloc},
-        'inactive_revision_wavs': {'files': inactive_wavs, 'allocated_bytes': inactive_wav_alloc},
-        'archive_delivery_uncompressed_wavs': {'files': archive_wavs, 'allocated_bytes': archive_wav_alloc},
-        'work_cache_uncompressed_wavs': {'files': work_wavs, 'allocated_bytes': work_wav_alloc},
-        'uncompressed_large_lifecycle_logs': {'files': big_lifecycle_logs, 'allocated_bytes': big_lifecycle_log_alloc},
-        'unsealed_published_episodes': {'count': unsealed_published},
-        'retired_revisions_present': {'directories': retired_revisions, 'allocated_bytes': retired_revisions_alloc},
-        'excess_archived_deliveries': {'snapshots': excess_archived_deliveries, 'allocated_bytes': excess_archived_alloc},
-        'findings': findings,
-        'disk_free_bytes': vfs.f_bavail * vfs.f_frsize,
-    }
+                    loc = dl.locations(ws, sid, eid, config=wb); pv = loc["user"] / "video.mp4"
+                    if pv.is_file() and (loc["record"] / "manifest.json").is_file() and read(cj).get("sha256") == sha(pv):
+                        if ((pr / "audio.wav").is_file() and (pr / "audio.wav").read_bytes()[:4] == b"RIFF") or ((pr / "audio/mix-history").is_dir() and any((pr / "audio/mix-history").iterdir())): uns += 1
+                except (OSError, ValueError, TypeError): pass
+    if (ar := ws / "archive/deliveries").is_dir() and keep_l >= 0:
+        for sd in (d for d in ar.iterdir() if d.is_dir() and not d.name.startswith("_")):
+            for ed in (d for d in sd.iterdir() if d.is_dir()):
+                sn = sorted((d for d in ed.iterdir() if d.is_dir()), key=lambda x: x.name)
+                for st_d in ((sn[:len(sn) - keep_l] if keep_l > 0 else sn) if len(sn) > keep_l else ()): exc += 1; exc_a += directory_stats(st_d)[2]
+    specs = (("project_node_modules_present", len(nm_dirs), nm_al), ("dangling_node_modules_symlinks", dang, 0), ("misplaced_entries_mirrors", mis, mis_a), ("render_scratch_present", cnt["rs"], alc["rs"]), ("redundant_numbered_or_strip_frames", cnt["fr"], alc["fr"]), ("uncompressed_mix_history_wavs", cnt["mh"], alc["mh"]), ("inactive_revision_wavs", cnt["iw"], alc["iw"]), ("archive_delivery_uncompressed_wavs", cnt["aw"], alc["aw"]), ("work_cache_uncompressed_wavs", cnt["ww"], alc["ww"]), ("uncompressed_large_lifecycle_logs", cnt["lg"], alc["lg"]), ("unsealed_published_episodes", uns, 0), ("retired_revisions_present", ret_r, ret_a), ("excess_archived_deliveries", exc, exc_a))
+    findings = [{"code": c, "count": n, "allocated_bytes": a} for c, n, a in specs if n]
+    vfs = os.statvfs(ws)
+    return {"schema": "medical_video_storage_health/v1", "checked_at": stamp(), "workspace": str(ws), "status": "clean" if not findings else "attention_needed", "shared_node_deps_pools": pools, "project_node_modules": {"directories": len(nm_dirs), "allocated_bytes": nm_al}, "dangling_node_modules_symlinks": {"count": dang}, "misplaced_entries_mirrors": {"directories": mis, "allocated_bytes": mis_a}, "render_scratch": {"files": cnt["rs"], "allocated_bytes": alc["rs"]}, "redundant_preview_frames": {"files": cnt["fr"], "allocated_bytes": alc["fr"]}, "uncompressed_mix_history_wavs": {"files": cnt["mh"], "allocated_bytes": alc["mh"]}, "inactive_revision_wavs": {"files": cnt["iw"], "allocated_bytes": alc["iw"]}, "archive_delivery_uncompressed_wavs": {"files": cnt["aw"], "allocated_bytes": alc["aw"]}, "work_cache_uncompressed_wavs": {"files": cnt["ww"], "allocated_bytes": alc["ww"]}, "uncompressed_large_lifecycle_logs": {"files": cnt["lg"], "allocated_bytes": alc["lg"]}, "unsealed_published_episodes": {"count": uns}, "retired_revisions_present": {"directories": ret_r, "allocated_bytes": ret_a}, "excess_archived_deliveries": {"snapshots": exc, "allocated_bytes": exc_a}, "findings": findings, "disk_free_bytes": vfs.f_bavail * vfs.f_frsize}
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    sub = parser.add_subparsers(dest='command', required=True)
-
-    p = sub.add_parser('plan')
-    p.add_argument('--workspace', type=Path, required=True)
-    p.add_argument('--policy', type=Path, required=True)
-    p.add_argument('--project', type=Path, action='append', help='Optional single/multi project scope for fast closeout')
-    p.add_argument('--output', type=Path, required=True, help='Output path (.json or .json.gz)')
-
-    p = sub.add_parser('apply')
-    p.add_argument('--plan', type=Path, required=True, help='Plan path (.json or .json.gz)')
-    p.add_argument('--output', type=Path, required=True, help='Receipt path (.json or .json.gz)')
-    p.add_argument(
-        '--parts',
-        nargs='+',
-        choices=['review_frame', 'audio', 'render_temporary', 'node_modules', 'orphan_take', 'superseded_render'],
-        required=True,
-    )
-
-    p = sub.add_parser('restore')
-    p.add_argument('--path', type=Path, required=True)
-    p.add_argument('--output', type=Path, required=True)
-
-    p = sub.add_parser('check')
-    p.add_argument('--workspace', type=Path, required=True)
-    p.add_argument('--output', type=Path)
-
-    args = parser.parse_args()
-    if args.command == 'plan':
-        result = plan(args.workspace.resolve(), read(args.policy), project_filter=args.project)
-        write(args.output, result)
-        print(json.dumps(result['summary'], ensure_ascii=False))
-    elif args.command == 'restore':
-        result = restore_file(args.path.absolute())
-        write(args.output, result)
-        print(json.dumps(result, ensure_ascii=False))
-    elif args.command == 'check':
-        result = check_health(args.workspace.resolve())
-        if args.output:
-            write(args.output, result)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    else:
-        apply(args.plan, args.output, parts=set(args.parts))
+    ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("plan"); p.add_argument("--workspace", type=Path, required=True); p.add_argument("--policy", type=Path, required=True); p.add_argument("--project", type=Path, action="append"); p.add_argument("--output", type=Path, required=True)
+    p = sub.add_parser("apply"); p.add_argument("--plan", type=Path, required=True); p.add_argument("--output", type=Path, required=True); p.add_argument("--parts", nargs="+", choices=["review_frame", "audio", "render_temporary", "node_modules", "orphan_take", "superseded_render"], required=True)
+    p = sub.add_parser("restore"); p.add_argument("--path", type=Path, required=True); p.add_argument("--output", type=Path, required=True)
+    p = sub.add_parser("check"); p.add_argument("--workspace", type=Path, required=True); p.add_argument("--output", type=Path)
+    a = ap.parse_args()
+    if a.command == "plan": res = plan(a.workspace.resolve(), read(a.policy), project_filter=a.project); write(a.output, res); print(json.dumps(res["summary"], ensure_ascii=False))
+    elif a.command == "restore": res = restore_file(a.path.absolute()); write(a.output, res); print(json.dumps(res, ensure_ascii=False))
+    elif a.command == "check":
+        res = check_health(a.workspace.resolve())
+        if a.output: write(a.output, res)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else: apply(a.plan, a.output, parts=set(a.parts))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

@@ -420,7 +420,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             self.assertTrue(anti_ppt_gate.audit_project_anti_ppt(ep_story)["ok"])
 
             ts_s = (ep_story / "src/episodeshots.ts").read_text(encoding="utf-8")
-            s02_block = ts_s.split('id: "S02"')[1].split('id: "S03"')[0]
+            s02_block = ts_s.split('"id": "S02"')[1].split('"id": "S03"')[0] if '"id": "S02"' in ts_s else ts_s.split('id: "S02"')[1].split('id: "S03"')[0]
             s02_l_part = s02_block.split('S02_l')[1].split('S02_r')[0]
             self.assertNotIn('"mood": "smug"', s02_l_part)
             self.assertNotIn('"mood": "happy"', s02_l_part)
@@ -453,7 +453,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
             for forbidden in ("cpr_sternal", "burn_cool_running_water", "contraception", "lipids_risk", "PART 1", "midwife_nurse"):
                 self.assertNotIn(forbidden, ts_u)
             self.assertIn("drawNarrativePointCard", ts_u)
-            self.assertIn("cx: 816", ts_u)
+            self.assertRegex(ts_u, r'"?cx"?:\s*816')
             self.assertIn("第一幕", ts_u)
             # Check semantic break helper & citation prefix stripping
             br_txt = autocast_v2_rebuilder._insert_balanced_zh_break("风雪夜维也纳街头产妇跪求别进第一产科")
@@ -651,7 +651,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
         self.assertAlmostEqual(tw.estimate_spoken_units("我是Dr.咩"), 4.0, places=1)
 
         rn_src = (WB_SCRIPTS / "render_narration.py").read_text(encoding="utf-8")
-        self.assertIn('"key": f"{_bjb[\'key\']}_bw{_w_idx}_{_ci}"', rn_src)
+        self.assertRegex(rn_src, r'"key":\s*f"\{_?bjb\[\'key\'\]\}_bw\{_?w_idx\}_\{_?ci\}"')
 
     def test_humanities_narrative_modes_zero_medical_cast_and_dynamic_comic_titles(self) -> None:
         self.assertEqual(
@@ -1401,7 +1401,7 @@ class NarrativePuppetStorybookEngineTests(unittest.TestCase):
                 autocast_v2_rebuilder.rebuild_episode_v2(ep, compile_bundle=False)
             ts_src = (ep / "src/episodeshots.ts").read_text(encoding="utf-8")
             seg_id = sc_d["shots"][2]["id"]
-            marker = f'id: "{seg_id}"'
+            marker = f'"id": "{seg_id}"' if f'"id": "{seg_id}"' in ts_src else f'id: "{seg_id}"'
             pos = ts_src.find(marker)
             self.assertGreaterEqual(pos, 0)
             block = ts_src[pos : pos + 900]

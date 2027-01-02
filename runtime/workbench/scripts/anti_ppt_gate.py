@@ -72,21 +72,21 @@ PHYSICAL_MECHANISM_TOKENS = (
 )
 
 CHECKLIST_CALL_RE = re.compile(r"\b(?:drawFittedChecklistCard|checklistCard)\s*\(")
-DEPTH_FLAT_RE = re.compile(r'\bdepth\s*:\s*(?:"flat"|\'flat\'|0(?![.\d]))')
-DEPTH_THEATRE_RE = re.compile(r'\bdepth\s*:\s*(?:"theatre"|\'theatre\'|0\.[5-9]\d*|1(?:\.\d+)?)')
-CAMERA_PROP_RE = re.compile(r"\bcamera\s*(?::|\()")
+DEPTH_FLAT_RE = re.compile(r'(?:\bdepth|"depth")\s*:\s*(?:"flat"|\'flat\'|0(?![.\d]))')
+DEPTH_THEATRE_RE = re.compile(r'(?:\bdepth|"depth")\s*:\s*(?:"theatre"|\'theatre\'|0\.[5-9]\d*|1(?:\.\d+)?)')
+CAMERA_PROP_RE = re.compile(r'(?:\bcamera|"camera")\s*(?::|\()')
 FAKE_SUBSHOT_RE = re.compile(r"AUTO_SUBSHOTS|shots\.find\(\(s\)\s*=>\s*s\.id\s*===")
-BESPOKE_CANVAS_CALL_RE = re.compile(r"\b((?:drawBespoke|drawCustom|renderFreeform|drawProcedural)[A-Z]\w*)\s*\(")
+BESPOKE_CANVAS_CALL_RE = re.compile(r'\b((?:drawBespoke|drawCustom|renderFreeform|drawProcedural)[A-Z]\w*)(?:\s*\(|")')
 RAW_CANVAS_DRAW_RE = re.compile(r"\b(?:g|ctx)\.(?:bezierCurveTo|quadraticCurveTo|arc|ellipse|clip)\s*\(")
 HEADING_STRING_RE = re.compile(r'\bdrawFittedStageHeading\s*\(\s*c\s*,\s*(?:"([^"]*)"|\'([^\']*)\')')
 STAGE_TEXT_CALL_RE = re.compile(
     r'\b(?:drawFittedStageHeading|drawAnchoredObjectTag|drawFittedStageNote|drawTopScholarlyNote|drawFittedPillTag|drawFittedChecklistCard)\s*\(\s*c\s*,\s*(?:"([^"]*)"|\'([^\']*)\')(?:\s*,\s*(?:"([^"]*)"|\'([^\']*)\'))?'
 )
 OBJECT_TAG_PROP_RE = re.compile(
-    r'\b(?:leftTag|rightTag|tagA|tagB|tagPrimary|tagSecondary|tagVessel|tagPort|tagDeep|tagSurface|tagOre|tagCast|tagScript|tagCognate|tagInflow|tagOrgan|tagShield|tagTrigger|clueTag|contextTag|centralTag|surfaceTag|deepTag|tag)\s*:\s*(?:"([^"]*)"|\'([^\']*)\')'
+    r'(?:\b|")(?:leftTag|rightTag|tagA|tagB|tagPrimary|tagSecondary|tagVessel|tagPort|tagDeep|tagSurface|tagOre|tagCast|tagScript|tagCognate|tagInflow|tagOrgan|tagShield|tagTrigger|clueTag|contextTag|centralTag|surfaceTag|deepTag|tag)(?:")?\s*:\s*(?:"([^"]*)"|\'([^\']*)\')'
 )
 BADGE_PROP_RE = re.compile(
-    r'\bbadge[A-Za-z]*\s*:\s*(?:"([^"]+)"|\'([^\']+)\')'
+    r'(?:\b|")badge[A-Za-z]*(?:")?\s*:\s*(?:"([^"]+)"|\'([^\']+)\')'
 )
 BOTTOM_STAGE_NOTE_RE = re.compile(
     r"\bdrawFittedStageNote\s*\(\s*c\s*,\s*(?:\"[^\"]*\"|'[^']*'|[^,]+)\s*,\s*[-+]?\d+(?:\.\d+)?\s*,\s*(4[3-9]\d|5\d\d)\b"
@@ -112,7 +112,7 @@ LEGACY_PAPER_COLLAGE_ACTOR_RE = re.compile(
     r"\b(?:dr_mie_acting_v2|dr_mie_acting_consult_v1|dr_mie_walk_cycle_v2|dr_mie_consult_20261112|drawActorAtlas|drawActorWalk|atlasFromSequence)\b"
 )
 SKELETAL_PUPPET_DRIVER_RE = re.compile(
-    r"\b(?:actStagePuppet|drawPuppetRig|solvePuppetPose|actStoryPuppetVignette)\b"
+    r'\b(?:actStagePuppet|drawPuppetRig|solvePuppetPose|actStoryPuppetVignette)\b|"puppet"\s*:'
 )
 NARRATIVE_STANDUP_MODES = frozenset({"solo_standup", "solo_standup_social"})
 NARRATIVE_FILLER_TAG_RE = re.compile(
@@ -172,7 +172,7 @@ def atomic_write_json(target: Path, payload: Any) -> None:
 
 def _split_shot_blocks(ts_source: str) -> list[tuple[str, str]]:
     """Extract `(shot_id, block_source)` pairs from `episodeshots.ts` / `shots.ts`."""
-    matches = list(re.finditer(r'\bid\s*:\s*["\'](S\d+[a-z]?)["\']', ts_source))
+    matches = list(re.finditer(r'(?:\bid|"id")\s*:\s*["\'](S\d+[a-z]?)["\']', ts_source))
     blocks: list[tuple[str, str]] = []
     for idx, m in enumerate(matches):
         sid = m.group(1)
